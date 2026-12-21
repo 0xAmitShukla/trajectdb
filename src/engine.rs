@@ -134,8 +134,8 @@ use crate::storage::nvme_cache_ring::{
     CachingObjectStore, NvmeCacheConfig, NvmeCacheStats, NvmeDiskCache, DEFAULT_NVME_CACHE_MAX_BYTES,
 };
 use crate::storage::columnar_seg::{
-    AnalyticalProjection, ColumnarSegment, ColumnarStore, SpanUserMatch, DEFAULT_MAX_CACHED_ZONEMAPS,
-    DEFAULT_MAX_MMAP_SEGMENTS,
+    AnalyticalProjection, ColumnarSegment, ColumnarStore, RemoteSegmentSwapEntry, SpanUserMatch,
+    SwapRemoteSegmentsOutcome, DEFAULT_MAX_CACHED_ZONEMAPS, DEFAULT_MAX_MMAP_SEGMENTS,
 };
 use crate::storage::custom_tables::{
     CustomColType, CustomPartInfo, CustomTableStore, TableCheckPartReport,
@@ -3285,6 +3285,9 @@ pub struct TrajectDb {
     raft_checkpoint: Arc<OnceLock<RaftCheckpointState>>,
     /// Latest mounted remote `ObjectStoreManifest` epoch (0 when local-only or empty).
     reader_manifest_epoch: Arc<AtomicU64>,
+    /// Highest manifest epoch for which full manifest state (columnar segments, remote Eval
+    /// LSM SSTs, and remote custom tables) has been synchronized.
+    full_refresh_manifest_epoch: Arc<AtomicU64>,
     /// `created_ns` timestamp of the latest mounted remote `ObjectStoreManifest` (for lag metric).
     reader_manifest_created_ns: Arc<AtomicU64>,
     /// Total failed remote manifest refresh attempts (exposed via Prometheus).
@@ -3323,6 +3326,10 @@ pub struct TrajectDb {
     /// `_data_dir_lock` so dropping the last `TrajectDb` handle cleanly stops the background
     /// thread BEFORE releasing `.trajectdb.lock`!).
     auto_tenant_compactor: Option<Arc<AutoTenantCompactorHandle>>,
+    /// Background manifest tailer for live writable `object_store_primary` shards (declared
+    /// strictly BEFORE `_data_dir_lock` so dropping the last `TrajectDb` handle cleanly stops
+    /// and joins the thread BEFORE releasing `.trajectdb.lock` and ephemeral dirs).
+    _primary_manifest_tailer: Option<Arc<PrimaryManifestTailerHandle>>,
     /// Declared strictly BEFORE `_data_dir_lock` so dropping the final `TrajectDb` handle drains
     /// any in-flight background flush thread BEFORE releasing `.trajectdb.lock`!
     _bg_flush_drain: Arc<BgFlushDrainGuard>,
@@ -3402,6 +3409,363 @@ impl Drop for EphemeralDirsGuard {
             let _ = fs::remove_dir_all(dir);
         }
     }
+}
+
+struct PrimaryManifestTailerHandle {
+    stop: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PrimaryManifestTailerHandle {
+    #[allow(clippy::too_many_arguments)]
+    fn spawn(
+        poll_interval: std::time::Duration,
+        prefix_label: String,
+        weak_inner: std::sync::Weak<RwLock<DbInner>>,
+        weak_refresh: std::sync::Weak<Mutex<()>>,
+        weak_tde: std::sync::Weak<RwLock<()>>,
+        weak_publish: std::sync::Weak<Mutex<()>>,
+        weak_epoch: std::sync::Weak<AtomicU64>,
+        weak_created_ns: std::sync::Weak<AtomicU64>,
+        weak_errors: std::sync::Weak<AtomicU64>,
+    ) -> Result<Self> {
+        let stop = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let stop_bg = Arc::clone(&stop);
+        let interval = poll_interval.max(std::time::Duration::from_millis(10));
+        let thread = std::thread::Builder::new()
+            .name("trajectdb-primary-manifest-tailer".into())
+            .spawn(move || {
+                let mut last_warn_at: Option<std::time::Instant> = None;
+                let (lock, cvar) = &*stop_bg;
+                loop {
+                    {
+                        let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        let (guard, _) = cvar
+                            .wait_timeout_while(guard, interval, |stopped| !*stopped)
+                            .unwrap_or_else(|p| p.into_inner());
+                        if *guard {
+                            break;
+                        }
+                    }
+                    let (
+                        Some(inner),
+                        Some(manifest_refresh_lock),
+                        Some(tde_transition_lock),
+                        Some(s3_publish_lock),
+                        Some(reader_manifest_epoch),
+                        Some(reader_manifest_created_ns),
+                        Some(reader_refresh_errors_total),
+                    ) = (
+                        weak_inner.upgrade(),
+                        weak_refresh.upgrade(),
+                        weak_tde.upgrade(),
+                        weak_publish.upgrade(),
+                        weak_epoch.upgrade(),
+                        weak_created_ns.upgrade(),
+                        weak_errors.upgrade(),
+                    )
+                    else {
+                        break;
+                    };
+                    if let Err(e) = refresh_primary_manifest_if_newer(
+                        &inner,
+                        &manifest_refresh_lock,
+                        &tde_transition_lock,
+                        &s3_publish_lock,
+                        &reader_manifest_epoch,
+                        &reader_manifest_created_ns,
+                        &reader_refresh_errors_total,
+                    ) && last_warn_at
+                        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(30))
+                    {
+                        eprintln!(
+                            "[trajectdb-primary-manifest-tailer] prefix='{prefix_label}' manifest refresh error: {e}"
+                        );
+                        last_warn_at = Some(std::time::Instant::now());
+                    }
+                }
+            })
+            .map_err(DbError::Io)?;
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for PrimaryManifestTailerHandle {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.stop;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+type OpenedManifestRemote = (
+    Option<Arc<crate::storage::catalog_v3::CatalogV3>>,
+    Vec<RemoteSegmentSwapEntry>,
+);
+
+type OpenedManifestRemoteWithSkipped = (
+    Option<Arc<crate::storage::catalog_v3::CatalogV3>>,
+    Vec<RemoteSegmentSwapEntry>,
+    HashSet<String>,
+);
+
+fn open_manifest_remote_segments_and_catalog(
+    store: &Arc<dyn ObjectStore>,
+    manifest: &crate::storage::compactor::ObjectStoreManifest,
+    seg_dir: &Path,
+    key_ring: &Option<KeyRing>,
+    existing_remote_keys: &HashSet<String>,
+) -> Result<OpenedManifestRemote> {
+    let (cat, segs, _) = open_manifest_remote_segments_and_catalog_excluding(
+        store,
+        manifest,
+        seg_dir,
+        key_ring,
+        existing_remote_keys,
+        None,
+    )?;
+    Ok((cat, segs))
+}
+
+fn open_manifest_remote_segments_and_catalog_excluding(
+    store: &Arc<dyn ObjectStore>,
+    manifest: &crate::storage::compactor::ObjectStoreManifest,
+    seg_dir: &Path,
+    key_ring: &Option<KeyRing>,
+    existing_remote_keys: &HashSet<String>,
+    skip_keys: Option<&HashSet<String>>,
+) -> Result<OpenedManifestRemoteWithSkipped> {
+    let new_catalog_v3 = if let Some(ref cat_root_key) = manifest.catalog_v3_root_key {
+        Some(Arc::new(crate::storage::catalog_v3::CatalogV3::open(
+            store.clone(),
+            cat_root_key,
+            key_ring.clone(),
+            crate::storage::catalog_v3::DEFAULT_MAX_CACHED_LEAVES,
+        )?))
+    } else {
+        None
+    };
+
+    let all_manifest_segs = manifest.all_segments(store.as_ref())?;
+    let mut swap_plan: Vec<Option<RemoteSegmentSwapEntry>> =
+        (0..all_manifest_segs.len()).map(|_| None).collect();
+    let mut skipped_present: HashSet<String> = HashSet::new();
+    let mut to_fetch: Vec<(usize, &crate::storage::compactor::ManifestSegmentEntry)> = Vec::new();
+    for (i, entry) in all_manifest_segs.iter().enumerate() {
+        if skip_keys.is_some_and(|sk| sk.contains(&entry.object_key)) {
+            skipped_present.insert(entry.object_key.clone());
+        } else if existing_remote_keys.contains(&entry.object_key) {
+            swap_plan[i] = Some(RemoteSegmentSwapEntry::KeepExisting(
+                entry.object_key.clone(),
+            ));
+        } else {
+            to_fetch.push((i, entry));
+        }
+    }
+    if !to_fetch.is_empty() {
+        let workers = to_fetch.len().clamp(1, 16);
+        let opened: Vec<Result<(usize, Arc<ColumnarSegment>)>> =
+            crate::query::morsel::run_scoped_map(workers, to_fetch.len(), |wi| {
+                let (idx, entry) = to_fetch[wi];
+                let seg = ColumnarSegment::open_remote_with_keyring(
+                    ColumnarStore::remote_placeholder_path(
+                        seg_dir,
+                        &entry.filename,
+                        &entry.object_key,
+                    ),
+                    entry.object_key.clone(),
+                    entry.file_size_bytes,
+                    store.clone(),
+                    key_ring.clone(),
+                )?;
+                Ok((idx, Arc::new(seg)))
+            });
+        for item in opened {
+            let (idx, seg) = item?;
+            swap_plan[idx] = Some(RemoteSegmentSwapEntry::New(seg));
+        }
+    }
+    Ok((
+        new_catalog_v3,
+        swap_plan.into_iter().flatten().collect(),
+        skipped_present,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refresh_primary_manifest_if_newer(
+    inner: &RwLock<DbInner>,
+    manifest_refresh_lock: &Mutex<()>,
+    tde_transition_lock: &RwLock<()>,
+    s3_publish_lock: &Mutex<()>,
+    reader_manifest_epoch: &AtomicU64,
+    reader_manifest_created_ns: &AtomicU64,
+    reader_refresh_errors_total: &AtomicU64,
+) -> Result<bool> {
+    let _refresh_guard = match manifest_refresh_lock.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            return Err(DbError::LockPoisoned(e.to_string()));
+        }
+    };
+
+    // Fast pre-check without holding writer locks so idle polls never contend with flushes,
+    // erasures, or key rotations.
+    let (pre_store, pre_prefix, pre_key_ring) = {
+        let db = inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let Some(store) = db.cold_store.clone() else {
+            return Ok(false);
+        };
+        (
+            store,
+            db.config.object_store_prefix.clone(),
+            db.columnar.key_ring_clone(),
+        )
+    };
+    let pre_res = crate::storage::compactor::ManifestCatalog::new(pre_store, &pre_prefix)
+        .with_key_ring(pre_key_ring)
+        .load_latest();
+    let pre_latest = match pre_res {
+        Ok(v) => v,
+        Err(e) => {
+            reader_refresh_errors_total.fetch_add(1, Ordering::Relaxed);
+            return Err(e);
+        }
+    };
+    let Some(pre_manifest) = pre_latest else {
+        return Ok(false);
+    };
+    if pre_manifest.epoch <= reader_manifest_epoch.load(Ordering::Acquire) {
+        return Ok(false);
+    }
+
+    // Acquire writer serialization locks non-blockingly in strict lock order:
+    // `manifest_refresh_lock -> tde_transition_lock -> s3_publish_lock -> inner`.
+    // If a flush, erasure, or key rotation is in progress, defer until the next poll tick so
+    // an in-flight publish is never observed half-committed.
+    let _tde_guard = match tde_transition_lock.try_read() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            return Err(DbError::LockPoisoned(e.to_string()));
+        }
+    };
+    let _publish_guard = match s3_publish_lock.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            return Err(DbError::LockPoisoned(e.to_string()));
+        }
+    };
+
+    let (store, prefix, seg_dir, key_ring, existing_remote_keys, merkle_handle, has_remote_merkle) = {
+        let db = inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let Some(store) = db.cold_store.clone() else {
+            return Ok(false);
+        };
+        let prefix = db.config.object_store_prefix.clone();
+        let seg_dir = db.columnar.dir().to_path_buf();
+        let key_ring = db.columnar.key_ring_clone();
+        let existing_remote_keys: HashSet<String> = db
+            .columnar
+            .segments
+            .iter()
+            .filter_map(|seg| seg.remote_key.clone())
+            .collect();
+        let mh = db.merkle.read_handle();
+        let has_rm = mh.has_remote_store();
+        (
+            store,
+            prefix,
+            seg_dir,
+            key_ring,
+            existing_remote_keys,
+            mh,
+            has_rm,
+        )
+    };
+
+    let res = (|| -> Result<bool> {
+        let current_epoch = reader_manifest_epoch.load(Ordering::Acquire);
+        let catalog = crate::storage::compactor::ManifestCatalog::new(store.clone(), &prefix)
+            .with_key_ring(key_ring.clone());
+        let Some(manifest) = catalog.load_latest()? else {
+            return Ok(false);
+        };
+        if manifest.epoch <= current_epoch {
+            return Ok(false);
+        }
+
+        // Phase 1 (no `inner` write lock held — ingest keeps flowing freely).
+        if has_remote_merkle {
+            merkle_handle.spawn_remote_pack_dir_prewarm();
+        }
+        let (new_catalog_v3, swap_plan) = open_manifest_remote_segments_and_catalog(
+            &store,
+            &manifest,
+            &seg_dir,
+            &key_ring,
+            &existing_remote_keys,
+        )?;
+
+        // Phase 2 (brief write lock): swap remote segments against live handles while preserving
+        // all locally flushed unpublished segments and any concurrent LWW deletion vectors,
+        // leaving writer-owned `eval_lsm` and `custom_tables` untouched.
+        let mut db = inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if manifest.epoch <= reader_manifest_epoch.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let SwapRemoteSegmentsOutcome::Swapped { mounted_new } = db.columnar.swap_remote_segments(
+            swap_plan,
+            &existing_remote_keys,
+            manifest.next_segment_id,
+            manifest.flushed_lsn,
+        ) else {
+            // A concurrent remote purge or removal structurally modified mounted remote keys while
+            // Phase 1 prepared off-lock; defer to the next poll tick without advancing the epoch.
+            return Ok(false);
+        };
+        if !has_remote_merkle {
+            db.merkle.attach_remote_store(store.clone(), &prefix);
+            db.merkle.spawn_remote_pack_dir_prewarm();
+        }
+        if mounted_new
+            && (db.memtable_has_lww_attrs()
+                || !db.lww_tombstones.is_empty()
+                || store_may_hold_lww_rows(&db.columnar))
+        {
+            set_lww_dedup_needed_durable(&db);
+        }
+        db.catalog_v3 = new_catalog_v3;
+        db.merkle.invalidate_visibility();
+        reader_manifest_epoch.store(manifest.epoch, Ordering::Release);
+        reader_manifest_created_ns.store(manifest.created_ns, Ordering::Release);
+        db.data_generation.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut qc) = db.query_cache.lock() {
+            qc.clear();
+        }
+        Ok(true)
+    })();
+
+    if res.is_err() {
+        reader_refresh_errors_total.fetch_add(1, Ordering::Relaxed);
+    }
+    res
 }
 
 impl TrajectDb {
@@ -5687,6 +6051,11 @@ impl TrajectDb {
             }
         };
         let bus_hwm_path = (!config.read_only).then_some(cdc_hwm_path);
+        let spawn_primary_manifest_tailer =
+            !read_only && config.object_store_primary && effective_cold_store.is_some();
+        let primary_manifest_poll_interval =
+            std::time::Duration::from_millis(config.manifest_poll_interval_ms.max(10));
+        let primary_prefix_label = config.object_store_prefix.clone();
         let inner_arc = Arc::new(RwLock::new(DbInner {
             wal_purges: Mutex::default(),
             cold_store: effective_cold_store,
@@ -5966,6 +6335,26 @@ impl TrajectDb {
         } else {
             None
         };
+        let reader_manifest_epoch = Arc::new(AtomicU64::new(initial_manifest_epoch));
+        let full_refresh_manifest_epoch = Arc::new(AtomicU64::new(initial_manifest_epoch));
+        let reader_manifest_created_ns = Arc::new(AtomicU64::new(initial_manifest_created_ns));
+        let reader_refresh_errors_total = Arc::new(AtomicU64::new(0));
+        let manifest_refresh_lock = Arc::new(Mutex::new(()));
+        let primary_manifest_tailer = if spawn_primary_manifest_tailer {
+            Some(Arc::new(PrimaryManifestTailerHandle::spawn(
+                primary_manifest_poll_interval,
+                primary_prefix_label,
+                Arc::downgrade(&inner_arc),
+                Arc::downgrade(&manifest_refresh_lock),
+                Arc::downgrade(&tde_transition_lock),
+                Arc::downgrade(&s3_publish_lock),
+                Arc::downgrade(&reader_manifest_epoch),
+                Arc::downgrade(&reader_manifest_created_ns),
+                Arc::downgrade(&reader_refresh_errors_total),
+            )?))
+        } else {
+            None
+        };
         let mut opened = Self {
             instance_id,
             inner: inner_arc,
@@ -6063,13 +6452,14 @@ impl TrajectDb {
             multi_raft_replica_guard: Arc::new(AtomicBool::new(false)),
             multi_raft_apply_halted: Arc::new(AtomicBool::new(false)),
             raft_checkpoint: Arc::new(raft_checkpoint),
-            reader_manifest_epoch: Arc::new(AtomicU64::new(initial_manifest_epoch)),
-            reader_manifest_created_ns: Arc::new(AtomicU64::new(initial_manifest_created_ns)),
-            reader_refresh_errors_total: Arc::new(AtomicU64::new(0)),
+            reader_manifest_epoch,
+            full_refresh_manifest_epoch,
+            reader_manifest_created_ns,
+            reader_refresh_errors_total,
             vector_index_fallback_total: Arc::new(AtomicU64::new(0)),
             last_mounted_eval_keys: Arc::new(Mutex::new(initial_mounted_eval_keys)),
             cli_reconciled_roles: Arc::new(Mutex::new(None)),
-            manifest_refresh_lock: Arc::new(Mutex::new(())),
+            manifest_refresh_lock,
             // A read-only store, or one whose root is removed when it closes, keeps no fence.
             route_fence: Arc::new(crate::server::route_fence::RouteFence::new(
                 (!read_only
@@ -6089,6 +6479,7 @@ impl TrajectDb {
             iceberg_worker_wakeup: iceberg_worker_wakeup.clone(),
             _iceberg_refresh_worker: None,
             auto_tenant_compactor,
+            _primary_manifest_tailer: primary_manifest_tailer,
             _bg_flush_drain: bg_flush_drain,
             _data_dir_lock: data_dir_lock,
             _ephemeral_dirs: Arc::new(EphemeralDirsGuard(ephemeral_dirs_to_clean)),
@@ -9663,6 +10054,24 @@ impl TrajectDb {
             .manifest_refresh_lock
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let _tde_guard = if !self.read_only {
+            Some(
+                self.tde_transition_lock
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let _publish_guard = if !self.read_only {
+            Some(
+                self.s3_publish_lock
+                    .lock()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?,
+            )
+        } else {
+            None
+        };
         let (
             store,
             prefix,
@@ -9670,7 +10079,7 @@ impl TrajectDb {
             eval_dir,
             eval_flush_bytes,
             key_ring,
-            existing_remote,
+            mut existing_remote_keys,
             merkle_handle,
             has_remote_merkle,
         ) = {
@@ -9687,12 +10096,12 @@ impl TrajectDb {
             let eval_dir = self.storage_root.join("eval_lsm");
             let eval_flush_bytes = db.config.eval_lsm_flush_bytes;
             let key_ring = db.columnar.key_ring_clone();
-            let mut existing_remote: HashMap<String, Arc<ColumnarSegment>> = HashMap::new();
-            for seg in &db.columnar.segments {
-                if let Some(ref rk) = seg.remote_key {
-                    existing_remote.insert(rk.clone(), Arc::clone(seg));
-                }
-            }
+            let existing_remote_keys: HashSet<String> = db
+                .columnar
+                .segments
+                .iter()
+                .filter_map(|seg| seg.remote_key.clone())
+                .collect();
             let mh = db.merkle.read_handle();
             let has_rm = mh.has_remote_store();
             (
@@ -9702,270 +10111,252 @@ impl TrajectDb {
                 eval_dir,
                 eval_flush_bytes,
                 key_ring,
-                existing_remote,
+                existing_remote_keys,
                 mh,
                 has_rm,
             )
         };
 
         let res = (|| -> Result<bool> {
-            let current_epoch = self.reader_manifest_epoch.load(Ordering::Acquire);
-            let catalog = crate::storage::compactor::ManifestCatalog::new(store.clone(), &prefix)
-                .with_key_ring(key_ring.clone());
-            let previous = self.raft_checkpoint.get().filter(|_| self.read_only);
-            let latest = catalog.load_latest().inspect_err(|err| {
-                if matches!(err, DbError::Corruption(_)) && let Some(state) = previous {
-                    state.rejected.store(true, Ordering::Release);
+            for _attempt in 0..4 {
+                let current_epoch = self.full_refresh_manifest_epoch.load(Ordering::Acquire);
+                let catalog =
+                    crate::storage::compactor::ManifestCatalog::new(store.clone(), &prefix)
+                        .with_key_ring(key_ring.clone());
+                let previous = self.raft_checkpoint.get().filter(|_| self.read_only);
+                let latest = catalog.load_latest().inspect_err(|err| {
+                    if matches!(err, DbError::Corruption(_))
+                        && let Some(state) = previous
+                    {
+                        state.rejected.store(true, Ordering::Release);
+                    }
+                })?;
+                let Some(manifest) = latest else {
+                    return Ok(false);
+                };
+                if manifest.epoch <= current_epoch {
+                    return Ok(false);
                 }
-            })?;
-            let Some(manifest) = latest else {
-                return Ok(false);
-            };
-            if manifest.epoch <= current_epoch {
-                return Ok(false);
-            }
 
-            if let Some(state) = previous {
-                state.checkpoint().validate_successor(manifest.raft_checkpoint)
-                    .inspect_err(|_| state.rejected.store(true, Ordering::Release))?;
-            }
-
-            // Phase 1 (ZERO DB write lock held!):
-            // 1a. Prewarm MerkleDagStore pack directory via single-flight `RemotePackRefreshGate`.
-            if has_remote_merkle {
-                merkle_handle.spawn_remote_pack_dir_prewarm();
-            }
-
-            // 1b. Fetch 2-level `CatalogV3` root off-lock (if published).
-            let new_catalog_v3 = if let Some(ref cat_root_key) = manifest.catalog_v3_root_key {
-                Some(Arc::new(crate::storage::catalog_v3::CatalogV3::open(
-                    store.clone(),
-                    cat_root_key,
-                    key_ring.clone(),
-                    crate::storage::catalog_v3::DEFAULT_MAX_CACHED_LEAVES,
-                )?))
-            } else {
-                None
-            };
-
-            // 1c. Diff manifest segments against already-mounted remote segments and open ONLY
-            //     newly added `.tseg` footers / `.tidx` handles in parallel via `ScopedWorkerPool`.
-            let all_manifest_segs = manifest.all_segments(store.as_ref())?;
-            let mut mounted_remote: Vec<Option<Arc<ColumnarSegment>>> =
-                vec![None; all_manifest_segs.len()];
-            let mut to_fetch: Vec<(usize, &crate::storage::compactor::ManifestSegmentEntry)> =
-                Vec::new();
-            for (i, entry) in all_manifest_segs.iter().enumerate() {
-                if let Some(reuse) = existing_remote.get(&entry.object_key) {
-                    mounted_remote[i] = Some(Arc::clone(reuse));
-                } else {
-                    to_fetch.push((i, entry));
+                if let Some(state) = previous {
+                    state
+                        .checkpoint()
+                        .validate_successor(manifest.raft_checkpoint)
+                        .inspect_err(|_| state.rejected.store(true, Ordering::Release))?;
                 }
-            }
-            if !to_fetch.is_empty() {
-                let workers = to_fetch.len().clamp(1, 16);
-                let opened: Vec<Result<(usize, Arc<ColumnarSegment>)>> =
-                    crate::query::morsel::run_scoped_map(workers, to_fetch.len(), |wi| {
-                        let (idx, entry) = to_fetch[wi];
-                        let seg = ColumnarSegment::open_remote_with_keyring(
-                            seg_dir.join(&entry.filename),
-                            entry.object_key.clone(),
-                            entry.file_size_bytes,
-                            store.clone(),
-                            key_ring.clone(),
-                        )?;
-                        Ok((idx, Arc::new(seg)))
-                    });
-                for item in opened {
-                    let (idx, seg) = item?;
-                    mounted_remote[idx] = Some(seg);
-                }
-            }
-            let new_remote_segs: Vec<Arc<ColumnarSegment>> =
-                mounted_remote.into_iter().flatten().collect();
 
-            // 1d. Detect Eval LSM `.tsst` changes and prepare/validate ALL remote Eval SST handles
-            //     completely off-lock BEFORE acquiring `self.inner.write()` so Phase 2 commits
-            //     atomically with zero split-brain or stale `query_cache`!
-            let new_eval_keys: HashSet<String> = manifest
-                .eval_ssts
-                .iter()
-                .map(|e| e.object_key.clone())
-                .collect();
-            let prev_eval_keys = self
-                .last_mounted_eval_keys
-                .lock()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
-                .clone();
-            let eval_ssts_changed = prev_eval_keys != new_eval_keys;
-            let mut staged_ro_eval_lsm: Option<EvalLsmStore> = None;
-            if eval_ssts_changed {
-                let new_evals: Vec<&crate::storage::compactor::ManifestEvalSstEntry> = manifest
+                // Phase 1 (ZERO DB write lock held!):
+                // 1a. Prewarm MerkleDagStore pack directory via single-flight `RemotePackRefreshGate`.
+                if has_remote_merkle {
+                    merkle_handle.spawn_remote_pack_dir_prewarm();
+                }
+
+                // 1b-1c. Fetch 2-level `CatalogV3` root and open newly added `.tseg` footers /
+                //        `.tidx` handles off-lock in parallel via `ScopedWorkerPool`.
+                let (new_catalog_v3, swap_plan) = open_manifest_remote_segments_and_catalog(
+                    &store,
+                    &manifest,
+                    &seg_dir,
+                    &key_ring,
+                    &existing_remote_keys,
+                )?;
+
+                // 1d. Detect Eval LSM `.tsst` changes and prepare/validate ALL remote Eval SST
+                //     handles completely off-lock BEFORE acquiring `self.inner.write()` so Phase 2
+                //     commits atomically with zero split-brain or stale `query_cache`!
+                let new_eval_keys: HashSet<String> = manifest
                     .eval_ssts
                     .iter()
-                    .filter(|e| !prev_eval_keys.contains(&e.object_key) && e.file_size_bytes > 0)
+                    .map(|e| e.object_key.clone())
                     .collect();
-                if !new_evals.is_empty() {
-                    let ew = new_evals.len().clamp(1, 8);
-                    let _ = crate::query::morsel::run_scoped_map(ew, new_evals.len(), |i| {
-                        let e = new_evals[i];
-                        let tail = e.file_size_bytes.min(64 * 1024);
-                        let start = e.file_size_bytes.saturating_sub(tail);
-                        let _ = store.get_range(&e.object_key, start, e.file_size_bytes - 1);
+                let prev_eval_keys = self
+                    .last_mounted_eval_keys
+                    .lock()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                    .clone();
+                let eval_ssts_changed = prev_eval_keys != new_eval_keys;
+                let mut staged_ro_eval_lsm: Option<EvalLsmStore> = None;
+                if eval_ssts_changed {
+                    let new_evals: Vec<&crate::storage::compactor::ManifestEvalSstEntry> = manifest
+                        .eval_ssts
+                        .iter()
+                        .filter(|e| {
+                            !prev_eval_keys.contains(&e.object_key) && e.file_size_bytes > 0
+                        })
+                        .collect();
+                    if !new_evals.is_empty() {
+                        let ew = new_evals.len().clamp(1, 8);
+                        let _ = crate::query::morsel::run_scoped_map(ew, new_evals.len(), |i| {
+                            let e = new_evals[i];
+                            let tail = e.file_size_bytes.min(64 * 1024);
+                            let start = e.file_size_bytes.saturating_sub(tail);
+                            let _ = store.get_range(&e.object_key, start, e.file_size_bytes - 1);
+                        });
+                    }
+                    if self.read_only {
+                        let mut staged = EvalLsmStore::open_with_keyring(
+                            &eval_dir,
+                            eval_flush_bytes,
+                            key_ring.clone(),
+                        )?;
+                        staged.mount_remote_ssts(&manifest.eval_ssts, store.clone())?;
+                        staged_ro_eval_lsm = Some(staged);
+                    } else {
+                        // Pre-validate every remote `.tsst` footer, CRC, and KMS decryption off-lock!
+                        let validate_dir = std::env::temp_dir().join(format!(
+                            "tdb_eval_stage_{}_{}",
+                            self.instance_id,
+                            now_unix_nanos()
+                        ));
+                        let mut validator = EvalLsmStore::open_with_keyring(
+                            &validate_dir,
+                            eval_flush_bytes,
+                            key_ring.clone(),
+                        )?;
+                        let vres = validator.mount_remote_ssts(&manifest.eval_ssts, store.clone());
+                        let _ = fs::remove_dir_all(&validate_dir);
+                        vres?;
+                    }
+                }
+
+                // 1e. Refresh remote `.ctseg` custom tables off-lock AFTER all span/catalog/eval
+                //     artifacts have been validated!
+                // Phase 1 (off-lock!): prepare remote `.ctseg` custom-table refresh without holding
+                // `custom_tables.tables.write()` or `self.inner.write()`; installed infallibly in Phase 2!
+                let clean_prefix = prefix.trim_matches('/');
+                let latest_ct_key = if clean_prefix.is_empty() {
+                    "custom_tables/_latest".to_string()
+                } else {
+                    format!("{clean_prefix}/custom_tables/_latest")
+                };
+                let should_refresh_ct = manifest.custom_tables_manifest_key.is_some()
+                    || self.custom_tables.mounted_epoch() > 0
+                    || (self.read_only && store.exists(&latest_ct_key).unwrap_or(false));
+                let staged_custom_tables = if should_refresh_ct {
+                    self.custom_tables.prepare_remote_refresh(
+                        &store,
+                        &prefix,
+                        manifest.custom_tables_manifest_key.as_deref(),
+                    )?
+                } else {
+                    None
+                };
+
+                // Phase 2 (microsecond write lock!): atomically install refreshed state & invalidate cache!
+                let mut db = self
+                    .inner
+                    .write()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                if manifest.epoch <= self.full_refresh_manifest_epoch.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+                if !db
+                    .columnar
+                    .can_swap_remote_segments(&swap_plan, &existing_remote_keys)
+                {
+                    existing_remote_keys = db
+                        .columnar
+                        .segments
+                        .iter()
+                        .filter_map(|seg| seg.remote_key.clone())
+                        .collect();
+                    drop(db);
+                    continue;
+                }
+                // For writable nodes where `eval_lsm` may have local memtable/SSTs, execute
+                // `mount_remote_ssts` FIRST before mutating any other field so any error aborts cleanly
+                // with zero split-brain; for read-only replicas `staged_ro_eval_lsm` swaps infallibly!
+                if eval_ssts_changed && staged_ro_eval_lsm.is_none() {
+                    db.eval_lsm
+                        .mount_remote_ssts(&manifest.eval_ssts, store.clone())?;
+                }
+
+                // The new role catalog and CLI overlay must agree before either
+                // is installed. Publish the combined cache only once below.
+                if let Some(staged) = staged_ro_eval_lsm {
+                    let cli = self.plan_reader_roles(&db, &staged);
+                    let latch_exists = self.storage_root.join("cli_auth_latched").exists();
+                    db.eval_lsm = staged;
+                    match cli {
+                        Ok(Some((plan, has_configured))) => {
+                            plan.install_reader(&mut db, latch_exists, has_configured)
+                        }
+                        Ok(None) => {}
+                        Err(error) => self.revoke_reader_cli_roles(&mut db, &error),
+                    }
+                } else if eval_ssts_changed && self.read_only {
+                    let cli = self.plan_reader_roles(&db, &db.eval_lsm);
+                    let latch_exists = self.storage_root.join("cli_auth_latched").exists();
+                    match cli {
+                        Ok(Some((plan, has_configured))) => {
+                            plan.install_reader(&mut db, latch_exists, has_configured)
+                        }
+                        Ok(None) => {}
+                        Err(error) => self.revoke_reader_cli_roles(&mut db, &error),
+                    }
+                }
+                if let Some(staged_ct) = staged_custom_tables {
+                    let _ = self.custom_tables.commit_remote_refresh(staged_ct);
+                }
+                if !has_remote_merkle {
+                    db.merkle.attach_remote_store(store.clone(), &prefix);
+                    db.merkle.spawn_remote_pack_dir_prewarm();
+                }
+                let SwapRemoteSegmentsOutcome::Swapped { mounted_new } =
+                    db.columnar.swap_remote_segments(
+                        swap_plan,
+                        &existing_remote_keys,
+                        manifest.next_segment_id,
+                        manifest.flushed_lsn,
+                    )
+                else {
+                    unreachable!("can_swap_remote_segments verified under the same write lock");
+                };
+                if mounted_new
+                    && (db.memtable_has_lww_attrs()
+                        || !db.lww_tombstones.is_empty()
+                        || store_may_hold_lww_rows(&db.columnar))
+                {
+                    if self.read_only {
+                        db.lww_read_dedup_needed.store(true, Ordering::Release);
+                    } else {
+                        set_lww_dedup_needed_durable(&db);
+                    }
+                }
+                db.catalog_v3 = new_catalog_v3;
+                db.merkle.invalidate_visibility();
+                if eval_ssts_changed {
+                    if let Ok(mut guard) = self.last_mounted_eval_keys.lock() {
+                        *guard = new_eval_keys;
+                    }
+                    self.rebuild_auth_cache_locked(&db);
+                }
+                if self.read_only && let Some(cp) = manifest.raft_checkpoint {
+                    let state = self.raft_checkpoint.get_or_init(|| {
+                        RaftCheckpointState::with_captured(
+                            cp.shard_id,
+                            cp.applied_index,
+                            cp.captured_ns,
+                        )
                     });
+                    state.applied_index.store(cp.applied_index, Ordering::Release);
+                    state.captured_ns.store(cp.captured_ns, Ordering::Release);
+                    // Re-enable only after a valid, non-regressing replacement has been installed.
+                    state.rejected.store(false, Ordering::Release);
                 }
-                if self.read_only {
-                    let mut staged = EvalLsmStore::open_with_keyring(
-                        &eval_dir,
-                        eval_flush_bytes,
-                        key_ring.clone(),
-                    )?;
-                    staged.mount_remote_ssts(&manifest.eval_ssts, store.clone())?;
-                    staged_ro_eval_lsm = Some(staged);
-                } else {
-                    // Pre-validate every remote `.tsst` footer, CRC, and KMS decryption off-lock!
-                    let validate_dir = std::env::temp_dir().join(format!(
-                        "tdb_eval_stage_{}_{}",
-                        self.instance_id,
-                        now_unix_nanos()
-                    ));
-                    let mut validator = EvalLsmStore::open_with_keyring(
-                        &validate_dir,
-                        eval_flush_bytes,
-                        key_ring.clone(),
-                    )?;
-                    let vres = validator.mount_remote_ssts(&manifest.eval_ssts, store.clone());
-                    let _ = fs::remove_dir_all(&validate_dir);
-                    vres?;
+                self.reader_manifest_epoch
+                    .fetch_max(manifest.epoch, Ordering::AcqRel);
+                self.full_refresh_manifest_epoch
+                    .fetch_max(manifest.epoch, Ordering::AcqRel);
+                self.reader_manifest_created_ns
+                    .store(manifest.created_ns, Ordering::Release);
+                db.data_generation.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut qc) = db.query_cache.lock() {
+                    qc.clear();
                 }
+                return Ok(true);
             }
-
-            // 1e. Refresh remote `.ctseg` custom tables off-lock AFTER all span/catalog/eval
-            //     artifacts have been validated!
-            // Phase 1 (off-lock!): prepare remote `.ctseg` custom-table refresh without holding
-            // `custom_tables.tables.write()` or `self.inner.write()`; installed infallibly in Phase 2!
-            let clean_prefix = prefix.trim_matches('/');
-            let latest_ct_key = if clean_prefix.is_empty() {
-                "custom_tables/_latest".to_string()
-            } else {
-                format!("{clean_prefix}/custom_tables/_latest")
-            };
-            let should_refresh_ct = manifest.custom_tables_manifest_key.is_some()
-                || self.custom_tables.mounted_epoch() > 0
-                || (self.read_only && store.exists(&latest_ct_key).unwrap_or(false));
-            let staged_custom_tables = if should_refresh_ct {
-                self.custom_tables.prepare_remote_refresh(
-                    &store,
-                    &prefix,
-                    manifest.custom_tables_manifest_key.as_deref(),
-                )?
-            } else {
-                None
-            };
-
-            // Phase 2 (microsecond write lock!): atomically install refreshed state & invalidate cache!
-            let mut db = self
-                .inner
-                .write()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            if manifest.epoch <= self.reader_manifest_epoch.load(Ordering::Acquire) {
-                return Ok(false);
-            }
-            // For writable nodes where `eval_lsm` may have local memtable/SSTs, execute
-            // `mount_remote_ssts` FIRST before mutating any other field so any error aborts cleanly
-            // with zero split-brain; for read-only replicas `staged_ro_eval_lsm` swaps infallibly!
-            if eval_ssts_changed && staged_ro_eval_lsm.is_none() {
-                db.eval_lsm
-                    .mount_remote_ssts(&manifest.eval_ssts, store.clone())?;
-            }
-
-            // The new role catalog and CLI overlay must agree before either
-            // is installed. Publish the combined cache only once below.
-            if let Some(staged) = staged_ro_eval_lsm {
-                let cli = self.plan_reader_roles(&db, &staged);
-                let latch_exists = self.storage_root.join("cli_auth_latched").exists();
-                db.eval_lsm = staged;
-                match cli {
-                    Ok(Some((plan, has_configured))) => {
-                        plan.install_reader(&mut db, latch_exists, has_configured)
-                    }
-                    Ok(None) => {}
-                    Err(error) => self.revoke_reader_cli_roles(&mut db, &error),
-                }
-            } else if eval_ssts_changed && self.read_only {
-                let cli = self.plan_reader_roles(&db, &db.eval_lsm);
-                let latch_exists = self.storage_root.join("cli_auth_latched").exists();
-                match cli {
-                    Ok(Some((plan, has_configured))) => {
-                        plan.install_reader(&mut db, latch_exists, has_configured)
-                    }
-                    Ok(None) => {}
-                    Err(error) => self.revoke_reader_cli_roles(&mut db, &error),
-                }
-            }
-            if let Some(staged_ct) = staged_custom_tables {
-                let _ = self.custom_tables.commit_remote_refresh(staged_ct);
-            }
-            if !has_remote_merkle {
-                db.merkle.attach_remote_store(store.clone(), &prefix);
-                db.merkle.spawn_remote_pack_dir_prewarm();
-            }
-            let before_ids: HashSet<(u64, PathBuf)> = db
-                .columnar
-                .segments
-                .iter()
-                .map(|s| (s.zonemap.segment_id, s.path.clone()))
-                .collect();
-            let local_hot: Vec<Arc<ColumnarSegment>> = db
-                .columnar
-                .segments
-                .iter()
-                .filter(|s| s.remote_key.is_none())
-                .cloned()
-                .collect();
-            let mut combined = new_remote_segs;
-            combined.extend(local_hot);
-            let mounted_new = combined
-                .iter()
-                .any(|s| !before_ids.contains(&(s.zonemap.segment_id, s.path.clone())));
-            db.columnar.segments = combined;
-            if mounted_new
-                && (db.memtable_has_lww_attrs()
-                    || !db.lww_tombstones.is_empty()
-                    || store_may_hold_lww_rows(&db.columnar))
-            {
-                if self.read_only {
-                    db.lww_read_dedup_needed.store(true, Ordering::Release);
-                } else {
-                    set_lww_dedup_needed_durable(&db);
-                }
-            }
-            db.catalog_v3 = new_catalog_v3;
-            db.merkle.invalidate_visibility();
-            if eval_ssts_changed {
-                if let Ok(mut guard) = self.last_mounted_eval_keys.lock() {
-                    *guard = new_eval_keys;
-                }
-                self.rebuild_auth_cache_locked(&db);
-            }
-            if self.read_only && let Some(cp) = manifest.raft_checkpoint {
-                let state = self.raft_checkpoint.get_or_init(|| {
-                    RaftCheckpointState::with_captured(cp.shard_id, cp.applied_index, cp.captured_ns)
-                });
-                state.applied_index.store(cp.applied_index, Ordering::Release);
-                state.captured_ns.store(cp.captured_ns, Ordering::Release);
-                // Re-enable only after a valid, non-regressing replacement has been installed.
-                state.rejected.store(false, Ordering::Release);
-            }
-            self.reader_manifest_epoch
-                .store(manifest.epoch, Ordering::Release);
-            self.reader_manifest_created_ns
-                .store(manifest.created_ns, Ordering::Release);
-            db.data_generation.fetch_add(1, Ordering::Relaxed);
-            if let Ok(mut qc) = db.query_cache.lock() {
-                qc.clear();
-            }
-            Ok(true)
+            Ok(false)
         })();
 
         if let Err(ref e) = res {
@@ -25547,6 +25938,12 @@ impl TrajectDb {
         let sst_entries: Vec<crate::storage::compactor::ManifestEvalSstEntry> =
             uploaded_ssts.iter().map(|(e, _)| e.clone()).collect();
 
+        // Capture the currently mounted manifest epoch while holding `s3_publish_lock` so we
+        // can detect if an external compactor or writer committed a manifest before our CAS
+        // base. If so, we reconcile the compacted remote segment set instead of advancing
+        // `reader_manifest_epoch` past unmounted external commits.
+        let mounted_epoch = self.reader_manifest_epoch.load(Ordering::Acquire);
+
         // 2c. Upload local `.tseg` + `.tidx` in parallel & commit S3 CAS manifest off-lock!
         // Read before listing the tables: every custom-table change this counts is visible in
         // the list below (`TRA-392`).
@@ -25558,7 +25955,7 @@ impl TrajectDb {
             .unwrap_or(false);
         let mut plan = ctx.columnar_plan;
         plan.raft_publish = checkpoint.map(|cp| (cp, has_custom_tables));
-        let uploaded_columnar = match plan.upload_and_commit_cas(&ctx.writer_id, &sst_entries) {
+        let mut uploaded_columnar = match plan.upload_and_commit_cas(&ctx.writer_id, &sst_entries) {
             Ok(u) => u,
             Err(e) => {
                 if let Ok(mut db) = self.inner.write() {
@@ -25571,6 +25968,13 @@ impl TrajectDb {
                 return Err(e);
             }
         };
+        let col_manifest = uploaded_columnar.committed_manifest.take();
+        let col_committed_epoch = col_manifest.as_ref().map(|m| m.epoch).unwrap_or(0);
+        let mut external_manifest_advanced = col_manifest
+            .as_ref()
+            .is_some_and(|m| m.parent_epoch != mounted_epoch);
+        let mut final_manifest: Option<crate::storage::compactor::ObjectStoreManifest> =
+            col_manifest;
 
         // 2d. Publish custom tables (`.ctseg` + `.pgm` + manifest) off-lock and atomically
         //     record `custom_tables_manifest_key` in `ObjectStoreManifest` via CAS!
@@ -25585,6 +25989,11 @@ impl TrajectDb {
                 .is_some_and(|m| m.custom_tables_manifest_key.is_some())
         };
         if needs_ct_publish {
+            let expected_ct_parent = if col_committed_epoch > 0 {
+                col_committed_epoch
+            } else {
+                mounted_epoch
+            };
             let mut committed_ct = false;
             for _attempt in 0..16 {
                 let base = manifest_catalog
@@ -25632,10 +26041,10 @@ impl TrajectDb {
                         next.epoch,
                         &ct_manifest_key,
                     );
-                    self.reader_manifest_epoch
-                        .store(next.epoch, Ordering::Release);
-                    self.reader_manifest_created_ns
-                        .store(next.created_ns, Ordering::Release);
+                    if next.parent_epoch != expected_ct_parent {
+                        external_manifest_advanced = true;
+                    }
+                    final_manifest = Some(next);
                     committed_ct = true;
                     break;
                 }
@@ -25657,13 +26066,72 @@ impl TrajectDb {
             // before the listing is published (`TRA-392`).
             self.custom_tables
                 .mark_published_generation(ct_writes_before_list);
-            if uploaded_columnar.epoch > 0 {
-                self.reader_manifest_epoch
-                    .store(uploaded_columnar.epoch, Ordering::Release);
-                self.reader_manifest_created_ns
-                    .store(now_unix_nanos(), Ordering::Release);
-            }
         }
+
+        // If our CAS built on top of an external manifest commit (such as external compaction),
+        // prepare the newly added remote segments off-lock now so Phase 3 swaps out retired keys
+        // atomically before advancing `reader_manifest_epoch`. If off-lock open fails transiently,
+        // `reader_manifest_epoch` stays at `mounted_epoch` so the background tailer retries.
+        let uploaded_key_paths = uploaded_columnar.uploaded_key_paths();
+        let prepared_reconcile = if external_manifest_advanced
+            && let Some(ref manifest) = final_manifest
+        {
+            let snap = self.inner.read().ok().map(|db| {
+                let seg_dir = db.columnar.dir().to_path_buf();
+                let key_ring = db.columnar.key_ring_clone();
+                let existing_remote_keys: HashSet<String> = db
+                    .columnar
+                    .segments
+                    .iter()
+                    .filter_map(|seg| seg.remote_key.clone())
+                    .collect();
+                let mh = db.merkle.read_handle();
+                let has_rm = mh.has_remote_store();
+                (seg_dir, key_ring, existing_remote_keys, mh, has_rm)
+            });
+            if let Some((
+                seg_dir,
+                key_ring,
+                existing_remote_keys,
+                merkle_handle,
+                has_remote_merkle,
+            )) = snap
+            {
+                if has_remote_merkle {
+                    merkle_handle.spawn_remote_pack_dir_prewarm();
+                }
+                let uploaded_keys: HashSet<String> = uploaded_key_paths
+                    .iter()
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                match open_manifest_remote_segments_and_catalog_excluding(
+                    &ctx.store,
+                    manifest,
+                    &seg_dir,
+                    &key_ring,
+                    &existing_remote_keys,
+                    Some(&uploaded_keys),
+                ) {
+                    Ok((new_catalog_v3, swap_plan, skipped_present)) => Some((
+                        new_catalog_v3,
+                        swap_plan,
+                        existing_remote_keys,
+                        skipped_present,
+                        has_remote_merkle,
+                    )),
+                    Err(e) => {
+                        eprintln!(
+                            "[trajectdb] off-lock manifest reconcile after flush deferred to tailer: {e}"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         // Every span at or below `ctx.target_lsn` was evaluated for alerts before phase 1 took
         // the flush gate, so its alert LWW dedup record is in memory: move it to disk before
@@ -25685,9 +26153,98 @@ impl TrajectDb {
             db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
             return Err(e);
         }
-        if let Err(e) = db.eval_lsm.mark_ssts_published(&uploaded_ssts, ctx.store) {
+        if let Err(e) = db
+            .eval_lsm
+            .mark_ssts_published(&uploaded_ssts, ctx.store.clone())
+        {
             db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
             return Err(e);
+        }
+        if !uploaded_ssts.is_empty()
+            && let Ok(mut guard) = self.last_mounted_eval_keys.lock()
+        {
+            for (entry, _) in &uploaded_ssts {
+                guard.insert(entry.object_key.clone());
+            }
+        }
+        if !external_manifest_advanced {
+            if let Some(ref manifest) = final_manifest {
+                self.reader_manifest_epoch
+                    .fetch_max(manifest.epoch, Ordering::AcqRel);
+                self.full_refresh_manifest_epoch
+                    .fetch_max(manifest.epoch, Ordering::AcqRel);
+                self.reader_manifest_created_ns
+                    .store(manifest.created_ns, Ordering::Release);
+            }
+        } else if let (
+            Some(manifest),
+            Some((
+                new_catalog_v3,
+                mut swap_plan,
+                mut expected_remote_keys,
+                skipped_present,
+                has_remote_merkle,
+            )),
+        ) = (final_manifest, prepared_reconcile)
+        {
+            let mut all_uploaded_accounted = true;
+            for (obj_key, orig_path) in &uploaded_key_paths {
+                if db
+                    .columnar
+                    .segments
+                    .iter()
+                    .any(|s| s.remote_key.as_deref() == Some(obj_key.as_str()))
+                {
+                    expected_remote_keys.insert(obj_key.clone());
+                    if skipped_present.contains(obj_key) {
+                        swap_plan.push(RemoteSegmentSwapEntry::KeepExisting(obj_key.clone()));
+                    }
+                } else if skipped_present.contains(obj_key) {
+                    if db
+                        .columnar
+                        .segments
+                        .iter()
+                        .any(|s| s.remote_key.is_none() && s.path == *orig_path)
+                    {
+                        // Concurrent soft-delete kept the local segment; `swap_remote_segments`
+                        // preserves all unpublished local segments intact.
+                    } else {
+                        all_uploaded_accounted = false;
+                        break;
+                    }
+                }
+            }
+            if all_uploaded_accounted
+                && let SwapRemoteSegmentsOutcome::Swapped { mounted_new } =
+                    db.columnar.swap_remote_segments(
+                        swap_plan,
+                        &expected_remote_keys,
+                        manifest.next_segment_id,
+                        manifest.flushed_lsn,
+                    )
+            {
+                if !has_remote_merkle {
+                    db.merkle.attach_remote_store(ctx.store.clone(), &ctx.prefix);
+                    db.merkle.spawn_remote_pack_dir_prewarm();
+                }
+                if mounted_new
+                    && (db.memtable_has_lww_attrs()
+                        || !db.lww_tombstones.is_empty()
+                        || store_may_hold_lww_rows(&db.columnar))
+                {
+                    set_lww_dedup_needed_durable(&db);
+                }
+                db.catalog_v3 = new_catalog_v3;
+                db.merkle.invalidate_visibility();
+                self.reader_manifest_epoch
+                    .fetch_max(manifest.epoch, Ordering::AcqRel);
+                self.reader_manifest_created_ns
+                    .store(manifest.created_ns, Ordering::Release);
+                db.data_generation.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut qc) = db.query_cache.lock() {
+                    qc.clear();
+                }
+            }
         }
         // Keep the WAL while rollups hold batches the saved snapshot lacks, as local mode does:
         // open-time replay feeds them back into the rollups (`TRA-282`).
