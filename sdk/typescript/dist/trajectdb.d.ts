@@ -353,9 +353,27 @@ export interface QueryExternalLakeOptions {
     as_of_timestamp_ms?: number | string | bigint;
     tenant_id?: string;
 }
+/**
+ * Parse an HTTP `Retry-After` header (delta-seconds or RFC 7231 HTTP-date).
+ * Returns a non-negative delay in milliseconds capped at `maxMs`, or `undefined` if invalid.
+ */
 export declare function parseRetryAfterMs(value: string | string[] | undefined, maxMs?: number, nowMs?: number): number | undefined;
+/**
+ * Parse JSON while preserving integers outside IEEE-754 safe-integer range
+ * (`[-9007199254740991, 9007199254740991]`) as exact `bigint` values instead of
+ * rounding them through `number` (float64).
+ */
 export declare function parseJsonLossless(raw: string): unknown;
+/**
+ * Serialize a JS value to JSON, emitting `bigint` values as exact unquoted
+ * JSON integer tokens instead of throwing `TypeError`.
+ */
 export declare function stringifyJsonLossless(value: unknown): string;
+/**
+ * Normalize positional array rows into label-keyed objects when all column
+ * labels are distinct, matching the HTTP `/api/v1/query` contract.
+ * Repeated column labels keep positional array rows.
+ */
 export declare function normalizeQueryResponseRows<Row = Record<string, unknown>>(resp: QueryResponse<unknown>): QueryResponse<Row>;
 export declare function newTraceId(): string;
 export declare function newSpanId(): string;
@@ -399,7 +417,10 @@ export declare class BatchSpanProcessor {
     get exported_spans(): number;
     get dropped_spans(): number;
     get failed_spans(): number;
+    private notifyDrop;
+    private notifyExportError;
     enqueue(span: SpanPayload): boolean;
+    private triggerDrain;
     flush(timeoutMs?: number): Promise<void>;
     close(timeoutMs?: number): Promise<void>;
     shutdown(timeoutMs?: number): Promise<void>;
@@ -524,14 +545,14 @@ export declare class TrajectClient {
     export_rlvr_dlpack_shm: (ringPath: string, opts?: DlpackExportOptions) => Promise<Record<string, unknown>>;
     get_attestation_public_key: () => Promise<Record<string, unknown>>;
     ingest_video_track: (trackId: string, cameraName: string, rawData: Buffer | Uint8Array | string, opts?: IngestVideoTrackOptions) => Promise<Record<string, unknown>>;
-    slice_video: (trackOrRig: string, startNs: number | string, endNs: number | string, opts?: SliceVideoOptions) => Promise<Record<string, unknown>>;
+    slice_video: (trackOrRig: string, startNs: number | bigint | string, endNs: number | bigint | string, opts?: SliceVideoOptions) => Promise<Record<string, unknown>>;
     ingest_spatial_4d: (entries: Spatial4dEntryInput[], tenantId?: string) => Promise<Record<string, unknown>>;
     query_spatial_4d: (opts: QuerySpatial4dOptions) => Promise<Record<string, unknown>>;
     update_training_priorities: (updatesOrOpts: TrainingPriorityUpdate[] | UpdateTrainingPrioritiesOptions, tenantId?: string) => Promise<Record<string, unknown>>;
     sample_per_batch: (opts?: SamplePerBatchOptions) => Promise<Record<string, unknown>>;
     stream_grpo_batches: (opts?: StreamGrpoBatchesOptions) => Promise<Record<string, unknown>>;
     training_stream_stats: (tenantId?: string) => Promise<Record<string, unknown>>;
-    iceberg_set_ref: (namespace: string, table: string, refName: string, snapshotId: number | string, opts?: IcebergSetRefOptions) => Promise<Record<string, unknown>>;
+    iceberg_set_ref: (namespace: string, table: string, refName: string, snapshotId: number | bigint | string, opts?: IcebergSetRefOptions) => Promise<Record<string, unknown>>;
     iceberg_remove_ref: (namespace: string, table: string, refName: string) => Promise<Record<string, unknown>>;
     verify_compliance: () => Promise<Record<string, unknown>>;
     create_rollup_view: (name: string, opts: CreateRollupViewOptions) => Promise<Record<string, unknown>>;
@@ -564,7 +585,9 @@ export interface EmbeddedDbOptions {
 }
 /**
  * Zero-server embedded TrajectDB wrapper for Node.js/TypeScript ("SQLite for AI Agents").
- * Supports `":memory:"`, native directories, and single-file portable `.tdb` containers!
+ * Supports `":memory:"`, native directories, and single-file portable `.tdb` containers.
+ * A bundle can contain up to 16 GiB uncompressed, including paths and entry headers.
+ * Failed packing keeps this handle open and reports the retained working directory.
  */
 export declare class EmbeddedTrajectDb {
     private readonly targetPath;
@@ -572,14 +595,24 @@ export declare class EmbeddedTrajectDb {
     private readonly isSingleFile;
     private readonly workDir;
     private readonly bin;
+    private dirty;
+    private lockFd?;
+    private sessionChild?;
+    private sessionControlDir?;
+    private sessionSeq;
+    private sessionReady;
     private closed;
     constructor(targetPath: string, opts?: EmbeddedDbOptions);
+    private sleepSync;
+    private waitForSessionRes;
+    private sendSessionCmd;
     private assertOpen;
     private runCli;
     ingestSpans(spans: SpanPayload[]): void;
     query<Row = unknown[]>(sql: string): QueryResponse<Row>;
     stats(): QueryResponse<unknown[]>;
     save(): void;
+    private cleanup;
     close(): void;
 }
 export declare function openEmbedded(targetPath: string, opts?: EmbeddedDbOptions): EmbeddedTrajectDb;

@@ -1369,7 +1369,7 @@ export class TrajectClient {
           req.end();
         });
 
-        const retryAfterRaw = res.headers["retry-after"];
+        const retryAfterRaw = res.headers["retry-after"] as string | string[] | undefined;
         const hasRetryAfter =
           typeof retryAfterRaw === "string"
             ? retryAfterRaw.trim().length > 0

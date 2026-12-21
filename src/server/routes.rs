@@ -119,6 +119,8 @@ pub(crate) fn is_allowlisted_mutating_rest_post(norm_path: &str) -> bool {
         || (norm_path.starts_with("/api/v1/branches/") && norm_path.ends_with("/spans"))
         || (norm_path.starts_with("/api/v1/iceberg/v1/namespaces/")
             && norm_path.ends_with("/refs"))
+        || (norm_path.starts_with("/api/v1/streaming/cdc-sinks/")
+            && norm_path.ends_with("/replay-dlq"))
 }
 
 /// Legacy level-1 allowlist of mutating REST `POST` paths matching `dev`, matched on raw
@@ -166,6 +168,8 @@ fn is_legacy_level1_mutating_rest_post(raw_path: &str) -> bool {
         || (raw_path.starts_with("/api/v1/branches/") && raw_path.ends_with("/spans"))
         || (raw_path.starts_with("/api/v1/iceberg/v1/namespaces/")
             && raw_path.ends_with("/refs"))
+        || (raw_path.starts_with("/api/v1/streaming/cdc-sinks/")
+            && raw_path.ends_with("/replay-dlq"))
 }
 
 /// Whether the current thread is executing inside replicated state-machine apply.
@@ -27461,5 +27465,16 @@ mod route_fence_http_tests {
         }
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cdc_sink_replay_dlq_is_in_both_rest_idempotency_allowlists() {
+        let path = "/api/v1/streaming/cdc-sinks/sink-1/replay-dlq";
+        assert!(is_allowlisted_mutating_rest_post(path));
+        assert!(is_legacy_level1_mutating_rest_post(path));
+        // Legacy level-1 matching stays raw-path (trailing slash does not match).
+        assert!(!is_legacy_level1_mutating_rest_post(
+            "/api/v1/streaming/cdc-sinks/sink-1/replay-dlq/"
+        ));
     }
 }
