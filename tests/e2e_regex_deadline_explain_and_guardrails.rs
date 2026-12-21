@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use trajectdb::codec::json::JsonValue;
 use trajectdb::engine::{DbConfig, TrajectDb};
+use trajectdb::error::DbError;
 use trajectdb::model::ids::{SpanId, TraceId};
 use trajectdb::model::span::Span;
 use trajectdb::server::http::spawn_server;
@@ -129,8 +130,9 @@ fn regex_query_aborts_promptly_on_kill_query() {
     let after_kill = kill_at.elapsed();
     let err = res.expect_err("regex query must abort after KILL QUERY");
     assert!(
-        err.to_string().contains("query cancelled by client request"),
-        "expected cancellation error after KILL QUERY, got: {err}"
+        matches!(err, DbError::QueryCancelled(_))
+            && err.to_string().contains("query cancelled by client request"),
+        "expected QueryCancelled error after KILL QUERY, got: {err:?}"
     );
     assert!(
         after_kill < Duration::from_secs(3),
@@ -762,8 +764,9 @@ fn dml_subquery_regex_deadline_and_kill_never_commit_wrong_rows() {
         let res = handle.join().expect("alter thread panicked");
         let err = res.expect_err(&format!("{label}: expected cancellation error"));
         assert!(
-            err.to_string().contains("query cancelled by client request"),
-            "{label}: expected cancellation error, got: {err}"
+            matches!(err, DbError::QueryCancelled(_))
+                && err.to_string().contains("query cancelled by client request"),
+            "{label}: expected QueryCancelled error, got: {err:?}"
         );
         assert!(
             kill_at.elapsed() < Duration::from_secs(5),
@@ -953,8 +956,9 @@ fn insert_values_regex_deadline_and_kill_never_commit_partial_row() {
     let res = handle.join().expect("insert kill thread panicked");
     let err = res.expect_err("INSERT ... VALUES must abort after KILL QUERY");
     assert!(
-        err.to_string().contains("query cancelled by client request"),
-        "expected cancellation error after KILL QUERY, got: {err}"
+        matches!(err, DbError::QueryCancelled(_))
+            && err.to_string().contains("query cancelled by client request"),
+        "expected QueryCancelled error after KILL QUERY, got: {err:?}"
     );
     assert!(
         kill_at.elapsed() < Duration::from_secs(5),

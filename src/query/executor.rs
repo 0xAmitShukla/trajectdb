@@ -5225,7 +5225,7 @@ fn in_replicated_apply_context() -> bool {
 
 fn regex_abort_error(qctx: &QueryExecutionContext) -> DbError {
     if qctx.cancel.load(AtomicOrdering::Relaxed) {
-        DbError::QueryExec("query cancelled by client request".into())
+        DbError::QueryCancelled("query cancelled by client request".into())
     } else {
         DbError::Timeout("query exceeded max_query_ms deadline during regex evaluation".into())
     }
@@ -5280,7 +5280,7 @@ fn regex_abort_tripped(ctx: &EvalContext, guard: &Option<crate::query::regex::Ab
             |(_, c)| c.load(AtomicOrdering::Relaxed),
         );
     ctx.record_eval_error(if cancelled {
-        DbError::QueryExec("query cancelled by client request".into())
+        DbError::QueryCancelled("query cancelled by client request".into())
     } else {
         DbError::Timeout("query exceeded max_query_ms deadline during regex evaluation".into())
     });
@@ -6736,11 +6736,7 @@ pub(crate) fn execute_statement_inner(
     let _regex_abort_guard = regex_abort_scope_from_qctx(qctx);
     let res = execute_statement_inner_body(db, stmt, active_role, session_id, qctx, binding)?;
     if _regex_abort_guard.as_ref().is_some_and(|g| g.tripped()) {
-        return Err(if qctx.cancel.load(AtomicOrdering::Relaxed) {
-            DbError::QueryExec("query cancelled by client request".into())
-        } else {
-            DbError::Timeout("query exceeded max_query_ms deadline during regex evaluation".into())
-        });
+        return Err(regex_abort_error(qctx));
     }
     Ok(res)
 }
