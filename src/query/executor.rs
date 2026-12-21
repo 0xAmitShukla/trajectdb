@@ -39186,7 +39186,11 @@ fn eval_tuple_in_subquery(
         }
         return JsonValue::Bool(negated);
     };
-    let in_replicated = crate::cluster::apply_level::capture_apply_context().is_active();
+    // SELECT leaves now always carry `extras.qctx`, so the level-1 worker flags alone no longer
+    // keep replicated apply away from local cancel/deadline checks. `skip_eval_budget_active`
+    // also covers level-2 replicated apply on this thread and on its scoped pool workers.
+    let in_replicated = crate::cluster::apply_level::capture_apply_context().is_active()
+        || crate::cluster::apply_level::skip_eval_budget_active();
     let qctx = if in_replicated {
         None
     } else {
@@ -106521,6 +106525,50 @@ mod tests {
             );
             assert!(repl_res.is_ok(), "replicated apply must ignore cancel flag: {repl_res:?}");
             assert!(repl_iters >= 400, "replicated apply completed full scan ({repl_iters} iters)");
+
+            // 5. SELECT leaves always carry `extras.qctx`; at level 2 the tuple IN scan must ignore
+            // an already-set cancel flag on the applying thread and on scoped pool workers.
+            let cancel = Arc::new(AtomicBool::new(true));
+            let ectx = EvalContext {
+                extras: Some(Box::new(EvalContextExtras {
+                    qctx: Some(QueryExecutionContext::new(None, 0, Some(Arc::clone(&cancel)))),
+                    ..EvalContextExtras::default()
+                })),
+                ..EvalContext::default()
+            };
+            let null_rows: Vec<Vec<JsonValue>> = (1..=400i64)
+                .map(|i| vec![JsonValue::Int(i + 10_000), JsonValue::Null])
+                .collect();
+            let tset = TupleSubquerySet::from_rows_with_arity(null_rows, Some(2), Vec::new());
+            let lhs = Expr::Function {
+                name: "TUPLE".into(),
+                args: vec![Expr::Column("g".into()), Expr::Column("k".into())],
+            };
+            let lhs_val = JsonValue::Array(vec![JsonValue::Int(1), JsonValue::Int(10)]);
+            let on_caller = eval_tuple_in_subquery(&lhs, &lhs_val, &tset, true, &ectx);
+            assert!(
+                matches!(on_caller, JsonValue::Bool(true)),
+                "level-2 apply must finish the tuple IN scan on the caller: {on_caller:?}"
+            );
+            assert!(ectx.take_eval_error().is_none(), "no cancel error on the caller");
+            let caller_tid = std::thread::current().id();
+            let barrier = std::sync::Barrier::new(2);
+            let on_workers = crate::query::morsel::run_scoped_map(2, 2, |_| {
+                barrier.wait();
+                (
+                    std::thread::current().id(),
+                    eval_tuple_in_subquery(&lhs, &lhs_val, &tset, true, &ectx),
+                )
+            });
+            assert!(
+                on_workers.iter().any(|(t, _)| *t != caller_tid),
+                "expected at least one task on a pool worker thread"
+            );
+            assert!(
+                on_workers.iter().all(|(_, v)| matches!(v, JsonValue::Bool(true))),
+                "level-2 apply must finish the tuple IN scan on pool workers: {on_workers:?}"
+            );
+            assert!(ectx.take_eval_error().is_none(), "no cancel error on pool workers");
         });
 
         drop(db);
