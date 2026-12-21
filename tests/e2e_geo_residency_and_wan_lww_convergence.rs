@@ -24,6 +24,7 @@ use trajectdb::cluster::raft::RaftRole;
 use trajectdb::codec::base64::base64_encode;
 use trajectdb::codec::json::JsonValue;
 use trajectdb::engine::{DbConfig, TrajectDb};
+use trajectdb::model::eval::{EvalScore, ScoreSource};
 use trajectdb::model::ids::{now_unix_nanos, SpanId, TraceId};
 use trajectdb::model::span::{Span, SpanKind, SpanStatus};
 use trajectdb::server::http::HttpRequest;
@@ -2002,8 +2003,183 @@ fn test_wan_deferred_retry_reuses_batch_seq_across_send_failures() {
             .any(|n| n == "g_after_sender_restart")
     );
 
-    ew_mesh2.shutdown();
+    // Phase C: Replay fence on `deferred_retry` frames (`deferred_high_water_seq`)!
+    // (1) deferred_seq == 0 MUST be rejected as invalid.
+    let encode_deferred_frame = |deferred_seq: u64, records: &[WanWalRecord]| -> Vec<u8> {
+        let mut root = BTreeMap::new();
+        root.insert(
+            "records".into(),
+            JsonValue::Array(records.iter().map(|r| r.to_json()).collect()),
+        );
+        root.insert("deferred_retry".into(), JsonValue::Bool(true));
+        root.insert("deferred_seq".into(), JsonValue::Int(deferred_seq as i64));
+        let payload = JsonValue::Object(root).to_canonical_string().into_bytes();
+        let meta = WanFrameMeta {
+            msg_type: WanFrameType::WalBatch,
+            source_region: ew.clone(),
+            target_region: us.clone(),
+            batch_seq: 0,
+            min_lsn: records.first().map(|r| r.lsn).unwrap_or(0),
+            max_lsn: records.last().map(|r| r.lsn).unwrap_or(0),
+            timestamp_ns: now_unix_nanos(),
+        };
+        encode_wan_frame(&meta, &payload, WanCompression::None, Some(&hmac_key))
+            .expect("encode deferred_retry frame")
+            .0
+    };
+    let rec_blocked = WanWalRecord {
+        lsn: 901,
+        tenant_id: "eu_bank".into(),
+        stamp: LwwStamp {
+            hlc_ts_ns: now_unix_nanos() + 1_000,
+            hlc_logical: 0,
+            region_id: ew.clone(),
+            lsn: 901,
+            is_deleted: false,
+        },
+        vector_clock: RegionVectorClock::new(),
+        op: WanRecordOp::SpanUpsert {
+            span: Box::new(make_lww_span(
+                "eu_bank",
+                TraceId::new_random(),
+                SpanId::new_random(),
+                "replay_blocked_span",
+                now_unix_nanos() + 1_000,
+                false,
+            )),
+        },
+    };
+    let bad_zero = encode_deferred_frame(0, std::slice::from_ref(&rec_blocked));
+    assert!(
+        us_mesh3
+            .stream()
+            .apply_incoming_frame(&bad_zero, true)
+            .is_err(),
+        "deferred_retry with deferred_seq == 0 must be rejected"
+    );
+
+    // (2) Capture a valid blocked deferred_retry frame, apply once, then replay exact bytes:
+    //     second apply MUST be rejected as duplicate with 0 violations and 0 extra audit rows.
+    let dseq_blocked = now_unix_nanos().max(ckpt4.deferred_high_water_seq + 10);
+    let captured_blocked = encode_deferred_frame(dseq_blocked, std::slice::from_ref(&rec_blocked));
+    let ack_b1 = us_mesh3
+        .stream()
+        .apply_incoming_frame(&captured_blocked, true)
+        .expect("first blocked deferred frame");
+    assert!(ack_b1.accepted && !ack_b1.duplicate);
+    assert_eq!(ack_b1.violations_blocked, 1);
+    let viol_after_first = us_db
+        .geo_replication_status()
+        .unwrap()
+        .get("violations_blocked")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let audit_after_first = us_db
+        .audit_logger()
+        .query_logs(1_000, Some("geo.residency.replicate"))
+        .unwrap_or_default()
+        .len();
+
+    let ack_b_replay = us_mesh3
+        .stream()
+        .apply_incoming_frame(&captured_blocked, true)
+        .expect("replayed blocked deferred frame");
+    assert!(
+        ack_b_replay.accepted && ack_b_replay.duplicate,
+        "captured blocked deferred_retry frame replay must be rejected as duplicate: {ack_b_replay:?}"
+    );
+    assert_eq!(ack_b_replay.violations_blocked, 0);
+    assert_eq!(ack_b_replay.applied_records, 0);
+    assert_eq!(
+        us_db
+            .geo_replication_status()
+            .unwrap()
+            .get("violations_blocked")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        viol_after_first,
+        "replayed blocked deferred frame must not increment violation counter"
+    );
+    assert_eq!(
+        us_db
+            .audit_logger()
+            .query_logs(1_000, Some("geo.residency.replicate"))
+            .unwrap_or_default()
+            .len(),
+        audit_after_first,
+        "replayed blocked deferred frame must not append audit log entries"
+    );
+
+    // (3) Capture a valid delivered deferred_retry frame, apply once, restart receiver, and
+    //     replay exact bytes -> MUST STILL be rejected as duplicate from persisted TWNC01!
+    let replay_ok_tid = TraceId::new_random();
+    let replay_ok_sid = SpanId::new_random();
+    let rec_ok = WanWalRecord {
+        lsn: 902,
+        tenant_id: "global_saas".into(),
+        stamp: LwwStamp {
+            hlc_ts_ns: now_unix_nanos() + 2_000,
+            hlc_logical: 0,
+            region_id: ew.clone(),
+            lsn: 902,
+            is_deleted: false,
+        },
+        vector_clock: RegionVectorClock::new(),
+        op: WanRecordOp::SpanUpsert {
+            span: Box::new(make_lww_span(
+                "global_saas",
+                replay_ok_tid,
+                replay_ok_sid,
+                "replay_delivered_once",
+                now_unix_nanos() + 2_000,
+                false,
+            )),
+        },
+    };
+    let dseq_ok = dseq_blocked + 100;
+    let captured_ok = encode_deferred_frame(dseq_ok, std::slice::from_ref(&rec_ok));
+    let ack_ok1 = us_mesh3
+        .stream()
+        .apply_incoming_frame(&captured_ok, true)
+        .expect("first delivered deferred frame");
+    assert!(ack_ok1.accepted && !ack_ok1.duplicate && ack_ok1.applied_records == 1);
+
     us_mesh3.shutdown();
+    let _ = us_db.detach_wan_mesh();
+    drop(us_mesh3);
+
+    let us_scfg4 = WanStreamConfig::new(us.clone())
+        .with_compression(WanCompression::Zstd)
+        .with_checkpoint(dir_us.path().join("cluster").join("wan_checkpoint.twnc"), None)
+        .with_outbound_log_dir(dir_us.path().join("cluster").join("wan_outbound"))
+        .with_hmac_secret(hmac_key, true);
+    let us_mesh4 = Arc::new(
+        WanReplicationMesh::start(
+            &us_addr,
+            Arc::clone(&us_db),
+            Arc::new(GeoResidencyRegistry::new()),
+            us_scfg4,
+            hmac_auth(hmac_key),
+        )
+        .expect("restart US WAN mesh for Phase C replay test"),
+    );
+    us_db.attach_wan_mesh(Arc::clone(&us_mesh4)).unwrap();
+
+    let ack_ok_replay = us_mesh4
+        .stream()
+        .apply_incoming_frame(&captured_ok, true)
+        .expect("replayed delivered deferred frame after receiver restart");
+    assert!(
+        ack_ok_replay.accepted && ack_ok_replay.duplicate && ack_ok_replay.applied_records == 0,
+        "persisted deferred_high_water_seq must reject replayed deferred frame across receiver restart: {ack_ok_replay:?}"
+    );
+    let ckpt_final = us_mesh4.stream().peer_checkpoint(&ew).unwrap().unwrap();
+    assert_eq!(ckpt_final.high_water_seq, 4);
+    assert!(ckpt_final.seen_above_hwm.is_empty());
+    assert!(ckpt_final.deferred_high_water_seq >= dseq_ok);
+
+    ew_mesh2.shutdown();
+    us_mesh4.shutdown();
     let _ = ew_db2.detach_wan_mesh();
     let _ = us_db.detach_wan_mesh();
 }
@@ -2315,7 +2491,7 @@ fn test_multi_raft_3node_level2_geo_residency_cache_free_and_no_follower_halt() 
         .expect("warm node 0 trace_tenant_cache");
 
     let leader_group = nodes[leader_idx].shard_group(0).expect("leader shard 0");
-    let propose_http = |path: &str, body: &str| {
+    let propose_http_raw = |path: &str, body: &str| {
         let mut hdrs = BTreeMap::new();
         hdrs.insert("content-type".into(), "application/json".into());
         let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
@@ -2328,8 +2504,10 @@ fn test_multi_raft_3node_level2_geo_residency_cache_free_and_no_follower_halt() 
             auth_token: Some(admin_key.into()),
             principal: None,
         };
-        let (idx, term, n) = leader_group
-            .propose_cmd_local(cmd, None)
+        leader_group.propose_cmd_local(cmd, None)
+    };
+    let propose_http = |path: &str, body: &str| {
+        let (idx, term, n) = propose_http_raw(path, body)
             .expect("propose ApplyLocalHttpWrite")
             .expect("leader present");
         let receipt = leader_group
@@ -2369,31 +2547,40 @@ fn test_multi_raft_3node_level2_geo_residency_cache_free_and_no_follower_halt() 
         }
     };
 
-    // 1. Untenanted memory referencing `cached_tid` (cached ONLY on node 0) -> deterministic 403,
-    //    zero divergence, zero follower halts!
+    // 1. Untenanted memory referencing `cached_tid` (cached ONLY on node 0) -> refused on leader
+    //    BEFORE entering the Raft log (cache-free!), zero divergence, zero follower halts!
     let mem_cached_body = format!(
         r#"{{"content":"mem-untenanted-cached","user_id":"u1","source_trace_id":"{}"}}"#,
         cached_tid.to_hex()
     );
-    let (idx1, rec1) = propose_http("/api/v1/memories", &mem_cached_body);
-    assert_eq!(rec1.http_status, Some(403), "untenanted memory must return 403: {rec1:?}");
-    wait_all_applied_clean(idx1, "untenanted memory with node-0 cache");
+    let err1 = propose_http_raw("/api/v1/memories", &mem_cached_body)
+        .expect_err("untenanted memory must be refused before entering Raft log");
+    assert!(
+        err1.to_string().contains("geo_residency_violation"),
+        "expected geo_residency_violation on untenanted memory, got: {err1}"
+    );
 
-    // 2. Misrouted memory carrying explicit `eu_bank` tenant -> deterministic 403, zero follower halts!
-    let (idx2, rec2) = propose_http(
+    // 2. Misrouted memory carrying explicit `eu_bank` tenant -> refused before Raft log!
+    let err2 = propose_http_raw(
         "/api/v1/memories",
         r#"{"content":"mem-eu-misrouted","user_id":"u1","attributes":{"tenant_id":"eu_bank"}}"#,
+    )
+    .expect_err("misrouted eu_bank memory must be refused before entering Raft log");
+    assert!(
+        err2.to_string().contains("geo_residency_violation"),
+        "expected geo_residency_violation on misrouted memory, got: {err2}"
     );
-    assert_eq!(rec2.http_status, Some(403), "misrouted eu_bank memory must return 403: {rec2:?}");
-    wait_all_applied_clean(idx2, "misrouted eu_bank memory");
 
-    // 3. Untenanted computer-use write -> deterministic 403, zero follower halts!
-    let (idx3, rec3) = propose_http(
+    // 3. Untenanted computer-use write -> refused before Raft log!
+    let err3 = propose_http_raw(
         "/api/v1/computer-use",
         r#"{"action_type":"click","x":1,"y":2}"#,
+    )
+    .expect_err("untenanted computer-use must be refused before entering Raft log");
+    assert!(
+        err3.to_string().contains("geo_residency_violation"),
+        "expected geo_residency_violation on untenanted computer-use, got: {err3}"
     );
-    assert_eq!(rec3.http_status, Some(403), "untenanted computer-use must return 403: {rec3:?}");
-    wait_all_applied_clean(idx3, "untenanted computer-use");
 
     for (i, db) in dbs.iter().enumerate() {
         assert_eq!(
@@ -2423,6 +2610,55 @@ fn test_multi_raft_3node_level2_geo_residency_cache_free_and_no_follower_halt() 
             "replica {i} must store the allowed us_co memory after prior 403s"
         );
     }
+
+    // 5. Replicated `IngestScoreBatch` for a trace whose `us_co` span was applied across all 3
+    //    replicas must keep existing cache-assisted resolution without halting followers!
+    let score_tid = TraceId::new_random();
+    let span_cmd = MultiRaftCmd::from_spans(
+        0,
+        &[make_lww_span(
+            "us_co",
+            score_tid,
+            SpanId::new_random(),
+            "score_parent_us",
+            now_unix_nanos(),
+            false,
+        )],
+    );
+    let (idx_sp, term_sp, n_sp) = leader_group
+        .propose_cmd_local(span_cmd, None)
+        .expect("propose us_co parent span")
+        .expect("leader present");
+    leader_group
+        .wait_for_commit(idx_sp, term_sp, n_sp, Duration::from_secs(5))
+        .expect("commit us_co parent span");
+    wait_all_applied_clean(idx_sp, "us_co parent span");
+
+    let now_sc = now_unix_nanos();
+    let score = EvalScore {
+        score_id: "sc-us-replicated".into(),
+        trace_id: score_tid,
+        span_id: None,
+        name: "quality".into(),
+        value_num: Some(0.95),
+        value_bool: None,
+        value_cat: Some("pass".into()),
+        source: ScoreSource::LlmJudge,
+        evaluator_version: "v1".into(),
+        rationale: "ok".into(),
+        experiment_id: String::new(),
+        dataset_item_id: String::new(),
+        created_ns: now_sc,
+        version_ns: now_sc,
+    };
+    let (idx_sc, term_sc, n_sc) = leader_group
+        .propose_cmd_local(MultiRaftCmd::from_scores(0, &[score]), None)
+        .expect("propose admin score batch")
+        .expect("leader present");
+    leader_group
+        .wait_for_commit(idx_sc, term_sc, n_sc, Duration::from_secs(5))
+        .expect("commit admin score batch");
+    wait_all_applied_clean(idx_sc, "admin score batch on level-2 shard");
 
     for n in nodes {
         n.stop();

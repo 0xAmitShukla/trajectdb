@@ -3150,6 +3150,9 @@ pub struct PeerCheckpoint {
     pub high_water_seq: u64,
     /// Bounded set of out-of-order `batch_seq > high_water_seq` already applied.
     pub seen_above_hwm: BTreeSet<u64>,
+    /// Monotonic replay-protection watermark for unsequenced deferred residency retry frames
+    /// (`deferred_retry == true, batch_seq == 0`), tracked independently from `high_water_seq`.
+    pub deferred_high_water_seq: u64,
     pub high_water_lsn: u64,
     pub last_applied_ns: u64,
     pub batches_applied: u64,
@@ -3163,12 +3166,20 @@ impl PeerCheckpoint {
             peer_region,
             high_water_seq: 0,
             seen_above_hwm: BTreeSet::new(),
+            deferred_high_water_seq: 0,
             high_water_lsn: 0,
             last_applied_ns: 0,
             batches_applied: 0,
             records_applied: 0,
             duplicate_batches_skipped: 0,
         }
+    }
+
+    pub fn is_deferred_duplicate(&self, deferred_seq: u64) -> bool {
+        if deferred_seq == 0 || deferred_seq > i64::MAX as u64 {
+            return true;
+        }
+        deferred_seq <= self.deferred_high_water_seq
     }
 
     pub fn is_duplicate(&self, batch_seq: u64) -> bool {
@@ -3248,6 +3259,12 @@ impl PeerCheckpoint {
                     .collect(),
             ),
         );
+        if self.deferred_high_water_seq > 0 {
+            m.insert(
+                "deferred_high_water_seq".into(),
+                u64_to_json_int(self.deferred_high_water_seq),
+            );
+        }
         m.insert(
             "high_water_lsn".into(),
             u64_to_json_int(self.high_water_lsn),
@@ -3309,10 +3326,20 @@ impl PeerCheckpoint {
                 seen_above_hwm.insert(s);
             }
         }
+        let deferred_high_water_seq = v
+            .get("deferred_high_water_seq")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0);
+        if deferred_high_water_seq > i64::MAX as u64 {
+            return Err(DbError::Corruption(format!(
+                "PeerCheckpoint deferred_high_water_seq {deferred_high_water_seq} exceeds i64::MAX"
+            )));
+        }
         Ok(Self {
             peer_region,
             high_water_seq,
             seen_above_hwm,
+            deferred_high_water_seq,
             high_water_lsn: v
                 .get("high_water_lsn")
                 .and_then(|x| x.as_u64())
@@ -3575,6 +3602,15 @@ impl WanCheckpointStore {
             .is_some_and(|cp| cp.is_duplicate(batch_seq))
     }
 
+    pub fn is_deferred_duplicate(&self, peer: &RegionId, deferred_seq: u64) -> bool {
+        if deferred_seq == 0 || deferred_seq > i64::MAX as u64 {
+            return true;
+        }
+        self.peers
+            .get(peer)
+            .is_some_and(|cp| cp.is_deferred_duplicate(deferred_seq))
+    }
+
     /// Pre-check whether `(peer, batch_seq)` can be recorded without exceeding bounds or capacity.
     pub fn can_record_applied(&self, peer: &RegionId, batch_seq: u64) -> Result<()> {
         if batch_seq == 0 || batch_seq > i64::MAX as u64 {
@@ -3660,34 +3696,49 @@ impl WanCheckpointStore {
         Ok(hwm)
     }
 
-    /// Persist HLC / vector-clock advancement for an idempotent deferred residency retry batch
+    /// Advance and persist the independent `deferred_high_water_seq` replay watermark (plus HLC /
+    /// vector-clock state when records applied) for a deferred residency retry frame
     /// (`batch_seq == 0`, `deferred_retry == true`) WITHOUT mutating `high_water_seq` or
-    /// `seen_above_hwm`, and without touching disk when no records were applied.
-    fn record_deferred_hlc(
+    /// `seen_above_hwm`.
+    fn record_deferred_applied(
         &mut self,
         peer: &RegionId,
+        deferred_seq: u64,
         records: u64,
         vc: &RegionVectorClock,
         hlc: HlcTimestamp,
     ) -> Result<u64> {
-        let hwm = self.peers.get(peer).map(|cp| cp.high_water_seq).unwrap_or(0);
-        if records == 0 {
-            return Ok(hwm);
+        if deferred_seq == 0 || deferred_seq > i64::MAX as u64 {
+            return Err(DbError::InvalidArgument(format!(
+                "invalid deferred_seq {deferred_seq} (must be in 1..={})",
+                i64::MAX
+            )));
         }
         let mut staged_peers = self.peers.clone();
-        if let Some(cp) = staged_peers.get_mut(peer) {
+        let cp = staged_peers
+            .entry(peer.clone())
+            .or_insert_with(|| PeerCheckpoint::new(peer.clone()));
+        cp.deferred_high_water_seq = cp.deferred_high_water_seq.max(deferred_seq);
+        if records > 0 {
             cp.records_applied = cp.records_applied.saturating_add(records);
             cp.last_applied_ns = now_unix_nanos();
         }
+        let hwm = cp.high_water_seq;
         let mut staged_vc = self.vector_clock.clone();
-        staged_vc.merge(vc);
-        if staged_vc.entries.len() > MAX_VECTOR_CLOCK_ENTRIES {
-            return Err(DbError::PayloadTooLarge(format!(
-                "merged vector clock size {} exceeds MAX_VECTOR_CLOCK_ENTRIES ({MAX_VECTOR_CLOCK_ENTRIES})",
-                staged_vc.entries.len()
-            )));
+        if records > 0 {
+            staged_vc.merge(vc);
+            if staged_vc.entries.len() > MAX_VECTOR_CLOCK_ENTRIES {
+                return Err(DbError::PayloadTooLarge(format!(
+                    "merged vector clock size {} exceeds MAX_VECTOR_CLOCK_ENTRIES ({MAX_VECTOR_CLOCK_ENTRIES})",
+                    staged_vc.entries.len()
+                )));
+            }
         }
-        let next_hlc = self.last_hlc.max(hlc);
+        let next_hlc = if records > 0 {
+            self.last_hlc.max(hlc)
+        } else {
+            self.last_hlc
+        };
         self.save_snapshot(&staged_peers, &staged_vc, next_hlc)?;
         self.peers = staged_peers;
         self.vector_clock = staged_vc;
@@ -4000,6 +4051,9 @@ struct PeerOutboundState {
     /// Per-tenant records temporarily held after the receiver blocked that tenant for residency,
     /// so allowed tenants keep streaming without head-of-line stalling.
     deferred_by_tenant: BTreeMap<String, DeferredTenantQueue>,
+    /// Monotonic sender-assigned identifier for deferred residency retry frames (independent of
+    /// `next_batch_seq`; seeded from wall-clock nanos so it advances across sender restarts).
+    last_deferred_seq: u64,
     needs_resync: bool,
     resync_reason: Option<String>,
     batches_shipped: u64,
@@ -4024,6 +4078,7 @@ impl PeerOutboundState {
             pending_queue: VecDeque::new(),
             inflight: VecDeque::new(),
             deferred_by_tenant: BTreeMap::new(),
+            last_deferred_seq: 0,
             needs_resync: false,
             resync_reason: None,
             batches_shipped: 0,
@@ -4752,16 +4807,17 @@ impl WanReplicationStream {
         records: &[WanWalRecord],
         created_ns: u64,
     ) -> Result<QueuedWanBatch> {
-        self.encode_batch_with_flags(peer, batch_seq, records, created_ns, false)
+        self.encode_batch_with_flags(peer, batch_seq, records, created_ns, None)
     }
 
     fn encode_deferred_batch(
         &self,
         peer: &RegionId,
+        deferred_seq: u64,
         records: &[WanWalRecord],
         created_ns: u64,
     ) -> Result<QueuedWanBatch> {
-        self.encode_batch_with_flags(peer, 0, records, created_ns, true)
+        self.encode_batch_with_flags(peer, 0, records, created_ns, Some(deferred_seq))
     }
 
     fn encode_batch_with_flags(
@@ -4770,11 +4826,11 @@ impl WanReplicationStream {
         batch_seq: u64,
         records: &[WanWalRecord],
         created_ns: u64,
-        deferred_retry: bool,
+        deferred_seq: Option<u64>,
     ) -> Result<QueuedWanBatch> {
         let min_lsn = records.first().map(|r| r.lsn).unwrap_or(0);
         let max_lsn = records.last().map(|r| r.lsn).unwrap_or(0);
-        let raw_payload = serialize_wal_batch_payload_with_flags(records, deferred_retry);
+        let raw_payload = serialize_wal_batch_payload_with_flags(records, deferred_seq);
         let meta = WanFrameMeta {
             msg_type: WanFrameType::WalBatch,
             source_region: self.local_region.clone(),
@@ -5738,7 +5794,19 @@ impl WanReplicationStream {
                 return Ok(None);
             };
             let count = recs.len();
-            let batch = self.encode_deferred_batch(peer_region, &recs, now_unix_nanos())?;
+            let now_ns = now_unix_nanos();
+            let deferred_seq = if let Some(p) = st.peers.get_mut(peer_region) {
+                let next = now_ns
+                    .min(i64::MAX as u64)
+                    .max(p.last_deferred_seq.saturating_add(1))
+                    .max(1)
+                    .min(i64::MAX as u64);
+                p.last_deferred_seq = next;
+                next
+            } else {
+                return Ok(None);
+            };
+            let batch = self.encode_deferred_batch(peer_region, deferred_seq, &recs, now_ns)?;
             Ok(Some((tenant, count, batch)))
         })();
 
@@ -5931,12 +5999,19 @@ impl WanReplicationStream {
             ));
         }
 
-        let (records, is_deferred_retry) = deserialize_wal_batch_payload_with_flags(raw_payload)?;
-        if is_deferred_retry {
+        let (records, deferred_seq_opt) = deserialize_wal_batch_payload_with_flags(raw_payload)?;
+        if let Some(deferred_seq) = deferred_seq_opt {
             if header.batch_seq != 0 {
                 return Err(DbError::InvalidArgument(format!(
                     "invalid TWAN01 deferred_retry batch_seq {} (must be 0)",
                     header.batch_seq
+                )));
+            }
+            if deferred_seq == 0 || deferred_seq > i64::MAX as u64 {
+                return Err(DbError::InvalidArgument(format!(
+                    "invalid TWAN01 deferred_seq {} (must be in 1..={})",
+                    deferred_seq,
+                    i64::MAX
                 )));
             }
         } else {
@@ -5956,12 +6031,32 @@ impl WanReplicationStream {
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
 
-        // 1. Durable per-peer `(peer_region, high_water_seq)` checkpoint deduplication (`TWNC01`)!
-        //    Unsequenced deferred residency retries (`deferred_retry == true, batch_seq == 0`)
-        //    skip sequence-number tracking because LWW apply and violation deduplication are
-        //    idempotent by record key/stamp, avoiding sequence gaps across transport failures or
-        //    sender restarts.
-        if !is_deferred_retry {
+        // 1. Durable per-peer checkpoint deduplication (`TWNC01`)!
+        //    Deferred residency retries (`deferred_retry == true, batch_seq == 0`) enforce a
+        //    separate monotonic `deferred_high_water_seq` replay watermark without touching
+        //    `high_water_seq` or `seen_above_hwm`, preventing both replay and sequence gaps.
+        if let Some(deferred_seq) = deferred_seq_opt {
+            if st
+                .checkpoints
+                .is_deferred_duplicate(&header.source_region, deferred_seq)
+            {
+                let hwm = st.checkpoints.record_duplicate(&header.source_region)?;
+                st.conflict_stats.duplicates_ignored =
+                    st.conflict_stats.duplicates_ignored.saturating_add(1);
+                return Ok(WanBatchAck {
+                    accepted: true,
+                    duplicate: true,
+                    batch_seq: 0,
+                    applied_records: 0,
+                    conflicts_resolved: 0,
+                    violations_blocked: 0,
+                    blocked_tenants: Vec::new(),
+                    high_water_seq: hwm,
+                    ack_timestamp_ns: now_unix_nanos(),
+                    error: None,
+                });
+            }
+        } else {
             if st
                 .checkpoints
                 .is_duplicate(&header.source_region, header.batch_seq)
@@ -6342,9 +6437,10 @@ impl WanReplicationStream {
         }
 
         // 6. Atomically advance and persist `TWNC01` per-peer checkpoint & HLC watermark!
-        let hwm = if is_deferred_retry {
-            st.checkpoints.record_deferred_hlc(
+        let hwm = if let Some(deferred_seq) = deferred_seq_opt {
+            st.checkpoints.record_deferred_applied(
                 &header.source_region,
+                deferred_seq,
                 applied_records,
                 &batch_vc,
                 staged_hlc.current(),
@@ -6782,20 +6878,21 @@ fn apply_table_row_record(st: &mut WanStreamState, rec: &WanWalRecord) -> bool {
 }
 
 fn serialize_wal_batch_payload(records: &[WanWalRecord]) -> Vec<u8> {
-    serialize_wal_batch_payload_with_flags(records, false)
+    serialize_wal_batch_payload_with_flags(records, None)
 }
 
 fn serialize_wal_batch_payload_with_flags(
     records: &[WanWalRecord],
-    deferred_retry: bool,
+    deferred_seq: Option<u64>,
 ) -> Vec<u8> {
     let mut root = BTreeMap::new();
     root.insert(
         "records".into(),
         JsonValue::Array(records.iter().map(|r| r.to_json()).collect()),
     );
-    if deferred_retry {
+    if let Some(seq) = deferred_seq {
         root.insert("deferred_retry".into(), JsonValue::Bool(true));
+        root.insert("deferred_seq".into(), u64_to_json_int(seq));
     }
     JsonValue::Object(root).to_canonical_string().into_bytes()
 }
@@ -6804,7 +6901,7 @@ fn deserialize_wal_batch_payload(raw: &[u8]) -> Result<Vec<WanWalRecord>> {
     deserialize_wal_batch_payload_with_flags(raw).map(|(recs, _)| recs)
 }
 
-fn deserialize_wal_batch_payload_with_flags(raw: &[u8]) -> Result<(Vec<WanWalRecord>, bool)> {
+fn deserialize_wal_batch_payload_with_flags(raw: &[u8]) -> Result<(Vec<WanWalRecord>, Option<u64>)> {
     let s = std::str::from_utf8(raw)
         .map_err(|_| DbError::Corruption("TWAN01 batch payload is not valid UTF-8".into()))?;
     let v = json::parse(s)?;
@@ -6820,7 +6917,16 @@ fn deserialize_wal_batch_payload_with_flags(raw: &[u8]) -> Result<(Vec<WanWalRec
         .get("deferred_retry")
         .and_then(|x| x.as_bool())
         .unwrap_or(false);
-    Ok((out, deferred_retry))
+    let deferred_seq = if deferred_retry {
+        let seq = v
+            .get("deferred_seq")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0);
+        Some(seq)
+    } else {
+        None
+    };
+    Ok((out, deferred_seq))
 }
 
 // ============================================================================

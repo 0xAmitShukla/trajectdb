@@ -5923,10 +5923,7 @@ fn classify_local_http_write_response(
                     || low.contains(crate::storage::custom_tables::CREATE_OWNER_SCOPE_ERR_SUFFIX)
                     || low.contains("cannot shadow materialized view")
                     || low.contains("cross-tenant ")
-                    || low.contains("belongs to another tenant")
-                    || (crate::cluster::apply_level::apply_semantics_at_least(
-                        crate::cluster::apply_level::LEVEL_GEO_RESIDENCY_ENFORCEMENT,
-                    ) && low.contains("geo_residency_violation")));
+                    || low.contains("belongs to another tenant"));
             let is_deterministic_404 = resp.status == 404
                 && (err_class.as_deref() == Some("deterministic_client")
                     || low.contains("route not found")
@@ -11364,6 +11361,26 @@ impl ShardRaftGroup {
                         403 => DbError::PermissionDenied(msg),
                         _ => DbError::InvalidArgument(msg),
                     })?;
+                }
+                // At apply level 2+, enforce deterministic (cache-free) geo-residency checks for
+                // structured write routes on the leader BEFORE appending `ApplyLocalHttpWrite` to
+                // the Raft log, so disallowed writes are refused without entering the log while
+                // any node-local policy drift on a committed entry still halts followers loudly.
+                {
+                    let propose_level = self
+                        .runtime
+                        .lock()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                        .effective_apply_level();
+                    let _level =
+                        crate::cluster::apply_level::ApplyLevelScope::enter(propose_level);
+                    crate::server::routes::pre_check_local_http_write_geo_residency(
+                        &self.db,
+                        auth_req.method.as_str(),
+                        auth_req.path.as_str(),
+                        &auth_req.body,
+                        &verified,
+                    )?;
                 }
                 // TRA-308: refuse undecodable Array/Tuple/Map strings before proposing; the
                 // apply path keeps the legacy coercion for every replica.
