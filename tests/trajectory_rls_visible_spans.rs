@@ -1207,3 +1207,154 @@ fn trajectory_deferred_and_columnar_prefilter_parity_across_roles_and_storage_st
     db.flush().unwrap();
     assert_all_parity("lww_forced_deferred_flushed");
 }
+
+/// A compacted segment with >1,024 distinct `project_id` values creates an ordinary bloom
+/// exception on `project_id` (`unindexed_attr_val_keys`). The columnar trajectory matcher must
+/// refuse to relax the trace-scoped `project_id` prefilter and fall back to exact deferred
+/// evaluation so admin, `tt`, and `te` (both before and after flushing an unrelated 4 KiB
+/// CDC-offloaded `environment` span into a pruned segment) return identical results.
+#[test]
+fn trajectory_bloom_exception_segment_keeps_exact_prefilter_parity_across_roles_and_flushes() {
+    let dir = TempDirGuard::new("bloom_exc_prefilter_parity");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    setup_roles_and_policies(&db);
+
+    db.query("CREATE ROLE te").unwrap();
+    db.query("GRANT SELECT ON spans TO te").unwrap();
+    db.query("GRANT SELECT ON traces TO te").unwrap();
+    db.query("CREATE POLICY te_p ON spans FOR te USING (environment = 'prod')")
+        .unwrap();
+
+    let base_ns = 1_700_000_000_000_000_000u64;
+    let tid_target = TraceId([0xb1; 16]);
+    let mut batch: Vec<Span> = Vec::with_capacity(1103);
+
+    // 1,100 distinct `project_id` values (>1,024 bloom-exception cap) in the same flushed segment.
+    for i in 0..1100u32 {
+        let mut tid_bytes = [0u8; 16];
+        tid_bytes[0] = 0xb2;
+        tid_bytes[12..16].copy_from_slice(&i.to_be_bytes());
+        let mut sid_bytes = [0u8; 8];
+        sid_bytes[4..8].copy_from_slice(&i.to_be_bytes());
+        let mut sp = Span {
+            trace_id: TraceId(tid_bytes),
+            span_id: SpanId(sid_bytes),
+            step_index: 0,
+            start_ns: base_ns + u64::from(i) * 1_000,
+            end_ns: base_ns + u64::from(i) * 1_000 + 500,
+            kind: SpanKind::Custom,
+            name: "filler".into(),
+            status: SpanStatus::Ok,
+            ..Default::default()
+        };
+        sp.attributes.insert(
+            "project_id".into(),
+            JsonValue::String(format!("proj_bloom_{i}")),
+        );
+        sp.attributes
+            .insert("tenant_id".into(), JsonValue::String("OTHER".into()));
+        sp.attributes
+            .insert("environment".into(), JsonValue::String("staging".into()));
+        batch.push(sp);
+    }
+
+    // Target trace in the exact same bloom-exception segment:
+    // LLM(project_id='A') -> TOOL(project_id='B') -> LLM(project_id='A'), all tenant='A', env='prod'.
+    batch.push(with_session_and_env(
+        make_span(
+            tid_target,
+            1,
+            0,
+            base_ns,
+            SpanKind::Llm,
+            "b-llm1",
+            "",
+            SpanStatus::Ok,
+            "A",
+            "A",
+        ),
+        "BS1",
+        "prod",
+    ));
+    batch.push(with_session_and_env(
+        make_span(
+            tid_target,
+            2,
+            1,
+            base_ns + 10_000_000,
+            SpanKind::Tool,
+            "b-tool",
+            "b-tool",
+            SpanStatus::Ok,
+            "B",
+            "A",
+        ),
+        "BS1",
+        "prod",
+    ));
+    batch.push(with_session_and_env(
+        make_span(
+            tid_target,
+            3,
+            2,
+            base_ns + 20_000_000,
+            SpanKind::Llm,
+            "b-llm2",
+            "",
+            SpanStatus::Ok,
+            "A",
+            "A",
+        ),
+        "BS1",
+        "prod",
+    ));
+    db.ingest_spans(batch).unwrap();
+    db.flush().unwrap();
+
+    let tid_hex = tid_target.to_hex();
+    let sql_scoped = format!(
+        "SELECT span_id FROM spans WHERE trace_id = '{tid_hex}' AND project_id = 'A' AND TRAJECTORY 'LLM -> LLM'"
+    );
+    let sql_unscoped =
+        "SELECT span_id FROM spans WHERE project_id = 'A' AND TRAJECTORY 'LLM -> LLM'";
+
+    let assert_bloom_parity = |stage: &str| {
+        for sql in [sql_scoped.as_str(), sql_unscoped] {
+            for role in [None, Some("ta"), Some("te"), Some("tt")] {
+                assert_eq!(
+                    row_count(&db, sql, role),
+                    2,
+                    "{stage} role={role:?}: bloom-exception segment must preserve exact project_id prefilter parity ({sql})"
+                );
+            }
+        }
+    };
+
+    // 1. Flushed bloom-exception segment, clean memtable: admin and `te` must agree with `tt` (all 2).
+    assert_bloom_parity("bloom_exc_clean_memtable");
+
+    // 2. Unrelated 4,096-byte `environment` span in memtable (CDC-offloaded): forces `te` to deferred path.
+    let mut cdc_env_span = make_span(
+        TraceId([0xb3; 16]),
+        9,
+        0,
+        base_ns + 50_000_000,
+        SpanKind::Custom,
+        "cdc-env-noise",
+        "",
+        SpanStatus::Ok,
+        "OTHER",
+        "OTHER",
+    );
+    cdc_env_span
+        .attributes
+        .insert("environment".into(), JsonValue::String("e".repeat(4096)));
+    db.ingest_span(cdc_env_span).unwrap();
+    assert_bloom_parity("bloom_exc_cdc_memtable");
+
+    // 3. Flush that unrelated CDC-offloaded span into its own pruned segment: `te` must NOT flip!
+    db.flush().unwrap();
+    assert_bloom_parity("bloom_exc_cdc_flushed_pruned_seg");
+}

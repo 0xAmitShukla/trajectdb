@@ -29595,6 +29595,7 @@ fn execute_select_leaf_inner(
                 &plan.hints,
                 &mut ctx,
                 qctx,
+                !legacy_traj_eval,
             )? {
                 if !stmt_uses_bm25 && !span_seg_prune {
                     matching_segs.retain(|seg| segment_may_match(&seg.zonemap, &plan.hints, true));
@@ -30485,6 +30486,7 @@ fn execute_select_leaf_inner(
                 &plan.hints,
                 &mut ctx,
                 qctx,
+                !legacy_traj_eval,
             )?;
         }
         let traj_ready = all_hints
@@ -32012,6 +32014,7 @@ fn execute_select_leaf_inner(
                     &mut fb_filter_attrs,
                     &ctx,
                 )
+                .filter(|p| !vec_pred_references_col(p, "conversation_id"))
             } else {
                 None
             };
@@ -72818,9 +72821,28 @@ fn compile_trajectory_rls_pred(
     Some(rls_pred)
 }
 
+fn vec_pred_references_col(pred: &VecPred, target: &str) -> bool {
+    match pred {
+        VecPred::And(l, r) | VecPred::Or(l, r) => {
+            vec_pred_references_col(l, target) || vec_pred_references_col(r, target)
+        }
+        VecPred::Not(inner) => vec_pred_references_col(inner, target),
+        VecPred::CoreStrCmp { col, .. }
+        | VecPred::CoreStrIn { col, .. }
+        | VecPred::CoreStrLike { col, .. }
+        | VecPred::CoreStrRegex { col, .. }
+        | VecPred::CoreNumCmp { col, .. }
+        | VecPred::CoreU64Cmp { col, .. } => col == target,
+        _ => false,
+    }
+}
+
 /// Evaluate all `TRAJECTORY '...'` patterns directly from minimal `.tseg` projected columns
 /// (`trace_id`, `start_ns`, `step_index`, `kind`, `status`, plus dict-precomputed `name_filter` bits)
 /// over strictly RLS-visible spans after SIMD prefiltering.
+/// When `strict_prefilter` is `true`, refuses segment-level prefilter relaxation (e.g. bloom
+/// exceptions or CDC-offloaded prefilter attributes) by returning `Ok(false)` so the caller falls
+/// back to exact deferred evaluation.
 /// Returns `Ok(true)` when all patterns were evaluated and stored in `ctx.trajectory_traces`, or
 /// `Ok(false)` when evaluation must fall back to the row-level RLS-filtered span path.
 #[allow(clippy::too_many_arguments)]
@@ -72834,6 +72856,7 @@ fn evaluate_trajectory_patterns_columnar(
     hints: &PushdownHints,
     ctx: &mut EvalContext,
     qctx: &QueryExecutionContext,
+    strict_prefilter: bool,
 ) -> Result<bool> {
     use crate::codec::columnar::DecodedStringCol;
     use crate::storage::columnar_seg::ColMask;
@@ -72881,6 +72904,32 @@ fn evaluate_trajectory_patterns_columnar(
     let need_names = !unique_filters.is_empty();
     let mut filter_attrs: Vec<String> = Vec::new();
     let prefilter = build_trajectory_prefilter(where_clause, hints, &mut filter_attrs, ctx);
+    if strict_prefilter
+        && let Some(ref p) = prefilter
+    {
+        if matching_segs
+            .iter()
+            .any(|seg| seg.attrs_may_require_hydration() && vec_pred_has_unindexed_attr(p, seg))
+            || (!matching_segs.is_empty() && vec_pred_references_col(p, "conversation_id"))
+        {
+            return Ok(false);
+        }
+        if !filter_attrs.is_empty()
+            && memtable_snap.iter().any(|sp| {
+                filter_attrs.iter().any(|k| {
+                    sp.attributes
+                        .get(k)
+                        .and_then(JsonValue::as_str)
+                        .is_some_and(|v| {
+                            v.starts_with(crate::engine::ATTR_CDC_STR_PREFIX)
+                                || v.starts_with(crate::engine::ATTR_CDC_JSON_PREFIX)
+                        })
+                })
+            })
+        {
+            return Ok(false);
+        }
+    }
 
     let mut col_mask = ColMask::default();
     col_mask.add(ColMask::TRACE_ID);
@@ -72971,9 +73020,13 @@ fn evaluate_trajectory_patterns_columnar(
             return Ok(());
         }
         let proj = seg.read_projected_columns(col_mask)?;
-        let seg_prefilter = prefilter
-            .as_ref()
-            .and_then(|p| relax_vec_pred_for_seg(p, seg));
+        let seg_prefilter = if strict_prefilter {
+            prefilter.clone()
+        } else {
+            prefilter
+                .as_ref()
+                .and_then(|p| relax_vec_pred_for_seg(p, seg))
+        };
         let seg_pred = match (&rls_pred, seg_prefilter) {
             (Some(rp), Some(pp)) => Some(VecPred::And(Box::new(rp.clone()), Box::new(pp))),
             (Some(rp), None) => Some(rp.clone()),
@@ -103135,7 +103188,7 @@ mod tests {
                     while !helper_ran.load(std::sync::atomic::Ordering::Acquire)
                         && std::time::Instant::now() < deadline
                     {
-                        std::thread::yield_now();
+                        std::thread::sleep(std::time::Duration::from_millis(1));
                     }
                 }
             });
