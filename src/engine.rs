@@ -5758,13 +5758,11 @@ impl TrajectDb {
                 }
                 WalRecordType::MediaTrack => {
                     let mt = MediaTrack::decode_bin(&entry.payload)?;
-                    let ver = now_unix_nanos().max(mt.start_ns);
-                    eval_lsm.put_media_track_at_version(&mt, Some(ver))?;
+                    eval_lsm.put_media_track(&mt)?;
                 }
                 WalRecordType::MediaChunk => {
                     if let Some((tid, chunk)) = decode_media_chunk_wal(&entry.payload) {
-                        let ver = now_unix_nanos().max(chunk.timestamp_ns);
-                        eval_lsm.put_media_chunk_at_version(&tid, &chunk, Some(ver))?;
+                        eval_lsm.put_media_chunk(&tid, &chunk)?;
                         if !config.disable_inmem_secondary_indexes
                             && let Ok(Some(track)) = eval_lsm.get_media_track_meta(&tid)
                             && index_media_chunk_into_secondary(
