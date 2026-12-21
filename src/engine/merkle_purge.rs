@@ -101,6 +101,69 @@ pub(super) fn queue_extended_blobs_for_keys(
     Ok(())
 }
 
+/// Capture and queue Merkle roots (plus media ACL revocations) for any live rows in
+/// `SensorFrame`, `Checkpoint`, `MediaAsset`, or `MediaTrack` that are about to be deleted by
+/// keyed snapshot import tombstones. Must run before `EvalLsmStore::apply_snapshot_keys` deletes
+/// those rows so erased modal, checkpoint, and media blobs become unreadable immediately and are
+/// physically reclaimed on `VACUUM`.
+pub(super) fn queue_snapshot_delete_blobs<'a>(
+    lsm: &EvalLsmStore,
+    merkle: &mut MerkleDagStore,
+    acl: &MediaAclStore,
+    deleted: impl Iterator<Item = (LsmNamespace, &'a str)>,
+) -> Result<()> {
+    let mut roots = MerkleRoots::default();
+    let mut deleted_asset_keys: HashSet<String> = HashSet::new();
+    let mut removed_assets: Vec<MediaAsset> = Vec::new();
+    let mut removed_tracks: Vec<MediaTrack> = Vec::new();
+    for (ns, key) in deleted {
+        match ns {
+            LsmNamespace::SensorFrame => {
+                if let Some(frame) = lsm.get_sensor_frame(key)? {
+                    roots.chunks.extend(frame.modal_blob_refs.values().copied());
+                }
+            }
+            LsmNamespace::Checkpoint => {
+                if let Some(cp) = lsm.get_checkpoint(key)? {
+                    mark_checkpoint(&mut roots, &cp);
+                }
+            }
+            LsmNamespace::MediaAsset => {
+                if let Some(asset) = lsm.get_media_asset(key)? {
+                    roots.chunks.insert(asset.blob_hash);
+                    deleted_asset_keys.insert(key.to_owned());
+                    removed_assets.push(asset);
+                }
+            }
+            LsmNamespace::MediaTrack => {
+                if let Some(track) = lsm.get_media_track(key)? {
+                    mark_track(&mut roots, &track);
+                    removed_tracks.push(track);
+                }
+            }
+            _ => {}
+        }
+    }
+    if !roots.chunks.is_empty() || !roots.heads.is_empty() {
+        merkle.queue_purge(roots, &HashSet::new(), HashMap::new(), HashMap::new())?;
+    }
+    if !removed_assets.is_empty() || !removed_tracks.is_empty() {
+        let mut kept = HashSet::new();
+        if !removed_assets.is_empty() {
+            for asset in lsm.all_media_assets()? {
+                if !deleted_asset_keys.contains(&asset.lsm_key()) {
+                    kept.insert(asset.blob_hash);
+                }
+            }
+        }
+        let asset_refs: Vec<(&MediaAsset, u64)> =
+            removed_assets.iter().map(|a| (a, a.timestamp_ns)).collect();
+        let track_refs: Vec<&MediaTrack> = removed_tracks.iter().collect();
+        acl.revoke_assets(&asset_refs, &kept, &track_refs)?;
+    }
+    Ok(())
+}
+
 fn attribute_manifests(span: &Span) -> impl Iterator<Item = Result<Hash256>> + '_ {
     span.attributes.values().filter_map(|value| {
         let s = value.as_str()?;
