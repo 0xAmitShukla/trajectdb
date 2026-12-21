@@ -3371,28 +3371,26 @@ fn extract_pg_use_database_target(sql: &str) -> Option<String> {
 }
 
 fn is_traject_show_statement(p: &str) -> bool {
-    let matches_kw = |kw: &str| {
-        p == kw
-            || p.strip_prefix(kw)
-                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
-    };
-    [
-        "tree",
-        "timeline",
-        "databases",
-        "tables",
-        "lineage",
-        "views",
-        "materialized views",
-        "tiers",
-        "roles",
-        "policies",
-        "triggers",
-        "indexes",
-        "query_log",
-    ]
-    .into_iter()
-    .any(matches_kw)
+    p == "tree"
+        || p.strip_prefix("tree")
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        || p == "timeline"
+        || p.strip_prefix("timeline")
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        || matches!(
+            p,
+            "databases"
+                | "tables"
+                | "lineage"
+                | "views"
+                | "materialized views"
+                | "tiers"
+                | "roles"
+                | "policies"
+                | "triggers"
+                | "indexes"
+                | "query_log"
+        )
 }
 
 fn pg_read_only(value: &str) -> bool {
@@ -10375,6 +10373,12 @@ fn describe_statement_columns(
         }
         if p == "databases" {
             return Some((vec!["name".into()], vec![OID_TEXT.into()]));
+        }
+        if p == "tables" {
+            return Some((
+                vec!["table_name".into(), "engine".into(), "description".into()],
+                vec![OID_TEXT.into(), OID_TEXT.into(), OID_TEXT.into()],
+            ));
         }
         if !is_traject_show_statement(&p) {
             return Some((vec![p], vec![OID_TEXT.into()]));

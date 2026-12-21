@@ -115,6 +115,12 @@ fn test_model_pricing_per_model_list_rates_and_boundary_matching() {
         ("gemini-2.5-flash-preview-05-20", 0.30, 0.03, 2.50),
         ("gpt-4o", 2.50, 1.25, 10.0),
         ("claude-sonnet-4-5", 3.0, 0.30, 15.0),
+        // Provider-prefixed open-weight model IDs preserve their family rates.
+        ("us.deepseek.r1-v1:0", 0.55, 0.14, 2.19),
+        ("deepseek.r1-v1:0", 0.55, 0.14, 2.19),
+        ("mistral.mixtral-8x7b-instruct-v0:1", 0.25, 0.05, 0.75),
+        ("mistralai/mixtral-8x7b-instruct", 0.25, 0.05, 0.75),
+        ("qwen/qwq-32b", 0.20, 0.05, 0.60),
     ];
 
     for (model, inp, cached, out) in expected_rates {
@@ -205,7 +211,8 @@ fn test_model_pricing_per_model_list_rates_and_boundary_matching() {
             "stored OTLP cost for {model}: got {got}, expected {expected}"
         );
     }
-    // Verify Multi-Raft apply-level gate: level 1 retains v1.12.0 rates, level 2 uses updated rates.
+    // Verify Multi-Raft apply-level gate on both single-span and parallel (>=128 spans)
+    // preparation paths: level 1 retains previous level-1 rates, level 2 uses updated rates.
     {
         let _lvl1 = ApplyLevelScope::enter(1);
         db.ingest_span(Span {
@@ -221,6 +228,21 @@ fn test_model_pricing_per_model_list_rates_and_boundary_matching() {
             ..Default::default()
         })
         .unwrap();
+        let batch_lvl1: Vec<Span> = (0..150u64)
+            .map(|i| Span {
+                trace_id: TraceId::from_hex("22334455667788990011aabbccddeef1").unwrap(),
+                span_id: SpanId((1_000 + i).to_be_bytes()),
+                name: "o3_batch_lvl1".into(),
+                kind: SpanKind::Llm,
+                model: "o3".into(),
+                input_tokens: 100_000,
+                output_tokens: 20_000,
+                start_ns: 1_760_000_000_000_000_000 + i * 1_000,
+                end_ns: 1_760_000_001_000_000_000 + i * 1_000,
+                ..Default::default()
+            })
+            .collect();
+        db.ingest_spans(batch_lvl1).unwrap();
     }
     {
         let _lvl2 = ApplyLevelScope::enter(2);
@@ -237,6 +259,21 @@ fn test_model_pricing_per_model_list_rates_and_boundary_matching() {
             ..Default::default()
         })
         .unwrap();
+        let batch_lvl2: Vec<Span> = (0..150u64)
+            .map(|i| Span {
+                trace_id: TraceId::from_hex("22334455667788990011aabbccddeef2").unwrap(),
+                span_id: SpanId((2_000 + i).to_be_bytes()),
+                name: "o3_batch_lvl2".into(),
+                kind: SpanKind::Llm,
+                model: "o3".into(),
+                input_tokens: 100_000,
+                output_tokens: 20_000,
+                start_ns: 1_760_000_000_000_000_000 + i * 1_000,
+                end_ns: 1_760_000_001_000_000_000 + i * 1_000,
+                ..Default::default()
+            })
+            .collect();
+        db.ingest_spans(batch_lvl2).unwrap();
     }
     let qr_lvl = db
         .query("SELECT name, cost_usd FROM spans WHERE name IN ('o3_apply_level_1', 'o3_apply_level_2') ORDER BY name")
@@ -244,13 +281,35 @@ fn test_model_pricing_per_model_list_rates_and_boundary_matching() {
     assert_eq!(qr_lvl.rows.len(), 2);
     assert!(
         (qr_lvl.rows[0][1].as_f64().unwrap() - 1.8).abs() < 1e-9,
-        "apply level 1 o3 must preserve 1.12.0 rate (1.8), got {:?}",
+        "apply level 1 o3 must preserve previous level-1 rate (1.8), got {:?}",
         qr_lvl.rows[0]
     );
     assert!(
         (qr_lvl.rows[1][1].as_f64().unwrap() - 0.36).abs() < 1e-9,
         "apply level 2 o3 must apply updated per-model rate (0.36), got {:?}",
         qr_lvl.rows[1]
+    );
+    let qr_b1 = db
+        .query("SELECT cost_usd FROM spans WHERE name = 'o3_batch_lvl1'")
+        .unwrap();
+    assert_eq!(qr_b1.rows.len(), 150);
+    assert!(
+        qr_b1
+            .rows
+            .iter()
+            .all(|r| (r[0].as_f64().unwrap() - 1.8).abs() < 1e-9),
+        "all 150 spans in parallel batch at apply level 1 must use level-1 rate (1.8)"
+    );
+    let qr_b2 = db
+        .query("SELECT cost_usd FROM spans WHERE name = 'o3_batch_lvl2'")
+        .unwrap();
+    assert_eq!(qr_b2.rows.len(), 150);
+    assert!(
+        qr_b2
+            .rows
+            .iter()
+            .all(|r| (r[0].as_f64().unwrap() - 0.36).abs() < 1e-9),
+        "all 150 spans in parallel batch at apply level 2 must use level-2 rate (0.36)"
     );
 
     drop(db);
@@ -1522,6 +1581,19 @@ fn test_pgwire_show_tree_timeline_replay_and_guc_parity() {
         assert!(ds_desc.error.is_none(), "Describe('S') DESC spans err: {:?}", ds_desc.error);
         assert_eq!(ds_desc.columns, vec!["name", "type"]);
 
+        let ds_tables = pg_describe_stmt_and_execute(&mut conn, "SHOW TABLES");
+        assert!(ds_tables.error.is_none(), "Describe('S') SHOW TABLES err: {:?}", ds_tables.error);
+        assert_eq!(ds_tables.columns, vec!["table_name", "engine", "description"]);
+        assert!(!ds_tables.rows.is_empty());
+
+        let ds_tables_from = pg_describe_stmt_and_execute(&mut conn, "SHOW TABLES FROM default");
+        assert!(
+            ds_tables_from.error.is_none(),
+            "Describe('S') SHOW TABLES FROM default err: {:?}",
+            ds_tables_from.error
+        );
+        assert!(!ds_tables_from.rows.is_empty());
+
         let ds_kv = pg_describe_stmt_and_execute(&mut conn, "ANALYZE KV_CACHE WHERE project_id = 'p'");
         assert!(ds_kv.error.is_none(), "Describe('S') ANALYZE KV_CACHE err: {:?}", ds_kv.error);
 
@@ -1650,5 +1722,280 @@ fn test_pgwire_use_database_session_switching() {
 
     pg.stop();
     drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cdc_sinks_concurrent_ingest_monotonic_seq_no_drops() {
+    let dir = unique_dir("cdc_concurrent_seq");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let webhook = MockWebhookReceiver::spawn();
+    db.register_cdc_sink(CdcSinkDef {
+        sink_id: "cs_conc".into(),
+        tenant_id: String::new(),
+        target: CdcSinkTarget::Webhook {
+            url: format!("http://{}/cdc", webhook.addr),
+            hmac_secret: None,
+            headers: BTreeMap::new(),
+            secret_headers: BTreeMap::new(),
+            timeout_ms: 2_000,
+            max_retries: 1,
+            initial_backoff_ms: 10,
+            allow_private_endpoints_for_test: true,
+        },
+        batch_size: 4,
+        enabled: true,
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let worker = db.spawn_cdc_sink_worker(shutdown.clone());
+
+    let writers = 8usize;
+    let batches_per_writer = 5usize;
+    let spans_per_batch = 4usize;
+    let total_expected = writers * batches_per_writer * spans_per_batch;
+
+    thread::scope(|scope| {
+        for w in 0..writers {
+            let db_w = db.clone();
+            scope.spawn(move || {
+                for b in 0..batches_per_writer {
+                    let mut batch = Vec::with_capacity(spans_per_batch);
+                    for s in 0..spans_per_batch {
+                        let id = (w * 1000 + b * 10 + s + 1) as u64;
+                        batch.push(Span {
+                            trace_id: TraceId((id as u128).to_be_bytes()),
+                            span_id: SpanId(id.to_be_bytes()),
+                            name: format!("conc_{w}_{b}_{s}"),
+                            kind: SpanKind::Llm,
+                            model: "gpt-4o".into(),
+                            start_ns: 1_760_500_000_000_000_000 + id * 1_000,
+                            end_ns: 1_760_500_000_001_000_000 + id * 1_000,
+                            ..Default::default()
+                        });
+                    }
+                    db_w.ingest_spans(batch).unwrap();
+                }
+            });
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let delivered = db
+            .cdc_sink_stats()
+            .ok()
+            .and_then(|s| s.get("delivered_records").and_then(|v| v.as_u64()))
+            .unwrap_or(0) as usize;
+        if delivered >= total_expected
+            && webhook.received_records.load(Ordering::Relaxed) >= total_expected
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        webhook.received_records.load(Ordering::Relaxed),
+        total_expected,
+        "concurrent writers must deliver all {total_expected} records without out-of-order drops"
+    );
+    assert_eq!(
+        db.cdc_sink_stats()
+            .unwrap()
+            .get("delivered_records")
+            .and_then(|v| v.as_u64()),
+        Some(total_expected as u64)
+    );
+
+    shutdown.store(true, Ordering::Release);
+    db.notify_cdc_sink_worker();
+    let _ = worker.join();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cdc_sinks_per_sink_isolation_and_graceful_shutdown_dlq() {
+    // Part A: A black-holed/stalled sink must NOT block a healthy sink's consecutive batches
+    // or another sink's manual DLQ replay.
+    let dir = unique_dir("cdc_per_sink_isolation");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let fast_webhook = MockWebhookReceiver::spawn();
+
+    // Black-hole TCP listener: accepts connections and holds them silent until released.
+    let slow_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let slow_addr = slow_listener.local_addr().unwrap().to_string();
+    slow_listener.set_nonblocking(true).unwrap();
+    let slow_connected = Arc::new(AtomicBool::new(false));
+    let slow_stop = Arc::new(AtomicBool::new(false));
+    let sc_flag = slow_connected.clone();
+    let ss_flag = slow_stop.clone();
+    let slow_thread = thread::spawn(move || {
+        let mut held = Vec::new();
+        while !ss_flag.load(Ordering::Acquire) {
+            match slow_listener.accept() {
+                Ok((stream, _)) => {
+                    sc_flag.store(true, Ordering::Release);
+                    held.push(stream);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        drop(held);
+    });
+
+    db.register_cdc_sink(CdcSinkDef {
+        sink_id: "cs_fast".into(),
+        tenant_id: String::new(),
+        target: CdcSinkTarget::Webhook {
+            url: format!("http://{}/fast", fast_webhook.addr),
+            hmac_secret: None,
+            headers: BTreeMap::new(),
+            secret_headers: BTreeMap::new(),
+            timeout_ms: 1_500,
+            max_retries: 0,
+            initial_backoff_ms: 10,
+            allow_private_endpoints_for_test: true,
+        },
+        batch_size: 2,
+        enabled: true,
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+    db.register_cdc_sink(CdcSinkDef {
+        sink_id: "cs_slow".into(),
+        tenant_id: String::new(),
+        target: CdcSinkTarget::Webhook {
+            url: format!("http://{slow_addr}/blackhole"),
+            hmac_secret: None,
+            headers: BTreeMap::new(),
+            secret_headers: BTreeMap::new(),
+            timeout_ms: 2_500,
+            max_retries: 2,
+            initial_backoff_ms: 10,
+            allow_private_endpoints_for_test: true,
+        },
+        batch_size: 2,
+        enabled: true,
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+
+    // Seed one DLQ entry on cs_fast before starting the slow sink timeout.
+    fast_webhook.fail_mode.store(true, Ordering::Release);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let worker = db.spawn_cdc_sink_worker(shutdown.clone());
+
+    db.ingest_spans(vec![
+        Span {
+            trace_id: TraceId(1u128.to_be_bytes()),
+            span_id: SpanId(1u64.to_be_bytes()),
+            name: "seed_1".into(),
+            kind: SpanKind::Llm,
+            model: "gpt-4o".into(),
+            start_ns: 1_760_600_000_000_000_000,
+            end_ns: 1_760_600_000_001_000_000,
+            ..Default::default()
+        },
+        Span {
+            trace_id: TraceId(2u128.to_be_bytes()),
+            span_id: SpanId(2u64.to_be_bytes()),
+            name: "seed_2".into(),
+            kind: SpanKind::Llm,
+            model: "gpt-4o".into(),
+            start_ns: 1_760_600_000_002_000_000,
+            end_ns: 1_760_600_000_003_000_000,
+            ..Default::default()
+        },
+    ])
+    .unwrap();
+
+    // Wait until cs_slow is actively connected & stalled AND cs_fast has placed its failed batch in DLQ.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let dlq = db
+            .cdc_sink_stats()
+            .ok()
+            .and_then(|s| s.get("dlq_depth").and_then(|v| v.as_u64()))
+            .unwrap_or(0);
+        if slow_connected.load(Ordering::Acquire) && dlq >= 1 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(slow_connected.load(Ordering::Acquire), "cs_slow must be mid-timeout");
+
+    // While cs_slow is blocked inside its 2.5s timeout:
+    // 1) Replaying cs_fast's DLQ must complete immediately (< 1s), unblocked by cs_slow.
+    fast_webhook.fail_mode.store(false, Ordering::Release);
+    let replay_t0 = Instant::now();
+    let (replayed_ok, remaining_failed) = db.replay_cdc_sink_dlq("cs_fast").unwrap();
+    let replay_elapsed = replay_t0.elapsed();
+    assert_eq!(replayed_ok, 1, "cs_fast DLQ entry must replay immediately");
+    assert_eq!(remaining_failed, 0);
+    assert!(
+        replay_elapsed < Duration::from_secs(1),
+        "cs_fast replay-dlq took {replay_elapsed:?}; must not be blocked by cs_slow"
+    );
+
+    // 2) Delivering 3 consecutive new batches to cs_fast must complete in < 1s while cs_slow is still stalled.
+    let fast_t0 = Instant::now();
+    for b in 0..3u64 {
+        let batch: Vec<Span> = (0..4u64)
+            .map(|i| {
+                let id = 100 + b * 10 + i;
+                Span {
+                    trace_id: TraceId((id as u128).to_be_bytes()),
+                    span_id: SpanId(id.to_be_bytes()),
+                    name: format!("fast_iso_{id}"),
+                    kind: SpanKind::Llm,
+                    model: "gpt-4o".into(),
+                    start_ns: 1_760_600_000_000_000_000 + id * 1_000,
+                    end_ns: 1_760_600_000_001_000_000 + id * 1_000,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        db.ingest_spans(batch).unwrap();
+    }
+    let fast_deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < fast_deadline {
+        if fast_webhook.received_records.load(Ordering::Relaxed) >= 14 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        fast_webhook.received_records.load(Ordering::Relaxed),
+        14,
+        "healthy cs_fast must deliver all 14 records in {:?} while cs_slow is black-holed",
+        fast_t0.elapsed()
+    );
+
+    // Part B: Graceful worker shutdown persists remaining queued/unattempted records for cs_slow
+    // into the durable DLQ so zero committed spans are lost across clean restart.
+    shutdown.store(true, Ordering::Release);
+    db.notify_cdc_sink_worker();
+    let _ = worker.join();
+    slow_stop.store(true, Ordering::Release);
+    let _ = slow_thread.join();
+    drop(db);
+
+    let reopened = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let stats_after = reopened.cdc_sink_stats().unwrap();
+    assert!(
+        stats_after
+            .get("dlq_depth")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            >= 1,
+        "graceful shutdown must persist undelivered cs_slow batches to durable DLQ: {stats_after:?}"
+    );
+    drop(reopened);
     let _ = std::fs::remove_dir_all(&dir);
 }

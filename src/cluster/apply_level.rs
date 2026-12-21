@@ -152,8 +152,9 @@ pub const LEVEL_OMITTED_NON_NULLABLE_TYPE_DEFAULTS: u32 = 2;
 /// per-model pricing table (`lookup_pricing`: `o3`, `o1`, `claude-opus-4-5`/`4-6`,
 /// `claude-haiku-4-5`/`5-5`, `claude-3-haiku`, `gpt-4.1`/`gpt-4.1-mini`, `gpt-5`/`gpt-5-mini`,
 /// `gemini-2.5-flash`, `gemini-2.0`/`1.5` flash tiers, and snapshot-boundary matching), as a
-/// direct write does. Below it, apply uses the v1.12.0 pricing table (`estimate_cost_usd_v1`)
-/// so mixed-version replicas store identical `cost_usd` values during rolling upgrades.
+/// direct write does. Below it, apply uses the previous level-1 pricing table
+/// (`estimate_cost_usd_v1`) so level-1 entries apply identically across replicas before level 2
+/// adoption.
 pub const LEVEL_PER_MODEL_PRICING: u32 = 2;
 
 /// First level at which Multi-Raft apply records a migration record or rollback whose statement

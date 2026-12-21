@@ -1848,15 +1848,24 @@ enum SpanWriteSource {
 
 impl SpanWriteSource {
     fn estimate_missing_cost(self, flags: IngestPrepFlags, span: &mut Span) {
+        let use_v1 = crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_PER_MODEL_PRICING,
+        );
+        self.estimate_missing_cost_with_mode(flags, span, use_v1);
+    }
+
+    fn estimate_missing_cost_with_mode(
+        self,
+        flags: IngestPrepFlags,
+        span: &mut Span,
+        use_v1: bool,
+    ) {
         if self != Self::StoredRow
             && flags.auto_cost_estimation
             && span.cost_usd == 0.0
             && !span.model.is_empty()
             && !span.is_lww_deleted()
         {
-            let use_v1 = crate::cluster::apply_level::replicated_apply_below(
-                crate::cluster::apply_level::LEVEL_PER_MODEL_PRICING,
-            );
             span.cost_usd = if use_v1 {
                 estimate_cost_usd_v1(
                     &span.model,
@@ -3000,8 +3009,19 @@ pub struct CdcSinkDrainSummary {
 /// Bounded in-memory per-sink outbox capacity for queued outbound CDC span records.
 const MAX_CDC_OUTBOX_RECORDS_PER_SINK: usize = 65_536;
 
-/// Per-sink outbound CDC queues keyed by `sink_id`.
-type CdcOutboxQueues = BTreeMap<String, VecDeque<CdcRecord>>;
+/// Per-sink bounded outbox queue paired with its own wakeup condvar so a busy or stalled sink
+/// never blocks or wakes healthy sinks.
+#[derive(Default)]
+struct CdcSinkOutboxQueue {
+    queue: Mutex<VecDeque<CdcRecord>>,
+    cv: std::sync::Condvar,
+}
+
+/// Registry of per-sink outbound CDC queues keyed by `sink_id`.
+type CdcOutboxRegistry = Mutex<BTreeMap<String, Arc<CdcSinkOutboxQueue>>>;
+
+/// Registry of per-sink delivery/DLQ serialization locks keyed by `sink_id`.
+type CdcSinkDeliveryLocks = Mutex<BTreeMap<String, Arc<Mutex<()>>>>;
 
 /// Optional hook invoked by `slice_media_track_raw_capped` right after decoding its first chunk
 /// (used by concurrency tests to verify `DbInner`'s read lock has already been released).
@@ -3274,12 +3294,15 @@ pub struct TrajectDb {
     has_enabled_cdc_sinks: Arc<AtomicBool>,
     /// Monotonic outbound CDC record sequence counter initialized above persisted sink cursors/DLQ.
     cdc_sink_seq: Arc<AtomicU64>,
-    /// Per-sink bounded post-commit outbound CDC record queues paired with a wakeup condvar.
-    cdc_outbox: Arc<(Mutex<CdcOutboxQueues>, std::sync::Condvar)>,
+    /// Per-sink bounded post-commit outbound CDC record queues with per-sink wakeup condvars.
+    cdc_outbox: Arc<CdcOutboxRegistry>,
+    /// Wakeup signal for the outbound CDC sink supervisor (sink register/drop and shutdown).
+    cdc_worker_signal: Arc<(Mutex<u64>, std::sync::Condvar)>,
     /// Cumulative count of records evicted because a slow sink filled its per-sink outbox.
     cdc_outbox_dropped_records: Arc<AtomicU64>,
-    /// Serializes outbound CDC delivery & DLQ replay passes so cursors and DLQ entries stay ordered.
-    cdc_sink_delivery_lock: Arc<Mutex<()>>,
+    /// Per-sink serialization locks so each sink's delivery and DLQ replay stay ordered without
+    /// blocking unrelated sinks.
+    cdc_sink_delivery_locks: Arc<CdcSinkDeliveryLocks>,
     /// Fail-closed Zero-ETL external Parquet & Iceberg v2 lakehouse sandbox policy.
     external_access_policy: Arc<RwLock<ExternalAccessPolicy>>,
     /// Persisted tenant-isolated KMS-encrypted `TEXT01` external lakehouse table catalog (`<storage_root>/external_tables.text01`).
@@ -6086,9 +6109,10 @@ impl TrajectDb {
             cdc_sinks,
             has_enabled_cdc_sinks: Arc::new(AtomicBool::new(initial_has_cdc_sinks)),
             cdc_sink_seq: Arc::new(AtomicU64::new(initial_cdc_seq)),
-            cdc_outbox: Arc::new((Mutex::new(BTreeMap::new()), std::sync::Condvar::new())),
+            cdc_outbox: Arc::new(Mutex::new(BTreeMap::new())),
+            cdc_worker_signal: Arc::new((Mutex::new(0), std::sync::Condvar::new())),
             cdc_outbox_dropped_records: Arc::new(AtomicU64::new(0)),
-            cdc_sink_delivery_lock: Arc::new(Mutex::new(())),
+            cdc_sink_delivery_locks: Arc::new(Mutex::new(BTreeMap::new())),
             external_access_policy,
             external_lake_catalog,
             migrations,
@@ -10676,6 +10700,11 @@ impl TrajectDb {
         let skip_ft = self.indexer.fulltext_full.load(Ordering::Relaxed);
         let skip_vec_sketch = self.indexer.vector_full.load(Ordering::Relaxed);
         let now_ns_batch = now_unix_nanos();
+        // Capture replicated apply level on the caller thread before any `std::thread::scope`
+        // worker fan-out, because `CURRENT_APPLY_LEVEL` is thread-local.
+        let use_v1_pricing = crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_PER_MODEL_PRICING,
+        );
 
         const MAX_BATCH_JSON_PATHS: usize = 16_384;
         const MAX_SPAN_JSON_PATHS: usize = 32;
@@ -10700,7 +10729,7 @@ impl TrajectDb {
                 pii_cnt += redact_span_pii(&mut sp);
             }
 
-            source.estimate_missing_cost(flags, &mut sp);
+            source.estimate_missing_cost_with_mode(flags, &mut sp, use_v1_pricing);
 
             let mut wi: Option<IndexWorkItem> = None;
             if !is_stateless {
@@ -27379,8 +27408,11 @@ impl TrajectDb {
                 };
                 #[cfg(test)]
                 stateless_rollup_checkpoint_tests::pause_after_commit(self);
-                // Committed: stage for WAN peers before any later step can fail.
+                // Committed: stage for WAN peers and outbound CDC sinks before any later step can fail.
                 self.stage_wan_lww_feed(wan_feed);
+                if cdc_sinks {
+                    self.enqueue_cdc_spans(&feed);
+                }
                 if has_mvs {
                     self.mv_catalog.on_spans_ingested(&feed)?;
                 }
@@ -27432,9 +27464,6 @@ impl TrajectDb {
                     eprintln!(
                         "[trajectdb] post-commit stateless catalog sync error (spans already committed): {e}"
                     );
-                }
-                if cdc_sinks {
-                    self.enqueue_cdc_spans(&feed);
                 }
                 // Tombstones retract MV/rollup records but are not live alert events.
                 if !tombstones_to_record.is_empty() && alerts {
@@ -42773,23 +42802,26 @@ impl TrajectDb {
     pub fn register_cdc_sink(&self, def: CdcSinkDef) -> Result<()> {
         self.ensure_writable()?;
         def.validate()?;
-        let _tde_guard = self
-            .tde_transition_lock
-            .read()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let kr = self.require_unlocked_tde_keyring()?;
-        let path = self.cdc_sinks_path();
-        let mut mgr = self
-            .cdc_sinks
-            .write()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let mut next = mgr.clone();
-        next.register_sink(def)?;
-        next.save_to_path(&path, kr.as_ref())?;
-        let has_enabled = next.has_enabled_sinks();
-        *mgr = next;
-        self.has_enabled_cdc_sinks
-            .store(has_enabled, Ordering::Release);
+        {
+            let _tde_guard = self
+                .tde_transition_lock
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let kr = self.require_unlocked_tde_keyring()?;
+            let path = self.cdc_sinks_path();
+            let mut mgr = self
+                .cdc_sinks
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let mut next = mgr.clone();
+            next.register_sink(def)?;
+            next.save_to_path(&path, kr.as_ref())?;
+            let has_enabled = next.has_enabled_sinks();
+            *mgr = next;
+            self.has_enabled_cdc_sinks
+                .store(has_enabled, Ordering::Release);
+        }
+        self.notify_cdc_sink_worker();
         Ok(())
     }
 
@@ -42821,41 +42853,51 @@ impl TrajectDb {
         is_superuser: bool,
     ) -> Result<bool> {
         self.ensure_writable()?;
-        let _tde_guard = self
-            .tde_transition_lock
-            .read()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let kr = self.require_unlocked_tde_keyring()?;
-        let path = self.cdc_sinks_path();
-        let mut mgr = self
-            .cdc_sinks
-            .write()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let clean_tenant = tenant_id.trim();
-        if let Some(existing) = mgr.get_sink(id) {
-            let authorized = if is_superuser {
-                clean_tenant.is_empty() || existing.def.tenant_id == clean_tenant
-            } else {
-                !clean_tenant.is_empty() && existing.def.tenant_id == clean_tenant
-            };
-            if !authorized {
-                return Err(DbError::PermissionDenied(format!(
-                    "tenant '{clean_tenant}' is not authorized to drop CDC sink '{id}'"
-                )));
+        let removed = {
+            let _tde_guard = self
+                .tde_transition_lock
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let kr = self.require_unlocked_tde_keyring()?;
+            let path = self.cdc_sinks_path();
+            let mut mgr = self
+                .cdc_sinks
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let clean_tenant = tenant_id.trim();
+            if let Some(existing) = mgr.get_sink(id) {
+                let authorized = if is_superuser {
+                    clean_tenant.is_empty() || existing.def.tenant_id == clean_tenant
+                } else {
+                    !clean_tenant.is_empty() && existing.def.tenant_id == clean_tenant
+                };
+                if !authorized {
+                    return Err(DbError::PermissionDenied(format!(
+                        "tenant '{clean_tenant}' is not authorized to drop CDC sink '{id}'"
+                    )));
+                }
             }
-        }
-        let mut next = mgr.clone();
-        let removed = next.remove_sink(id);
+            let mut next = mgr.clone();
+            let removed = next.remove_sink(id);
+            if removed {
+                next.save_to_path(&path, kr.as_ref())?;
+                let has_enabled = next.has_enabled_sinks();
+                *mgr = next;
+                self.has_enabled_cdc_sinks
+                    .store(has_enabled, Ordering::Release);
+            }
+            removed
+        };
         if removed {
-            next.save_to_path(&path, kr.as_ref())?;
-            let has_enabled = next.has_enabled_sinks();
-            *mgr = next;
-            self.has_enabled_cdc_sinks
-                .store(has_enabled, Ordering::Release);
-            let (lock, _) = &*self.cdc_outbox;
-            if let Ok(mut queues) = lock.lock() {
-                queues.remove(id);
+            if let Ok(mut queues) = self.cdc_outbox.lock()
+                && let Some(removed_q) = queues.remove(id)
+            {
+                removed_q.cv.notify_all();
             }
+            if let Ok(mut locks) = self.cdc_sink_delivery_locks.lock() {
+                locks.remove(id);
+            }
+            self.notify_cdc_sink_worker();
         }
         Ok(removed)
     }
@@ -42867,9 +42909,46 @@ impl TrajectDb {
             && !self.is_multi_raft_replica_guard()
     }
 
+    fn cdc_sink_lock(&self, sink_id: &str) -> Result<Arc<Mutex<()>>> {
+        let mut locks = self
+            .cdc_sink_delivery_locks
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(locks
+            .entry(sink_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone())
+    }
+
+    fn cdc_sink_outbox_queue(&self, sink_id: &str) -> Result<Arc<CdcSinkOutboxQueue>> {
+        let mut queues = self
+            .cdc_outbox
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(queues.entry(sink_id.to_string()).or_default().clone())
+    }
+
+    fn requeue_cdc_records_front(&self, sink_id: &str, records: Vec<CdcRecord>) {
+        if records.is_empty() {
+            return;
+        }
+        if let Ok(sink_q) = self.cdc_sink_outbox_queue(sink_id)
+            && let Ok(mut q) = sink_q.queue.lock()
+        {
+            for rec in records.into_iter().rev() {
+                if q.len() >= MAX_CDC_OUTBOX_RECORDS_PER_SINK {
+                    q.pop_back();
+                    self.cdc_outbox_dropped_records
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                q.push_front(rec);
+            }
+        }
+    }
+
     /// Post-commit enqueue of redacted spans into per-sink bounded outbound CDC outboxes.
-    /// Each enabled sink owns an isolated queue capped at [`MAX_CDC_OUTBOX_RECORDS_PER_SINK`]
-    /// so a slow or unreachable sink can never evict records destined for healthy sinks.
+    /// Sequence numbers are assigned inside the outbox registry lock immediately before
+    /// pushing so every sink's queue stays strictly monotonically ordered under concurrency.
     fn enqueue_cdc_spans(&self, spans: &[Span]) {
         if spans.is_empty() || !self.cdc_outbox_enabled() {
             return;
@@ -42886,58 +42965,81 @@ impl TrajectDb {
         if targets.is_empty() {
             return;
         }
-        let records: Vec<CdcRecord> = spans
+        let mut records: Vec<CdcRecord> = spans
             .iter()
             .map(|sp| {
-                let seq = self.cdc_sink_seq.fetch_add(1, Ordering::Relaxed) + 1;
                 let op = if span_is_deleted(sp) {
                     CdcOp::Delete
                 } else {
                     CdcOp::Insert
                 };
-                CdcRecord::from_span(seq, op, sp)
+                CdcRecord::from_span(0, op, sp)
             })
             .collect();
 
-        let (lock, cv) = &*self.cdc_outbox;
-        if let Ok(mut queues) = lock.lock() {
-            let mut enqueued_any = false;
+        let mut to_notify: Vec<Arc<CdcSinkOutboxQueue>> = Vec::with_capacity(targets.len());
+        if let Ok(mut registry) = self.cdc_outbox.lock() {
+            for rec in &mut records {
+                rec.seq = self.cdc_sink_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            }
             for (sink_id, tenant_id) in &targets {
-                let q = queues.entry(sink_id.clone()).or_default();
-                let mut dropped_here = 0u64;
-                for rec in &records {
-                    if !tenant_id.is_empty() && rec.tenant_id != *tenant_id {
-                        continue;
+                let sink_q = registry.entry(sink_id.clone()).or_default().clone();
+                if let Ok(mut q) = sink_q.queue.lock() {
+                    let mut dropped_here = 0u64;
+                    let mut pushed_here = false;
+                    for rec in &records {
+                        if !tenant_id.is_empty() && rec.tenant_id != *tenant_id {
+                            continue;
+                        }
+                        if q.len() >= MAX_CDC_OUTBOX_RECORDS_PER_SINK {
+                            q.pop_front();
+                            dropped_here += 1;
+                        }
+                        q.push_back(rec.clone());
+                        pushed_here = true;
                     }
-                    if q.len() >= MAX_CDC_OUTBOX_RECORDS_PER_SINK {
-                        q.pop_front();
-                        dropped_here += 1;
+                    if dropped_here > 0 {
+                        let total = self
+                            .cdc_outbox_dropped_records
+                            .fetch_add(dropped_here, Ordering::Relaxed)
+                            + dropped_here;
+                        if total == dropped_here || total % 1000 < dropped_here {
+                            eprintln!(
+                                "[trajectdb][cdc-sink] sink '{sink_id}' outbox full (cap {MAX_CDC_OUTBOX_RECORDS_PER_SINK}); evicted {dropped_here} oldest record(s) (cumulative_dropped={total})"
+                            );
+                        }
                     }
-                    q.push_back(rec.clone());
-                    enqueued_any = true;
-                }
-                if dropped_here > 0 {
-                    let total = self
-                        .cdc_outbox_dropped_records
-                        .fetch_add(dropped_here, Ordering::Relaxed)
-                        + dropped_here;
-                    if total == dropped_here || total % 1000 < dropped_here {
-                        eprintln!(
-                            "[trajectdb][cdc-sink] sink '{sink_id}' outbox full (cap {MAX_CDC_OUTBOX_RECORDS_PER_SINK}); evicted {dropped_here} oldest record(s) (cumulative_dropped={total})"
-                        );
+                    if pushed_here {
+                        to_notify.push(sink_q.clone());
                     }
                 }
             }
-            if enqueued_any {
-                cv.notify_one();
-            }
+        }
+        for sink_q in to_notify {
+            sink_q.cv.notify_one();
         }
     }
 
-    /// Wake the background outbound CDC sink delivery worker (e.g., on graceful shutdown).
+    fn notify_all_cdc_sink_queues(&self) {
+        let queues: Vec<Arc<CdcSinkOutboxQueue>> = self
+            .cdc_outbox
+            .lock()
+            .map(|reg| reg.values().cloned().collect())
+            .unwrap_or_default();
+        for q in queues {
+            q.cv.notify_all();
+        }
+    }
+
+    /// Wake the background outbound CDC sink supervisor and all per-sink delivery workers
+    /// (e.g., on sink registration/removal or graceful shutdown).
     pub fn notify_cdc_sink_worker(&self) {
-        let (_, cv) = &*self.cdc_outbox;
+        let (lock, cv) = &*self.cdc_worker_signal;
+        if let Ok(mut gen) = lock.lock() {
+            *gen = gen.wrapping_add(1);
+        }
         cv.notify_all();
+        self.notify_all_cdc_sink_queues();
     }
 
     /// Drain queued outbound CDC span records and deliver batches to all enabled sinks
@@ -42946,10 +43048,8 @@ impl TrajectDb {
         self.drain_cdc_sinks_once_with_cancel(None)
     }
 
-    /// Cancel-aware outbound CDC drain: delivers pending per-sink batches concurrently across
-    /// sinks off-lock so one slow target never starves healthy sinks, persists catalog updates
-    /// under `cdc_sinks.write()` to prevent lost updates against concurrent register/drop calls,
-    /// and stops promptly when `cancel` is raised.
+    /// Cancel-aware outbound CDC drain across all enabled sinks, acquiring only per-sink locks
+    /// and running each sink's drain independently.
     pub(crate) fn drain_cdc_sinks_once_with_cancel(
         &self,
         cancel: Option<&AtomicBool>,
@@ -42957,118 +43057,182 @@ impl TrajectDb {
         if self.read_only {
             return Ok(CdcSinkDrainSummary::default());
         }
+        let sink_ids: Vec<String> = {
+            let mgr = self
+                .cdc_sinks
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            mgr.enabled_sink_snapshots()
+                .into_iter()
+                .map(|s| s.sink_id)
+                .collect()
+        };
+        if sink_ids.is_empty() {
+            if let Ok(mut queues) = self.cdc_outbox.lock() {
+                queues.clear();
+            }
+            return Ok(CdcSinkDrainSummary::default());
+        }
+        if sink_ids.len() == 1 {
+            return self.drain_single_cdc_sink_once(&sink_ids[0], cancel);
+        }
+        let results: Vec<Result<CdcSinkDrainSummary>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = sink_ids
+                .iter()
+                .map(|sid| scope.spawn(move || self.drain_single_cdc_sink_once(sid, cancel)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(DbError::Internal("CDC sink worker panicked".into())))
+                })
+                .collect()
+        });
+        let mut combined = CdcSinkDrainSummary::default();
+        for res in results {
+            let part = res?;
+            combined.records_drained = combined.records_drained.saturating_add(part.records_drained);
+            combined.batches_delivered = combined
+                .batches_delivered
+                .saturating_add(part.batches_delivered);
+            combined.records_delivered = combined
+                .records_delivered
+                .saturating_add(part.records_delivered);
+            combined.failed_batches = combined.failed_batches.saturating_add(part.failed_batches);
+            combined.dlq_enqueued = combined.dlq_enqueued.saturating_add(part.dlq_enqueued);
+            combined.errors.extend(part.errors);
+        }
+        Ok(combined)
+    }
+
+    /// Drain queued outbound CDC records for a single sink using only that sink's serialization
+    /// lock so a slow or unreachable target never stalls healthy sinks. When `cancel` is raised
+    /// mid-pass, any drained-but-unattempted chunks are persisted to the sink's durable DLQ
+    /// rather than discarded.
+    pub(crate) fn drain_single_cdc_sink_once(
+        &self,
+        sink_id: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<CdcSinkDrainSummary> {
+        if self.read_only {
+            return Ok(CdcSinkDrainSummary::default());
+        }
         let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
-        let _delivery_guard = self
-            .cdc_sink_delivery_lock
+        let sink_lock = self.cdc_sink_lock(sink_id)?;
+        let _delivery_guard = sink_lock
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
 
         let mut summary = CdcSinkDrainSummary::default();
         while !is_cancelled() {
-            let snapshots = {
-                let mgr = self
-                    .cdc_sinks
+            // Verify TDE keyring is unlocked BEFORE popping records from the outbox so a locked
+            // keyring never discards outcomes or loses queued spans.
+            {
+                let _tde_guard = self
+                    .tde_transition_lock
                     .read()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                mgr.enabled_sink_snapshots()
-            };
-            if snapshots.is_empty() {
-                let (lock, _) = &*self.cdc_outbox;
-                if let Ok(mut queues) = lock.lock() {
-                    queues.clear();
-                }
-                break;
+                let _ = self.require_unlocked_tde_keyring()?;
             }
-
-            let mut work_per_sink = Vec::new();
-            {
-                let (lock, _) = &*self.cdc_outbox;
-                let mut queues = lock
+            let Some(snap) = self
+                .cdc_sinks
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                .enabled_sink_snapshot(sink_id)
+            else {
+                break;
+            };
+            let sink_q = {
+                let reg = self
+                    .cdc_outbox
                     .lock()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                for snap in snapshots {
-                    if let Some(q) = queues.get_mut(&snap.sink_id)
-                        && !q.is_empty()
-                    {
-                        let take = q.len().min(4096);
-                        let drained: Vec<CdcRecord> = q.drain(..take).collect();
-                        summary.records_drained =
-                            summary.records_drained.saturating_add(drained.len());
-                        work_per_sink.push((snap, drained));
-                    }
-                }
-            }
-            if work_per_sink.is_empty() {
+                reg.get(sink_id).cloned()
+            };
+            let Some(sink_q) = sink_q else {
                 break;
+            };
+            let drained: Vec<CdcRecord> = {
+                let mut q = sink_q
+                    .queue
+                    .lock()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                if q.is_empty() {
+                    break;
+                }
+                let take = q.len().min(4096);
+                q.drain(..take).collect()
+            };
+            summary.records_drained = summary.records_drained.saturating_add(drained.len());
+
+            let eligible: Vec<CdcRecord> = drained
+                .into_iter()
+                .filter(|r| {
+                    (snap.tenant_id.is_empty() || r.tenant_id == snap.tenant_id)
+                        && r.seq > snap.last_delivered_seq
+                })
+                .collect();
+            if eligible.is_empty() {
+                continue;
             }
 
-            let run_sink_batches = |snap: crate::streaming::cdc_sink::EnabledCdcSinkSnapshot,
-                                    drained: Vec<CdcRecord>|
-             -> Vec<CdcUnlockedDeliveryOutcome> {
-                let eligible: Vec<CdcRecord> = drained
-                    .into_iter()
-                    .filter(|r| {
-                        (snap.tenant_id.is_empty() || r.tenant_id == snap.tenant_id)
-                            && r.seq > snap.last_delivered_seq
-                    })
-                    .collect();
-                let mut outcomes = Vec::new();
-                for chunk in eligible.chunks(snap.batch_size.max(1)) {
-                    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                        break;
-                    }
-                    let outcome = match CdcSinkManager::deliver_snapshot_batch_unlocked(
-                        &snap, chunk, None, cancel,
-                    ) {
-                        Ok(o) => o,
-                        Err(e) => {
-                            let batch_start_seq = chunk.iter().map(|r| r.seq).min().unwrap_or(0);
-                            let batch_end_seq = chunk.iter().map(|r| r.seq).max().unwrap_or(0);
-                            CdcUnlockedDeliveryOutcome {
-                                delivery_id: format!(
-                                    "cdc-{}-{:x}-err",
-                                    snap.sink_id,
-                                    now_unix_nanos()
-                                ),
-                                sink_id: snap.sink_id.clone(),
-                                tenant_id: snap.tenant_id.clone(),
-                                batch_start_seq,
-                                batch_end_seq,
-                                records: chunk.to_vec(),
-                                delivered: false,
-                                attempts: 1,
-                                http_status: None,
-                                last_error: Some(e.to_string()),
-                            }
-                        }
-                    };
-                    outcomes.push(outcome);
+            let mut outcomes = Vec::new();
+            for chunk in eligible.chunks(snap.batch_size.max(1)) {
+                if is_cancelled() {
+                    // Never silently discard already-drained chunks on graceful shutdown:
+                    // record them as deferred outcomes so they persist into the durable DLQ.
+                    let batch_start_seq = chunk.iter().map(|r| r.seq).min().unwrap_or(0);
+                    let batch_end_seq = chunk.iter().map(|r| r.seq).max().unwrap_or(0);
+                    outcomes.push(CdcUnlockedDeliveryOutcome {
+                        delivery_id: format!(
+                            "cdc-{}-{:x}-shutdown-{}",
+                            snap.sink_id,
+                            now_unix_nanos(),
+                            outcomes.len()
+                        ),
+                        sink_id: snap.sink_id.clone(),
+                        tenant_id: snap.tenant_id.clone(),
+                        batch_start_seq,
+                        batch_end_seq,
+                        records: chunk.to_vec(),
+                        delivered: false,
+                        attempts: 0,
+                        http_status: None,
+                        last_error: Some("delivery deferred to DLQ on graceful shutdown".into()),
+                    });
+                    continue;
                 }
-                outcomes
-            };
-
-            // Deliver across distinct sinks concurrently so one slow/unreachable sink cannot
-            // throttle healthy sinks; run inline when only one sink has work.
-            let all_outcomes: Vec<CdcUnlockedDeliveryOutcome> = if work_per_sink.len() == 1 {
-                let (snap, drained) = work_per_sink.pop().unwrap();
-                run_sink_batches(snap, drained)
-            } else {
-                std::thread::scope(|scope| {
-                    let handles: Vec<_> = work_per_sink
-                        .into_iter()
-                        .map(|(snap, drained)| scope.spawn(move || run_sink_batches(snap, drained)))
-                        .collect();
-                    let mut combined = Vec::new();
-                    for h in handles {
-                        if let Ok(mut part) = h.join() {
-                            combined.append(&mut part);
+                let outcome = match CdcSinkManager::deliver_snapshot_batch_unlocked(
+                    &snap, chunk, None, cancel,
+                ) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        let batch_start_seq = chunk.iter().map(|r| r.seq).min().unwrap_or(0);
+                        let batch_end_seq = chunk.iter().map(|r| r.seq).max().unwrap_or(0);
+                        CdcUnlockedDeliveryOutcome {
+                            delivery_id: format!(
+                                "cdc-{}-{:x}-err-{}",
+                                snap.sink_id,
+                                now_unix_nanos(),
+                                outcomes.len()
+                            ),
+                            sink_id: snap.sink_id.clone(),
+                            tenant_id: snap.tenant_id.clone(),
+                            batch_start_seq,
+                            batch_end_seq,
+                            records: chunk.to_vec(),
+                            delivered: false,
+                            attempts: 1,
+                            http_status: None,
+                            last_error: Some(e.to_string()),
                         }
                     }
-                    combined
-                })
-            };
+                };
+                outcomes.push(outcome);
+            }
 
-            if !all_outcomes.is_empty() {
+            if !outcomes.is_empty() {
                 // Acquire locks in the exact same order as `register_cdc_sink` and
                 // `drop_cdc_sink_with_role` (`tde_transition_lock.read()` -> `cdc_sinks.write()`)
                 // and persist inside the write lock so concurrent catalog mutations are never lost.
@@ -43076,17 +43240,28 @@ impl TrajectDb {
                     .tde_transition_lock
                     .read()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                let kr = self.require_unlocked_tde_keyring()?;
+                let kr = match self.require_unlocked_tde_keyring() {
+                    Ok(kr) => kr,
+                    Err(e) => {
+                        let undelivered: Vec<CdcRecord> = outcomes
+                            .into_iter()
+                            .filter(|o| !o.delivered)
+                            .flat_map(|o| o.records)
+                            .collect();
+                        self.requeue_cdc_records_front(sink_id, undelivered);
+                        return Err(e);
+                    }
+                };
                 let path = self.cdc_sinks_path();
                 let mut mgr = self
                     .cdc_sinks
                     .write()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                 let mut changed = false;
-                for outcome in all_outcomes {
+                for outcome in outcomes {
                     let delivered = outcome.delivered;
                     let count = outcome.records.len();
-                    let sink_id = outcome.sink_id.clone();
+                    let sid = outcome.sink_id.clone();
                     let err_msg = outcome.last_error.clone();
                     if let Some(report) = mgr.apply_delivery_outcome(outcome) {
                         changed = true;
@@ -43099,7 +43274,7 @@ impl TrajectDb {
                                 summary.dlq_enqueued += 1;
                             }
                             if let Some(msg) = err_msg {
-                                summary.errors.push((sink_id, msg));
+                                summary.errors.push((sid, msg));
                             }
                         }
                     }
@@ -43116,10 +43291,112 @@ impl TrajectDb {
         Ok(summary)
     }
 
-    /// Re-attempt delivery of all DLQ entries for `sink_id` off-lock and persist updated state.
+    /// Persist any remaining queued outbox records for `sink_id` into its durable DLQ during
+    /// graceful shutdown so committed spans survive clean restarts without waiting on outbound
+    /// network sockets.
+    pub(crate) fn flush_cdc_sink_outbox_to_dlq(&self, sink_id: &str) -> Result<usize> {
+        if self.read_only {
+            return Ok(0);
+        }
+        let sink_lock = self.cdc_sink_lock(sink_id)?;
+        let _delivery_guard = sink_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let Some(snap) = self
+            .cdc_sinks
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+            .enabled_sink_snapshot(sink_id)
+        else {
+            return Ok(0);
+        };
+        let sink_q = {
+            let reg = self
+                .cdc_outbox
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            reg.get(sink_id).cloned()
+        };
+        let Some(sink_q) = sink_q else {
+            return Ok(0);
+        };
+        let drained: Vec<CdcRecord> = {
+            let mut q = sink_q
+                .queue
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            q.drain(..).collect()
+        };
+        if drained.is_empty() {
+            return Ok(0);
+        }
+
+        let _tde_guard = self
+            .tde_transition_lock
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let kr = match self.require_unlocked_tde_keyring() {
+            Ok(kr) => kr,
+            Err(e) => {
+                self.requeue_cdc_records_front(sink_id, drained);
+                return Err(e);
+            }
+        };
+        let path = self.cdc_sinks_path();
+        let mut mgr = self
+            .cdc_sinks
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let Some(live_snap) = mgr.enabled_sink_snapshot(sink_id) else {
+            return Ok(0);
+        };
+        let eligible: Vec<CdcRecord> = drained
+            .into_iter()
+            .filter(|r| {
+                (live_snap.tenant_id.is_empty() || r.tenant_id == live_snap.tenant_id)
+                    && r.seq > live_snap.last_delivered_seq
+            })
+            .collect();
+        if eligible.is_empty() {
+            return Ok(0);
+        }
+        let mut persisted_records = 0usize;
+        let mut changed = false;
+        for (idx, chunk) in eligible.chunks(snap.batch_size.max(1)).enumerate() {
+            let batch_start_seq = chunk.iter().map(|r| r.seq).min().unwrap_or(0);
+            let batch_end_seq = chunk.iter().map(|r| r.seq).max().unwrap_or(0);
+            let outcome = CdcUnlockedDeliveryOutcome {
+                delivery_id: format!(
+                    "cdc-{}-{:x}-shutdown-flush-{idx}",
+                    live_snap.sink_id,
+                    now_unix_nanos()
+                ),
+                sink_id: live_snap.sink_id.clone(),
+                tenant_id: live_snap.tenant_id.clone(),
+                batch_start_seq,
+                batch_end_seq,
+                records: chunk.to_vec(),
+                delivered: false,
+                attempts: 0,
+                http_status: None,
+                last_error: Some("queued at graceful shutdown; persisted to DLQ for replay".into()),
+            };
+            if mgr.apply_delivery_outcome(outcome).is_some() {
+                changed = true;
+                persisted_records = persisted_records.saturating_add(chunk.len());
+            }
+        }
+        if changed {
+            mgr.save_to_path(&path, kr.as_ref())?;
+        }
+        Ok(persisted_records)
+    }
+
+    /// Re-attempt delivery of all DLQ entries for `sink_id` off-lock (using only that sink's
+    /// serialization lock so other sinks never block it) and persist updated state.
     pub fn replay_cdc_sink_dlq(&self, sink_id: &str) -> Result<(usize, usize)> {
         self.ensure_writable()?;
-        self.replay_cdc_sink_dlqs_inner(Some(sink_id), None)
+        self.replay_single_cdc_sink_dlq(sink_id, None)
     }
 
     /// Re-attempt delivery of all DLQ entries across all enabled sinks off-lock and persist.
@@ -43134,25 +43411,52 @@ impl TrajectDb {
         if self.read_only {
             return Ok((0, 0));
         }
-        self.replay_cdc_sink_dlqs_inner(None, cancel)
+        let sink_ids: Vec<String> = {
+            let mgr = self
+                .cdc_sinks
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            mgr.enabled_sink_snapshots()
+                .into_iter()
+                .map(|s| s.sink_id)
+                .collect()
+        };
+        let mut total_ok = 0usize;
+        let mut total_rem = 0usize;
+        for sid in sink_ids {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                break;
+            }
+            let (ok, rem) = self.replay_single_cdc_sink_dlq(&sid, cancel)?;
+            total_ok = total_ok.saturating_add(ok);
+            total_rem = total_rem.saturating_add(rem);
+        }
+        Ok((total_ok, total_rem))
     }
 
-    fn replay_cdc_sink_dlqs_inner(
+    fn replay_single_cdc_sink_dlq(
         &self,
-        sink_id_filter: Option<&str>,
+        sink_id: &str,
         cancel: Option<&AtomicBool>,
     ) -> Result<(usize, usize)> {
         let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
-        let _delivery_guard = self
-            .cdc_sink_delivery_lock
+        let sink_lock = self.cdc_sink_lock(sink_id)?;
+        let _delivery_guard = sink_lock
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        {
+            let _tde_guard = self
+                .tde_transition_lock
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let _ = self.require_unlocked_tde_keyring()?;
+        }
         let pending = {
             let mgr = self
                 .cdc_sinks
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            mgr.snapshot_dlq_for_replay(sink_id_filter)?
+            mgr.snapshot_dlq_for_replay(Some(sink_id))?
         };
         if pending.is_empty() {
             return Ok((0, 0));
@@ -43210,10 +43514,11 @@ impl TrajectDb {
         Ok((replayed_ok, remaining_failed))
     }
 
-    /// Spawn the background outbound CDC sink delivery & DLQ retry worker for `trajectdb serve`.
-    /// Wakes immediately whenever spans are committed to a per-sink outbox, delivers batches
-    /// off-lock concurrently across sinks, periodically retries DLQ entries after target recovery,
-    /// and exits promptly once `shutdown` is set so server shutdown stays strictly bounded.
+    /// Spawn the background outbound CDC sink supervisor for `trajectdb serve` and `quickstart`.
+    /// Each enabled sink runs on its own independent worker thread with its own outbox condvar
+    /// and serialization lock so a slow or unreachable target never stalls healthy sinks. On
+    /// graceful `shutdown`, every per-sink worker exits promptly and persists remaining queued
+    /// records to the durable DLQ so committed spans survive clean restarts.
     pub fn spawn_cdc_sink_worker(
         &self,
         shutdown: Arc<AtomicBool>,
@@ -43222,67 +43527,190 @@ impl TrajectDb {
         std::thread::Builder::new()
             .name("trajectdb-cdc-sinks".into())
             .spawn(move || {
-                let mut last_err_log = Instant::now() - std::time::Duration::from_secs(60);
-                let mut last_dlq_retry = Instant::now();
-                let mut dlq_backoff_secs = 2u64;
-                while !shutdown.load(Ordering::Acquire) {
-                    match db.drain_cdc_sinks_once_with_cancel(Some(&shutdown)) {
-                        Ok(summary) => {
-                            if !summary.errors.is_empty()
-                                && last_err_log.elapsed() >= std::time::Duration::from_secs(10)
-                            {
-                                last_err_log = Instant::now();
-                                for (sink, err) in &summary.errors {
-                                    eprintln!("[trajectdb][cdc-sink] sink '{sink}': {err}");
-                                }
-                            }
-                            if summary.dlq_enqueued > 0 {
-                                dlq_backoff_secs = 2;
-                            }
-                        }
-                        Err(e) => {
-                            if last_err_log.elapsed() >= std::time::Duration::from_secs(10) {
-                                last_err_log = Instant::now();
-                                eprintln!("[trajectdb][cdc-sink] drain error: {e}");
-                            }
-                        }
-                    }
+                let mut workers: BTreeMap<String, (Arc<AtomicBool>, std::thread::JoinHandle<()>)> =
+                    BTreeMap::new();
+                let mut observed_gen = db
+                    .cdc_worker_signal
+                    .0
+                    .lock()
+                    .map(|g| *g)
+                    .unwrap_or(0);
 
-                    let has_dlq = db
+                while !shutdown.load(Ordering::Acquire) {
+                    let enabled_ids: BTreeSet<String> = db
                         .cdc_sinks
                         .read()
-                        .map(|m| m.has_dlq_entries())
-                        .unwrap_or(false);
-                    if has_dlq
-                        && !shutdown.load(Ordering::Acquire)
-                        && last_dlq_retry.elapsed()
-                            >= std::time::Duration::from_secs(dlq_backoff_secs)
-                    {
-                        last_dlq_retry = Instant::now();
-                        match db.replay_all_cdc_sink_dlqs_once_with_cancel(Some(&shutdown)) {
-                            Ok((ok, rem)) => {
-                                if ok > 0 {
-                                    dlq_backoff_secs = 2;
-                                } else if rem > 0 {
-                                    dlq_backoff_secs = (dlq_backoff_secs * 2).min(15);
-                                }
-                            }
-                            Err(e) => {
-                                dlq_backoff_secs = (dlq_backoff_secs * 2).min(15);
-                                if last_err_log.elapsed() >= std::time::Duration::from_secs(10) {
-                                    last_err_log = Instant::now();
-                                    eprintln!("[trajectdb][cdc-sink] DLQ replay error: {e}");
-                                }
-                            }
+                        .map(|m| {
+                            m.enabled_sink_snapshots()
+                                .into_iter()
+                                .map(|s| s.sink_id)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                    let removed_ids: Vec<String> = workers
+                        .keys()
+                        .filter(|id| !enabled_ids.contains(*id))
+                        .cloned()
+                        .collect();
+                    for sid in removed_ids {
+                        if let Some((stop, handle)) = workers.remove(&sid) {
+                            stop.store(true, Ordering::Release);
+                            db.notify_all_cdc_sink_queues();
+                            let _ = handle.join();
                         }
                     }
 
-                    let (lock, cv) = &*db.cdc_outbox;
-                    if let Ok(queues) = lock.lock()
-                        && queues.values().all(VecDeque::is_empty)
-                        && !shutdown.load(Ordering::Acquire)
-                    {
-                        let _ = cv.wait_timeout(queues, std::time::Duration::from_millis(200));
+                    for sid in enabled_ids {
+                        if workers.contains_key(&sid) {
+                            continue;
+                        }
+                        let Ok(sink_q) = db.cdc_sink_outbox_queue(&sid) else {
+                            continue;
+                        };
+                        let sink_stop = Arc::new(AtomicBool::new(false));
+                        let stop_for_worker = sink_stop.clone();
+                        let worker_db = db.clone();
+                        let worker_sid = sid.clone();
+                        let short_id: String = sid.chars().take(28).collect();
+                        let thread_name = format!("tdb-cdc-{short_id}");
+                        if let Ok(handle) = std::thread::Builder::new()
+                            .name(thread_name)
+                            .spawn(move || {
+                                let mut last_err_log =
+                                    Instant::now() - std::time::Duration::from_secs(60);
+                                let mut last_dlq_retry = Instant::now();
+                                let mut dlq_backoff_secs = 2u64;
+                                while !stop_for_worker.load(Ordering::Acquire) {
+                                    match worker_db.drain_single_cdc_sink_once(
+                                        &worker_sid,
+                                        Some(&stop_for_worker),
+                                    ) {
+                                        Ok(summary) => {
+                                            if !summary.errors.is_empty()
+                                                && last_err_log.elapsed()
+                                                    >= std::time::Duration::from_secs(10)
+                                            {
+                                                last_err_log = Instant::now();
+                                                for (sink, err) in &summary.errors {
+                                                    eprintln!(
+                                                        "[trajectdb][cdc-sink] sink '{sink}': {err}"
+                                                    );
+                                                }
+                                            }
+                                            if summary.dlq_enqueued > 0 {
+                                                dlq_backoff_secs = 2;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            if last_err_log.elapsed()
+                                                >= std::time::Duration::from_secs(10)
+                                            {
+                                                last_err_log = Instant::now();
+                                                eprintln!(
+                                                    "[trajectdb][cdc-sink] sink '{worker_sid}' drain error: {e}"
+                                                );
+                                            }
+                                        }
+                                    }
+
+                                    let has_dlq = worker_db
+                                        .cdc_sinks
+                                        .read()
+                                        .map(|m| m.has_dlq_entries_for(&worker_sid))
+                                        .unwrap_or(false);
+                                    if has_dlq
+                                        && !stop_for_worker.load(Ordering::Acquire)
+                                        && last_dlq_retry.elapsed()
+                                            >= std::time::Duration::from_secs(dlq_backoff_secs)
+                                    {
+                                        last_dlq_retry = Instant::now();
+                                        match worker_db.replay_single_cdc_sink_dlq(
+                                            &worker_sid,
+                                            Some(&stop_for_worker),
+                                        ) {
+                                            Ok((ok, rem)) => {
+                                                if ok > 0 {
+                                                    dlq_backoff_secs = 2;
+                                                } else if rem > 0 {
+                                                    dlq_backoff_secs =
+                                                        (dlq_backoff_secs * 2).min(15);
+                                                }
+                                            }
+                                            Err(e) => {
+                                                dlq_backoff_secs = (dlq_backoff_secs * 2).min(15);
+                                                if last_err_log.elapsed()
+                                                    >= std::time::Duration::from_secs(10)
+                                                {
+                                                    last_err_log = Instant::now();
+                                                    eprintln!(
+                                                        "[trajectdb][cdc-sink] sink '{worker_sid}' DLQ replay error: {e}"
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if let Ok(q) = sink_q.queue.lock()
+                                        && q.is_empty()
+                                        && !stop_for_worker.load(Ordering::Acquire)
+                                    {
+                                        let _ = sink_q.cv.wait_timeout(
+                                            q,
+                                            std::time::Duration::from_millis(200),
+                                        );
+                                    }
+                                }
+                                if let Err(e) =
+                                    worker_db.flush_cdc_sink_outbox_to_dlq(&worker_sid)
+                                {
+                                    eprintln!(
+                                        "[trajectdb][cdc-sink] sink '{worker_sid}' shutdown DLQ flush error: {e}"
+                                    );
+                                }
+                            })
+                        {
+                            workers.insert(sid, (sink_stop, handle));
+                        }
+                    }
+
+                    let (lock, cv) = &*db.cdc_worker_signal;
+                    if let Ok(gen) = lock.lock() {
+                        if *gen == observed_gen && !shutdown.load(Ordering::Acquire) {
+                            let (guard, _) = cv
+                                .wait_timeout(gen, std::time::Duration::from_millis(200))
+                                .unwrap_or_else(|e| e.into_inner());
+                            observed_gen = *guard;
+                        } else {
+                            observed_gen = *gen;
+                        }
+                    }
+                }
+
+                for (stop, _) in workers.values() {
+                    stop.store(true, Ordering::Release);
+                }
+                db.notify_all_cdc_sink_queues();
+                for (_, handle) in workers.into_values() {
+                    let _ = handle.join();
+                }
+                // Flush any remaining queued records for enabled sinks (including sinks registered
+                // right before shutdown whose worker thread had not yet started).
+                let remaining_ids: Vec<String> = db
+                    .cdc_sinks
+                    .read()
+                    .map(|m| {
+                        m.enabled_sink_snapshots()
+                            .into_iter()
+                            .map(|s| s.sink_id)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for sid in remaining_ids {
+                    if let Err(e) = db.flush_cdc_sink_outbox_to_dlq(&sid) {
+                        eprintln!(
+                            "[trajectdb][cdc-sink] sink '{sid}' final shutdown DLQ flush error: {e}"
+                        );
                     }
                 }
             })

@@ -1465,6 +1465,11 @@ impl CdcSinkManager {
         !self.dlq.is_empty()
     }
 
+    /// Return `true` when at least one DLQ entry belongs to `sink_id`.
+    pub fn has_dlq_entries_for(&self, sink_id: &str) -> bool {
+        self.dlq.iter().any(|e| e.sink_id == sink_id)
+    }
+
     /// Highest CDC record sequence number recorded across all sink cursors and DLQ entries,
     /// so freshly opened engines assign post-restart sequence numbers strictly above all
     /// previously delivered or dead-lettered batches.
@@ -1497,6 +1502,20 @@ impl CdcSinkManager {
                 target: s.def.target.clone(),
             })
             .collect()
+    }
+
+    /// Snapshot a single enabled sink so per-sink workers can deliver completely off-lock.
+    pub fn enabled_sink_snapshot(&self, sink_id: &str) -> Option<EnabledCdcSinkSnapshot> {
+        self.sinks
+            .get(sink_id)
+            .filter(|s| s.def.enabled)
+            .map(|s| EnabledCdcSinkSnapshot {
+                sink_id: s.def.sink_id.clone(),
+                tenant_id: s.def.tenant_id.clone(),
+                batch_size: s.def.batch_size.max(1),
+                last_delivered_seq: s.last_delivered_seq,
+                target: s.def.target.clone(),
+            })
     }
 
     /// Execute one batch delivery against `snapshot.target` completely off-lock.

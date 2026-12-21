@@ -385,8 +385,10 @@ pub fn lookup_pricing(model: &str) -> Option<ModelPricing> {
         });
     }
 
-    // DeepSeek and open-weight families
-    if m.contains("deepseek-r1") {
+    // DeepSeek and open-weight families (matched on full lowercased model ID so
+    // router/Bedrock prefixes like `us.deepseek.r1-v1:0`, `mistral.mixtral-...`,
+    // `mistralai/mixtral-...`, and `qwen/qwq-32b` keep their family rates).
+    if lower.contains("deepseek-r1") {
         return Some(ModelPricing {
             input_per_million: 0.55,
             cache_read_per_million: 0.14,
@@ -395,7 +397,7 @@ pub fn lookup_pricing(model: &str) -> Option<ModelPricing> {
             reasoning_per_million: 2.19,
         });
     }
-    if m.contains("deepseek") {
+    if lower.contains("deepseek") {
         return Some(ModelPricing {
             input_per_million: 0.27,
             cache_read_per_million: 0.07,
@@ -404,7 +406,7 @@ pub fn lookup_pricing(model: &str) -> Option<ModelPricing> {
             reasoning_per_million: 1.10,
         });
     }
-    if m.contains("llama") || m.contains("qwen") || m.contains("mistral") {
+    if lower.contains("llama") || lower.contains("qwen") || lower.contains("mistral") {
         return Some(ModelPricing {
             input_per_million: 0.20,
             cache_read_per_million: 0.10,
@@ -440,9 +442,9 @@ pub fn estimate_cost_usd(
     )
 }
 
-/// Apply-level 1 (`v1.12.0`) built-in pricing table retained exclusively for Multi-Raft
-/// replicated entries stamped below `LEVEL_PER_MODEL_PRICING` so mixed-version replicas
-/// compute identical `cost_usd` values during rolling upgrades.
+/// Apply-level 1 (pre-level-2) built-in pricing table retained exclusively for Multi-Raft
+/// replicated entries stamped below `LEVEL_PER_MODEL_PRICING` so replicas at apply level 1
+/// compute identical `cost_usd` values before adopting level 2.
 pub(crate) fn lookup_pricing_v1(model: &str) -> Option<ModelPricing> {
     let m = model.to_ascii_lowercase();
     if m.is_empty() {
@@ -570,7 +572,7 @@ pub(crate) fn lookup_pricing_v1(model: &str) -> Option<ModelPricing> {
     None
 }
 
-/// Apply-level 1 (`v1.12.0`) cost estimator for Multi-Raft entries below `LEVEL_PER_MODEL_PRICING`.
+/// Apply-level 1 (pre-level-2) cost estimator for Multi-Raft entries below `LEVEL_PER_MODEL_PRICING`.
 pub(crate) fn estimate_cost_usd_v1(
     model: &str,
     input_tokens: u64,
