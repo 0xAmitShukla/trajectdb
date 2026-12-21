@@ -15465,12 +15465,14 @@ pub fn migration_body_has_refused_lww_full_reconcile(body: &[u8]) -> bool {
     } else if let Some(sql) = parsed.get("sql").and_then(|v| v.as_str()) {
         sqls.push(sql.to_string());
     }
-    sqls.iter()
-        .flat_map(|s| {
-            crate::storage::migrations::split_sql_statements_checked(s)
-                .unwrap_or_else(|_| crate::storage::migrations::split_sql_statements(s))
-        })
-        .any(|stmt| is_coordinator_refused_lww_full_reconcile(&stmt))
+    sqls.iter().any(|s| {
+        crate::storage::migrations::split_sql_statements(s)
+            .into_iter()
+            .chain(
+                crate::storage::migrations::split_sql_statements_checked(s).unwrap_or_default(),
+            )
+            .any(|stmt| is_coordinator_refused_lww_full_reconcile(&stmt))
+    })
 }
 
 /// `true` for a schema statement: `CREATE`, `ALTER`, `DROP` or `RENAME` of a table, view,
@@ -44564,6 +44566,12 @@ mod tests {
         assert!(migration_body_has_refused_lww_full_reconcile(
             br#"{"version":"vlww_nested","sql":"/* a /* b */ c */ OPTIMIZE TABLE spans FINAL"}"#
         ));
+        assert!(migration_body_has_refused_lww_full_reconcile(
+            br#"{"version":"vlww_dashdash","sql":"/* off: /* old */ OPTIMIZE TABLE spans FINAL;\n-- */\nSELECT 1"}"#
+        ));
+        assert!(!migration_body_has_refused_lww_full_reconcile(
+            br#"{"version":"vlww_clean","sql":"/* a /* b */ c */ SELECT 1"}"#
+        ));
     }
 
     /// Through a Multi-Raft coordinator, a migration `sql` body with nested block comments is
@@ -44627,8 +44635,10 @@ mod tests {
 
         // Level-1 shard: coordinator sees apply_level=1, splits flat, and refuses with 400
         // before proposing.
-        let status_l1 = r#"{"shard_id":0,"node_id":1,"role":"LEADER","binary_version":"9.9.2","apply_level":1}"#;
-        let (addr_l1, seen_l1) = spawn_recording_json_http(status_l1.to_string());
+        let status_l1 = format!(
+            r#"{{"shard_id":0,"node_id":1,"role":"LEADER","current_term":1,"leader_id":1,"protocol_version":{proto},"binary_version":"9.9.2","apply_level":1,"supported_ops":["apply_local_http_write","apply_local_http_write_at"]}}"#
+        );
+        let (addr_l1, seen_l1) = spawn_recording_json_http(status_l1);
         let mut replicas_l1 = HashMap::new();
         replicas_l1.insert(
             0u32,
