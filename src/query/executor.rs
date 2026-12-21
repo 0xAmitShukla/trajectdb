@@ -29419,6 +29419,13 @@ fn execute_select_leaf_inner(
             );
         }
     }
+    // Keep policy-free replicated-apply `TRAJECTORY` reads identical to earlier releases below
+    // `LEVEL_TRAJECTORY_PREFILTER_ORDER` so every replica observes the same pruning, fast-path
+    // behaviour, results, and memory charges during a mixed-version window.
+    let legacy_policy_free_traj_prune = span_rls_policies.is_empty()
+        && crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_TRAJECTORY_PREFILTER_ORDER,
+        );
     // ULTRA-FAST LOCK-FREE COLUMNAR + SHREDDED-ATTRIBUTE PATH for `FROM spans`!
     if use_span_fast_path {
         // Snapshot Arc segment handles + memtable under brief read lock, then DROP `guard` BEFORE I/O!
@@ -29436,7 +29443,8 @@ fn execute_select_leaf_inner(
         } else {
             0
         };
-        let span_seg_prune = all_hints.trajectory_patterns.is_empty();
+        let span_seg_prune =
+            all_hints.trajectory_patterns.is_empty() || legacy_policy_free_traj_prune;
         let mut matching_segs: Vec<Arc<ColumnarSegment>> = if stmt_uses_bm25 {
             for seg in &g.columnar.segments {
                 seg.verify_legacy_crc()?;
@@ -29554,12 +29562,12 @@ fn execute_select_leaf_inner(
                 &mut ctx,
                 qctx,
             )? {
-                if !stmt_uses_bm25 {
+                if !stmt_uses_bm25 && !span_seg_prune {
                     matching_segs.retain(|seg| segment_may_match(&seg.zonemap, &plan.hints, true));
                     plan.segments_scanned = matching_segs.len();
                     plan.segments_pruned = plan.segments_total.saturating_sub(matching_segs.len());
                 }
-            } else {
+            } else if !legacy_policy_free_traj_prune {
                 fast_traj_fallback = true;
             }
         }
@@ -30003,18 +30011,19 @@ fn execute_select_leaf_inner(
         let fst_plan = if is_span_table
             && stmt.joins.is_empty()
             && !stmt_uses_bm25
-            && all_hints.trajectory_patterns.is_empty()
+            && (all_hints.trajectory_patterns.is_empty() || legacy_policy_free_traj_prune)
         {
             extract_fst_where_plan_excluding(stmt.where_clause.as_ref(), &no_prefilter_ext_cols)
         } else {
             FstPushdownPlan::default()
         };
-        let (time_min_ns, time_max_ns) =
-            if stmt_uses_bm25 || !all_hints.trajectory_patterns.is_empty() {
-                (None, None)
-            } else {
-                extract_time_bounds_ns(stmt.where_clause.as_ref(), &plan.hints)
-            };
+        let (time_min_ns, time_max_ns) = if stmt_uses_bm25
+            || (!all_hints.trajectory_patterns.is_empty() && !legacy_policy_free_traj_prune)
+        {
+            (None, None)
+        } else {
+            extract_time_bounds_ns(stmt.where_clause.as_ref(), &plan.hints)
+        };
         let active_segs = s3_eng.list_active_segments()?;
         plan.segments_total = active_segs.len();
 
@@ -30310,7 +30319,8 @@ fn execute_select_leaf_inner(
                 ) && !span_rls_policies.is_empty()
                     && needs_scores_for_entity;
 
-                let span_seg_prune = is_span_table && all_hints.trajectory_patterns.is_empty();
+                let span_seg_prune = is_span_table
+                    && (all_hints.trajectory_patterns.is_empty() || legacy_policy_free_traj_prune);
                 let mut matching_segs: Vec<Arc<ColumnarSegment>> = {
                     let mut kept = Vec::with_capacity(g.columnar.segments.len());
                     for seg in &g.columnar.segments {
@@ -30405,6 +30415,21 @@ fn execute_select_leaf_inner(
             };
         let merkle_handle = merkle_handle_opt.as_ref().unwrap();
 
+        let (mut fst_cand_map, mut fst_part_map) = if legacy_policy_free_traj_prune {
+            let fst_plan =
+                if is_span_table && stmt.joins.is_empty() && !lww_active && !stmt_uses_bm25 {
+                    extract_fst_where_plan_excluding(
+                        stmt.where_clause.as_ref(),
+                        &no_prefilter_ext_cols,
+                    )
+                } else {
+                    FstPushdownPlan::default()
+                };
+            prune_segments_with_fst_partitioned(&mut matching_segs, &fst_plan, &mut plan, qctx)?
+        } else {
+            (HashMap::new(), HashMap::new())
+        };
+
         // Wave-2: ALWAYS run parallel `LightTrajSpan` columnar trajectory matcher FIRST (BEFORE FST
         // pruning, entity rollup, or span decoding!), short-circuit immediately on empty intersection,
         // and push matching `trace_id IN (<tids>)` straight into `matching_segs` Bloom pruning +
@@ -30432,8 +30457,10 @@ fn execute_select_leaf_inner(
             .trajectory_patterns
             .iter()
             .all(|p| ctx.trajectory_traces.contains_key(p));
+        let traj_filter_ready = traj_ready || legacy_policy_free_traj_prune;
 
-        if traj_ready
+        if !legacy_policy_free_traj_prune
+            && traj_ready
             && !all_hints.trajectory_patterns.is_empty()
             && is_span_table
             && !stmt_uses_bm25
@@ -30476,21 +30503,23 @@ fn execute_select_leaf_inner(
         // Skips zero-hit segments with ZERO `.tseg`/Merkle I/O and seeks ONLY candidate `row_idx: u32`s.
         // Bypassed when read-time LWW is active or trajectory matching is still deferred so sibling
         // spans in the same trace cannot be pruned out before trajectory evaluation.
-        let fst_plan = if is_span_table
-            && stmt.joins.is_empty()
-            && !lww_active
-            && !stmt_uses_bm25
-            && traj_ready
-        {
-            extract_fst_where_plan_excluding(stmt.where_clause.as_ref(), &no_prefilter_ext_cols)
-        } else {
-            FstPushdownPlan::default()
-        };
-        let (fst_cand_map, fst_part_map) =
-            prune_segments_with_fst_partitioned(&mut matching_segs, &fst_plan, &mut plan, qctx)?;
+        if !legacy_policy_free_traj_prune {
+            let fst_plan = if is_span_table
+                && stmt.joins.is_empty()
+                && !lww_active
+                && !stmt_uses_bm25
+                && traj_ready
+            {
+                extract_fst_where_plan_excluding(stmt.where_clause.as_ref(), &no_prefilter_ext_cols)
+            } else {
+                FstPushdownPlan::default()
+            };
+            (fst_cand_map, fst_part_map) =
+                prune_segments_with_fst_partitioned(&mut matching_segs, &fst_plan, &mut plan, qctx)?;
+        }
 
         if entity_fast_eligible
-            && traj_ready
+            && traj_filter_ready
             && let Some(ent_res) = try_vectorized_entity_rollup(
                 &stmt,
                 &matching_segs,
@@ -31859,7 +31888,7 @@ fn execute_select_leaf_inner(
             && ranking.is_none()
             && qctx.exclude_migrated_ring.is_none()
             && !lww_active
-            && traj_ready
+            && traj_filter_ready
             && stmt.joins.len() == 1
             && matches!(stmt.joins[0].table, TableRef::Spans)
             && matches!(stmt.joins[0].kind, JoinKind::Inner)
@@ -31886,7 +31915,7 @@ fn execute_select_leaf_inner(
             && ranking.is_none()
             && qctx.exclude_migrated_ring.is_none()
             && !lww_active
-            && traj_ready
+            && traj_filter_ready
             && !stmt.joins.is_empty()
             && rls_policies.is_empty()
             && stmt.from_alias.is_some()
@@ -31912,7 +31941,7 @@ fn execute_select_leaf_inner(
             // `!lww_active && is_span_table && !stmt_uses_bm25` so 0..50 matching spans NEVER decode all 221k spans!
             let mut fb_filter_attrs: Vec<String> = Vec::new();
             let fb_where_owned: Option<Expr> =
-                if is_span_table && !lww_active && !stmt_uses_bm25 && traj_ready {
+                if is_span_table && !lww_active && !stmt_uses_bm25 && traj_filter_ready {
                     if stmt.joins.is_empty() {
                         stmt.where_clause.clone()
                     } else if stmt
@@ -31958,7 +31987,7 @@ fn execute_select_leaf_inner(
                 && stmt.joins.is_empty()
                 && stmt.array_joins.is_empty()
                 && !stmt_uses_bm25
-                && traj_ready
+                && traj_filter_ready
             {
                 extract_core_span_pre_where(
                     stmt.where_clause.as_ref(),
@@ -32035,7 +32064,11 @@ fn execute_select_leaf_inner(
                         |rg| {
                             lww_active
                                 || stmt_uses_bm25
-                                || row_group_may_match(rg, &plan.hints, is_span_table && traj_ready)
+                                || row_group_may_match(
+                                    rg,
+                                    &plan.hints,
+                                    is_span_table && traj_filter_ready,
+                                )
                         },
                         |batch| {
                             qctx.check()?;
@@ -102848,6 +102881,149 @@ mod tests {
         assert_eq!(marked("adopted"), vec![1], "an entry at the adopting level");
         mark("direct");
         assert_eq!(marked("direct"), vec![1], "a direct UPDATE");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Inside a Multi-Raft entry or migration guard, policy-free (admin) `TRAJECTORY` reads follow
+    /// the entry's apply level (`LEVEL_TRAJECTORY_PREFILTER_ORDER`), including when evaluated on
+    /// scoped pool workers. Below level 2 they keep the earlier segment, FST, and >64-filter
+    /// fast-path order; directly or at level 2 they evaluate `TRAJECTORY` before span-level
+    /// pruning and fall back from the fast path at 64 or more distinct name filters.
+    #[test]
+    fn trajectory_prefilter_order_follows_the_entry_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_TRAJECTORY_PREFILTER_ORDER};
+        use crate::model::span::{Span, SpanKind, SpanStatus};
+
+        let dir = test_temp_dir("apply_level_traj_prefilter");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let tid = TraceId([0x91; 16]);
+        let base_ns = 1_700_000_000_000_000_000u64;
+        // Segment 1: middle TOOL span with empty model and no "plan" text.
+        let tool_span = Span {
+            trace_id: tid,
+            span_id: SpanId([2; 8]),
+            step_index: 1,
+            start_ns: base_ns + 10_000_000,
+            end_ns: base_ns + 11_000_000,
+            kind: SpanKind::Tool,
+            name: "helper".into(),
+            tool_name: "helper".into(),
+            status: SpanStatus::Ok,
+            ..Default::default()
+        };
+        db.ingest_span(tool_span).unwrap();
+        db.flush().unwrap();
+
+        // Segment 2: outer LLM spans with model='gpt-4' and name='plan'/'summarize'.
+        let llm1 = Span {
+            trace_id: tid,
+            span_id: SpanId([1; 8]),
+            step_index: 0,
+            start_ns: base_ns,
+            end_ns: base_ns + 1_000_000,
+            kind: SpanKind::Llm,
+            name: "plan".into(),
+            model: "gpt-4".into(),
+            output_text: "plan-out".into(),
+            status: SpanStatus::Ok,
+            ..Default::default()
+        };
+        let llm2 = Span {
+            trace_id: tid,
+            span_id: SpanId([3; 8]),
+            step_index: 2,
+            start_ns: base_ns + 20_000_000,
+            end_ns: base_ns + 21_000_000,
+            kind: SpanKind::Llm,
+            name: "summarize".into(),
+            model: "gpt-4".into(),
+            output_text: "sum-out".into(),
+            status: SpanStatus::Ok,
+            ..Default::default()
+        };
+        db.ingest_spans(vec![llm1, llm2]).unwrap();
+        db.flush().unwrap();
+
+        // (1) Fast path: model='gpt-4' prunes Segment 1 at level 1 -> 2 rows; direct/level 2 -> 0.
+        let sql_fast_seg =
+            "SELECT span_id FROM spans WHERE model = 'gpt-4' AND TRAJECTORY 'LLM -> LLM'";
+        // (2) Standard path (output_text projection): FST SEARCH_TEXT('plan') prunes Segment 1
+        // before trajectory matching at level 1 -> 0 rows; direct/level 2 -> 1 row.
+        let sql_std_fst = "SELECT span_id, output_text FROM spans WHERE SEARCH_TEXT('plan') AND TRAJECTORY 'LLM -> TOOL -> LLM'";
+        // (3) Fast path with 65 distinct step name filters: at level 1 the spans fast path skips
+        // `fast_traj_fallback` and continues with an unpopulated `ctx.trajectory_traces` -> 0;
+        // directly and at level 2 `fast_traj_fallback` routes into the deferred matcher which
+        // evaluates `LLM(plan)` across the trace -> 3.
+        let mut or_terms = vec!["TRAJECTORY 'LLM(plan)'".to_string()];
+        for i in 1..=64 {
+            or_terms.push(format!("TRAJECTORY 'TOOL(filter_{i})'"));
+        }
+        let sql_many_filters = format!(
+            "SELECT count() FROM spans WHERE {}",
+            or_terms.join(" OR ")
+        );
+
+        let eval_triple = || -> (usize, usize, i64) {
+            let r1 = db.query(sql_fast_seg).unwrap().rows.len();
+            let r2 = db.query(sql_std_fst).unwrap().rows.len();
+            let r3 = db.query(&sql_many_filters).unwrap().rows[0][0]
+                .as_i64()
+                .unwrap();
+            (r1, r2, r3)
+        };
+        let eval_pool = || -> Vec<(usize, usize, i64)> {
+            crate::query::morsel::run_scoped_map(4, 4, |_| eval_triple())
+        };
+
+        let modern = (0usize, 1usize, 3i64);
+        let legacy = (2usize, 0usize, 0i64);
+
+        // Outside any entry: updated semantics on main thread and pool workers.
+        assert_eq!(eval_triple(), modern, "direct policy-free read");
+        assert_eq!(eval_pool(), vec![modern; 4], "direct read on pool workers");
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 31, || {
+            assert_eq!(eval_triple(), legacy, "unstamped entry keeps level-1 order");
+            assert_eq!(
+                eval_pool(),
+                vec![legacy; 4],
+                "unstamped entry on pool workers keeps level-1 order"
+            );
+            {
+                let _l1 = ApplyLevelScope::enter(LEVEL_TRAJECTORY_PREFILTER_ORDER - 1);
+                assert_eq!(eval_triple(), legacy, "level 1 keeps earlier order");
+                assert_eq!(
+                    eval_pool(),
+                    vec![legacy; 4],
+                    "level 1 on pool workers keeps earlier order"
+                );
+            }
+            {
+                let _l2 = ApplyLevelScope::enter(LEVEL_TRAJECTORY_PREFILTER_ORDER);
+                assert_eq!(eval_triple(), modern, "level 2 adopts updated order");
+                assert_eq!(
+                    eval_pool(),
+                    vec![modern; 4],
+                    "level 2 on pool workers adopts updated order"
+                );
+            }
+        });
+
+        // Migration guard outside Raft also keeps level-1 behaviour on main thread and pool workers.
+        {
+            let _migration = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_eq!(eval_triple(), legacy, "migration guard keeps level-1 order");
+            assert_eq!(
+                eval_pool(),
+                vec![legacy; 4],
+                "migration guard on pool workers keeps level-1 order"
+            );
+        }
+
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

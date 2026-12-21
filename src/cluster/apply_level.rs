@@ -28,7 +28,7 @@
 //! | Level | Meaning |
 //! |-------|---------|
 //! | 1 | The apply semantics of this release. Inside a Multi-Raft entry, the checks listed for level 2 keep their earlier, permissive behaviour, except that an SQL entry whose leader stamped it with `strict_write_values` (every peer advertised that capability) gets the value checks of a direct statement: undecodable `Array`, `Tuple` and `Map` text is refused, and so is a `Vector(N)` value that does not hold `N` finite numbers. A dataset write is checked strictly at apply only when the leader marks the payload with `_tdb_raft_strict_version`. A migration record or rollback whose statement fails with a deterministic error is recorded as the entry's outcome on every replica, which keeps applying ([`LEVEL_MIGRATION_STATEMENT_ERRORS`], `TRA-15`). |
-//! | 2 | Reserved; no build defines it yet. An entry at level 2 applies the current single-node semantics for exact fractional interval multipliers and the calendar INTERVAL error ([`LEVEL_EXACT_INTERVAL_MULTIPLIER`]), NULL and nonnumeric INTERVAL counts ([`LEVEL_INTERVAL_COUNT_CHECKS`]), function-name checks in computed columns and analytics operands ([`LEVEL_ADDED_FUNCTION_CHECKS`]), the group key and aggregate argument check of an incremental materialized view body ([`LEVEL_MV_BODY_CHECKS`]), strict container text for `Array`, `Tuple` and `Map` columns ([`LEVEL_STRICT_CONTAINER_TEXT`]), the numeric index of an `IN (subquery)` set for a declared column operand in DML ([`LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX`]), skipping an empty regular expression match that starts where the previous match ended ([`LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP`]), and the `not_found` error class on a ClickHouse HTTP insert into a table that does not exist ([`LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS`]). |
+//! | 2 | Reserved; no build defines it yet. An entry at level 2 applies the current single-node semantics for exact fractional interval multipliers and the calendar INTERVAL error ([`LEVEL_EXACT_INTERVAL_MULTIPLIER`]), NULL and nonnumeric INTERVAL counts ([`LEVEL_INTERVAL_COUNT_CHECKS`]), function-name checks in computed columns and analytics operands ([`LEVEL_ADDED_FUNCTION_CHECKS`]), the group key and aggregate argument check of an incremental materialized view body ([`LEVEL_MV_BODY_CHECKS`]), strict container text for `Array`, `Tuple` and `Map` columns ([`LEVEL_STRICT_CONTAINER_TEXT`]), the numeric index of an `IN (subquery)` set for a declared column operand in DML ([`LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX`]), skipping an empty regular expression match that starts where the previous match ended ([`LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP`]), the `not_found` error class on a ClickHouse HTTP insert into a table that does not exist ([`LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS`]), and evaluating `TRAJECTORY` patterns before span-level segment, FST, and time-bound pruning (and falling back from the spans fast path at 64 or more distinct trajectory name filters) for policy-free reads ([`LEVEL_TRAJECTORY_PREFILTER_ORDER`]). |
 //!
 //! The leader stamps the shard's recorded level. Rules for later levels:
 //!
@@ -112,6 +112,13 @@ pub const LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP: u32 = 2;
 /// `not_found` error class during Multi-Raft apply. A follower that lacks the table then halts
 /// before the entry instead of recording a client error and skipping the committed rows.
 pub const LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS: u32 = 2;
+
+/// First level at which Multi-Raft apply evaluates `TRAJECTORY` patterns over all trace-matching
+/// segments before span-level segment, FST, and time-bound pruning (and falls back from the spans
+/// fast path when a query has 64 or more distinct trajectory step name filters), as a direct
+/// statement does. Below it, policy-free replicated-apply `TRAJECTORY` reads keep the earlier
+/// segment, FST, time-bound, and fast-path pruning order.
+pub const LEVEL_TRAJECTORY_PREFILTER_ORDER: u32 = 2;
 
 /// First level at which Multi-Raft apply records a migration record or rollback whose statement
 /// or inverse fails with a deterministic error (an HTTP 5xx reply tagged `deterministic_client`)
@@ -225,12 +232,64 @@ pub fn check_apply_level_override(max: Option<u32>) -> Result<()> {
     }
 }
 
+/// Replicated-apply context inherited by scoped pool workers from their calling thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkerApplyContext {
+    /// Caller is outside any replicated apply.
+    Direct,
+    /// Caller is inside a non-Raft replicated-apply guard (e.g. migration statement).
+    MigrationGuard,
+    /// Caller is applying a Multi-Raft log entry at the given apply level.
+    RaftEntry(u32),
+}
+
+std::thread_local! {
+    static WORKER_APPLY_CONTEXT: Cell<Option<WorkerApplyContext>> = const { Cell::new(None) };
+}
+
+/// Capture the calling thread's replicated-apply context so a scoped pool worker can inherit
+/// the exact same [`apply_semantics_at_least`] and [`replicated_apply_below`] outcomes.
+pub(crate) fn capture_worker_apply_context() -> WorkerApplyContext {
+    if let Some(level) = scoped_apply_level() {
+        WorkerApplyContext::RaftEntry(level)
+    } else if crate::engine::in_replicated_apply()
+        || matches!(
+            WORKER_APPLY_CONTEXT.with(Cell::get),
+            Some(WorkerApplyContext::MigrationGuard)
+        )
+    {
+        WorkerApplyContext::MigrationGuard
+    } else {
+        WorkerApplyContext::Direct
+    }
+}
+
+/// Run `f` on a scoped pool worker with its inherited [`WorkerApplyContext`] set to `ctx`,
+/// restoring the previous value afterwards (including on unwind).
+pub(crate) fn with_worker_apply_context<R>(ctx: WorkerApplyContext, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<WorkerApplyContext>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WORKER_APPLY_CONTEXT.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(WORKER_APPLY_CONTEXT.with(|c| c.replace(Some(ctx))));
+    f()
+}
+
 /// Level of the entry applied on this thread: the level set by an enclosing [`ApplyLevelScope`],
-/// otherwise [`APPLY_LEVEL_UNSTAMPED`] inside a Multi-Raft entry, otherwise `None`.
+/// otherwise [`APPLY_LEVEL_UNSTAMPED`] inside a Multi-Raft entry, otherwise any level inherited
+/// by a scoped pool worker, otherwise `None`.
 fn scoped_apply_level() -> Option<u32> {
-    CURRENT_APPLY_LEVEL.with(|c| c.get()).or_else(|| {
-        crate::cluster::multi_raft::current_raft_apply_entry().map(|_| APPLY_LEVEL_UNSTAMPED)
-    })
+    CURRENT_APPLY_LEVEL
+        .with(|c| c.get())
+        .or_else(|| {
+            crate::cluster::multi_raft::current_raft_apply_entry().map(|_| APPLY_LEVEL_UNSTAMPED)
+        })
+        .or_else(|| match WORKER_APPLY_CONTEXT.with(Cell::get) {
+            Some(WorkerApplyContext::RaftEntry(l)) => Some(l),
+            _ => None,
+        })
 }
 
 /// Apply level of the Multi-Raft entry applied on this thread, or [`APPLY_LEVEL_MAX`] outside
@@ -249,11 +308,18 @@ pub fn apply_semantics_at_least(level: u32) -> bool {
 /// `true` while a statement must keep the behaviour from before the feature that `level`
 /// introduces: inside a Multi-Raft entry stamped below `level`, or, outside any Multi-Raft
 /// entry, while a statement runs through the replicated-apply entry point (a migration
-/// statement). Use it where migration statements keep the earlier behaviour as well.
+/// statement), including on scoped pool workers running tasks for that thread. Use it where
+/// migration statements keep the earlier behaviour as well.
 pub fn replicated_apply_below(level: u32) -> bool {
     match scoped_apply_level() {
         Some(l) => l < level,
-        None => crate::engine::in_replicated_apply(),
+        None => {
+            crate::engine::in_replicated_apply()
+                || matches!(
+                    WORKER_APPLY_CONTEXT.with(Cell::get),
+                    Some(WorkerApplyContext::MigrationGuard)
+                )
+        }
     }
 }
 
@@ -626,5 +692,38 @@ mod tests {
                 "an unstamped entry must record migration statement errors"
             );
         });
+    }
+
+    #[test]
+    fn worker_apply_context_propagates_to_scoped_pool_workers() {
+        let check_pool = || {
+            crate::query::morsel::run_scoped_map(4, 4, |_| {
+                (
+                    replicated_apply_below(LEVEL_TRAJECTORY_PREFILTER_ORDER),
+                    apply_semantics_at_least(LEVEL_TRAJECTORY_PREFILTER_ORDER),
+                )
+            })
+        };
+
+        assert_eq!(check_pool(), vec![(false, true); 4]);
+
+        {
+            let _migration = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_eq!(check_pool(), vec![(true, true); 4]);
+        }
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 9, || {
+            assert_eq!(check_pool(), vec![(true, false); 4]);
+            {
+                let _l1 = ApplyLevelScope::enter(LEVEL_TRAJECTORY_PREFILTER_ORDER - 1);
+                assert_eq!(check_pool(), vec![(true, false); 4]);
+            }
+            {
+                let _l2 = ApplyLevelScope::enter(LEVEL_TRAJECTORY_PREFILTER_ORDER);
+                assert_eq!(check_pool(), vec![(false, true); 4]);
+            }
+        });
+
+        assert_eq!(check_pool(), vec![(false, true); 4]);
     }
 }
