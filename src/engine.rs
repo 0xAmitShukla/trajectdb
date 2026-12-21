@@ -18924,6 +18924,7 @@ impl TrajectDb {
                                             need_positions = true;
                                         }
                                         if upd.rowid_modified {
+                                            need_positions = true;
                                             table_rowid_mutated_uids
                                                 .entry(table.clone())
                                                 .or_default()
@@ -19551,11 +19552,14 @@ impl TrajectDb {
                     if let Some(mut next_row) = update_row(&state, row)? {
                         let rid_opt = row.get("_rowid").and_then(|v| v.as_i64());
                         let rid = rid_opt.unwrap_or(0);
-                        if rid_opt.is_none() || live.rowid_is_ambiguous(rid) {
-                            need_positions = true;
-                        }
                         if !next_row.contains_key("_rowid") {
                             next_row.insert("_rowid".into(), JsonValue::Int(rid));
+                        }
+                        if rid_opt.is_none()
+                            || live.rowid_is_ambiguous(rid)
+                            || next_row.get("_rowid") != row.get("_rowid")
+                        {
+                            need_positions = true;
                         }
                         positions.push(idx);
                         updates.push((rid, next_row));

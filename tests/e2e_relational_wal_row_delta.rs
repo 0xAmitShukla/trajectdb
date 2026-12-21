@@ -1474,3 +1474,169 @@ fn test_tx_duplicate_and_non_integer_rowid_survives_concurrent_autocommit_delete
     assert_eq!(r_amb.rows[1][1].as_str(), Some("y5"));
     assert_eq!(r_amb.rows[2][1].as_str(), Some("dup"));
 }
+
+#[test]
+fn test_autocommit_multirow_update_mutating_rowid_matches_dev_and_replays() {
+    let leader_dir = TempDirGuard::new("rel_wal_multirow_rowid_leader");
+    let follower_dir = TempDirGuard::new("rel_wal_multirow_rowid_follower");
+
+    let extract = |db: &TrajectDb, table: &str| -> Vec<(i64, i64, String)> {
+        let res = db
+            .query(&format!("SELECT id, _rowid, v FROM {table} ORDER BY id"))
+            .expect("select rows");
+        res.rows
+            .iter()
+            .map(|r| {
+                (
+                    r[0].as_i64().unwrap(),
+                    r[1].as_i64().unwrap(),
+                    r[2].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+
+    let expected_shift = vec![
+        (1, 2, "z".to_string()),
+        (2, 3, "after".to_string()),
+        (3, 4, "z".to_string()),
+    ];
+    let expected_collide = vec![
+        (1, 2, "z".to_string()),
+        (2, 2, "only2".to_string()),
+    ];
+    let expected_swap = vec![
+        (1, 2, "swapped".to_string()),
+        (2, 1, "swapped".to_string()),
+    ];
+    let expected_alter = vec![
+        (1, 2, "alt".to_string()),
+        (2, 3, "alt".to_string()),
+    ];
+    let expected_tx = vec![
+        (1, 2, "txz".to_string()),
+        (2, 3, "txz".to_string()),
+    ];
+
+    {
+        let leader = TrajectDb::open_path(leader_dir.path()).expect("open leader");
+        let follower = TrajectDb::open_path(follower_dir.path()).expect("open follower");
+
+        // Case 1: consecutive _rowid shift (`_rowid = _rowid + 1`) updates all rows.
+        leader
+            .query("CREATE TABLE t_shift (id INT PRIMARY KEY, v TEXT)")
+            .expect("create t_shift");
+        leader
+            .query("INSERT INTO t_shift (id, v) VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+            .expect("seed t_shift");
+        let u_shift = leader
+            .query("UPDATE t_shift SET _rowid = _rowid + 1, v = 'z'")
+            .expect("shift rowids");
+        assert_eq!(u_shift.rows[0][1].as_i64(), Some(3));
+        assert_eq!(
+            extract(&leader, "t_shift"),
+            vec![
+                (1, 2, "z".to_string()),
+                (2, 3, "z".to_string()),
+                (3, 4, "z".to_string()),
+            ]
+        );
+        leader
+            .query("UPDATE t_shift SET v = 'after' WHERE id = 2")
+            .expect("follow-up update after shift");
+        assert_eq!(extract(&leader, "t_shift"), expected_shift);
+
+        // Case 2: collapsing multiple rows onto an existing row's `_rowid` updates all rows.
+        leader
+            .query("CREATE TABLE t_collide (id INT PRIMARY KEY, v TEXT)")
+            .expect("create t_collide");
+        leader
+            .query("INSERT INTO t_collide (id, v) VALUES (1, 'a'), (2, 'b')")
+            .expect("seed t_collide");
+        let u_col = leader
+            .query("UPDATE t_collide SET _rowid = 2, v = 'z'")
+            .expect("collide rowids");
+        assert_eq!(u_col.rows[0][1].as_i64(), Some(2));
+        assert_eq!(
+            extract(&leader, "t_collide"),
+            vec![(1, 2, "z".to_string()), (2, 2, "z".to_string())]
+        );
+        leader
+            .query("UPDATE t_collide SET v = 'only2' WHERE id = 2")
+            .expect("follow-up update on collided rowid");
+        assert_eq!(extract(&leader, "t_collide"), expected_collide);
+
+        // Case 3: swapping `_rowid` across rows updates both rows and preserves index integrity.
+        leader
+            .query("CREATE TABLE t_swap (id INT PRIMARY KEY, v TEXT)")
+            .expect("create t_swap");
+        leader
+            .query("INSERT INTO t_swap (id, v) VALUES (1, 'a'), (2, 'b')")
+            .expect("seed t_swap");
+        let u_swap = leader
+            .query("UPDATE t_swap SET _rowid = CASE WHEN _rowid = 1 THEN 2 ELSE 1 END, v = 'swapped'")
+            .expect("swap rowids");
+        assert_eq!(u_swap.rows[0][1].as_i64(), Some(2));
+        assert_eq!(extract(&leader, "t_swap"), expected_swap);
+
+        // Case 4: `ALTER TABLE ... UPDATE` shares `update_user_table_in`.
+        leader
+            .query("CREATE TABLE t_alter (id INT PRIMARY KEY, v TEXT)")
+            .expect("create t_alter");
+        leader
+            .query("INSERT INTO t_alter (id, v) VALUES (1, 'a'), (2, 'b')")
+            .expect("seed t_alter");
+        let u_alt = leader
+            .query("ALTER TABLE t_alter UPDATE _rowid = _rowid + 1, v = 'alt' WHERE id >= 1")
+            .expect("alter table update rowids");
+        assert_eq!(u_alt.rows[0][1].as_i64(), Some(2));
+        assert_eq!(extract(&leader, "t_alter"), expected_alter);
+
+        // Case 5: transactional multi-row `_rowid` shift parity.
+        leader
+            .query("CREATE TABLE t_tx (id INT PRIMARY KEY, v TEXT)")
+            .expect("create t_tx");
+        leader
+            .query("INSERT INTO t_tx (id, v) VALUES (1, 'a'), (2, 'b')")
+            .expect("seed t_tx");
+        leader.query_in_session("BEGIN", None, "tx_shift").unwrap();
+        let u_tx = leader
+            .query_in_session(
+                "UPDATE t_tx SET _rowid = _rowid + 1, v = 'txz'",
+                None,
+                "tx_shift",
+            )
+            .expect("tx shift rowids");
+        assert_eq!(u_tx.rows[0][1].as_i64(), Some(2));
+        leader.query_in_session("COMMIT", None, "tx_shift").unwrap();
+        assert_eq!(extract(&leader, "t_tx"), expected_tx);
+
+        // Replicate all WAL entries to follower and verify identical state.
+        let mut cursor = 0u64;
+        loop {
+            let batch = leader.wal_entries_since(cursor, 16).expect("wal_entries_since");
+            if batch.is_empty() {
+                break;
+            }
+            cursor = batch.last().unwrap().lsn;
+            follower
+                .apply_replicated_wal_entries(batch)
+                .expect("apply replicated wal");
+        }
+        assert_eq!(extract(&follower, "t_shift"), expected_shift);
+        assert_eq!(extract(&follower, "t_collide"), expected_collide);
+        assert_eq!(extract(&follower, "t_swap"), expected_swap);
+        assert_eq!(extract(&follower, "t_alter"), expected_alter);
+        assert_eq!(extract(&follower, "t_tx"), expected_tx);
+    }
+
+    // Reopen both leader and follower from WAL without flush and verify identical replay.
+    for dir in [leader_dir.path(), follower_dir.path()] {
+        let reopened = TrajectDb::open_path(dir).expect("reopen from WAL");
+        assert_eq!(extract(&reopened, "t_shift"), expected_shift);
+        assert_eq!(extract(&reopened, "t_collide"), expected_collide);
+        assert_eq!(extract(&reopened, "t_swap"), expected_swap);
+        assert_eq!(extract(&reopened, "t_alter"), expected_alter);
+        assert_eq!(extract(&reopened, "t_tx"), expected_tx);
+    }
+}
