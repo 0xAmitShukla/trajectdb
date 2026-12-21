@@ -6109,18 +6109,29 @@ impl TrajectDb {
         }
         // For pre-upgrade custom-table MVs loaded without a write_seq cursor, adopt the base
         // table's current sequence (and persist when writable) so post-upgrade writes track
-        // forward without replaying old rows.
+        // forward without replaying old rows. Also self-heal any MV whose persisted cursor
+        // exceeds the table's current monotonic `max_write_seq` (e.g., crash between DROP/RENAME
+        // and MV cursor reset followed by table recreation).
         for table_name in opened.mv_catalog.custom_table_names() {
-            if let Some(max_seq) = opened.custom_tables.current_max_write_seq(&table_name)
-                && let Err(e) = opened.mv_catalog.adopt_legacy_custom_seq(
+            if let Some(max_seq) = opened.custom_tables.current_max_write_seq(&table_name) {
+                if let Err(e) = opened.mv_catalog.adopt_legacy_custom_seq(
                     &table_name,
                     max_seq,
                     !opened.read_only,
-                )
-            {
-                eprintln!(
-                    "[trajectdb] custom-table MV legacy cursor adoption failed for '{table_name}': {e}"
-                );
+                ) {
+                    eprintln!(
+                        "[trajectdb] custom-table MV legacy cursor adoption failed for '{table_name}': {e}"
+                    );
+                }
+                if let Err(e) = opened.mv_catalog.heal_stale_custom_cursors(
+                    &table_name,
+                    max_seq,
+                    !opened.read_only,
+                ) {
+                    eprintln!(
+                        "[trajectdb] custom-table MV stale cursor self-heal failed for '{table_name}': {e}"
+                    );
+                }
             }
         }
         // Reconcile any incremental custom-table materialized views whose durable write_seq

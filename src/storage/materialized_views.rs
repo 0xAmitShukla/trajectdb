@@ -6390,6 +6390,61 @@ impl MaterializedViewCatalog {
         Some(cols)
     }
 
+    /// Self-heal any custom-table MV whose persisted cursor exceeds the base table's current
+    /// monotonic `max_write_seq` (`next_seq - 1`), which can only happen after a table drop or
+    /// rename-away followed by a recreate (for example across a crash between table DDL and MV
+    /// cursor reset). Resets only those stale MVs to cursor `0` so startup reconciliation can
+    /// recover unapplied rows of the recreated table.
+    pub(crate) fn heal_stale_custom_cursors(
+        &self,
+        table_name: &str,
+        table_max_write_seq: u64,
+        persist: bool,
+    ) -> Result<()> {
+        let _io = self
+            .io_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut snapshots: Vec<(String, Vec<u8>)> = Vec::new();
+        {
+            let mut guard = self
+                .mvs
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let MvRegistry { views, by_source, .. } = &mut *guard;
+            let Some(names) = by_source.get(&MvSourceTable::Custom(table_name.to_owned())) else {
+                return Ok(());
+            };
+            for name in names {
+                let Some(mv) = views.get_mut(name) else {
+                    continue;
+                };
+                let Some(w) = mv.applied_custom_seq else {
+                    continue;
+                };
+                let mv_max = mv
+                    .applied_custom_ranges
+                    .iter()
+                    .map(|&(_, e)| e)
+                    .fold(w, u64::max);
+                if mv_max > table_max_write_seq {
+                    mv.init_custom_seq(0);
+                    if persist {
+                        mv.wal_seq = mv.wal_seq.saturating_add(1);
+                        mv.checkpoint_wal_seq = mv.wal_seq;
+                        mv.batches_since_checkpoint = 0;
+                        snapshots.push((mv.def.name.clone(), mv.encode_state_bin()));
+                    }
+                }
+            }
+        }
+        for (name, payload) in snapshots {
+            self.write_mv_state_file(&name, &payload)?;
+            self.reset_wal(&name)?;
+        }
+        Ok(())
+    }
+
     /// Return `(table_name, min_applied_custom_seq)` for each custom source table that has
     /// at least one incremental MV tracking `applied_custom_seq`.
     pub(crate) fn custom_table_watermarks(&self) -> Vec<(String, u64)> {

@@ -995,6 +995,99 @@ fn custom_table_mv_does_not_absorb_preexisting_rows_after_rename_table() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn custom_table_mv_reconciles_recreated_table_after_rename_away_and_drop_crash() {
+    // Part A: `RENAME TABLE ct TO ct_old` + `CREATE TABLE ct` + simulated crash before MV WAL.
+    // The MV previously had cursor 20 on old `ct`; renaming away and recreating `ct` must reset
+    // the cursor so startup reconciliation recovers rows 1..=6 of the recreated table.
+    let dir = temp_dir("mv_rename_away_recreate_crash");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query(
+            "CREATE TABLE ct (id UInt64, bucket UInt8, marker String) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_ct ENGINE = AggregatingMergeTree ORDER BY bucket POPULATE AS \
+             SELECT bucket, countState() AS c FROM ct GROUP BY bucket",
+        )
+        .unwrap();
+        db.insert_custom_rows("ct", make_ct_batch(1, 20)).unwrap();
+
+        db.query("RENAME TABLE ct TO ct_old").unwrap();
+        db.query(
+            "CREATE TABLE ct (id UInt64, bucket UInt8, marker String) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+
+        // Simulate crash between base-table WAL commit and MV WAL commit on the recreated table.
+        db.custom_tables()
+            .insert_rows("ct", make_ct_batch(101, 6))
+            .unwrap();
+    }
+
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let mv_total: i64 = db
+            .query("SELECT bucket, countMerge(c) FROM mv_ct GROUP BY bucket")
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r[1].as_i64().unwrap_or(0))
+            .sum();
+        assert_eq!(
+            mv_total, 26,
+            "reconcile must recover all 6 rows of recreated `ct` after RENAME TABLE ct TO ct_old"
+        );
+    }
+
+    // Part B: Simulate a crash AFTER `drop_table_checked_in` committed and BEFORE MV cursor reset
+    // persisted (leaving stale high cursor `50` on disk), followed by direct table recreation
+    // with 5 committed rows (`max_write_seq = 5 < 50`). Startup self-heal must detect
+    // `mv_cursor > table_max_write_seq`, reset the stale cursor, and reconcile all 5 rows.
+    let dir2 = temp_dir("mv_drop_crash_stale_cursor_heal");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir2)).unwrap();
+        db.query(
+            "CREATE TABLE ct (id UInt64, bucket UInt8, marker String) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_ct ENGINE = AggregatingMergeTree ORDER BY bucket POPULATE AS \
+             SELECT bucket, countState() AS c FROM ct GROUP BY bucket",
+        )
+        .unwrap();
+        db.insert_custom_rows("ct", make_ct_batch(1, 50)).unwrap();
+        let schema = db.custom_tables().describe_table("ct").unwrap();
+
+        // Skip SQL DROP/CREATE MV cursor hooks to simulate a crash between table drop/create
+        // and MV cursor reset: `mv_ct` still has durable cursor 50 while recreated `ct` starts at 1.
+        db.custom_tables().drop_table("ct").unwrap();
+        db.custom_tables().create_table(schema, false).unwrap();
+        db.custom_tables()
+            .insert_rows("ct", make_ct_batch(201, 5))
+            .unwrap();
+    }
+
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir2)).unwrap();
+        let mv_total: i64 = db
+            .query("SELECT bucket, countMerge(c) FROM mv_ct GROUP BY bucket")
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r[1].as_i64().unwrap_or(0))
+            .sum();
+        assert_eq!(
+            mv_total, 55,
+            "open-time stale-cursor self-heal must reset cursor 50 > max_seq 5 and reconcile all 5 rows"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir2);
+}
+
 // =================================================================================================
 // 3. Branch-Pinned Segments Do Not Suspend Span Retention Expiry on Main
 // =================================================================================================

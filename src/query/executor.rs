@@ -5267,7 +5267,11 @@ pub(crate) fn execute_statement_inner(
                         .with_owner_role(caller.role_name.clone())
                         .with_tenant_scope(caller.tenant_scope.clone());
                 }
+                let existed_before = resolve_custom_table_name(db, &name).is_some();
                 db.custom_tables().create_table_allow_traces(schema, false)?;
+                if !existed_before {
+                    let _ = db.mv_catalog().reset_custom_source_seq(&name);
+                }
                 db.bump_data_generation();
                 db.sync_catalog_to_stateless_s3()?;
                 return Ok(ok_status_res(&format!("CREATE TABLE {name}"), cnt as i64, start));
@@ -5501,12 +5505,16 @@ pub(crate) fn execute_statement_inner(
                     "SQL CREATE TABLE with ENCRYPTED columns requires a configured master KMS KeyRing so keys are sealed durably across restarts".into(),
                 ));
             }
+            let existed_before = resolve_custom_table_name(db, &name).is_some();
             db.custom_tables().create_table_inner(
                 schema,
                 if_not_exists,
                 is_physical_traces,
                 allow_shared_retry,
             )?;
+            if !existed_before {
+                let _ = db.mv_catalog().reset_custom_source_seq(&name);
+            }
             db.bump_data_generation();
             db.sync_catalog_to_stateless_s3()?;
             Ok(ok_status_res(&format!("CREATE TABLE {name}"), cnt as i64, start))
@@ -6284,13 +6292,14 @@ pub(crate) fn execute_statement_inner(
                 caller.is_admin,
                 caller.tenant_scope.as_deref(),
             )?;
-            let renamed_max_seq = db
-                .custom_tables()
-                .current_max_write_seq(&new_name)
-                .unwrap_or(0);
-            let _ = db
-                .mv_catalog()
-                .set_custom_source_seq(&new_name, renamed_max_seq);
+            if !actual_old.eq_ignore_ascii_case(&new_name) {
+                let _ = db.mv_catalog().reset_custom_source_seq(&actual_old);
+            }
+            if let Some(renamed_max_seq) = db.custom_tables().current_max_write_seq(&new_name) {
+                let _ = db
+                    .mv_catalog()
+                    .set_custom_source_seq(&new_name, renamed_max_seq);
+            }
             db.bump_table_idempotency_generation(&actual_old);
             if !old_name.eq_ignore_ascii_case(&actual_old) {
                 db.bump_table_idempotency_generation(&old_name);
