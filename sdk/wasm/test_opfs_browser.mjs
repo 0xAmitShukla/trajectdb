@@ -25,13 +25,19 @@ const MIME_TYPES = {
   ".wasm": "application/wasm",
 };
 
-function startStaticServer(rootDir) {
+function startStaticServer(rootDir, wasmPathOverride = null) {
   const server = http.createServer(async (req, res) => {
     try {
       const urlPath = (req.url || "/").split("?")[0];
       if (urlPath === "/") {
         res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
         res.end("<!doctype html><meta charset=utf-8><title>opfs-test</title>");
+        return;
+      }
+      if (urlPath === "/trajectdb.wasm" && wasmPathOverride) {
+        const data = await readFile(wasmPathOverride);
+        res.writeHead(200, { "content-type": "application/wasm" });
+        res.end(data);
         return;
       }
       const safeRel = path.normalize(urlPath).replace(/^(\.\.(\/|\\|$))+/, "");
@@ -205,8 +211,10 @@ async function runKillSweepForBrowser(browserName, baseUrl) {
       });
       assert.equal(started, true);
 
+      let killedMidSave = false;
       await sleep(delayMs);
       if (child.exitCode === null && !saveDone) {
+        killedMidSave = true;
         try {
           process.kill(-child.pid, "SIGKILL");
         } catch {
@@ -247,7 +255,7 @@ async function runKillSweepForBrowser(browserName, baseUrl) {
           20,
           `${browserName} SIGKILL@${delayMs}ms: all 20 base rows must survive`
         );
-        outcomes.push(`${delayMs}ms->${res.spans}`);
+        outcomes.push(`${delayMs}ms(${killedMidSave ? "killed" : "done"})->${res.spans}`);
       } finally {
         await checkCtx.close();
         await rm(trialDir, { recursive: true, force: true }).catch(() => {});
@@ -396,7 +404,8 @@ async function main() {
     return;
   }
 
-  const { server, url } = await startStaticServer(__dirname);
+  const wasmPathOverride = process.env.WASM_PATH ? path.resolve(process.env.WASM_PATH) : null;
+  const { server, url } = await startStaticServer(__dirname, wasmPathOverride);
   const targets = process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "firefox"];
   try {
     for (const name of targets) {

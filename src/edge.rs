@@ -1562,7 +1562,7 @@ struct InternalMemoryEdge {
 }
 
 #[derive(Debug, Clone, Default)]
-struct SensorStateMap(Vec<(u64, Vec<f32>, u32)>);
+struct SensorStateMap(HashMap<u64, (Vec<f32>, u32)>);
 
 impl SensorStateMap {
     #[inline]
@@ -1572,32 +1572,23 @@ impl SensorStateMap {
 
     #[inline(never)]
     fn get(&self, key: u64) -> Option<(&[f32], u32)> {
-        let idx = self.0.binary_search_by_key(&key, |e| e.0).ok()?;
-        Some((self.0[idx].1.as_slice(), self.0[idx].2))
+        self.0.get(&key).map(|(v, c)| (v.as_slice(), *c))
     }
 
     #[inline(never)]
     fn insert(&mut self, key: u64, vals: Vec<f32>, count: u32) {
-        match self.0.binary_search_by_key(&key, |e| e.0) {
-            Ok(idx) => {
-                self.0[idx].1 = vals;
-                self.0[idx].2 = count;
-            }
-            Err(idx) => self.0.insert(idx, (key, vals, count)),
-        }
+        self.0.insert(key, (vals, count));
     }
 
     #[inline(never)]
     fn remove(&mut self, key: u64) {
-        if let Ok(idx) = self.0.binary_search_by_key(&key, |e| e.0) {
-            self.0.remove(idx);
-        }
+        self.0.remove(&key);
     }
 
     #[inline(never)]
     fn dec_count(&mut self, key: u64) {
-        if let Ok(idx) = self.0.binary_search_by_key(&key, |e| e.0) {
-            self.0[idx].2 = self.0[idx].2.saturating_sub(1);
+        if let Some((_, c)) = self.0.get_mut(&key) {
+            *c = c.saturating_sub(1);
         }
     }
 }
@@ -16765,6 +16756,370 @@ mod tests {
         let mut reopen_c = TrajectEdgeDb::from_bytes(&snap_v1).unwrap();
         assert_eq!(reopen_c.apply_wal_bytes(&wal_v2_b).unwrap().frames_replayed, 2);
         assert_eq!(reopen_c.stats().spans, 2);
+    }
+
+    /// Independent v1.12.0 wire-contract parser for plaintext `.tedge` snapshots (sections 0..=14,
+    /// rejecting any trailing field-15 bytes) and `.tedge.wal` streams (`TEDW\x01` + `TDWF` only,
+    /// rejecting `TEDW\x02` before reading or truncating frames).
+    fn v112_parse_plaintext_snapshot(bytes: &[u8]) -> Result<()> {
+        if bytes.len() < 14 || bytes[0..4] != EDGE_MAGIC {
+            return Err(corrupt("invalid .tedge magic bytes"));
+        }
+        let version = bytes[4];
+        if version != 1 && version != EDGE_VERSION {
+            return Err(corrupt("unsupported .tedge format version"));
+        }
+        let flags = bytes[5];
+        let raw_len = le_u32(bytes, 6) as usize;
+        let stored_crc = le_u32(bytes, 10);
+        let payload = &bytes[14..];
+        if crc32c(payload) != stored_crc {
+            return Err(corrupt("snapshot CRC32C checksum mismatch"));
+        }
+        let owned;
+        let raw: &[u8] = if flags & EDGE_FLAG_LZ4 != 0 {
+            owned = lz4::decompress(payload)?;
+            if owned.len() != raw_len {
+                return Err(corrupt("decompressed length mismatch"));
+            }
+            &owned
+        } else {
+            if payload.len() != raw_len {
+                return Err(corrupt("uncompressed length mismatch"));
+            }
+            payload
+        };
+        let mut pos = 0usize;
+        // 0. Header counters
+        let _ = v_dec(raw, &mut pos)?; // next_seq
+        let _ = read_u8(raw, &mut pos)?; // store_exact_f32
+        for _ in 0..8 {
+            let _ = v_dec(raw, &mut pos)?;
+        }
+        // 1. StringPool
+        let str_count = read_count(raw, &mut pos)?;
+        let _ = v_dec(raw, &mut pos)?;
+        let _ = v_dec(raw, &mut pos)?;
+        for _ in 0..str_count {
+            let _ = read_str(raw, &mut pos)?;
+        }
+        // 2. ChunkPool
+        let _ = v_dec(raw, &mut pos)?;
+        let _ = v_dec(raw, &mut pos)?;
+        let chunk_count = read_count(raw, &mut pos)?;
+        for _ in 0..chunk_count {
+            let _ = read_hash(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = read_bytes(raw, &mut pos)?;
+        }
+        let blob_count = read_count(raw, &mut pos)?;
+        for _ in 0..blob_count {
+            let _ = read_hash(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let ch_cnt = read_count(raw, &mut pos)?;
+            for _ in 0..ch_cnt {
+                let _ = read_hash(raw, &mut pos)?;
+            }
+        }
+        // 3. VectorPool
+        let _ = v_dec(raw, &mut pos)?;
+        let _ = v_dec(raw, &mut pos)?;
+        let vp_count = read_count(raw, &mut pos)?;
+        for _ in 0..vp_count {
+            let _ = read_hash(raw, &mut pos)?;
+            let dim = v_dec(raw, &mut pos)? as usize;
+            let _ = read_f32(raw, &mut pos)?;
+            let _ = read_f32(raw, &mut pos)?;
+            let _ = read_f32(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = read_bytes(raw, &mut pos)?;
+            let sb_len = read_count(raw, &mut pos)?;
+            for _ in 0..sb_len {
+                let _ = read_u64_le(raw, &mut pos)?;
+            }
+            if read_u8(raw, &mut pos)? != 0 {
+                for _ in 0..dim {
+                    let _ = read_f32(raw, &mut pos)?;
+                }
+            }
+        }
+        // 4. Merkle nodes
+        let mn_count = read_count(raw, &mut pos)?;
+        for _ in 0..mn_count {
+            let _ = read_hash(raw, &mut pos)?;
+            let _ = read_opt_hash(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = read_hash(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+        }
+        // 5. Cache-bust cliffs & trace_last_kv
+        let cliff_count = read_count(raw, &mut pos)?;
+        for _ in 0..cliff_count {
+            let _ = read_str(raw, &mut pos)?;
+            let _ = read_str(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = read_f64(raw, &mut pos)?;
+            let _ = read_f64(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+        }
+        let kv_count = read_count(raw, &mut pos)?;
+        for _ in 0..kv_count {
+            let _ = read_str(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = read_f64(raw, &mut pos)?;
+        }
+        // 6. Spans
+        let span_count = read_count(raw, &mut pos)?;
+        for _ in 0..span_count {
+            let _ = read_str(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = read_opt_str(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = read_opt_u32(raw, &mut pos)?;
+            let _ = read_opt_u32(raw, &mut pos)?;
+            let _ = read_opt_hash(raw, &mut pos)?;
+            let _ = read_opt_hash(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = read_opt_hash(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = read_f64(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = read_f64(raw, &mut pos)?;
+            let _ = read_opt_hash(raw, &mut pos)?;
+            let _ = read_opt_hash(raw, &mut pos)?;
+            let _ = read_opt_hash(raw, &mut pos)?;
+        }
+        // 7. Vectors
+        let vec_count = read_count(raw, &mut pos)?;
+        for _ in 0..vec_count {
+            let _ = read_str(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = read_hash(raw, &mut pos)?;
+            let _ = read_opt_hash(raw, &mut pos)?;
+            let _ = read_opt_hash(raw, &mut pos)?;
+        }
+        // 8. Memories & edges
+        let mem_count = read_count(raw, &mut pos)?;
+        for _ in 0..mem_count {
+            let _ = read_str(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = read_hash(raw, &mut pos)?;
+            let _ = read_opt_hash(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            if read_u8(raw, &mut pos)? != 0 {
+                let _ = v_dec(raw, &mut pos)?;
+            }
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = read_f32(raw, &mut pos)?;
+        }
+        let edge_count = read_count(raw, &mut pos)?;
+        for _ in 0..edge_count {
+            let _ = read_str(raw, &mut pos)?;
+            let _ = v_dec(raw, &mut pos)?;
+            let _ = read_str(raw, &mut pos)?;
+        }
+        // 9. Frames
+        let frame_count = read_count(raw, &mut pos)?;
+        for _ in 0..frame_count {
+            let _ = read_hash(raw, &mut pos)?;
+            for _ in 0..4 {
+                let _ = v_dec(raw, &mut pos)?;
+            }
+            match read_u8(raw, &mut pos)? {
+                0 => {
+                    let _ = read_hash(raw, &mut pos)?;
+                }
+                1 => {
+                    let _ = read_hash(raw, &mut pos)?;
+                    let _ = read_hash(raw, &mut pos)?;
+                    let _ = v_dec(raw, &mut pos)?;
+                }
+                _ => return Err(corrupt("unknown frame encoding")),
+            }
+        }
+        // 10. Sensor frames
+        let sf_count = read_count(raw, &mut pos)?;
+        for _ in 0..sf_count {
+            for _ in 0..4 {
+                let _ = v_dec(raw, &mut pos)?;
+            }
+            let _ = read_u8(raw, &mut pos)?;
+            let _ = read_f32(raw, &mut pos)?;
+            let _ = read_f32(raw, &mut pos)?;
+            let _ = read_f32(raw, &mut pos)?;
+            let _ = read_bytes(raw, &mut pos)?;
+        }
+        // 11..=14. Exact v1.12.0 tail (NO field 15)
+        if version >= 2 {
+            let _ = v_dec(raw, &mut pos)?; // 11. checkpoint_wal_seq
+            if pos < raw.len() {
+                let _ = v_dec(raw, &mut pos)?; // 12. wal_encryption_epoch
+            }
+            if pos < raw.len() {
+                let tecl_len = usize::try_from(v_dec(raw, &mut pos)?)
+                    .map_err(|_| corrupt("TECL length exceeds usize"))?;
+                let _ = read_exact_slice(raw, &mut pos, tecl_len)?; // 13. compaction_ledger
+            }
+            if pos < raw.len() {
+                let rec_len = usize::try_from(v_dec(raw, &mut pos)?)
+                    .map_err(|_| corrupt("invalid recorder length"))?;
+                let _ = read_exact_slice(raw, &mut pos, rec_len)?; // 14. flight_recorder
+            }
+        }
+        if pos != raw.len() {
+            return Err(corrupt("trailing unexpected bytes in .tedge snapshot"));
+        }
+        Ok(())
+    }
+
+    fn v112_parse_wal(bytes: &[u8]) -> Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        if bytes.len() < 5 || bytes[0..4] != EDGE_WAL_MAGIC {
+            return Err(corrupt("invalid .tedge.wal magic bytes"));
+        }
+        if bytes[4] != EDGE_WAL_VERSION {
+            return Err(corrupt("unsupported .tedge.wal version"));
+        }
+        let mut pos = 5usize;
+        let mut frames = 0usize;
+        while pos < bytes.len() {
+            if bytes.len() - pos < EDGE_WAL_FRAME_HEADER_BYTES
+                || bytes[pos..pos + 4] != EDGE_WAL_FRAME_MAGIC
+            {
+                return Err(corrupt("unexpected WAL frame magic"));
+            }
+            let payload_len = le_u32(bytes, pos + 13) as usize;
+            let stored_crc = le_u32(bytes, pos + 17);
+            let payload_start = pos + EDGE_WAL_FRAME_HEADER_BYTES;
+            let frame_end = payload_start + payload_len;
+            if frame_end > bytes.len() {
+                return Err(corrupt("truncated WAL frame"));
+            }
+            let mut crc_buf = Vec::with_capacity(13 + payload_len);
+            crc_buf.extend_from_slice(&bytes[pos + 4..pos + 17]);
+            crc_buf.extend_from_slice(&bytes[payload_start..frame_end]);
+            if crc32c(&crc_buf) != stored_crc {
+                return Err(corrupt("WAL frame CRC mismatch"));
+            }
+            frames += 1;
+            pos = frame_end;
+        }
+        Ok(frames)
+    }
+
+    #[test]
+    fn test_v112_old_reader_wire_compatibility_and_fail_closed_on_level2() {
+        // 1. Default level-1 snapshots (fresh, mid-WAL, post-checkpoint) + TEDW\x01 WAL
+        //    MUST be 100% readable by an older v1.12.0 reader with zero field-15 bytes.
+        let mut l1 = TrajectEdgeDb::new();
+        l1.enable_wal(true);
+        v112_parse_plaintext_snapshot(&l1.to_bytes().unwrap())
+            .expect("v1.12.0 reader must accept fresh level-1 snapshot");
+        l1.ingest_span(EdgeSpan {
+            span_id: "compat-1".into(),
+            trace_id: "tr-compat".into(),
+            name: "s".into(),
+            timestamp_ms: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        let l1_mid_snap = l1.to_bytes().unwrap();
+        let l1_wal = l1.export_wal_bytes();
+        v112_parse_plaintext_snapshot(&l1_mid_snap)
+            .expect("v1.12.0 reader must accept mid-WAL level-1 snapshot");
+        assert_eq!(
+            v112_parse_wal(&l1_wal).expect("v1.12.0 reader must accept level-1 TEDW\\x01 WAL"),
+            1
+        );
+        l1.checkpoint().unwrap();
+        let l1_ckpt_snap = l1.to_bytes().unwrap();
+        v112_parse_plaintext_snapshot(&l1_ckpt_snap)
+            .expect("v1.12.0 reader must accept post-checkpoint level-1 snapshot");
+
+        // 2. Opt-in level-2 snapshots (both post-checkpoint and mid-WAL) and TEDW\x02 WAL
+        //    MUST fail closed on an older v1.12.0 reader (never silently dropping frames).
+        let mut l2 = TrajectEdgeDb::new();
+        l2.bind_wal_identity();
+        l2.enable_wal(true);
+        let l2_ckpt_snap = l2.to_bytes().unwrap();
+        let snap_err = v112_parse_plaintext_snapshot(&l2_ckpt_snap).unwrap_err();
+        assert_eq!(snap_err.error_code(), "ERR_CORRUPTION", "{snap_err:?}");
+        assert!(
+            snap_err.to_string().contains("trailing unexpected bytes"),
+            "v1.12.0 reader must fail closed on level-2 snapshot field 15: {snap_err}"
+        );
+
+        l2.ingest_span(EdgeSpan {
+            span_id: "compat-2".into(),
+            trace_id: "tr-compat".into(),
+            name: "s2".into(),
+            timestamp_ms: 2,
+            ..Default::default()
+        })
+        .unwrap();
+        let l2_mid_snap = l2.to_bytes().unwrap();
+        let mid_err = v112_parse_plaintext_snapshot(&l2_mid_snap).unwrap_err();
+        assert_eq!(mid_err.error_code(), "ERR_CORRUPTION", "{mid_err:?}");
+        assert!(
+            mid_err.to_string().contains("trailing unexpected bytes"),
+            "v1.12.0 reader must fail closed on mid-WAL level-2 snapshot: {mid_err}"
+        );
+
+        let l2_wal = l2.export_wal_bytes();
+        let wal_err = v112_parse_wal(&l2_wal).unwrap_err();
+        assert_eq!(wal_err.error_code(), "ERR_CORRUPTION", "{wal_err:?}");
+        assert!(
+            wal_err.to_string().contains("unsupported .tedge.wal version"),
+            "v1.12.0 reader must fail closed on TEDW\\x02 before frame replay/truncation: {wal_err}"
+        );
+
+        // 3. Native default open_persistent() stays v1.12.0-readable across writes and checkpoints.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_v112_compat_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let snap_path = dir.join("legacy.tedge");
+            let wal_path = TrajectEdgeDb::wal_path_for(&snap_path);
+            {
+                let mut db = TrajectEdgeDb::open_persistent(&snap_path).unwrap();
+                db.ingest_span(EdgeSpan {
+                    span_id: "nat-1".into(),
+                    trace_id: "tr-nat".into(),
+                    name: "s".into(),
+                    timestamp_ms: 10,
+                    ..Default::default()
+                })
+                .unwrap();
+                let wal_bytes = fs::read(&wal_path).unwrap();
+                assert_eq!(
+                    v112_parse_wal(&wal_bytes)
+                        .expect("v1.12.0 reader must accept native default WAL"),
+                    1
+                );
+                db.checkpoint().unwrap();
+            }
+            let snap_bytes = fs::read(&snap_path).unwrap();
+            v112_parse_plaintext_snapshot(&snap_bytes)
+                .expect("v1.12.0 reader must accept native default checkpoint snapshot");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }
 
