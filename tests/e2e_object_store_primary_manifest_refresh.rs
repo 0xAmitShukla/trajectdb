@@ -6,10 +6,11 @@
 //! segments, with no restart, while preserving acked memtable rows, locally flushed unpublished
 //! `.tseg` segments, and unpublished local custom-table writes.
 
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use trajectdb::codec::json::JsonValue;
@@ -19,6 +20,7 @@ use trajectdb::model::eval::{EvalScore, ScoreSource};
 use trajectdb::model::ids::{SpanId, TraceId, now_unix_nanos};
 use trajectdb::model::span::Span;
 use trajectdb::storage::compactor::{ManifestCatalog, StatelessCompactor};
+use trajectdb::storage::deletion_vec::tdv_path_for_segment;
 use trajectdb::storage::object_store::{InMemoryObjectStore, ObjectStore};
 
 static DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -717,5 +719,570 @@ fn encrypted_live_primary_refresh_handles_colliding_local_filename() {
         let q = format!("SELECT span_id, trace_id, name FROM spans WHERE trace_id = '{tid}'");
         let res = writer.query(&q).expect("encrypted trace_id query");
         assert_eq!(res.rows.len(), 1, "missing encrypted trace_id '{tid}'");
+    }
+}
+
+enum PauseTrigger {
+    Inactive,
+    ExactKey(String),
+    NewTsegOutside(HashSet<String>),
+}
+
+struct PauseGateState {
+    trigger: PauseTrigger,
+    paused: bool,
+    released: bool,
+    matched_key: Option<String>,
+}
+
+struct BlockingGetObjectStore {
+    inner: InMemoryObjectStore,
+    gate: (Mutex<PauseGateState>, Condvar),
+}
+
+impl BlockingGetObjectStore {
+    fn new() -> Self {
+        Self {
+            inner: InMemoryObjectStore::new(),
+            gate: (
+                Mutex::new(PauseGateState {
+                    trigger: PauseTrigger::Inactive,
+                    paused: false,
+                    released: false,
+                    matched_key: None,
+                }),
+                Condvar::new(),
+            ),
+        }
+    }
+
+    fn arm_exact_key(&self, key: String) {
+        let mut st = self.gate.0.lock().expect("lock pause gate");
+        st.trigger = PauseTrigger::ExactKey(key);
+        st.paused = false;
+        st.released = false;
+        st.matched_key = None;
+    }
+
+    fn arm_new_tseg_outside(&self, existing_keys: HashSet<String>) {
+        let mut st = self.gate.0.lock().expect("lock pause gate");
+        st.trigger = PauseTrigger::NewTsegOutside(existing_keys);
+        st.paused = false;
+        st.released = false;
+        st.matched_key = None;
+    }
+
+    fn wait_paused(&self, timeout: Duration) -> String {
+        let (lock, cvar) = &self.gate;
+        let guard = lock.lock().expect("lock pause gate");
+        let (guard, _) = cvar
+            .wait_timeout_while(guard, timeout, |st| !st.paused)
+            .expect("wait pause gate");
+        assert!(
+            guard.paused,
+            "timed out waiting for off-lock manifest open to reach pause gate"
+        );
+        guard
+            .matched_key
+            .clone()
+            .expect("matched key set when paused")
+    }
+
+    fn release(&self) {
+        let (lock, cvar) = &self.gate;
+        let mut st = lock.lock().expect("lock pause gate");
+        st.released = true;
+        cvar.notify_all();
+    }
+
+    fn maybe_pause_on_key(&self, key: &str) {
+        let (lock, cvar) = &self.gate;
+        let mut st = lock.lock().expect("lock pause gate");
+        let should_pause = match &st.trigger {
+            PauseTrigger::Inactive => false,
+            PauseTrigger::ExactKey(target) => key == target,
+            PauseTrigger::NewTsegOutside(existing) => {
+                key.ends_with(".tseg") && !existing.contains(key)
+            }
+        };
+        if !should_pause {
+            return;
+        }
+        // Disarm immediately so only the first matching remote open blocks.
+        st.trigger = PauseTrigger::Inactive;
+        st.paused = true;
+        st.matched_key = Some(key.to_string());
+        cvar.notify_all();
+        let _ = cvar
+            .wait_timeout_while(st, Duration::from_secs(30), |s| !s.released)
+            .expect("wait for release");
+    }
+}
+
+struct ReleaseGateGuard(Arc<BlockingGetObjectStore>);
+
+impl Drop for ReleaseGateGuard {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+struct JoinOnDrop(Option<std::thread::JoinHandle<()>>);
+
+impl JoinOnDrop {
+    fn join_now(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.join().expect("background thread joined cleanly");
+        }
+    }
+}
+
+impl Drop for JoinOnDrop {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl ObjectStore for BlockingGetObjectStore {
+    fn uri_root(&self) -> trajectdb::Result<Option<String>> {
+        self.inner.uri_root()
+    }
+    fn put(&self, key: &str, bytes: &[u8]) -> trajectdb::Result<()> {
+        self.inner.put(key, bytes)
+    }
+    fn put_if_none_match(&self, key: &str, bytes: &[u8]) -> trajectdb::Result<bool> {
+        self.inner.put_if_none_match(key, bytes)
+    }
+    fn get(&self, key: &str) -> trajectdb::Result<Vec<u8>> {
+        self.inner.get(key)
+    }
+    fn head_size(&self, key: &str) -> trajectdb::Result<Option<u64>> {
+        self.inner.head_size(key)
+    }
+    fn last_modified_secs(&self, key: &str) -> trajectdb::Result<Option<u64>> {
+        self.inner.last_modified_secs(key)
+    }
+    fn get_range(&self, key: &str, start: u64, end: u64) -> trajectdb::Result<Vec<u8>> {
+        self.maybe_pause_on_key(key);
+        self.inner.get_range(key, start, end)
+    }
+    fn exists(&self, key: &str) -> trajectdb::Result<bool> {
+        self.inner.exists(key)
+    }
+    fn delete(&self, key: &str) -> trajectdb::Result<()> {
+        self.inner.delete(key)
+    }
+    fn list(&self, prefix: &str) -> trajectdb::Result<Vec<String>> {
+        self.inner.list(prefix)
+    }
+}
+
+fn make_lww_span(batch: u64, idx: u64, base_ns: u64, version: u64, deleted: bool) -> Span {
+    let tid = batch * 1_000 + idx + 1;
+    let mut attrs = BTreeMap::new();
+    attrs.insert("_version".to_string(), JsonValue::Int(version as i64));
+    if deleted {
+        attrs.insert("is_deleted".to_string(), JsonValue::Int(1));
+    }
+    Span {
+        trace_id: TraceId::parse_flexible(&format!("{tid:032x}")).expect("trace id"),
+        span_id: SpanId::parse_flexible(&format!("{tid:016x}")).expect("span id"),
+        name: format!("b{batch}-s{idx}-v{version}"),
+        start_ns: base_ns + (batch * 100 + idx) * 1_000_000,
+        end_ns: base_ns + (batch * 100 + idx) * 1_000_000 + 500_000,
+        attributes: attrs,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn concurrent_lww_soft_delete_survives_flush_reconcile() {
+    let blocking_store = Arc::new(BlockingGetObjectStore::new());
+    let store: Arc<dyn ObjectStore> = blocking_store.clone();
+    let prefix = "primary-refresh/lww-flush-reconcile";
+    let writer_dir = TempDir::new("lww-flush-writer");
+    let comp_dir = TempDir::new("lww-flush-comp");
+    let base_ns = now_unix_nanos().saturating_sub(10_000_000_000);
+
+    let mut cfg = DbConfig::new(writer_dir.path()).with_manifest_poll_interval_ms(60_000);
+    cfg.cold_store = Some(Arc::clone(&store));
+    cfg.object_store_primary = true;
+    cfg.object_store_prefix = prefix.to_string();
+    let writer = Arc::new(TrajectDb::open(cfg).expect("open writer"));
+
+    // Publish 3 segments: batches 1 and 2 will be compacted; batch 3 stays in the manifest
+    // so flush reconcile reuses it while a concurrent LWW tombstone soft-deletes one of its rows.
+    for batch in 1..=2 {
+        writer
+            .ingest_spans(make_spans(batch, 2, base_ns))
+            .expect("ingest batch");
+        writer.flush().expect("flush batch");
+    }
+    writer
+        .ingest_spans_lww(vec![
+            make_lww_span(3, 0, base_ns, 1, false),
+            make_lww_span(3, 1, base_ns, 1, false),
+        ])
+        .expect("ingest batch 3 lww spans");
+    writer.flush().expect("flush batch 3");
+
+    let catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+    let pre_manifest = catalog
+        .load_latest()
+        .expect("load manifest")
+        .expect("manifest exists");
+    let pre_segs = pre_manifest.all_segments(store.as_ref()).expect("all_segments");
+    assert_eq!(pre_segs.len(), 3);
+    let kept_entry = pre_segs
+        .iter()
+        .max_by_key(|s| s.min_start_ns)
+        .expect("batch 3 entry")
+        .clone();
+
+    // Materialize the surviving remote segment's local `.tseg` file so LWW ingest takes the
+    // in-place `soft_delete_rows_in_segment` / `.tdv` deletion-vector mutation path while the
+    // segment remains remote-backed (`remote_key.is_some()`).
+    let kept_local_path = writer_dir.path().join("segments").join(&kept_entry.filename);
+    let kept_bytes = store.get(&kept_entry.object_key).expect("read kept remote bytes");
+    fs::write(&kept_local_path, kept_bytes).expect("materialize local hybrid segment");
+
+    let compactor = StatelessCompactor::new(
+        "compactor-lww-flush",
+        Arc::clone(&store),
+        prefix,
+        comp_dir.path(),
+        None,
+    )
+    .expect("create compactor");
+    let rep = compactor.compact_once(2, 100_000).expect("compact 2 segments");
+    assert!(rep.committed);
+    assert_eq!(rep.retired_keys.len(), 2);
+    assert!(
+        !rep.retired_keys.contains(&kept_entry.object_key),
+        "batch 3 segment must survive compaction untouched"
+    );
+    let comp_output_key = rep.output_key.clone().expect("compacted output key");
+
+    // Pause flush reconcile right after Phase 2e snapshots `existing_remote_keys` and while it
+    // opens `comp_output_key` off-lock, before Phase 3 calls `swap_remote_segments`.
+    blocking_store.arm_exact_key(comp_output_key.clone());
+
+    let writer_bg = Arc::clone(&writer);
+    let mut flush_thread = JoinOnDrop(Some(std::thread::spawn(move || {
+        writer_bg
+            .ingest_spans(make_spans(4, 2, base_ns))
+            .expect("ingest batch 4");
+        writer_bg.flush().expect("flush batch 4 with reconcile");
+    })));
+    // Declared strictly AFTER `writer` and `flush_thread` so any panic unwind releases the gate
+    // FIRST, then joins `flush_thread`, then drops `writer` and temp dirs cleanly.
+    let _release_guard = ReleaseGateGuard(Arc::clone(&blocking_store));
+
+    let matched = blocking_store.wait_paused(Duration::from_secs(10));
+    assert_eq!(matched, comp_output_key);
+
+    // Concurrent LWW tombstone on row 0 of the surviving remote segment while flush reconcile is
+    // mid-off-lock. Because 1 of 2 rows survives, this runs `soft_delete_rows_in_segment`.
+    writer
+        .ingest_spans_lww(vec![make_lww_span(3, 0, base_ns, 2, true)])
+        .expect("concurrent lww soft-delete");
+    let tdv_path = tdv_path_for_segment(&kept_local_path);
+    assert!(
+        tdv_path.exists(),
+        "expected .tdv sidecar from soft_delete_rows_in_segment at {}",
+        tdv_path.display()
+    );
+
+    blocking_store.release();
+    flush_thread.join_now();
+
+    let deleted = compactor.gc_retired_segments(0).expect("gc retired");
+    assert_eq!(deleted.len(), 2);
+
+    // The deleted LWW row must stay hidden (not resurrected by a stale pre-delete Arc) and all
+    // surviving rows across compacted, kept, and newly flushed segments must remain queryable.
+    let deleted_tid = trace_hex(3, 0);
+    let res_deleted = writer
+        .query(&format!(
+            "SELECT trace_id, span_id, name FROM spans WHERE trace_id = '{deleted_tid}'"
+        ))
+        .expect("query deleted trace");
+    assert_eq!(
+        res_deleted.rows.len(),
+        0,
+        "concurrent LWW deletion vector must survive flush reconcile"
+    );
+
+    let kept_tid = trace_hex(3, 1);
+    let res_kept = writer
+        .query(&format!(
+            "SELECT trace_id, span_id, name FROM spans WHERE trace_id = '{kept_tid}'"
+        ))
+        .expect("query surviving trace");
+    assert_eq!(res_kept.rows.len(), 1);
+
+    let full = writer
+        .query("SELECT trace_id, span_id, name FROM spans")
+        .expect("full select after flush reconcile + gc");
+    assert_eq!(full.rows.len(), 7);
+    for (batch, idx) in [(1, 0), (2, 1), (3, 1), (4, 0)] {
+        let tid = trace_hex(batch, idx);
+        let res = writer
+            .query(&format!(
+                "SELECT trace_id, span_id, name FROM spans WHERE trace_id = '{tid}'"
+            ))
+            .expect("trace_id select after gc");
+        assert_eq!(res.rows.len(), 1, "missing trace_id '{tid}'");
+    }
+}
+
+#[test]
+fn concurrent_lww_soft_delete_survives_writable_tailer_refresh() {
+    let blocking_store = Arc::new(BlockingGetObjectStore::new());
+    let store: Arc<dyn ObjectStore> = blocking_store.clone();
+    let prefix = "primary-refresh/lww-tailer-refresh";
+    let writer_dir = TempDir::new("lww-tailer-writer");
+    let comp_dir = TempDir::new("lww-tailer-comp");
+    let base_ns = now_unix_nanos().saturating_sub(10_000_000_000);
+
+    let mut cfg = DbConfig::new(writer_dir.path()).with_manifest_poll_interval_ms(20);
+    cfg.cold_store = Some(Arc::clone(&store));
+    cfg.object_store_primary = true;
+    cfg.object_store_prefix = prefix.to_string();
+    let writer = TrajectDb::open(cfg).expect("open writer");
+    // Declared strictly AFTER `writer` so any panic unwind releases the gate BEFORE `writer`'s
+    // `Drop` joins the background tailer thread.
+    let _release_guard = ReleaseGateGuard(Arc::clone(&blocking_store));
+
+    for batch in 1..=2 {
+        writer
+            .ingest_spans(make_spans(batch, 2, base_ns))
+            .expect("ingest batch");
+        writer.flush().expect("flush batch");
+    }
+    writer
+        .ingest_spans_lww(vec![
+            make_lww_span(3, 0, base_ns, 1, false),
+            make_lww_span(3, 1, base_ns, 1, false),
+        ])
+        .expect("ingest batch 3 lww spans");
+    writer.flush().expect("flush batch 3");
+
+    let catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+    let pre_manifest = catalog
+        .load_latest()
+        .expect("load manifest")
+        .expect("manifest exists");
+    let pre_segs = pre_manifest.all_segments(store.as_ref()).expect("all_segments");
+    assert_eq!(pre_segs.len(), 3);
+    let pre_keys: HashSet<String> = pre_segs.iter().map(|s| s.object_key.clone()).collect();
+    let kept_entry = pre_segs
+        .iter()
+        .max_by_key(|s| s.min_start_ns)
+        .expect("batch 3 entry")
+        .clone();
+
+    let kept_local_path = writer_dir.path().join("segments").join(&kept_entry.filename);
+    let kept_bytes = store.get(&kept_entry.object_key).expect("read kept remote bytes");
+    fs::write(&kept_local_path, kept_bytes).expect("materialize local hybrid segment");
+
+    // Arm the pause gate BEFORE compaction commits so the fast background tailer cannot complete
+    // its refresh before hitting the deterministic barrier.
+    blocking_store.arm_new_tseg_outside(pre_keys);
+
+    let compactor = StatelessCompactor::new(
+        "compactor-lww-tailer",
+        Arc::clone(&store),
+        prefix,
+        comp_dir.path(),
+        None,
+    )
+    .expect("create compactor");
+    let rep = compactor.compact_once(2, 100_000).expect("compact 2 segments");
+    assert!(rep.committed);
+    assert_eq!(rep.retired_keys.len(), 2);
+    let comp_output_key = rep.output_key.clone().expect("compacted output key");
+    let target_epoch = rep.new_epoch.expect("new epoch");
+
+    let matched = blocking_store.wait_paused(Duration::from_secs(10));
+    assert_eq!(matched, comp_output_key);
+
+    // Concurrent LWW tombstone on row 0 of batch 3 while writable tailer is paused off-lock.
+    writer
+        .ingest_spans_lww(vec![make_lww_span(3, 0, base_ns, 2, true)])
+        .expect("concurrent lww soft-delete during tailer refresh");
+    let tdv_path = tdv_path_for_segment(&kept_local_path);
+    assert!(
+        tdv_path.exists(),
+        "expected .tdv sidecar from soft_delete_rows_in_segment at {}",
+        tdv_path.display()
+    );
+
+    blocking_store.release();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while writer.reader_manifest_epoch() < target_epoch && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        writer.reader_manifest_epoch() >= target_epoch,
+        "writable tailer must finish mounting compacted epoch {target_epoch}"
+    );
+
+    let deleted = compactor.gc_retired_segments(0).expect("gc retired");
+    assert_eq!(deleted.len(), 2);
+
+    let deleted_tid = trace_hex(3, 0);
+    let res_deleted = writer
+        .query(&format!(
+            "SELECT trace_id, span_id, name FROM spans WHERE trace_id = '{deleted_tid}'"
+        ))
+        .expect("query deleted trace after tailer refresh");
+    assert_eq!(
+        res_deleted.rows.len(),
+        0,
+        "concurrent LWW deletion vector must survive writable tailer refresh"
+    );
+
+    let full = writer
+        .query("SELECT trace_id, span_id, name FROM spans")
+        .expect("full select after tailer refresh + gc");
+    assert_eq!(full.rows.len(), 5);
+    for (batch, idx) in [(1, 0), (2, 1), (3, 1)] {
+        let tid = trace_hex(batch, idx);
+        let res = writer
+            .query(&format!(
+                "SELECT trace_id, span_id, name FROM spans WHERE trace_id = '{tid}'"
+            ))
+            .expect("trace_id select after tailer refresh + gc");
+        assert_eq!(res.rows.len(), 1, "missing trace_id '{tid}'");
+    }
+}
+
+#[test]
+fn concurrent_cold_lww_purge_not_overwritten_by_flush_reconcile() {
+    let blocking_store = Arc::new(BlockingGetObjectStore::new());
+    let store: Arc<dyn ObjectStore> = blocking_store.clone();
+    let prefix = "primary-refresh/lww-cold-purge-reconcile";
+    let writer_dir = TempDir::new("lww-cold-writer");
+    let comp_dir = TempDir::new("lww-cold-comp");
+    let base_ns = now_unix_nanos().saturating_sub(10_000_000_000);
+
+    let mut cfg = DbConfig::new(writer_dir.path()).with_manifest_poll_interval_ms(60_000);
+    cfg.cold_store = Some(Arc::clone(&store));
+    cfg.object_store_primary = true;
+    cfg.object_store_prefix = prefix.to_string();
+    let writer = Arc::new(TrajectDb::open(cfg).expect("open writer"));
+
+    for batch in 1..=2 {
+        writer
+            .ingest_spans(make_spans(batch, 2, base_ns))
+            .expect("ingest batch");
+        writer.flush().expect("flush batch");
+    }
+    writer
+        .ingest_spans_lww(vec![
+            make_lww_span(3, 0, base_ns, 1, false),
+            make_lww_span(3, 1, base_ns, 1, false),
+        ])
+        .expect("ingest batch 3 lww spans");
+    writer.flush().expect("flush batch 3");
+
+    let catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+    let pre_manifest = catalog
+        .load_latest()
+        .expect("load manifest")
+        .expect("manifest exists");
+    let pre_segs = pre_manifest.all_segments(store.as_ref()).expect("all_segments");
+    let kept_entry = pre_segs
+        .iter()
+        .max_by_key(|s| s.min_start_ns)
+        .expect("batch 3 entry")
+        .clone();
+
+    let compactor = StatelessCompactor::new(
+        "compactor-lww-cold",
+        Arc::clone(&store),
+        prefix,
+        comp_dir.path(),
+        None,
+    )
+    .expect("create compactor");
+    let rep = compactor.compact_once(2, 100_000).expect("compact 2 segments");
+    assert!(rep.committed);
+    assert_eq!(rep.retired_keys.len(), 2);
+    let comp_output_key = rep.output_key.clone().expect("compacted output key");
+
+    blocking_store.arm_exact_key(comp_output_key.clone());
+
+    let writer_bg = Arc::clone(&writer);
+    let mut flush_thread = JoinOnDrop(Some(std::thread::spawn(move || {
+        writer_bg
+            .ingest_spans(make_spans(4, 2, base_ns))
+            .expect("ingest batch 4");
+        writer_bg.flush().expect("flush batch 4 with reconcile");
+    })));
+    let _release_guard = ReleaseGateGuard(Arc::clone(&blocking_store));
+
+    let matched = blocking_store.wait_paused(Duration::from_secs(10));
+    assert_eq!(matched, comp_output_key);
+
+    // Pure cold-remote batch 3 segment: LWW tombstone triggers `purge_matching_pruned`, which
+    // uploads a purged replacement segment, CAS-commits a newer manifest, and deletes the old key.
+    writer
+        .ingest_spans_lww(vec![make_lww_span(3, 0, base_ns, 2, true)])
+        .expect("concurrent cold lww purge");
+    assert!(
+        !store
+            .exists(&kept_entry.object_key)
+            .expect("check purged remote key deleted"),
+        "cold LWW purge must retire and delete the original remote segment"
+    );
+
+    blocking_store.release();
+    flush_thread.join_now();
+
+    // Flush reconcile must detect the concurrent remote segment mutation and leave the purged
+    // replacement mounted rather than reinstalling the deleted pre-purge Arc.
+    let res_before_refresh = writer
+        .query("SELECT trace_id, span_id, name FROM spans")
+        .expect("select immediately after deferred reconcile must not 404");
+    assert_eq!(res_before_refresh.rows.len(), 7);
+
+    // Explicit refresh then converges cleanly onto the latest manifest (compacted + purged + batch 4).
+    writer
+        .refresh_object_store_manifest()
+        .expect("refresh after concurrent cold purge");
+    let deleted = compactor.gc_retired_segments(0).expect("gc retired");
+    assert!(deleted.len() >= 2);
+    for key in &rep.retired_keys {
+        assert!(
+            !store.exists(key).expect("check retired key deleted"),
+            "retired key '{key}' must be deleted after gc"
+        );
+    }
+
+    let deleted_tid = trace_hex(3, 0);
+    let res_deleted = writer
+        .query(&format!(
+            "SELECT trace_id, span_id, name FROM spans WHERE trace_id = '{deleted_tid}'"
+        ))
+        .expect("query deleted trace after refresh + gc");
+    assert_eq!(res_deleted.rows.len(), 0);
+
+    let full = writer
+        .query("SELECT trace_id, span_id, name FROM spans")
+        .expect("full select after refresh + gc");
+    assert_eq!(full.rows.len(), 7);
+    for (batch, idx) in [(1, 0), (2, 1), (3, 1), (4, 0)] {
+        let tid = trace_hex(batch, idx);
+        let res = writer
+            .query(&format!(
+                "SELECT trace_id, span_id, name FROM spans WHERE trace_id = '{tid}'"
+            ))
+            .expect("trace_id select after refresh + gc");
+        assert_eq!(res.rows.len(), 1, "missing trace_id '{tid}'");
     }
 }
