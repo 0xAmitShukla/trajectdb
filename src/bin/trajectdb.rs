@@ -4682,6 +4682,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         eprintln!("[trajectdb] signal received — entering graceful drain ({drain_secs}s)...");
     }
     scrub_shutdown.store(true, Ordering::Release);
+    db.notify_cdc_sink_worker();
     http_handle.begin_drain();
     if let Some(ref ch) = ch_tcp_handle {
         ch.begin_drain();
@@ -4724,16 +4725,16 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     if let Some(sh) = stream_consumer_handle {
         let _ = sh.join();
     }
-    db.notify_cdc_sink_worker();
-    if let Some(ch) = cdc_sink_handle {
-        let _ = ch.join();
-    }
     let _ = audit_recovery_handle.join();
     if wal_fault_exit {
         // No final flush: the WAL refuses writes, and recovery after the restart replays only
-        // what reached the disk.
+        // what reached the disk. Do not block exit(1) on outbound CDC network sockets.
         eprintln!("[trajectdb] exiting with status 1 after a WAL storage fault");
         std::process::exit(1);
+    }
+    db.notify_cdc_sink_worker();
+    if let Some(ch) = cdc_sink_handle {
+        let _ = ch.join();
     }
     eprintln!("[trajectdb] flushing memtable, Merkle-DAG, Eval LSM, WAL fsync & S3 sync...");
     flush_then_checkpoint_audit(|| db.flush(), db.audit_logger())?;
@@ -11378,6 +11379,7 @@ fn cmd_quickstart(args: &[String]) -> Result<()> {
         thread::sleep(Duration::from_millis(100));
     }
     qs_shutdown.store(true, Ordering::Release);
+    db.notify_cdc_sink_worker();
     http_srv.begin_drain();
     if let Some(pg) = pg_srv {
         pg.stop();

@@ -3379,34 +3379,17 @@ fn is_traject_show_statement(p: &str) -> bool {
     [
         "tree",
         "timeline",
-        "tables",
         "databases",
+        "tables",
         "lineage",
         "views",
         "materialized views",
-        "dictionaries",
         "tiers",
         "roles",
         "policies",
         "triggers",
         "indexes",
-        "queries",
         "query_log",
-        "processes",
-        "create",
-        "encryption",
-        "external tables",
-        "rollup views",
-        "stream sources",
-        "cdc sinks",
-        "geo residency",
-        "replication status",
-        "attestation",
-        "training stream",
-        "branches",
-        "continuous alerts",
-        "alerts",
-        "alert history",
     ]
     .into_iter()
     .any(matches_kw)
@@ -5352,7 +5335,7 @@ fn exec_pg_sql(
         session_params.insert("transaction_read_only".into(), idle_ro.into());
     }
 
-    if let Some(target_db) = extract_pg_use_database_target(trimmed) {
+    if let Some(target_db) = extract_pg_use_database_target(&strip_pg_sql_comments(trimmed)) {
         let canonical = db
             .list_databases()
             .into_iter()
@@ -9785,8 +9768,7 @@ fn build_pg_type_catalog_rows() -> Vec<Vec<JsonValue>> {
 fn stmt_returns_rows(upper: &str) -> bool {
     [
         "SELECT", "WITH", "SHOW", "EXPLAIN", "DESCRIBE", "DESC", "MINE", "RECALL", "DIFF",
-        "FIND", "VERIFY", "EXECUTE", "REPLAY", "ANALYZE", "DETECT", "CLUSTER", "PROVE",
-        "VALUES", "CHECK", "EXISTS",
+        "FIND", "VERIFY", "EXECUTE", "REPLAY",
     ]
     .iter()
     .any(|kw| pg_starts_with_kw(upper, kw).is_some())
@@ -9925,15 +9907,15 @@ fn resolve_table_pg_columns_in_database(
         && !low.contains('.')
     {
         let qualified = format!("{}.{low}", adb.to_ascii_lowercase());
-        if let Some(found) = rels.iter().find(|r| r.name.eq_ignore_ascii_case(&qualified)) {
-            return Some(
-                found
-                    .columns
-                    .iter()
-                    .map(|c| (c.name.clone(), PgResultType { oid: c.oid, scale: c.scale }))
-                    .collect(),
-            );
-        }
+        return rels
+            .into_iter()
+            .find(|r| r.name.eq_ignore_ascii_case(&qualified))
+            .map(|r| {
+                r.columns
+                    .into_iter()
+                    .map(|c| (c.name, PgResultType { oid: c.oid, scale: c.scale }))
+                    .collect()
+            });
     }
     rels.into_iter()
         .find(|r| r.name.eq_ignore_ascii_case(&low) || r.name.eq_ignore_ascii_case(short))
@@ -10419,7 +10401,7 @@ fn describe_statement_columns(
     if up.starts_with("EXPLAIN ") {
         return Some((vec!["QUERY PLAN".into()], vec![OID_TEXT.into()]));
     }
-    if up.starts_with("DESCRIBE ")
+    if (up.starts_with("DESCRIBE ") || up.starts_with("DESC "))
         && let Ok(crate::query::ast::Statement::DescribeTable { table, .. }) =
             crate::query::parser::parse_query(trimmed)
     {

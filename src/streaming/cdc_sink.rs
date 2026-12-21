@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1504,6 +1504,7 @@ impl CdcSinkManager {
         snapshot: &EnabledCdcSinkSnapshot,
         records: &[CdcRecord],
         tls_cfg: Option<&TlsClientConfig>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<CdcUnlockedDeliveryOutcome> {
         let delivery_id = format!(
             "cdc-{}-{:x}-{}",
@@ -1522,6 +1523,7 @@ impl CdcSinkManager {
             records,
             &snapshot.target,
             tls_cfg,
+            cancel,
         )?;
         Ok(CdcUnlockedDeliveryOutcome {
             delivery_id,
@@ -1626,6 +1628,7 @@ impl CdcSinkManager {
         entry: &DlqEntry,
         target: &CdcSinkTarget,
         tls_cfg: Option<&TlsClientConfig>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<(bool, u32, Option<u16>, Option<String>)> {
         Self::execute_target_delivery(
             &entry.sink_id,
@@ -1636,6 +1639,7 @@ impl CdcSinkManager {
             &entry.records,
             target,
             tls_cfg,
+            cancel,
         )
     }
 
@@ -1842,6 +1846,7 @@ impl CdcSinkManager {
             &eligible,
             &target,
             tls_cfg,
+            None,
         )?;
 
         let state_mut = self.sinks.get_mut(sink_id).unwrap();
@@ -1923,6 +1928,7 @@ impl CdcSinkManager {
                 &entry.records,
                 &target,
                 tls_cfg,
+                None,
             ) {
                 Ok(outcome) => outcome,
                 Err(e) => {
@@ -1966,7 +1972,9 @@ impl CdcSinkManager {
         records: &[CdcRecord],
         target: &CdcSinkTarget,
         tls_cfg: Option<&TlsClientConfig>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<(bool, u32, Option<u16>, Option<String>)> {
+        let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
         let mut envelope = BTreeMap::new();
         envelope.insert("delivery_id".into(), JsonValue::String(delivery_id.into()));
         envelope.insert("sink_id".into(), JsonValue::String(sink_id.into()));
@@ -1999,6 +2007,14 @@ impl CdcSinkManager {
                 let mut last_status = None;
                 let mut last_err = None;
                 for attempt in 0..total_attempts {
+                    if is_cancelled() {
+                        return Ok((
+                            false,
+                            attempts,
+                            last_status,
+                            Some("delivery cancelled during shutdown".into()),
+                        ));
+                    }
                     attempts += 1;
                     let outcome = send_webhook_once(
                         url,
@@ -2016,10 +2032,10 @@ impl CdcSinkManager {
                         return Ok((true, attempts, last_status, None));
                     }
                     last_err = outcome.err_msg;
-                    if !outcome.retryable || attempt + 1 >= total_attempts {
+                    if !outcome.retryable || attempt + 1 >= total_attempts || is_cancelled() {
                         break;
                     }
-                    sleep_backoff(*initial_backoff_ms, attempt);
+                    sleep_backoff_cancelable(*initial_backoff_ms, attempt, cancel);
                 }
                 Ok((false, attempts, last_status, last_err))
             }
@@ -2067,6 +2083,14 @@ impl CdcSinkManager {
                 let mut attempts = 0u32;
                 let mut last_err = None;
                 for attempt in 0..total_attempts {
+                    if is_cancelled() {
+                        return Ok((
+                            false,
+                            attempts,
+                            None,
+                            Some("delivery cancelled during shutdown".into()),
+                        ));
+                    }
                     attempts += 1;
                     let res = KafkaWireClient::connect(&cfg, tls_cfg).and_then(|mut c| {
                         c.produce(
@@ -2083,8 +2107,8 @@ impl CdcSinkManager {
                         | Err(e @ DbError::InvalidArgument(_)) => return Err(e),
                         Err(e) => {
                             last_err = Some(e.to_string());
-                            if attempt + 1 < total_attempts {
-                                sleep_backoff(*initial_backoff_ms, attempt);
+                            if attempt + 1 < total_attempts && !is_cancelled() {
+                                sleep_backoff_cancelable(*initial_backoff_ms, attempt, cancel);
                             }
                         }
                     }
@@ -2124,6 +2148,14 @@ impl CdcSinkManager {
                 let mut attempts = 0u32;
                 let mut last_err = None;
                 for attempt in 0..total_attempts {
+                    if is_cancelled() {
+                        return Ok((
+                            false,
+                            attempts,
+                            None,
+                            Some("delivery cancelled during shutdown".into()),
+                        ));
+                    }
                     attempts += 1;
                     let res = NatsJetStreamClient::connect(&cfg, tls_cfg).and_then(|mut c| {
                         if *jetstream_ack {
@@ -2140,8 +2172,8 @@ impl CdcSinkManager {
                         | Err(e @ DbError::InvalidArgument(_)) => return Err(e),
                         Err(e) => {
                             last_err = Some(e.to_string());
-                            if attempt + 1 < total_attempts {
-                                sleep_backoff(*initial_backoff_ms, attempt);
+                            if attempt + 1 < total_attempts && !is_cancelled() {
+                                sleep_backoff_cancelable(*initial_backoff_ms, attempt, cancel);
                             }
                         }
                     }
@@ -2152,11 +2184,19 @@ impl CdcSinkManager {
     }
 }
 
-fn sleep_backoff(initial_ms: u64, attempt: u32) {
+fn sleep_backoff_cancelable(initial_ms: u64, attempt: u32, cancel: Option<&AtomicBool>) {
     let shift = attempt.min(10);
-    let ms = initial_ms
+    let total_ms = initial_ms
         .max(1)
         .saturating_mul(1u64 << shift)
         .min(MAX_BACKOFF_MS);
-    thread::sleep(Duration::from_millis(ms));
+    let mut slept = 0u64;
+    while slept < total_ms {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            break;
+        }
+        let step = (total_ms - slept).min(25);
+        thread::sleep(Duration::from_millis(step));
+        slept += step;
+    }
 }

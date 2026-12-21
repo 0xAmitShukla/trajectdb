@@ -4689,6 +4689,7 @@ struct LwwDedupStore {
     shards: Vec<Mutex<DedupShard>>,
     /// Runs and manifest directory, `None` for an in-memory engine.
     dir: Option<PathBuf>,
+    read_only: bool,
     checkpoint_lock: Mutex<()>,
     checkpoint_running: AtomicBool,
     reclaim_before_ns: AtomicU64,
@@ -4697,12 +4698,13 @@ struct LwwDedupStore {
 }
 
 impl LwwDedupStore {
-    fn empty(dir: Option<PathBuf>) -> Self {
+    fn empty(dir: Option<PathBuf>, read_only: bool) -> Self {
         Self {
             shards: (0..LWW_DEDUP_SHARDS)
                 .map(|_| Mutex::new(DedupShard::new()))
                 .collect(),
             dir,
+            read_only,
             checkpoint_lock: Mutex::new(()),
             checkpoint_running: AtomicBool::new(false),
             reclaim_before_ns: AtomicU64::new(0),
@@ -4712,8 +4714,8 @@ impl LwwDedupStore {
 
     /// Open the records listed by the manifest in `dir`. Any read failure fails open: the
     /// affected shards start empty, so at worst an unchanged update alerts again.
-    fn open(dir: Option<PathBuf>, kr: Option<&KeyRing>) -> Self {
-        let store = Self::empty(dir);
+    fn open(dir: Option<PathBuf>, kr: Option<&KeyRing>, read_only: bool) -> Self {
+        let store = Self::empty(dir, read_only);
         let Some(dir) = store.dir.clone() else {
             return store;
         };
@@ -4967,6 +4969,9 @@ impl LwwDedupStore {
     /// applies. A checkpoint taken during replicated apply gets a `window_ns` of 0, so it
     /// reads no clock.
     fn checkpoint(&self, kr: Option<&KeyRing>, window_ns: u64) -> Result<()> {
+        if self.read_only {
+            return Ok(());
+        }
         let Some(dir) = self.dir.as_deref() else {
             return Ok(());
         };
@@ -5126,6 +5131,7 @@ impl StreamingAlertEngine {
                 .as_ref()
                 .map(|d| d.join("alerts").join(LWW_DEDUP_DIR)),
             initial_key_ring.as_ref().filter(|kr| kr.has_master_key()),
+            config.read_only,
         ));
         let alert_seq_hwm_path = config
             .data_dir
@@ -5708,6 +5714,9 @@ impl StreamingAlertEngine {
     /// encrypting. While encryption is required and the key ring is locked, it refuses to
     /// write plaintext records and the records stay in memory.
     pub fn checkpoint_lww_dedup(&self) -> Result<()> {
+        if self.config.read_only {
+            return Ok(());
+        }
         let kr = self.lww_dedup_key_ring();
         if self.lww_dedup.dir.is_none() || !self.lww_dedup.needs_checkpoint(kr.as_ref()) {
             return Ok(());
@@ -5960,6 +5969,11 @@ impl StreamingAlertEngine {
 
     fn persist_catalog_locked(&self, rules: &[AlertRule]) -> Result<()> {
         static CATALOG_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        if self.config.read_only {
+            return Err(DbError::PermissionDenied(
+                "cannot persist alert catalog on a read-only alert engine".into(),
+            ));
+        }
         let Some(alerts_dir) = self.alerts_dir() else {
             return Ok(());
         };

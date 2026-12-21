@@ -16,14 +16,21 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use trajectdb::cluster::apply_level::ApplyLevelScope;
 use trajectdb::codec::json::{self, JsonValue};
 use trajectdb::error::DbError;
 use trajectdb::model::ids::{now_unix_nanos, SpanId, TraceId};
 use trajectdb::model::pricing::{estimate_cost_usd, lookup_pricing};
 use trajectdb::model::span::{ChatMessage, Span, SpanKind, SpanStatus};
+use trajectdb::query::streaming_alerts::{
+    AlertCondition, AlertRule, AlertSeverity, AlertSinkConfig, ComparisonOp, StreamingAlertEngine,
+    StreamingAlertEngineConfig,
+};
 use trajectdb::server::http::HttpRequest;
 use trajectdb::server::pgwire::spawn_pgwire_server;
 use trajectdb::server::routes::handle_request;
+use trajectdb::storage::object_store::{InMemoryObjectStore, ObjectStore};
+use trajectdb::storage::stateless_ingest::{StatelessDurability, StatelessS3Config};
 use trajectdb::streaming::cdc_sink::{CdcSinkDef, CdcSinkTarget};
 use trajectdb::{DbConfig, TrajectDb};
 
@@ -84,6 +91,10 @@ fn test_model_pricing_per_model_list_rates_and_boundary_matching() {
         ("claude-opus-4-5", 5.0, 0.50, 25.0),
         ("anthropic/claude-opus-4-5-20251101", 5.0, 0.50, 25.0),
         ("us.anthropic.claude-opus-4-5-20251101-v1:0", 5.0, 0.50, 25.0),
+        ("jp.anthropic.claude-opus-4-5-20251101-v1:0", 5.0, 0.50, 25.0),
+        ("apac.anthropic.claude-sonnet-4-5-20250929-v1:0", 3.0, 0.30, 15.0),
+        ("us-gov.anthropic.claude-3-5-sonnet-20240620-v1:0", 3.0, 0.30, 15.0),
+        ("au.anthropic.claude-haiku-4-5-20251001-v1:0", 1.0, 0.10, 5.0),
         ("claude-opus-4-6", 5.0, 0.50, 25.0),
         ("claude-opus-4-1", 15.0, 1.50, 75.0),
         ("claude-opus-4-20250514", 15.0, 1.50, 75.0),
@@ -100,6 +111,7 @@ fn test_model_pricing_per_model_list_rates_and_boundary_matching() {
         ("gpt-5-mini", 0.25, 0.025, 2.0),
         ("gemini-2.5-flash", 0.30, 0.03, 2.50),
         ("google/gemini-2.5-flash", 0.30, 0.03, 2.50),
+        ("gemini-2.5-flash-001", 0.30, 0.03, 2.50),
         ("gemini-2.5-flash-preview-05-20", 0.30, 0.03, 2.50),
         ("gpt-4o", 2.50, 1.25, 10.0),
         ("claude-sonnet-4-5", 3.0, 0.30, 15.0),
@@ -193,6 +205,54 @@ fn test_model_pricing_per_model_list_rates_and_boundary_matching() {
             "stored OTLP cost for {model}: got {got}, expected {expected}"
         );
     }
+    // Verify Multi-Raft apply-level gate: level 1 retains v1.12.0 rates, level 2 uses updated rates.
+    {
+        let _lvl1 = ApplyLevelScope::enter(1);
+        db.ingest_span(Span {
+            trace_id: TraceId::from_hex("22334455667788990011aabbccddeeff").unwrap(),
+            span_id: SpanId::from_hex("0000000000000101").unwrap(),
+            name: "o3_apply_level_1".into(),
+            kind: SpanKind::Llm,
+            model: "o3".into(),
+            input_tokens: 100_000,
+            output_tokens: 20_000,
+            start_ns: 1_760_000_000_000_000_000,
+            end_ns: 1_760_000_001_000_000_000,
+            ..Default::default()
+        })
+        .unwrap();
+    }
+    {
+        let _lvl2 = ApplyLevelScope::enter(2);
+        db.ingest_span(Span {
+            trace_id: TraceId::from_hex("22334455667788990011aabbccddeeff").unwrap(),
+            span_id: SpanId::from_hex("0000000000000102").unwrap(),
+            name: "o3_apply_level_2".into(),
+            kind: SpanKind::Llm,
+            model: "o3".into(),
+            input_tokens: 100_000,
+            output_tokens: 20_000,
+            start_ns: 1_760_000_000_000_000_000,
+            end_ns: 1_760_000_001_000_000_000,
+            ..Default::default()
+        })
+        .unwrap();
+    }
+    let qr_lvl = db
+        .query("SELECT name, cost_usd FROM spans WHERE name IN ('o3_apply_level_1', 'o3_apply_level_2') ORDER BY name")
+        .unwrap();
+    assert_eq!(qr_lvl.rows.len(), 2);
+    assert!(
+        (qr_lvl.rows[0][1].as_f64().unwrap() - 1.8).abs() < 1e-9,
+        "apply level 1 o3 must preserve 1.12.0 rate (1.8), got {:?}",
+        qr_lvl.rows[0]
+    );
+    assert!(
+        (qr_lvl.rows[1][1].as_f64().unwrap() - 0.36).abs() < 1e-9,
+        "apply level 2 o3 must apply updated per-model rate (0.36), got {:?}",
+        qr_lvl.rows[1]
+    );
+
     drop(db);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -376,6 +436,46 @@ fn test_alert_seq_id_monotonic_across_clean_and_crash_restart() {
         assert_eq!(seqs[2], seqs[0] + 2);
     }
     let _ = std::fs::remove_dir_all(&dir_crash);
+
+    // Part C: StreamingAlertEngineConfig.read_only enforces zero disk writes (catalog, dedup, hwm).
+    let dir_ro = unique_dir("alert_ro");
+    std::fs::create_dir_all(&dir_ro).unwrap();
+    {
+        let eng = StreamingAlertEngine::with_config(StreamingAlertEngineConfig {
+            data_dir: Some(dir_ro.clone()),
+            read_only: true,
+            ..StreamingAlertEngineConfig::default()
+        })
+        .unwrap();
+        let rule = AlertRule {
+            name: "ro_lat".into(),
+            tenant_id: "A".into(),
+            metric_name: "latency_ms".into(),
+            condition: AlertCondition::MetricThreshold {
+                op: ComparisonOp::Gt,
+                threshold: 1000.0,
+                consecutive_breaches: 1,
+            },
+            severity: AlertSeverity::Warning,
+            sink: AlertSinkConfig::InMemoryRing,
+            cooldown_ms: 0,
+            dedup_window_secs: 0,
+            enabled: true,
+            is_global_superuser: false,
+            created_ns: now_unix_nanos(),
+        };
+        let err = eng
+            .add_rule(rule)
+            .expect_err("read-only alert engine must refuse catalog persistence");
+        assert!(matches!(err, DbError::PermissionDenied(_)));
+        eng.checkpoint_lww_dedup().unwrap();
+        eng.persist_clean_hwm();
+    }
+    assert!(
+        !dir_ro.join("alerts").exists(),
+        "read-only alert engine must not create any files under alerts/"
+    );
+    let _ = std::fs::remove_dir_all(&dir_ro);
 }
 
 // ============================================================================
@@ -660,11 +760,17 @@ fn test_outbound_cdc_sinks_webhook_nats_delivery_and_dlq_replay() {
             assert_eq!(st, 201, "batch ingest failed: {reply}");
         }
 
-        // Wait for background worker delivery to both Webhook and NATS.
+        // Wait for background worker delivery to both Webhook and NATS AND stats commit.
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
+            let committed = db
+                .cdc_sink_stats()
+                .ok()
+                .and_then(|s| s.get("delivered_records").and_then(|v| v.as_u64()))
+                .unwrap_or(0);
             if webhook.received_records.load(Ordering::Relaxed) >= 100
                 && nats.received_records.load(Ordering::Relaxed) >= 100
+                && committed >= 200
             {
                 break;
             }
@@ -812,6 +918,69 @@ fn test_outbound_cdc_sinks_webhook_nats_delivery_and_dlq_replay() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+
+    // Stateless S3 LWW / dedup enqueue + Multi-Raft replica guard skips outbox.
+    let dir_s3 = unique_dir("cdc_sinks_stateless_s3");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let s3_cfg = StatelessS3Config::new("cdc-test", dir_s3.join("cache"))
+        .with_durability(StatelessDurability::Sync)
+        .with_manifest_poll_ttl_ms(0);
+    let db_s3 = TrajectDb::open(DbConfig::new(&dir_s3).with_stateless_s3(store, s3_cfg)).unwrap();
+    let s3_webhook = MockWebhookReceiver::spawn();
+    db_s3
+        .register_cdc_sink(CdcSinkDef {
+            sink_id: "cs_s3".into(),
+            tenant_id: String::new(),
+            target: CdcSinkTarget::Webhook {
+                url: format!("http://{}/cdc", s3_webhook.addr),
+                hmac_secret: None,
+                headers: BTreeMap::new(),
+                secret_headers: BTreeMap::new(),
+                timeout_ms: 2_000,
+                max_retries: 1,
+                initial_backoff_ms: 10,
+                allow_private_endpoints_for_test: true,
+            },
+            batch_size: 10,
+            enabled: true,
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+    let lww_spans: Vec<Span> = (1..=4u64)
+        .map(|i| Span {
+            trace_id: TraceId((i as u128 + 900).to_be_bytes()),
+            span_id: SpanId(i.to_be_bytes()),
+            name: format!("s3_lww_{i}"),
+            kind: SpanKind::Llm,
+            model: "gpt-4o".into(),
+            start_ns: 1_760_000_000_000_000_000 + i * 1_000_000,
+            end_ns: 1_760_000_000_500_000_000 + i * 1_000_000,
+            ..Default::default()
+        })
+        .collect();
+    db_s3.ingest_spans_lww(lww_spans).unwrap();
+    let summary = db_s3.drain_cdc_sinks_once().unwrap();
+    assert_eq!(summary.records_delivered, 4);
+    assert_eq!(s3_webhook.received_records.load(Ordering::Relaxed), 4);
+
+    // Multi-Raft replica guard suppresses outbox enqueue so undrained replicas never accumulate memory.
+    db_s3.set_multi_raft_replica_guard(true);
+    db_s3
+        .ingest_spans_lww(vec![Span {
+            trace_id: TraceId(9999u128.to_be_bytes()),
+            span_id: SpanId(99u64.to_be_bytes()),
+            name: "replica_span".into(),
+            kind: SpanKind::Llm,
+            model: "gpt-4o".into(),
+            start_ns: 1_760_000_000_000_000_000,
+            end_ns: 1_760_000_001_000_000_000,
+            ..Default::default()
+        }])
+        .unwrap();
+    let replica_summary = db_s3.drain_cdc_sinks_once().unwrap();
+    assert_eq!(replica_summary.records_drained, 0);
+    drop(db_s3);
+    let _ = std::fs::remove_dir_all(&dir_s3);
 }
 
 // ============================================================================
@@ -1170,6 +1339,32 @@ fn pg_extended_query(stream: &mut TcpStream, sql: &str) -> PgWireResp {
     pg_read_until_ready(stream)
 }
 
+fn pg_describe_stmt_and_execute(stream: &mut TcpStream, sql: &str) -> PgWireResp {
+    // asyncpg / pgjdbc server-prepared sequence: Parse -> Describe('S') -> Bind -> Execute -> Sync
+    let mut parse = Vec::new();
+    parse.push(0); // unnamed stmt
+    parse.extend_from_slice(sql.as_bytes());
+    parse.push(0);
+    parse.extend_from_slice(&0u16.to_be_bytes());
+    pg_write_msg(stream, b'P', &parse);
+
+    // Describe statement ('S') WITHOUT Describe('P')
+    pg_write_msg(stream, b'D', &[b'S', 0]);
+
+    let mut bind = Vec::new();
+    bind.push(0);
+    bind.push(0);
+    bind.extend_from_slice(&0u16.to_be_bytes());
+    bind.extend_from_slice(&0u16.to_be_bytes());
+    bind.extend_from_slice(&0u16.to_be_bytes());
+    pg_write_msg(stream, b'B', &bind);
+
+    pg_write_msg(stream, b'E', &[0, 0, 0, 0, 0]);
+    pg_write_msg(stream, b'S', &[]);
+
+    pg_read_until_ready(stream)
+}
+
 #[test]
 fn test_pgwire_show_tree_timeline_replay_and_guc_parity() {
     let dir = unique_dir("pgwire_show_replay");
@@ -1306,14 +1501,32 @@ fn test_pgwire_show_tree_timeline_replay_and_guc_parity() {
         assert_eq!(pg_all.columns, vec!["name", "setting"]);
         assert!(!pg_all.rows.is_empty());
 
-        // 6. Sibling ATQL statements (ANALYZE KV_CACHE / DETECT AGENT_LOOPS) return rows over PGwire
-        let pg_kv = run(&mut conn, "ANALYZE KV_CACHE WHERE project_id = 'p'");
-        assert!(pg_kv.error.is_none(), "{mode} ANALYZE KV_CACHE err: {:?}", pg_kv.error);
-        assert!(!pg_kv.columns.is_empty(), "{mode} ANALYZE KV_CACHE must send RowDescription");
+        // 6. Describe('S') + Bind + Execute (asyncpg / pgjdbc sequence, no Describe('P'))
+        //    must succeed without SQLSTATE 0A000 for SHOW TREE/TIMELINE/DATABASES, REPLAY,
+        //    DESC, and non-described ANALYZE/DETECT statements.
+        let ds_tree = pg_describe_stmt_and_execute(&mut conn, &tree_sql);
+        assert!(ds_tree.error.is_none(), "Describe('S') SHOW TREE err: {:?}", ds_tree.error);
+        assert_eq!(ds_tree.columns, http_tree.columns);
+        assert_eq!(ds_tree.rows.len(), 1);
 
-        let pg_loops = run(&mut conn, "DETECT AGENT_LOOPS WHERE project_id = 'p'");
-        assert!(pg_loops.error.is_none(), "{mode} DETECT AGENT_LOOPS err: {:?}", pg_loops.error);
-        assert!(!pg_loops.columns.is_empty(), "{mode} DETECT AGENT_LOOPS must send RowDescription");
+        let ds_tl = pg_describe_stmt_and_execute(&mut conn, &tl_sql);
+        assert!(ds_tl.error.is_none(), "Describe('S') SHOW TIMELINE err: {:?}", ds_tl.error);
+        assert_eq!(ds_tl.columns, http_tl.columns);
+        assert_eq!(ds_tl.rows.len(), 7);
+
+        let ds_rep = pg_describe_stmt_and_execute(&mut conn, &rep_sql);
+        assert!(ds_rep.error.is_none(), "Describe('S') REPLAY err: {:?}", ds_rep.error);
+        assert_eq!(ds_rep.rows.len(), 1);
+
+        let ds_desc = pg_describe_stmt_and_execute(&mut conn, "DESC spans");
+        assert!(ds_desc.error.is_none(), "Describe('S') DESC spans err: {:?}", ds_desc.error);
+        assert_eq!(ds_desc.columns, vec!["name", "type"]);
+
+        let ds_kv = pg_describe_stmt_and_execute(&mut conn, "ANALYZE KV_CACHE WHERE project_id = 'p'");
+        assert!(ds_kv.error.is_none(), "Describe('S') ANALYZE KV_CACHE err: {:?}", ds_kv.error);
+
+        let ds_loops = pg_describe_stmt_and_execute(&mut conn, "DETECT AGENT_LOOPS WHERE project_id = 'p'");
+        assert!(ds_loops.error.is_none(), "Describe('S') DETECT AGENT_LOOPS err: {:?}", ds_loops.error);
     }
 
     pg.stop();
@@ -1420,7 +1633,7 @@ fn test_pgwire_use_database_session_switching() {
             spans_in_analytics.rows
         );
 
-        // 6. USE default switches back so unqualified spans works again.
+        // 6. USE default switches back so unqualified spans works again, and comment-wrapped USE works too.
         let back = run(&mut conn, "USE default");
         assert!(back.error.is_none(), "{mode} USE default err: {:?}", back.error);
         let cur_back = run(&mut conn, "SELECT currentDatabase()");
@@ -1428,6 +1641,11 @@ fn test_pgwire_use_database_session_switching() {
         let spans_in_default = run(&mut conn, "SELECT count() FROM spans");
         assert!(spans_in_default.error.is_none());
         assert_eq!(spans_in_default.rows[0][0].as_deref(), Some("1"));
+
+        let commented_use = run(&mut conn, "/* switch */ USE analytics -- note");
+        assert!(commented_use.error.is_none(), "{mode} commented USE err: {:?}", commented_use.error);
+        let cur_commented = run(&mut conn, "SELECT currentDatabase()");
+        assert_eq!(cur_commented.rows[0][0].as_deref(), Some("analytics"));
     }
 
     pg.stop();

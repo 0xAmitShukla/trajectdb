@@ -17,7 +17,8 @@ pub struct ModelPricing {
 }
 
 /// Strip common provider/router prefixes (e.g. `openai/`, `anthropic/`, `google/`,
-/// `us.anthropic.`, `bedrock/anthropic.`) from a lowercased model identifier.
+/// `us.anthropic.`, `apac.anthropic.`, `us-gov.anthropic.`, `bedrock/anthropic.`)
+/// from a lowercased model identifier.
 fn normalize_model_id(raw: &str) -> &str {
     let trimmed = raw.trim();
     let after_slash = trimmed.rsplit('/').next().unwrap_or(trimmed);
@@ -30,6 +31,15 @@ fn normalize_model_id(raw: &str) -> &str {
                     prefix,
                     "us" | "eu"
                         | "ap"
+                        | "apac"
+                        | "jp"
+                        | "au"
+                        | "ca"
+                        | "me"
+                        | "sa"
+                        | "af"
+                        | "us-gov"
+                        | "gov"
                         | "global"
                         | "anthropic"
                         | "openai"
@@ -40,6 +50,9 @@ fn normalize_model_id(raw: &str) -> &str {
                         | "amazon"
                         | "azure"
                         | "vertex"
+                        | "bedrock"
+                        | "cohere"
+                        | "ai21"
                 );
             if is_vendor_prefix && !rest.is_empty() {
                 cur = rest;
@@ -53,7 +66,7 @@ fn normalize_model_id(raw: &str) -> &str {
 
 /// Match `norm` against an exact canonical model base name `base`, allowing only
 /// dated snapshot / revision / preview suffixes (e.g. `-2025-04-14`, `-20250514`,
-/// `-latest`, `-v1:0`, `-preview...`, `@20250514`, `:0`) so an older family rate can
+/// `-001`, `-latest`, `-v1:0`, `-preview...`, `@20250514`, `:0`) so an older family rate can
 /// never capture a newer minor/major model or tier (`-mini`, `-nano`, `-pro`, `-lite`).
 fn matches_model(norm: &str, base: &str) -> bool {
     let Some(rest) = norm.strip_prefix(base) else {
@@ -72,13 +85,20 @@ fn matches_model(norm: &str, base: &str) -> bool {
         {
             return true;
         }
-        // Dated snapshot: `-2025...` (4+ leading ASCII digits, e.g. `-2025-04-14` or `-20250514`)
+        // Dated snapshot (`-2025-04-14`, `-20250514`) or 3-digit revision (`-001`, `-002`)
         let digit_prefix = after_dash
             .bytes()
             .take_while(|b| b.is_ascii_digit())
             .count();
-        if digit_prefix >= 4 {
-            return true;
+        if digit_prefix >= 3 {
+            let tail = &after_dash[digit_prefix..];
+            if tail.is_empty()
+                || tail.starts_with('-')
+                || tail.starts_with(':')
+                || tail.starts_with('@')
+            {
+                return true;
+            }
         }
         // Bedrock/API revision suffix: `-v1`, `-v1:0`, `-v2`
         if let Some(vrest) = after_dash.strip_prefix('v')
@@ -410,6 +430,176 @@ pub fn estimate_cost_usd(
     let Some(p) = lookup_pricing(model) else {
         return 0.0;
     };
+    compute_cost_with_pricing(
+        p,
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        reasoning_tokens,
+    )
+}
+
+/// Apply-level 1 (`v1.12.0`) built-in pricing table retained exclusively for Multi-Raft
+/// replicated entries stamped below `LEVEL_PER_MODEL_PRICING` so mixed-version replicas
+/// compute identical `cost_usd` values during rolling upgrades.
+pub(crate) fn lookup_pricing_v1(model: &str) -> Option<ModelPricing> {
+    let m = model.to_ascii_lowercase();
+    if m.is_empty() {
+        return None;
+    }
+    if m.contains("claude-4-opus") || m.contains("claude-opus-4") {
+        return Some(ModelPricing {
+            input_per_million: 15.0,
+            cache_read_per_million: 1.5,
+            cache_write_per_million: 18.75,
+            output_per_million: 75.0,
+            reasoning_per_million: 75.0,
+        });
+    }
+    if m.contains("claude-4-sonnet")
+        || m.contains("claude-sonnet-4")
+        || m.contains("claude-3-7-sonnet")
+        || m.contains("claude-3.7-sonnet")
+        || m.contains("claude-3-5-sonnet")
+        || m.contains("claude-3.5-sonnet")
+    {
+        return Some(ModelPricing {
+            input_per_million: 3.0,
+            cache_read_per_million: 0.30,
+            cache_write_per_million: 3.75,
+            output_per_million: 15.0,
+            reasoning_per_million: 15.0,
+        });
+    }
+    if m.contains("claude") && m.contains("haiku") {
+        return Some(ModelPricing {
+            input_per_million: 0.80,
+            cache_read_per_million: 0.08,
+            cache_write_per_million: 1.0,
+            output_per_million: 4.0,
+            reasoning_per_million: 4.0,
+        });
+    }
+    if m.contains("gpt-4o") || m.contains("gpt-4.1") || m.contains("gpt-5") {
+        let (input, cached, output) = if m.contains("gpt-4.1-nano") {
+            (0.10, 0.025, 0.40)
+        } else if m.contains("gpt-5-nano") {
+            (0.05, 0.005, 0.40)
+        } else if m.contains("gpt-4o-mini")
+            || m.contains("gpt-4.1-mini")
+            || m.contains("gpt-5-mini")
+        {
+            (0.15, 0.075, 0.60)
+        } else if m.contains("-nano") || m.contains("-mini") {
+            return None;
+        } else {
+            (2.50, 1.25, 10.0)
+        };
+        return Some(ModelPricing {
+            input_per_million: input,
+            cache_read_per_million: cached,
+            cache_write_per_million: input,
+            output_per_million: output,
+            reasoning_per_million: output,
+        });
+    }
+    if m.contains("o3-mini") || m.contains("o4-mini") || m.contains("o1-mini") {
+        return Some(ModelPricing {
+            input_per_million: 1.10,
+            cache_read_per_million: 0.55,
+            cache_write_per_million: 1.10,
+            output_per_million: 4.40,
+            reasoning_per_million: 4.40,
+        });
+    }
+    if m == "o3" || m.starts_with("o3-") || m == "o1" || m.starts_with("o1-") {
+        return Some(ModelPricing {
+            input_per_million: 10.0,
+            cache_read_per_million: 2.50,
+            cache_write_per_million: 10.0,
+            output_per_million: 40.0,
+            reasoning_per_million: 40.0,
+        });
+    }
+    if m.contains("gemini") && m.contains("flash") {
+        return Some(ModelPricing {
+            input_per_million: 0.15,
+            cache_read_per_million: 0.0375,
+            cache_write_per_million: 0.15,
+            output_per_million: 0.60,
+            reasoning_per_million: 3.50,
+        });
+    }
+    if m.contains("gemini") && m.contains("pro") {
+        return Some(ModelPricing {
+            input_per_million: 1.25,
+            cache_read_per_million: 0.3125,
+            cache_write_per_million: 1.25,
+            output_per_million: 10.0,
+            reasoning_per_million: 10.0,
+        });
+    }
+    if m.contains("deepseek-r1") {
+        return Some(ModelPricing {
+            input_per_million: 0.55,
+            cache_read_per_million: 0.14,
+            cache_write_per_million: 0.55,
+            output_per_million: 2.19,
+            reasoning_per_million: 2.19,
+        });
+    }
+    if m.contains("deepseek") {
+        return Some(ModelPricing {
+            input_per_million: 0.27,
+            cache_read_per_million: 0.07,
+            cache_write_per_million: 0.27,
+            output_per_million: 1.10,
+            reasoning_per_million: 1.10,
+        });
+    }
+    if m.contains("llama") || m.contains("qwen") || m.contains("mistral") {
+        return Some(ModelPricing {
+            input_per_million: 0.20,
+            cache_read_per_million: 0.10,
+            cache_write_per_million: 0.20,
+            output_per_million: 0.60,
+            reasoning_per_million: 0.60,
+        });
+    }
+    None
+}
+
+/// Apply-level 1 (`v1.12.0`) cost estimator for Multi-Raft entries below `LEVEL_PER_MODEL_PRICING`.
+pub(crate) fn estimate_cost_usd_v1(
+    model: &str,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+    reasoning_tokens: u64,
+) -> f64 {
+    let Some(p) = lookup_pricing_v1(model) else {
+        return 0.0;
+    };
+    compute_cost_with_pricing(
+        p,
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        reasoning_tokens,
+    )
+}
+
+fn compute_cost_with_pricing(
+    p: ModelPricing,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+    reasoning_tokens: u64,
+) -> f64 {
     let uncached_input = cache_read_tokens
         .checked_add(cache_write_tokens)
         .and_then(|cached| input_tokens.checked_sub(cached))
