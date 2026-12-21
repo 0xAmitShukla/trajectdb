@@ -2480,6 +2480,25 @@ impl MultiRaftCmd {
         LEGACY_MULTI_RAFT_OPS.contains(&op)
     }
 
+    /// Whether the router may resend this command after an attempt whose outcome is unknown (for
+    /// example, a leader that died or stepped down after replicating the entry and before
+    /// replying).
+    ///
+    /// Returns `false` for commands whose resend is not safely deduplicated at apply time or
+    /// carries an interleaving hazard:
+    /// - `ApplyLocalHttpWrite` (all requests, with or without `Idempotency-Key`, because apply
+    ///   has no durable replicated HTTP idempotency table);
+    /// - `DeleteByFilter`;
+    /// - `ExecuteDdl` row/data mutations (`UPDATE`, `DELETE FROM`, `TRUNCATE TABLE`,
+    ///   `DELETE USER`, `PURGE TRACE`, and `ALTER TABLE ... UPDATE / DELETE / CLEAR COLUMN`).
+    pub fn retry_after_ambiguous(&self) -> bool {
+        match self {
+            Self::ApplyLocalHttpWrite { .. } | Self::DeleteByFilter { .. } => false,
+            Self::ExecuteDdl { sql, .. } => !sql_is_non_idempotent_mutation(sql),
+            _ => true,
+        }
+    }
+
     /// Build an `IngestSpanBatch` command from a normalized slice of `Span`s.
     pub fn from_spans(fencing_term: u64, spans: &[Span]) -> Self {
         let arr = JsonValue::Array(spans.iter().map(|s| s.to_internal_json()).collect());
@@ -14728,6 +14747,8 @@ pub struct MultiRaftClusterNode {
     partitioned: Arc<AtomicBool>,
     test_delay_next_propose_ms: Arc<std::sync::atomic::AtomicU64>,
     test_drop_next_propose_reply: Arc<AtomicBool>,
+    #[cfg(test)]
+    test_kill_after_next_propose_reply_drop: Arc<AtomicBool>,
     stopping: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     spawned_peers: Mutex<HashSet<(u64, String)>>,
@@ -14813,6 +14834,8 @@ impl MultiRaftClusterNode {
             partitioned,
             test_delay_next_propose_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             test_drop_next_propose_reply: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            test_kill_after_next_propose_reply_drop: Arc::new(AtomicBool::new(false)),
             stopping,
             shutdown,
             spawned_peers: Mutex::new(HashSet::new()),
@@ -15862,6 +15885,19 @@ impl MultiRaftClusterNode {
             thread::sleep(Duration::from_millis(delay_ms));
         }
         let resp = MultiRaftTransport::dispatch_http_request(&self.manager, &req);
+        #[cfg(test)]
+        if self
+            .test_kill_after_next_propose_reply_drop
+            .swap(false, Ordering::AcqRel)
+        {
+            // Simulate abrupt leader termination after replication/commit and before replying:
+            // stop heartbeats and RPC handling immediately without graceful leadership transfer.
+            self.partitioned.store(true, Ordering::Release);
+            self.stopping.store(true, Ordering::SeqCst);
+            self.shutdown.store(true, Ordering::SeqCst);
+            self.manager.mark_all_shutdown();
+            return;
+        }
         if self
             .test_drop_next_propose_reply
             .swap(false, Ordering::AcqRel)
@@ -15936,6 +15972,25 @@ impl MultiRaftClusterNode {
     pub fn set_test_drop_next_propose_reply(&self, drop_once: bool) {
         self.test_drop_next_propose_reply
             .store(drop_once, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub fn set_test_kill_after_next_propose_reply_drop(&self, kill_once: bool) {
+        self.test_kill_after_next_propose_reply_drop
+            .store(kill_once, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub fn cleanup_after_test_kill(&self) {
+        let _ = TcpStream::connect(&self.addr);
+        self.manager.wake_peers();
+        self.manager.notify_applier();
+        if let Ok(mut g) = self.joins.lock() {
+            for j in g.drain(..) {
+                let _ = j.join();
+            }
+        }
+        self.manager.clear_groups();
     }
 
     /// Test hook: stream this node's snapshots without `snapshot_format_version`, standing in for
@@ -16964,7 +17019,7 @@ impl ShardLeaderRouter {
             expected_fencing_term,
             extra_fields,
             timeout,
-            true,
+            cmd.retry_after_ambiguous(),
         )
     }
 
@@ -17319,13 +17374,15 @@ impl ShardLeaderRouter {
                             return Err(e);
                         }
                         Err(e) => {
-                            had_ambiguous_attempt = true;
                             // A refused connection proves nothing was sent; any other error here
                             // may follow an appended request.
                             let nothing_sent = matches!(
                                 &e,
                                 DbError::Io(io) if io.kind() == std::io::ErrorKind::ConnectionRefused
                             );
+                            if !nothing_sent {
+                                had_ambiguous_attempt = true;
+                            }
                             self.tracker.record_failure(&target_addr);
                             self.tracker.invalidate_leader(shard_id, &target_addr);
                             last_err = format!("{target_addr}: {e}");
@@ -17457,6 +17514,48 @@ fn replicated_request_sql_dialect(req: &HttpRequest) -> crate::query::lexer::Sql
 /// not `ResourceExhausted`, which clients read as a load limit (HTTP 429, SQLSTATE 53200).
 fn no_registered_replicas_error(shard_id: u32) -> DbError {
     DbError::Http(format!("no replicas registered for shard {shard_id}"))
+}
+
+/// `true` when `stmt` mutates or erases rows in place (`UPDATE`, `DELETE FROM`, `TRUNCATE TABLE`,
+/// `DELETE USER`, `PURGE TRACE`, or `ALTER TABLE ... UPDATE / DELETE / CLEAR COLUMN`). Resending
+/// such a statement after an ambiguous propose attempt can apply it twice or erase rows written
+/// in between if the earlier attempt also commits.
+fn statement_is_non_idempotent_mutation(stmt: &crate::query::ast::Statement) -> bool {
+    use crate::query::ast::{AlterTableAction, Statement};
+    match stmt {
+        Statement::UpdateTable { .. }
+        | Statement::DeleteFrom { .. }
+        | Statement::TruncateTable { .. }
+        | Statement::DeleteUser { .. }
+        | Statement::PurgeTrace { .. } => true,
+        Statement::AlterTable { actions, .. } => actions.iter().any(|a| {
+            matches!(
+                a,
+                AlterTableAction::Update { .. }
+                    | AlterTableAction::DeleteWhere { .. }
+                    | AlterTableAction::ClearColumn { .. }
+            )
+        }),
+        _ => false,
+    }
+}
+
+/// `true` when `sql` contains a non-idempotent row or data mutation statement (parsed in Standard
+/// or ClickHouse dialect).
+fn sql_is_non_idempotent_mutation(sql: &str) -> bool {
+    use crate::query::lexer::SqlDialect;
+    let parse_one = |s: &str| {
+        crate::query::parser::parse_query_with_dialect(s, SqlDialect::Standard)
+            .or_else(|_| crate::query::parser::parse_query_with_dialect(s, SqlDialect::ClickHouse))
+            .ok()
+    };
+    if let Some(stmt) = parse_one(sql) {
+        return statement_is_non_idempotent_mutation(&stmt);
+    }
+    crate::storage::migrations::split_sql_statements(sql)
+        .iter()
+        .filter_map(|piece| parse_one(piece))
+        .any(|stmt| statement_is_non_idempotent_mutation(&stmt))
 }
 
 /// Whether `cmd`, had an earlier attempt of it committed, could itself be the reason a retry of
@@ -42119,6 +42218,611 @@ mod routed_replication_tests {
 
         node.set_partitioned(false);
         node.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retry_after_ambiguous_classifies_row_mutations_and_http_writes() {
+        for sql in [
+            "ALTER TABLE mvm_rows UPDATE label = concat(label, '_u') WHERE id = 16",
+            "/* comment */ ALTER TABLE mvm_rows DELETE WHERE id = 16",
+            "ALTER TABLE mvm_rows CLEAR COLUMN label",
+            "UPDATE mvm_rows SET label = concat(label, '_u') WHERE id = 16",
+            "DELETE FROM mvm_rows WHERE id = 16",
+            "TRUNCATE TABLE mvm_rows",
+            "DELETE USER 'u1'",
+            "PURGE TRACE '00000000000000000000000000000001'",
+            "ALTER TABLE mvm_rows ADD COLUMN c Int64, UPDATE label = 'x' WHERE id = 16",
+        ] {
+            let cmd = MultiRaftCmd::execute_ddl(0, sql.into(), None);
+            assert!(
+                !cmd.retry_after_ambiguous(),
+                "non-idempotent mutation must not retry after an ambiguous attempt: {sql}"
+            );
+        }
+        for sql in [
+            "CREATE TABLE mvm_rows (id Int64, label String) ENGINE = MergeTree ORDER BY id",
+            "DROP TABLE mvm_rows",
+            "ALTER TABLE mvm_rows ADD COLUMN extra String",
+        ] {
+            let cmd = MultiRaftCmd::execute_ddl(0, sql.into(), None);
+            assert!(
+                cmd.retry_after_ambiguous(),
+                "schema DDL keeps existing retry behavior: {sql}"
+            );
+        }
+
+        let mk_http = |path: &str, query: &str, body: &[u8], headers: BTreeMap<String, String>| {
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: path.into(),
+                query: query.into(),
+                body_b64: crate::codec::base64::base64_encode(body),
+                headers,
+                auth_token: None,
+                principal: None,
+            }
+        };
+        let keyed_hdrs = BTreeMap::from([("Idempotency-Key".to_string(), "req-42".to_string())]);
+        // ALL ApplyLocalHttpWrite commands return false, with or without Idempotency-Key.
+        for cmd in [
+            mk_http("/api/v1/datasets", "", br#"{"name":"d"}"#, BTreeMap::new()),
+            mk_http("/api/v1/datasets", "", br#"{"name":"d"}"#, keyed_hdrs.clone()),
+            mk_http(
+                "/api/v1/query",
+                "",
+                br#"{"query":"INSERT INTO mvm_rows (id, label) VALUES (1, '1')"}"#,
+                keyed_hdrs.clone(),
+            ),
+            mk_http(
+                "/api/v1/query",
+                "",
+                br#"{"query":"ALTER TABLE mvm_rows UPDATE label = concat(label, '_u') WHERE id = 16"}"#,
+                keyed_hdrs.clone(),
+            ),
+            mk_http(
+                "/",
+                "query=ALTER%20TABLE%20mvm_rows%20UPDATE%20label%20%3D%20concat(label%2C%20'_u')",
+                b" WHERE id = 16",
+                keyed_hdrs,
+            ),
+        ] {
+            assert!(
+                !cmd.retry_after_ambiguous(),
+                "ApplyLocalHttpWrite must never resend after an ambiguous attempt: {cmd:?}"
+            );
+        }
+
+        assert!(
+            !(MultiRaftCmd::DeleteByFilter {
+                fencing_term: 0,
+                trace_id: Some("00000000000000000000000000000001".into()),
+                user_id: None,
+            })
+            .retry_after_ambiguous()
+        );
+
+        // Truly idempotent / op_id-deduplicated commands keep ambiguous retry behavior.
+        assert!(
+            MultiRaftCmd::insert_custom_rows_with_op_id(
+                0,
+                "t".into(),
+                "[]".into(),
+                None,
+                Some("op:0:abc".into()),
+            )
+            .retry_after_ambiguous()
+        );
+        assert!(MultiRaftCmd::from_spans(0, &[]).retry_after_ambiguous());
+        assert!(MultiRaftCmd::from_scores(0, &[]).retry_after_ambiguous());
+        assert!(MultiRaftCmd::Noop.retry_after_ambiguous());
+    }
+
+    #[test]
+    fn ambiguous_non_idempotent_propose_stops_after_one_attempt_and_never_contacts_second_replica() {
+        let spawn_silent_drop_replica = || {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            listener.set_nonblocking(true).unwrap();
+            let requests = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (requests_bg, stop_bg) = (requests.clone(), stop.clone());
+            let handle = thread::spawn(move || {
+                while !stop_bg.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut s, _)) => {
+                            let _ = s.set_nonblocking(false);
+                            let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                            let mut buf = [0u8; 8192];
+                            if s.read(&mut buf).is_ok_and(|n| n > 0) {
+                                requests_bg.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                        Err(_) => thread::sleep(Duration::from_millis(5)),
+                    }
+                }
+            });
+            (addr, requests, stop, handle)
+        };
+
+        let (a, a_rpcs, a_stop, a_handle) = spawn_silent_drop_replica();
+        let (b, b_rpcs, b_stop) = scripted_propose_replica(vec![(200, COMMITTED)]);
+        let router = two_replica_router(&a, &b);
+        router.tracker().update_replica_supported_ops(0, &a, all_ops());
+        router.tracker().update_replica_supported_ops(0, &b, all_ops());
+
+        // 1. ExecuteDdl row mutation stops immediately after the ambiguous attempt.
+        let update_cmd = MultiRaftCmd::execute_ddl(
+            0,
+            "ALTER TABLE mvm_rows UPDATE label = concat(label, '_u') WHERE id = 16".into(),
+            None,
+        );
+        let err = router
+            .propose_cmd_with_failover(0, &update_cmd, None, Duration::from_secs(5))
+            .unwrap_err();
+        assert!(
+            ShardLeaderRouter::is_propose_outcome_unknown(&err),
+            "expected outcome-unknown error, got {err:?}"
+        );
+        assert_eq!(a_rpcs.load(Ordering::SeqCst), 1);
+        assert_eq!(b_rpcs.load(Ordering::SeqCst), 0);
+
+        // 2. Unkeyed ApplyLocalHttpWrite stops immediately after the ambiguous attempt.
+        router.tracker().record_success(&a);
+        router.tracker().update_leader(0, 1, &a, 1);
+        let err = router
+            .propose_cmd_with_failover(0, &http_write_cmd(), None, Duration::from_secs(5))
+            .unwrap_err();
+        assert!(ShardLeaderRouter::is_propose_outcome_unknown(&err), "{err:?}");
+        assert_eq!(a_rpcs.load(Ordering::SeqCst), 2);
+        assert_eq!(b_rpcs.load(Ordering::SeqCst), 0);
+
+        // 3. Keyed ApplyLocalHttpWrite to /api/v1/datasets and /api/v1/query INSERT also stops
+        // immediately and never contacts replica b (apply has no durable HTTP receipt dedup).
+        let mut keyed_ds = http_write_cmd();
+        if let MultiRaftCmd::ApplyLocalHttpWrite { headers, .. } = &mut keyed_ds {
+            headers.insert("idempotency-key".into(), "idem-ds-1".into());
+        }
+        router.tracker().record_success(&a);
+        router.tracker().update_leader(0, 1, &a, 1);
+        let err = router
+            .propose_cmd_with_failover(0, &keyed_ds, None, Duration::from_secs(5))
+            .unwrap_err();
+        assert!(ShardLeaderRouter::is_propose_outcome_unknown(&err), "{err:?}");
+        assert_eq!(a_rpcs.load(Ordering::SeqCst), 3);
+        assert_eq!(b_rpcs.load(Ordering::SeqCst), 0);
+
+        let keyed_sql_insert = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(
+                br#"{"query":"INSERT INTO mvm_rows (id, label) VALUES (1, '1')"}"#,
+            ),
+            headers: BTreeMap::from([("idempotency-key".into(), "idem-sql-1".into())]),
+            auth_token: None,
+            principal: None,
+        };
+        router.tracker().record_success(&a);
+        router.tracker().update_leader(0, 1, &a, 1);
+        let err = router
+            .propose_cmd_with_failover(0, &keyed_sql_insert, None, Duration::from_secs(5))
+            .unwrap_err();
+        assert!(ShardLeaderRouter::is_propose_outcome_unknown(&err), "{err:?}");
+        assert_eq!(a_rpcs.load(Ordering::SeqCst), 4);
+        assert_eq!(b_rpcs.load(Ordering::SeqCst), 0);
+
+        // 4. Positive controls: op_id-deduplicated InsertCustomRows and schema ExecuteDdl
+        // (`CREATE TABLE`) still fail over to replica b after an ambiguous attempt on replica a.
+        router.tracker().record_success(&a);
+        router.tracker().update_leader(0, 1, &a, 1);
+        let op_id_insert = MultiRaftCmd::insert_custom_rows_with_op_id(
+            0,
+            "mvm_rows".into(),
+            r#"[{"id":1,"label":"1"}]"#.into(),
+            None,
+            Some("op:0:retry-ok".into()),
+        );
+        let receipt = router
+            .propose_cmd_with_failover(0, &op_id_insert, None, Duration::from_secs(5))
+            .expect("op_id-keyed InsertCustomRows retries on replica b");
+        assert_eq!(receipt.index, 7);
+        assert_eq!(b_rpcs.load(Ordering::SeqCst), 1);
+
+        router.tracker().record_success(&a);
+        router.tracker().update_leader(0, 1, &a, 1);
+        let create_ddl = MultiRaftCmd::execute_ddl(
+            0,
+            "CREATE TABLE IF NOT EXISTS mvm_retry_ok (id Int64) ENGINE = MergeTree ORDER BY id"
+                .into(),
+            None,
+        );
+        let receipt = router
+            .propose_cmd_with_failover(0, &create_ddl, None, Duration::from_secs(5))
+            .expect("schema DDL retries on replica b");
+        assert_eq!(receipt.index, 7);
+        assert_eq!(b_rpcs.load(Ordering::SeqCst), 2);
+
+        // 5. ConnectionRefused proves nothing was sent, so failover preserves idempotency_replayed.
+        // Use a 5 s connect timeout so Windows (whose loopback TCP stack retries RST for ~1-2 s
+        // before reporting ConnectionRefused) surfaces ConnectionRefused instead of TimedOut.
+        let closed_addr = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().to_string()
+        };
+        let refused_tracker = Arc::new(ShardLeaderTracker::new());
+        refused_tracker.register_shard(
+            0,
+            vec![
+                ShardReplicaEndpoint::new(1, 0, &closed_addr, &closed_addr),
+                ShardReplicaEndpoint::new(2, 0, &b, &b),
+            ],
+        );
+        refused_tracker.update_leader(0, 1, &closed_addr, 1);
+        let refused_router = ShardLeaderRouter::new(
+            refused_tracker,
+            Arc::new(
+                MultiRaftTransport::plain()
+                    .with_timeouts(Duration::from_secs(5), Duration::from_secs(5)),
+            ),
+        );
+        let receipt = refused_router
+            .propose_cmd_with_failover(0, &op_id_insert, None, Duration::from_secs(10))
+            .expect("refused connection fails over cleanly");
+        assert!(
+            receipt.idempotency_replayed,
+            "a ConnectionRefused attempt sent nothing and must not mark the write ambiguous"
+        );
+
+        a_stop.store(true, Ordering::Release);
+        b_stop.store(true, Ordering::Release);
+        a_handle.join().unwrap();
+    }
+
+    #[test]
+    fn leader_killed_after_replicate_before_reply_elects_new_leader_and_never_double_applies() {
+        let dir = temp_dir("leader_kill_no_double_update");
+        let mut nodes = Vec::new();
+        let mut dbs = Vec::new();
+        let mut groups = Vec::new();
+        let mut addrs = Vec::new();
+
+        for i in 1..=3u64 {
+            let mut cfg = MultiRaftNodeConfig::new(i, "127.0.0.1:0", dir.join(format!("n{i}")));
+            cfg.heartbeat_ms = 40;
+            cfg.election_timeout_ms = 240;
+            cfg.peer_auth_token = None;
+            let node = MultiRaftClusterNode::spawn(cfg).unwrap();
+            addrs.push(node.addr().to_string());
+            nodes.push(node);
+            dbs.push(Arc::new(
+                TrajectDb::open(DbConfig::new(dir.join(format!("db{i}")))).unwrap(),
+            ));
+        }
+        for i in 0..3 {
+            let mut peers = HashMap::new();
+            for (j, addr) in addrs.iter().enumerate() {
+                if j != i {
+                    peers.insert(j as u64 + 1, addr.clone());
+                }
+            }
+            let g = nodes[i]
+                .add_shard(0, peers, dbs[i].clone(), None)
+                .unwrap();
+            groups.push(g);
+        }
+
+        let live_leader = |skip: Option<usize>| -> Option<(usize, u64)> {
+            groups.iter().enumerate().find_map(|(i, g)| {
+                if Some(i) == skip {
+                    return None;
+                }
+                let st = g.status().ok()?;
+                (st.role == RaftRole::Leader).then_some((i, st.current_term))
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let (old_leader, old_term) = loop {
+            if let Some(found) = live_leader(None) {
+                break found;
+            }
+            assert!(Instant::now() < deadline, "initial leader must be elected");
+            thread::sleep(Duration::from_millis(20));
+        };
+
+        let mut replicas = HashMap::new();
+        replicas.insert(
+            0u32,
+            (0..3)
+                .map(|i| ShardReplicaEndpoint::new(i as u64 + 1, 0, &addrs[i], &addrs[i]))
+                .collect::<Vec<_>>(),
+        );
+        let router = ShardLeaderRouter::with_replicas(replicas, None, "");
+
+        router
+            .propose_ddl_quorum(
+                0,
+                "CREATE TABLE t_kill_update (id Int64, label String) ENGINE = MergeTree ORDER BY id"
+                    .into(),
+                None,
+                Duration::from_secs(10),
+            )
+            .expect("CREATE TABLE commits");
+        router
+            .propose_custom_rows_quorum(
+                0,
+                "t_kill_update".into(),
+                r#"[{"id":16,"label":"16"}]"#.into(),
+                None,
+                Duration::from_secs(10),
+            )
+            .expect("initial row insert commits");
+
+        let wait_survivors_label = |skip: Option<usize>, want: &str| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                let all_match = dbs.iter().enumerate().all(|(i, db)| {
+                    if Some(i) == skip {
+                        return true;
+                    }
+                    db.query("SELECT label FROM t_kill_update WHERE id = 16")
+                        .ok()
+                        .and_then(|r| r.rows.first().and_then(|row| row.first()).cloned())
+                        .and_then(|v| v.as_str().map(str::to_string))
+                        .as_deref()
+                        == Some(want)
+                });
+                if all_match {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "surviving replicas did not converge to label '{want}'"
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait_survivors_label(None, "16");
+
+        // Re-check current leader right before arming abrupt termination.
+        let (old_leader, old_term) = live_leader(None).unwrap_or((old_leader, old_term));
+        let update_sql = "ALTER TABLE t_kill_update UPDATE label = concat(label, '_u') WHERE id = 16";
+        nodes[old_leader].set_test_kill_after_next_propose_reply_drop(true);
+
+        let err = router
+            .propose_ddl_quorum(0, update_sql.into(), None, Duration::from_secs(10))
+            .expect_err("leader termination after replicate and before reply must return outcome-unknown");
+        assert!(
+            ShardLeaderRouter::is_propose_outcome_unknown(&err),
+            "expected outcome-unknown error, got {err:?}"
+        );
+
+        // Surviving followers must elect a brand-new leader in a strictly higher Raft term.
+        let election_deadline = Instant::now() + Duration::from_secs(8);
+        let (new_leader, new_term) = loop {
+            if let Some((idx, term)) = live_leader(Some(old_leader))
+                && term > old_term
+            {
+                break (idx, term);
+            }
+            assert!(
+                Instant::now() < election_deadline,
+                "surviving followers did not elect a new leader after old leader {old_leader} died"
+            );
+            thread::sleep(Duration::from_millis(25));
+        };
+        assert_ne!(new_leader, old_leader);
+        assert!(new_term > old_term);
+
+        // New leader commits its term no-op and both surviving replicas hold "16_u", never "16_u_u".
+        wait_survivors_label(Some(old_leader), "16_u");
+
+        // Verify the new leader's Raft log contains the concat UPDATE entry exactly once.
+        let update_entries = groups[new_leader]
+            .runtime
+            .lock()
+            .unwrap()
+            .node
+            .log
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    MultiRaftCmd::from_bytes(&entry.command),
+                    Ok(MultiRaftCmd::ExecuteDdl { ref sql, .. }) if sql == update_sql
+                )
+            })
+            .count();
+        assert_eq!(
+            update_entries, 1,
+            "new leader log must contain the concat UPDATE exactly once (never resent)"
+        );
+
+        nodes[old_leader].cleanup_after_test_kill();
+        for n in &nodes {
+            n.stop();
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ambiguous_row_mutation_update_never_resends_or_double_applies() {
+        let dir = temp_dir("no_double_update");
+        let mut nodes = Vec::new();
+        let mut dbs = Vec::new();
+        let mut groups = Vec::new();
+        let mut addrs = Vec::new();
+
+        for i in 1..=3u64 {
+            let mut cfg = MultiRaftNodeConfig::new(i, "127.0.0.1:0", dir.join(format!("n{i}")));
+            cfg.heartbeat_ms = 40;
+            cfg.election_timeout_ms = 240;
+            cfg.peer_auth_token = None;
+            let node = MultiRaftClusterNode::spawn(cfg).unwrap();
+            addrs.push(node.addr().to_string());
+            nodes.push(node);
+            dbs.push(Arc::new(
+                TrajectDb::open(DbConfig::new(dir.join(format!("db{i}")))).unwrap(),
+            ));
+        }
+        for i in 0..3 {
+            let mut peers = HashMap::new();
+            for (j, addr) in addrs.iter().enumerate() {
+                if j != i {
+                    peers.insert(j as u64 + 1, addr.clone());
+                }
+            }
+            let g = nodes[i]
+                .add_shard(0, peers, dbs[i].clone(), None)
+                .unwrap();
+            groups.push(g);
+        }
+
+        let leader_pos = || {
+            groups
+                .iter()
+                .position(|g| g.status().is_ok_and(|s| s.role == RaftRole::Leader))
+        };
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while leader_pos().is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let mut replicas = HashMap::new();
+        replicas.insert(
+            0u32,
+            (0..3)
+                .map(|i| ShardReplicaEndpoint::new(i as u64 + 1, 0, &addrs[i], &addrs[i]))
+                .collect::<Vec<_>>(),
+        );
+        let router = ShardLeaderRouter::with_replicas(replicas, None, "");
+
+        router
+            .propose_ddl_quorum(
+                0,
+                "CREATE TABLE t_no_double (id Int64, label String) ENGINE = MergeTree ORDER BY id"
+                    .into(),
+                None,
+                Duration::from_secs(10),
+            )
+            .expect("CREATE TABLE commits");
+        router
+            .propose_custom_rows_quorum(
+                0,
+                "t_no_double".into(),
+                r#"[{"id":16,"label":"16"}]"#.into(),
+                None,
+                Duration::from_secs(10),
+            )
+            .expect("initial insert commits");
+
+        let wait_label = |want: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let all_match = dbs.iter().all(|db| {
+                    db.query("SELECT label FROM t_no_double WHERE id = 16")
+                        .ok()
+                        .and_then(|r| r.rows.first().and_then(|row| row.first()).cloned())
+                        .and_then(|v| v.as_str().map(str::to_string))
+                        .as_deref()
+                        == Some(want)
+                });
+                if all_match {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "replicas did not converge to label '{want}'"
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait_label("16");
+
+        // 1. Direct ExecuteDdl row mutation: leader commits and drops reply before responding.
+        // Router must NOT resend; label must become "16_u", never "16_u_u".
+        let leader = leader_pos().expect("leader elected");
+        let log_before = groups[leader].status().unwrap().log_len;
+        nodes[leader].set_test_drop_next_propose_reply(true);
+        let err = router
+            .propose_ddl_quorum(
+                0,
+                "ALTER TABLE t_no_double UPDATE label = concat(label, '_u') WHERE id = 16".into(),
+                None,
+                Duration::from_secs(10),
+            )
+            .expect_err("ambiguous row mutation must not succeed with a retry");
+        assert!(
+            ShardLeaderRouter::is_propose_outcome_unknown(&err),
+            "expected outcome-unknown error, got {err:?}"
+        );
+        wait_label("16_u");
+        assert_eq!(
+            groups[leader].status().unwrap().log_len,
+            log_before + 1,
+            "the UPDATE must be appended exactly once"
+        );
+
+        // 2. ApplyLocalHttpWrite without Idempotency-Key: same leader reply drop must not resend.
+        let leader = leader_pos().expect("leader elected");
+        let log_before = groups[leader].status().unwrap().log_len;
+        nodes[leader].set_test_drop_next_propose_reply(true);
+        let err = router
+            .propose_local_http_write_quorum(
+                0,
+                "POST".into(),
+                "/api/v1/query".into(),
+                String::new(),
+                br#"{"query":"ALTER TABLE t_no_double UPDATE label = concat(label, '_v') WHERE id = 16"}"#,
+                BTreeMap::new(),
+                None,
+                Duration::from_secs(10),
+            )
+            .expect_err("ambiguous local HTTP write without Idempotency-Key must not retry");
+        assert!(
+            ShardLeaderRouter::is_propose_outcome_unknown(&err),
+            "expected outcome-unknown error, got {err:?}"
+        );
+        wait_label("16_u_v");
+        assert_eq!(
+            groups[leader].status().unwrap().log_len,
+            log_before + 1,
+            "the HTTP-replicated UPDATE must be appended exactly once"
+        );
+
+        // 3. When the cached replica is already unreachable (nothing sent), failover still works.
+        let dead_addr = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().to_string()
+        };
+        let mut failover_replicas = HashMap::new();
+        failover_replicas.insert(
+            0u32,
+            vec![
+                ShardReplicaEndpoint::new(99, 0, &dead_addr, &dead_addr),
+                ShardReplicaEndpoint::new(1, 0, &addrs[0], &addrs[0]),
+                ShardReplicaEndpoint::new(2, 0, &addrs[1], &addrs[1]),
+                ShardReplicaEndpoint::new(3, 0, &addrs[2], &addrs[2]),
+            ],
+        );
+        let failover_router = ShardLeaderRouter::with_replicas(failover_replicas, None, "");
+        failover_router
+            .tracker()
+            .update_leader(0, 99, &dead_addr, 1);
+        failover_router
+            .propose_ddl_quorum(
+                0,
+                "ALTER TABLE t_no_double UPDATE label = concat(label, '_w') WHERE id = 16".into(),
+                None,
+                Duration::from_secs(10),
+            )
+            .expect("unreachable cached leader was sent nothing, so failover must commit");
+        wait_label("16_u_v_w");
+
+        for n in &nodes {
+            n.stop();
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

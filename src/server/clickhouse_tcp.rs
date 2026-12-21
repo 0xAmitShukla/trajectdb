@@ -8021,6 +8021,11 @@ fn map_db_error_to_clickhouse_code(err: &DbError) -> i32 {
                 CH_ERR_BAD_ARGUMENTS
             }
         }
+        DbError::Timeout(_)
+            if crate::cluster::multi_raft::ShardLeaderRouter::is_propose_outcome_unknown(err) =>
+        {
+            CH_ERR_UNKNOWN_EXCEPTION
+        }
         DbError::Timeout(_) => CH_ERR_TIMEOUT_EXCEEDED,
         DbError::QueryCancelled(_) => CH_ERR_QUERY_WAS_CANCELLED,
         DbError::ResourceExhausted(msg) => {

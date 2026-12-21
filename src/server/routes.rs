@@ -7793,6 +7793,11 @@ fn map_db_error_to_clickhouse_http(err: &crate::error::DbError) -> (u16, i32) {
                 (400, CH_ERR_BAD_ARGUMENTS)
             }
         }
+        DbError::Timeout(_)
+            if crate::cluster::multi_raft::ShardLeaderRouter::is_propose_outcome_unknown(err) =>
+        {
+            (500, CH_HTTP_ERR_UNKNOWN_EXCEPTION)
+        }
         DbError::Timeout(_) => (504, CH_ERR_TIMEOUT_EXCEEDED),
         DbError::QueryCancelled(_) => (499, CH_ERR_QUERY_WAS_CANCELLED),
         DbError::ResourceExhausted(msg) => {
@@ -26089,6 +26094,14 @@ mod edge_sync_tests {
         ));
         assert_eq!(
             map_db_error_to_clickhouse_http(&unknown),
+            (500, CH_HTTP_ERR_UNKNOWN_EXCEPTION)
+        );
+        let non_resend = DbError::Timeout(format!(
+            "{} for shard 0: the command was not resent",
+            crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_MSG
+        ));
+        assert_eq!(
+            map_db_error_to_clickhouse_http(&non_resend),
             (500, CH_HTTP_ERR_UNKNOWN_EXCEPTION)
         );
 
