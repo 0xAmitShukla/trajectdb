@@ -868,4 +868,83 @@ mod tests {
         }
         fs::remove_dir_all(dir).unwrap();
     }
+
+    /// A process crash or restart mid-SHRED (after `reserve_and_remove` persisted a `pending = true`
+    /// ledger record and removed the key from the vault, while custom-table WAL frames sealed under
+    /// that key still sit on disk) must reopen cleanly via `wal_replay_retired_named_keys`, keep the
+    /// pending key out of the post-open `retired_named_keys` maintenance set, preserve unencrypted
+    /// columns, and allow retrying `SHRED ENCRYPTION KEY` to finalize the retirement.
+    #[test]
+    fn mid_shred_crash_restart_with_custom_table_wal_reopens_and_completes_shred() {
+        let dir = std::env::temp_dir().join(SpanId::new_random().to_hex());
+        let open = || {
+            let mut config = DbConfig::new(&dir);
+            config.key_ring = Some(KeyRing::new(1, [0x42; 32]));
+            TrajectDb::open(config).unwrap()
+        };
+        {
+            let db = open();
+            db.query("CREATE ENCRYPTION KEY 'pii'").unwrap();
+            db.query(
+                "CREATE TABLE ct_mid_shred (id Int64, label String, secret String ENCRYPTED WITH KEY 'pii') ENGINE = MergeTree ORDER BY id",
+            )
+            .unwrap();
+            db.query("INSERT INTO ct_mid_shred VALUES (1, 'alpha', 's1'), (2, 'beta', 's2')")
+                .unwrap();
+            // Simulate a crash right after vault key removal while the pending retirement record is
+            // durable and the unflushed custom-table WAL still contains frames sealed under 'pii'.
+            let guard = db.kms_vault_lock.lock().unwrap();
+            let (ring, _) = db.ensure_named_key_ring().unwrap();
+            let pending = db
+                .reserve_and_remove(&guard, &ring, "pii")
+                .unwrap()
+                .expect("pending reservation created");
+            assert!(pending.pending);
+        }
+        {
+            // Reopen must succeed even though 'pii' is pending and no longer in the vault.
+            let db = open();
+            assert!(
+                !db.is_named_key_retired("pii"),
+                "pending retirement must not report as committed retired"
+            );
+            assert!(
+                !db.custom_tables().is_retired_named_key("pii"),
+                "pending retirement must not enter the post-open retired_named_keys maintenance set"
+            );
+            let visible = db
+                .query("SELECT id, label FROM ct_mid_shred ORDER BY id")
+                .unwrap();
+            assert_eq!(visible.rows.len(), 2);
+            assert_eq!(visible.rows[0][1].as_str(), Some("alpha"));
+            assert_eq!(visible.rows[1][1].as_str(), Some("beta"));
+            assert!(
+                db.query("SELECT secret FROM ct_mid_shred").is_err(),
+                "shredded column must remain unreadable after mid-SHRED reopen"
+            );
+            assert!(matches!(
+                db.prove_erasure("pii"),
+                Err(DbError::InvalidArgument(m)) if m.contains("pending")
+            ));
+
+            // Retrying SHRED completes the pending retirement and flushes affected tables.
+            db.query("SHRED ENCRYPTION KEY 'pii'").unwrap();
+            assert!(db.is_named_key_retired("pii"));
+            assert!(db.custom_tables().is_retired_named_key("pii"));
+            let receipt = db.prove_erasure("pii").unwrap();
+            assert_eq!(receipt.key_version, 1);
+        }
+        {
+            // A subsequent restart sees the committed retirement and keeps unencrypted columns.
+            let db = open();
+            assert!(db.is_named_key_retired("pii"));
+            assert!(db.custom_tables().is_retired_named_key("pii"));
+            let visible = db
+                .query("SELECT id, label FROM ct_mid_shred ORDER BY id")
+                .unwrap();
+            assert_eq!(visible.rows.len(), 2);
+            assert!(db.query("SELECT secret FROM ct_mid_shred").is_err());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
