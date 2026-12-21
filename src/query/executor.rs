@@ -31463,6 +31463,7 @@ fn execute_select_leaf_inner(
         // `try_vectorized_entity_rollup`!
         if !all_hints.trajectory_patterns.is_empty()
             && !lww_active
+            && (legacy_traj_eval || non_main_branch.is_none())
             && all_hints
                 .trajectory_patterns
                 .iter()
@@ -107669,6 +107670,8 @@ mod tests {
                 .contains("time_bucket width must be a positive integer in milliseconds"),
             "{err}"
         );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Inside a Multi-Raft entry or migration guard, `TRAJECTORY` reads (both policy-free and
