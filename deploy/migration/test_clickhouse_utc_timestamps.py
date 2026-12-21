@@ -1689,6 +1689,195 @@ class TestResumeUpgradeCursorGuardAndSpanTypeGating(unittest.TestCase):
                 mig.run_migration = orig
             self.assertEqual(rc, 1)
 
+    def test_non_resume_restart_on_legacy_journal_clears_legacy_rows_even_if_discover_fails(self):
+        # Simulate a legacy checkpoint DB with 2026-01-02 and 2026-01-03 marked completed under
+        # a non-UTC server timezone. A non-resume restart fails BEFORE discovering/migrating any
+        # partition (ClickHouse unreachable). Legacy completed rows MUST be cleared atomically
+        # with stamping `utc_iso_v1`, so a subsequent `--resume` migrates every UTC day.
+        rows = [
+            {
+                "id": "0000000000000001",
+                "trace_id": "00000000000000000000000000000001",
+                "start_time": "2026-01-02T10:00:00.000000000Z",
+            },
+            {
+                "id": "0000000000000002",
+                "trace_id": "00000000000000000000000000000001",
+                "start_time": "2026-01-02T19:00:00.000000000Z",
+            },
+            {
+                "id": "0000000000000003",
+                "trace_id": "00000000000000000000000000000001",
+                "start_time": "2026-01-03T01:00:00.000000000Z",
+            },
+        ]
+
+        class UnreachableCH(mig.ClickHouseClient):
+            def __init__(self) -> None:
+                super().__init__(base_url="http://127.0.0.1:8123", database="default")
+
+            def get_table_column_types(self, table: str) -> List[Tuple[str, str, str]]:
+                return [("start_time", "DateTime64(9)", "")]
+
+            def discover_partitions(
+                self, table: str, effective_cutoff_ts: str = "", cutoff_ts_col: str = ""
+            ) -> Tuple[str, List[Tuple[str, int]]]:
+                raise RuntimeError("ClickHouse unreachable during discover_partitions")
+
+        ch_ok = self._make_sqlite_spans_date_partition_ch("DateTime64(9)", rows)
+        ingested: List[Dict[str, Any]] = []
+
+        class RecordingSpanTDB(mig.TrajectDbClient):
+            def __init__(self) -> None:
+                super().__init__(base_url="http://127.0.0.1:4318")
+
+            def ingest_spans_batch(
+                self, spans: Sequence[Dict[str, Any]], idempotency_key: str
+            ) -> Tuple[str, str]:
+                ingested.extend(dict(s) for s in spans)
+                return ("", "ok")
+
+        tdb = RecordingSpanTDB()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                ckpt = Path(td) / "legacy_restart_discover_fail.sqlite"
+                journal = mig.CheckpointJournal(ckpt)
+                try:
+                    journal._conn.execute(
+                        "INSERT INTO checkpoint_meta (meta_key, meta_value) "
+                        "VALUES ('ch_database', 'default'), ('effective_cutoff_ts', '')"
+                    )
+                    journal._conn.commit()
+                    journal.upsert_partition("spans", "2026-01-02", 1, "completed")
+                    journal.upsert_partition("spans", "2026-01-03", 1, "completed")
+                    journal.record_batch(
+                        "spans", "2026-01-02", 0, 1, "completed", "sha-leg", "idem-leg"
+                    )
+
+                    # 1. Non-resume restart fails at discover_partitions before any partition runs.
+                    with self.assertRaisesRegex(RuntimeError, "ClickHouse unreachable"):
+                        mig.run_migration(
+                            ch=UnreachableCH(),
+                            tdb=tdb,
+                            journal=journal,
+                            tables=["spans"],
+                            batch_size=10,
+                            workers=1,
+                            resume=False,
+                        )
+                    self.assertTrue(journal.is_utc_journal())
+                    self.assertFalse(journal.has_table_progress("spans"))
+                    self.assertFalse(journal.is_partition_completed("spans", "2026-01-02"))
+                    self.assertFalse(journal.is_partition_completed("spans", "2026-01-03"))
+
+                    # 2. Subsequent --resume migrates every UTC day with zero legacy skips.
+                    report = mig.run_migration(
+                        ch=ch_ok,
+                        tdb=tdb,
+                        journal=journal,
+                        tables=["spans"],
+                        batch_size=10,
+                        workers=1,
+                        resume=True,
+                    )
+                finally:
+                    journal.close()
+        finally:
+            ch_ok.close()
+
+        self.assertEqual(report["rows_skipped"], 0)
+        self.assertEqual(report["rows_migrated"], len(rows))
+        self.assertEqual(
+            [(s["span_id"], s["start_ns"]) for s in ingested],
+            [(r["id"], mig.parse_timestamp_to_ns(r["start_time"])) for r in rows],
+        )
+
+    def test_non_resume_restart_interrupted_after_day1_does_not_skip_legacy_day2_on_resume(self):
+        # Legacy DB had both 2026-01-02 and 2026-01-03 marked completed. Non-resume restart
+        # migrates UTC 2026-01-02, crashes on UTC 2026-01-03. Subsequent --resume MUST skip only
+        # the newly migrated UTC 2026-01-02 and MUST migrate all rows of UTC 2026-01-03.
+        rows = [
+            {
+                "id": "0000000000000001",
+                "trace_id": "00000000000000000000000000000001",
+                "start_time": "2026-01-02T10:00:00.000000000Z",
+            },
+            {
+                "id": "0000000000000002",
+                "trace_id": "00000000000000000000000000000001",
+                "start_time": "2026-01-02T19:00:00.000000000Z",
+            },
+            {
+                "id": "0000000000000003",
+                "trace_id": "00000000000000000000000000000001",
+                "start_time": "2026-01-03T01:00:00.000000000Z",
+            },
+        ]
+        ch = self._make_sqlite_spans_date_partition_ch("DateTime64(9)", rows)
+        ingested: List[Dict[str, Any]] = []
+
+        class FailOnSecondCallTDB(mig.TrajectDbClient):
+            def __init__(self) -> None:
+                super().__init__(base_url="http://127.0.0.1:4318")
+                self.calls = 0
+
+            def ingest_spans_batch(
+                self, spans: Sequence[Dict[str, Any]], idempotency_key: str
+            ) -> Tuple[str, str]:
+                self.calls += 1
+                if self.calls == 2:
+                    raise RuntimeError("injected crash on day 2")
+                ingested.extend(dict(s) for s in spans)
+                return ("", "ok")
+
+        tdb = FailOnSecondCallTDB()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                ckpt = Path(td) / "legacy_restart_mid_fail.sqlite"
+                journal = mig.CheckpointJournal(ckpt)
+                try:
+                    journal._conn.execute(
+                        "INSERT INTO checkpoint_meta (meta_key, meta_value) "
+                        "VALUES ('ch_database', 'default'), ('effective_cutoff_ts', '')"
+                    )
+                    journal._conn.commit()
+                    journal.upsert_partition("spans", "2026-01-02", 1, "completed")
+                    journal.upsert_partition("spans", "2026-01-03", 1, "completed")
+
+                    with self.assertRaisesRegex(RuntimeError, "injected crash on day 2"):
+                        mig.run_migration(
+                            ch=ch,
+                            tdb=tdb,
+                            journal=journal,
+                            tables=["spans"],
+                            batch_size=10,
+                            workers=1,
+                            resume=False,
+                        )
+                    self.assertTrue(journal.is_partition_completed("spans", "2026-01-02"))
+                    self.assertFalse(journal.is_partition_completed("spans", "2026-01-03"))
+
+                    report = mig.run_migration(
+                        ch=ch,
+                        tdb=tdb,
+                        journal=journal,
+                        tables=["spans"],
+                        batch_size=10,
+                        workers=1,
+                        resume=True,
+                    )
+                finally:
+                    journal.close()
+        finally:
+            ch.close()
+
+        self.assertEqual(report["rows_skipped"], 2)
+        self.assertEqual(report["rows_migrated"], 1)
+        self.assertEqual(
+            [(s["span_id"], s["start_ns"]) for s in ingested],
+            [(r["id"], mig.parse_timestamp_to_ns(r["start_time"])) for r in rows],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

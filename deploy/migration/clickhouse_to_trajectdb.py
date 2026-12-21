@@ -1122,6 +1122,13 @@ class CheckpointJournal:
                     self._conn.execute("SELECT 1 FROM partition_state LIMIT 1").fetchone()
                     or self._conn.execute("SELECT 1 FROM checkpoints LIMIT 1").fetchone()
                 )
+                if not resume:
+                    # A non-resume run starts fresh: clear any prior partition/batch state in the
+                    # same transaction before stamping `timestamp_tz_mode='utc_iso_v1'`, so an
+                    # interrupted non-resume restart on a legacy checkpoint DB cannot leave
+                    # pre-UTC completed day keys behind under the UTC marker.
+                    self._conn.execute("DELETE FROM partition_state")
+                    self._conn.execute("DELETE FROM checkpoints")
                 self._conn.execute(
                     "INSERT INTO checkpoint_meta (meta_key, meta_value) VALUES ('ch_database', ?) "
                     "ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value",
