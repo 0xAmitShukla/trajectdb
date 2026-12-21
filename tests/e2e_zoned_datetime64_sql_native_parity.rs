@@ -8,28 +8,36 @@
 //! - Native-ingested `DateTime` / `DateTime64` cells remain stored internally as `Int64` UTC
 //!   epoch nanoseconds (preserving `ReplacingMergeTree` keys and integer fast paths).
 //! - HTTP `JSONEachRow` renders SQL-inserted and Native-inserted rows identically for
-//!   `DateTime` and `DateTime64(P)` with `P < 9`.
-//! - At apply level 1 (`APPLY_LEVEL_MAX = 1`, the highest level defined in this build),
-//!   integer-typed wire columns on ClickHouse Native TCP and HTTP `FORMAT Native` stay raw
-//!   integers unchanged across single-node and Multi-Raft. Scaling custom-table epoch-integer
-//!   inputs by the target column's declared unit (refusing out-of-range overflow instead of
-//!   saturating) is reserved for apply level 2.
+//!   `DateTime` and `DateTime64(P)` with `P < 9` (single-node and coordinator scatter-gather).
+//! - Integer-typed wire columns (`UInt8..=UInt64`, `Int8..=Int64`) targeting `DateTime` /
+//!   `DateTime64(P)` remain stored as supplied without automatic rescaling across SQL `INSERT`,
+//!   single-node Native TCP, coordinator Native TCP, and HTTP `FORMAT Native` at both apply
+//!   level 1 and apply level 2 (`APPLY_LEVEL_MAX = 2`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use trajectdb::cluster::apply_level::{
-    ApplyLevelScope, LEVEL_CLICKHOUSE_NATIVE_DATETIME_UNIT_SCALE,
+use trajectdb::cluster::apply_level::{APPLY_LEVEL_MAX, ApplyLevelScope};
+use trajectdb::cluster::coordinator::{
+    CoordinatorClickHouseHandler, CoordinatorConfig, parse_shard_spec,
+    spawn_coordinator_with_config,
 };
+use trajectdb::cluster::multi_raft::{
+    MultiRaftClusterNode, MultiRaftNodeConfig, ShardLeaderRouter, ShardRaftConfig,
+    ShardReplicaEndpoint,
+};
+use trajectdb::cluster::raft::RaftRole;
 use trajectdb::codec::json::{self, JsonValue};
 use trajectdb::engine::{DbConfig, TrajectDb};
 use trajectdb::model::ids::SpanId;
 use trajectdb::server::clickhouse_tcp::{
-    read_ch_string, read_varint, spawn_clickhouse_tcp_server, write_ch_string, write_varint,
+    ClickHouseTcpConfig, read_ch_string, read_varint, spawn_clickhouse_tcp_server,
+    spawn_clickhouse_tcp_server_with_handler, write_ch_string, write_varint,
 };
 use trajectdb::server::http::{HttpRequest, spawn_server};
 use trajectdb::server::routes::handle_request;
@@ -54,7 +62,7 @@ fn temp_dir(label: &str) -> DirGuard {
 fn http_post(addr: &str, body: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).expect("connect http");
     stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
+        .set_read_timeout(Some(Duration::from_secs(15)))
         .unwrap();
     let req = format!(
         "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -527,8 +535,8 @@ fn test_zoned_datetime64_sql_and_native_tcp_insert_parity() {
 }
 
 #[test]
-fn test_http_native_epoch_integer_unit_scaling_and_rmt_dedup() {
-    let dir = temp_dir("http_native_epoch");
+fn test_http_native_raw_integers_and_typed_datetime_rmt_dedup() {
+    let dir = temp_dir("http_native_raw");
     let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
     let tcp_srv = spawn_clickhouse_tcp_server("127.0.0.1:0", db.clone()).unwrap();
 
@@ -547,8 +555,9 @@ fn test_http_native_epoch_integer_unit_scaling_and_rmt_dedup() {
     let ms: i64 = 1_797_597_296_789;
     let us: i64 = 1_797_597_296_789_123;
     let ns: i64 = 1_797_597_296_789_123_456;
+    let raw_ns_in_ms: i64 = 1_797_597_296_789_000_000;
 
-    let make_req = |id: i32| {
+    let make_int_req = |id: i32, ts_ms_val: i64| {
         let mut blk = Vec::new();
         write_varint(&mut blk, 5).unwrap(); // ncols
         write_varint(&mut blk, 1).unwrap(); // nrows
@@ -560,7 +569,7 @@ fn test_http_native_epoch_integer_unit_scaling_and_rmt_dedup() {
         blk.extend_from_slice(&s.to_le_bytes());
         write_ch_string(&mut blk, "ts_ms").unwrap();
         write_ch_string(&mut blk, "Int64").unwrap();
-        blk.extend_from_slice(&ms.to_le_bytes());
+        blk.extend_from_slice(&ts_ms_val.to_le_bytes());
         write_ch_string(&mut blk, "ts_us").unwrap();
         write_ch_string(&mut blk, "Int64").unwrap();
         blk.extend_from_slice(&us.to_le_bytes());
@@ -576,48 +585,54 @@ fn test_http_native_epoch_integer_unit_scaling_and_rmt_dedup() {
         }
     };
 
-    // Single-node default (APPLY_LEVEL_MAX = 1): raw integers preserved untouched.
-    let resp = handle_request(&db, &make_req(0));
+    // Single-node default (APPLY_LEVEL_MAX = 2): integer-typed wire columns stay raw untouched,
+    // including v1.12.0-style Int64 nanoseconds sent into DateTime64(3).
+    assert_eq!(APPLY_LEVEL_MAX, 2);
+    let resp = handle_request(&db, &make_int_req(0, raw_ns_in_ms));
     assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
 
-    // Apply level 1 (rolling-upgrade compatibility): raw integers preserved untouched.
+    // Apply level 1: integer-typed wire columns stay raw untouched.
     {
         let _lvl = ApplyLevelScope::enter(1);
-        let resp = handle_request(&db, &make_req(1));
+        let resp = handle_request(&db, &make_int_req(1, ms));
         assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
     }
 
-    // Apply level 2: epoch integers scaled by each column's declared unit to UTC nanoseconds.
+    // Apply level 2: integer-typed wire columns stay raw untouched (no refusal on raw ns).
     {
-        let _lvl = ApplyLevelScope::enter(LEVEL_CLICKHOUSE_NATIVE_DATETIME_UNIT_SCALE);
-        let resp = handle_request(&db, &make_req(2));
+        let _lvl = ApplyLevelScope::enter(2);
+        let resp = handle_request(&db, &make_int_req(2, raw_ns_in_ms));
         assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
-
-        // Out-of-range integer timestamp is refused instead of saturating to i64::MAX.
-        let mut overflow_blk = Vec::new();
-        write_varint(&mut overflow_blk, 2).unwrap();
-        write_varint(&mut overflow_blk, 1).unwrap();
-        write_ch_string(&mut overflow_blk, "id").unwrap();
-        write_ch_string(&mut overflow_blk, "Int32").unwrap();
-        overflow_blk.extend_from_slice(&3i32.to_le_bytes());
-        write_ch_string(&mut overflow_blk, "ts_ms").unwrap();
-        write_ch_string(&mut overflow_blk, "Int64").unwrap();
-        overflow_blk.extend_from_slice(&1_797_597_296_789_000_000i64.to_le_bytes());
-        let overflow_req = HttpRequest {
-            method: "POST".into(),
-            path: "/".into(),
-            query: "query=INSERT%20INTO%20epoch_native%20FORMAT%20Native".into(),
-            headers: HashMap::new(),
-            body: overflow_blk,
-        };
-        let resp = handle_request(&db, &overflow_req);
-        assert!(
-            resp.status >= 400,
-            "expected error on out-of-range scaling, got {}: {}",
-            resp.status,
-            String::from_utf8_lossy(&resp.body)
-        );
     }
+
+    // Wire columns typed as DateTime / DateTime64(P) decode directly to UTC epoch nanoseconds.
+    let mut typed_blk = Vec::new();
+    write_varint(&mut typed_blk, 5).unwrap();
+    write_varint(&mut typed_blk, 1).unwrap();
+    write_ch_string(&mut typed_blk, "id").unwrap();
+    write_ch_string(&mut typed_blk, "Int32").unwrap();
+    typed_blk.extend_from_slice(&3i32.to_le_bytes());
+    write_ch_string(&mut typed_blk, "ts_s").unwrap();
+    write_ch_string(&mut typed_blk, "DateTime('UTC')").unwrap();
+    typed_blk.extend_from_slice(&s.to_le_bytes());
+    write_ch_string(&mut typed_blk, "ts_ms").unwrap();
+    write_ch_string(&mut typed_blk, "DateTime64(3)").unwrap();
+    typed_blk.extend_from_slice(&ms.to_le_bytes());
+    write_ch_string(&mut typed_blk, "ts_us").unwrap();
+    write_ch_string(&mut typed_blk, "DateTime64(6)").unwrap();
+    typed_blk.extend_from_slice(&us.to_le_bytes());
+    write_ch_string(&mut typed_blk, "ts_ns").unwrap();
+    write_ch_string(&mut typed_blk, "DateTime64(9)").unwrap();
+    typed_blk.extend_from_slice(&ns.to_le_bytes());
+    let typed_req = HttpRequest {
+        method: "POST".into(),
+        path: "/".into(),
+        query: "query=INSERT%20INTO%20epoch_native%20FORMAT%20Native".into(),
+        headers: HashMap::new(),
+        body: typed_blk,
+    };
+    let resp = handle_request(&db, &typed_req);
+    assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
 
     let r0 = db
         .query("SELECT ts_s, ts_ms, ts_us, ts_ns FROM epoch_native WHERE id = 0")
@@ -626,7 +641,7 @@ fn test_http_native_epoch_integer_unit_scaling_and_rmt_dedup() {
         r0.rows,
         vec![vec![
             JsonValue::Int(i64::from(s)),
-            JsonValue::Int(ms),
+            JsonValue::Int(raw_ns_in_ms),
             JsonValue::Int(us),
             JsonValue::Int(ns),
         ]]
@@ -650,6 +665,19 @@ fn test_http_native_epoch_integer_unit_scaling_and_rmt_dedup() {
         .unwrap();
     assert_eq!(
         r2.rows,
+        vec![vec![
+            JsonValue::Int(i64::from(s)),
+            JsonValue::Int(raw_ns_in_ms),
+            JsonValue::Int(us),
+            JsonValue::Int(ns),
+        ]]
+    );
+
+    let r3 = db
+        .query("SELECT ts_s, ts_ms, ts_us, ts_ns FROM epoch_native WHERE id = 3")
+        .unwrap();
+    assert_eq!(
+        r3.rows,
         vec![vec![
             JsonValue::Int(i64::from(s) * 1_000_000_000),
             JsonValue::Int(ms * 1_000_000),
@@ -727,8 +755,8 @@ fn test_native_tcp_integer_wire_preserves_raw_values_and_rmt_dedup() {
     let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
     let tcp_srv = spawn_clickhouse_tcp_server("127.0.0.1:0", db.clone()).unwrap();
 
-    // 1. Int64 nanoseconds sent over Native TCP into DateTime64(3) stay unchanged (equals dev;
-    //    no silent saturation to i64::MAX and no error at apply level 1).
+    // 1. Int64 nanoseconds sent over Native TCP into DateTime64(3) stay unchanged at
+    //    APPLY_LEVEL_MAX = 2 (matches v1.12.0; no saturation and no InvalidArgument refusal).
     db.query(
         "CREATE TABLE tcp_int_ns (id Int32, ts DateTime64(3)) ENGINE = MergeTree() ORDER BY id",
     )
@@ -761,7 +789,7 @@ fn test_native_tcp_integer_wire_preserves_raw_values_and_rmt_dedup() {
     assert_eq!(stored.rows, vec![vec![JsonValue::Int(raw_ns)]]);
 
     // 2. ReplacingMergeTree(ver) ORDER BY (id, ts): a v1.12.0-shaped UInt32 epoch-second row
-    //    deduplicates cleanly when re-sent as UInt32 over Native TCP at apply level 1.
+    //    deduplicates cleanly when re-sent as UInt32 over Native TCP at APPLY_LEVEL_MAX = 2.
     db.query(
         "CREATE TABLE rmt_int_s (\
             id Int32, \
@@ -819,4 +847,403 @@ fn test_native_tcp_integer_wire_preserves_raw_values_and_rmt_dedup() {
     );
 
     tcp_srv.stop();
+}
+
+fn wait_until(timeout: Duration, desc: &str, mut f: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while !f() {
+        assert!(Instant::now() < deadline, "timed out waiting for: {desc}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn run_cluster_tcp_http_native_parity(label: &str, preserve_downgrade: bool, expected_level: u32) {
+    let dir = temp_dir(label);
+    let mut nodes: Vec<Arc<MultiRaftClusterNode>> = Vec::new();
+    let mut dbs: Vec<Arc<TrajectDb>> = Vec::new();
+    let mut http_srvs = Vec::new();
+
+    for i in 1..=3u64 {
+        let mut cfg = MultiRaftNodeConfig::new(i, "127.0.0.1:0", dir.0.join(format!("mr_{i}")));
+        cfg.heartbeat_ms = 25;
+        cfg.election_timeout_ms = 140;
+        cfg.snapshot_threshold = 4096;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn raft node"));
+    }
+    for (idx, node) in nodes.iter().enumerate() {
+        let nid = (idx + 1) as u64;
+        let db = Arc::new(
+            TrajectDb::open(DbConfig::new(dir.0.join(format!("db_{nid}")))).expect("open db"),
+        );
+        http_srvs.push(spawn_server((*db).clone(), "127.0.0.1:0", 2).expect("spawn shard http"));
+        dbs.push(Arc::clone(&db));
+        let peers: HashMap<u64, String> = nodes
+            .iter()
+            .filter(|n| n.node_id() != nid)
+            .map(|n| (n.node_id(), n.addr().to_string()))
+            .collect();
+        let mut scfg = ShardRaftConfig::new(
+            0,
+            nid,
+            node.addr().to_string(),
+            peers,
+            dir.0.join(format!("mr_{nid}")),
+            db,
+        );
+        scfg.heartbeat_ms = 25;
+        scfg.election_timeout_ms = 140;
+        scfg.preserve_downgrade = preserve_downgrade;
+        node.add_shard_with_config(scfg).expect("attach shard 0");
+    }
+
+    wait_until(
+        Duration::from_secs(12),
+        &format!("{label}: leader elected and all replicas at apply_level={expected_level}"),
+        || {
+            let has_leader = nodes.iter().any(|n| {
+                n.shard_status(0)
+                    .is_ok_and(|s| s.role == RaftRole::Leader && s.commit_index >= 1)
+            });
+            let all_level = nodes.iter().all(|n| {
+                n.shard_status(0)
+                    .is_ok_and(|s| s.apply_level == expected_level)
+            });
+            has_leader && all_level
+        },
+    );
+
+    let mut topology: HashMap<u32, Vec<ShardReplicaEndpoint>> = HashMap::new();
+    topology.insert(
+        0,
+        nodes
+            .iter()
+            .enumerate()
+            .map(|(idx, n)| ShardReplicaEndpoint {
+                node_id: n.node_id(),
+                shard_id: 0,
+                raft_addr: n.addr().to_string(),
+                http_addr: http_srvs[idx].addr.clone(),
+            })
+            .collect(),
+    );
+    let router = Arc::new(ShardLeaderRouter::with_replicas(topology, None, "localhost"));
+    router
+        .propose_ddl_quorum(
+            0,
+            "CREATE TABLE tz_cluster (\
+                id Int32, \
+                src String, \
+                utc DateTime64(3, 'UTC'), \
+                ny DateTime64(3, 'America/New_York'), \
+                dt_ny DateTime('America/New_York')\
+            ) ENGINE = MergeTree() ORDER BY id"
+                .into(),
+            None,
+            Duration::from_secs(6),
+        )
+        .expect("create tz_cluster");
+
+    wait_until(
+        Duration::from_secs(10),
+        &format!("{label}: all replicas see tz_cluster"),
+        || {
+            dbs.iter().all(|db| {
+                db.query("SELECT count() FROM tz_cluster")
+                    .is_ok_and(|r| r.rows.first().and_then(|row| row.first()) == Some(&JsonValue::Int(0)))
+            })
+        },
+    );
+
+    let ring = parse_shard_spec(&format!("0=http://{}", http_srvs[0].addr)).expect("shard ring");
+    let coord = spawn_coordinator_with_config(
+        ring,
+        CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(Arc::clone(&router)),
+    )
+    .expect("spawn coordinator");
+    let coord_tcp = spawn_clickhouse_tcp_server_with_handler(
+        Arc::new(CoordinatorClickHouseHandler::new(coord.state().clone())),
+        ClickHouseTcpConfig::new("127.0.0.1:0"),
+    )
+    .expect("spawn coordinator ch tcp");
+
+    let wall_s: u32 = 1_797_597_296;
+    let wall_ms: i64 = 1_797_597_296_789;
+    let expected_ns: i64 = 1_797_597_296_789_000_000;
+    let expected_s_ns: i64 = i64::from(wall_s) * 1_000_000_000;
+
+    // Row 1: Coordinator Native TCP with typed DateTime / DateTime64 wire columns.
+    let mut ch = ChTcp::connect(coord_tcp.addr());
+    ch.send_query("INSERT INTO tz_cluster (id, src, utc, ny, dt_ny) VALUES");
+    assert_eq!(read_varint(&mut ch.reader).unwrap(), 1);
+    let (schema, _) = ch.read_block();
+    assert_eq!(
+        schema,
+        vec![
+            ("id".into(), "Int32".into()),
+            ("src".into(), "String".into()),
+            ("utc".into(), "DateTime64(3, 'UTC')".into()),
+            ("ny".into(), "DateTime64(3)".into()),
+            ("dt_ny".into(), "DateTime".into()),
+        ],
+        "{label}: unexpected coordinator INSERT schema wire types"
+    );
+    write_varint(&mut ch.writer, 2).unwrap();
+    write_ch_string(&mut ch.writer, "").unwrap();
+    write_varint(&mut ch.writer, 0).unwrap();
+    write_varint(&mut ch.writer, 5).unwrap();
+    write_varint(&mut ch.writer, 1).unwrap();
+    write_ch_string(&mut ch.writer, "id").unwrap();
+    write_ch_string(&mut ch.writer, "Int32").unwrap();
+    ch.writer.write_all(&1i32.to_le_bytes()).unwrap();
+    write_ch_string(&mut ch.writer, "src").unwrap();
+    write_ch_string(&mut ch.writer, "String").unwrap();
+    write_ch_string(&mut ch.writer, "coord_tcp_typed").unwrap();
+    write_ch_string(&mut ch.writer, "utc").unwrap();
+    write_ch_string(&mut ch.writer, "DateTime64(3, 'UTC')").unwrap();
+    ch.writer.write_all(&wall_ms.to_le_bytes()).unwrap();
+    write_ch_string(&mut ch.writer, "ny").unwrap();
+    write_ch_string(&mut ch.writer, "DateTime64(3)").unwrap();
+    ch.writer.write_all(&wall_ms.to_le_bytes()).unwrap();
+    write_ch_string(&mut ch.writer, "dt_ny").unwrap();
+    write_ch_string(&mut ch.writer, "DateTime").unwrap();
+    ch.writer.write_all(&wall_s.to_le_bytes()).unwrap();
+    write_varint(&mut ch.writer, 2).unwrap();
+    write_ch_string(&mut ch.writer, "").unwrap();
+    write_varint(&mut ch.writer, 0).unwrap();
+    write_varint(&mut ch.writer, 0).unwrap();
+    write_varint(&mut ch.writer, 0).unwrap();
+    ch.writer.flush().unwrap();
+    let _ = ch.drain_until_eos();
+
+    // Row 2: Coordinator HTTP FORMAT Native (Multi-Raft replicated) with typed DateTime columns.
+    let mut http_typed = Vec::new();
+    write_varint(&mut http_typed, 5).unwrap();
+    write_varint(&mut http_typed, 1).unwrap();
+    write_ch_string(&mut http_typed, "id").unwrap();
+    write_ch_string(&mut http_typed, "Int32").unwrap();
+    http_typed.extend_from_slice(&2i32.to_le_bytes());
+    write_ch_string(&mut http_typed, "src").unwrap();
+    write_ch_string(&mut http_typed, "String").unwrap();
+    write_ch_string(&mut http_typed, "coord_http_typed").unwrap();
+    write_ch_string(&mut http_typed, "utc").unwrap();
+    write_ch_string(&mut http_typed, "DateTime64(3, 'UTC')").unwrap();
+    http_typed.extend_from_slice(&wall_ms.to_le_bytes());
+    write_ch_string(&mut http_typed, "ny").unwrap();
+    write_ch_string(&mut http_typed, "DateTime64(3)").unwrap();
+    http_typed.extend_from_slice(&wall_ms.to_le_bytes());
+    write_ch_string(&mut http_typed, "dt_ny").unwrap();
+    write_ch_string(&mut http_typed, "DateTime").unwrap();
+    http_typed.extend_from_slice(&wall_s.to_le_bytes());
+    let receipt = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/".into(),
+            "query=INSERT%20INTO%20tz_cluster%20FORMAT%20Native".into(),
+            &http_typed,
+            BTreeMap::new(),
+            None,
+            Duration::from_secs(6),
+        )
+        .expect("propose HTTP FORMAT Native typed insert");
+    assert_eq!(
+        receipt.http_status,
+        Some(200),
+        "{label}: Multi-Raft HTTP FORMAT Native typed insert failed: {receipt:?}"
+    );
+
+    // Row 3: Coordinator Native TCP with integer-typed wire columns (raw ns Int64 into DateTime64(3)
+    // and raw seconds UInt32 into DateTime).
+    ch.send_query("INSERT INTO tz_cluster (id, src, utc, ny, dt_ny) VALUES");
+    assert_eq!(read_varint(&mut ch.reader).unwrap(), 1);
+    let _ = ch.read_block();
+    write_varint(&mut ch.writer, 2).unwrap();
+    write_ch_string(&mut ch.writer, "").unwrap();
+    write_varint(&mut ch.writer, 0).unwrap();
+    write_varint(&mut ch.writer, 5).unwrap();
+    write_varint(&mut ch.writer, 1).unwrap();
+    write_ch_string(&mut ch.writer, "id").unwrap();
+    write_ch_string(&mut ch.writer, "Int32").unwrap();
+    ch.writer.write_all(&3i32.to_le_bytes()).unwrap();
+    write_ch_string(&mut ch.writer, "src").unwrap();
+    write_ch_string(&mut ch.writer, "String").unwrap();
+    write_ch_string(&mut ch.writer, "coord_tcp_int").unwrap();
+    write_ch_string(&mut ch.writer, "utc").unwrap();
+    write_ch_string(&mut ch.writer, "Int64").unwrap();
+    ch.writer.write_all(&expected_ns.to_le_bytes()).unwrap();
+    write_ch_string(&mut ch.writer, "ny").unwrap();
+    write_ch_string(&mut ch.writer, "Int64").unwrap();
+    ch.writer.write_all(&expected_ns.to_le_bytes()).unwrap();
+    write_ch_string(&mut ch.writer, "dt_ny").unwrap();
+    write_ch_string(&mut ch.writer, "UInt32").unwrap();
+    ch.writer.write_all(&wall_s.to_le_bytes()).unwrap();
+    write_varint(&mut ch.writer, 2).unwrap();
+    write_ch_string(&mut ch.writer, "").unwrap();
+    write_varint(&mut ch.writer, 0).unwrap();
+    write_varint(&mut ch.writer, 0).unwrap();
+    write_varint(&mut ch.writer, 0).unwrap();
+    ch.writer.flush().unwrap();
+    let _ = ch.drain_until_eos();
+
+    // Row 4: Coordinator HTTP FORMAT Native (Multi-Raft replicated) with the exact same
+    // integer-typed wire columns — must succeed and store identical raw integers as Row 3.
+    let mut http_int = Vec::new();
+    write_varint(&mut http_int, 5).unwrap();
+    write_varint(&mut http_int, 1).unwrap();
+    write_ch_string(&mut http_int, "id").unwrap();
+    write_ch_string(&mut http_int, "Int32").unwrap();
+    http_int.extend_from_slice(&4i32.to_le_bytes());
+    write_ch_string(&mut http_int, "src").unwrap();
+    write_ch_string(&mut http_int, "String").unwrap();
+    write_ch_string(&mut http_int, "coord_http_int").unwrap();
+    write_ch_string(&mut http_int, "utc").unwrap();
+    write_ch_string(&mut http_int, "Int64").unwrap();
+    http_int.extend_from_slice(&expected_ns.to_le_bytes());
+    write_ch_string(&mut http_int, "ny").unwrap();
+    write_ch_string(&mut http_int, "Int64").unwrap();
+    http_int.extend_from_slice(&expected_ns.to_le_bytes());
+    write_ch_string(&mut http_int, "dt_ny").unwrap();
+    write_ch_string(&mut http_int, "UInt32").unwrap();
+    http_int.extend_from_slice(&wall_s.to_le_bytes());
+    let receipt = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/".into(),
+            "query=INSERT%20INTO%20tz_cluster%20FORMAT%20Native".into(),
+            &http_int,
+            BTreeMap::new(),
+            None,
+            Duration::from_secs(6),
+        )
+        .expect("propose HTTP FORMAT Native int insert");
+    assert_eq!(
+        receipt.http_status,
+        Some(200),
+        "{label}: Multi-Raft HTTP FORMAT Native int insert failed: {receipt:?}"
+    );
+
+    wait_until(
+        Duration::from_secs(10),
+        &format!("{label}: all replicas have all 4 rows"),
+        || {
+            dbs.iter().all(|db| {
+                db.query("SELECT count() FROM tz_cluster")
+                    .is_ok_and(|r| r.rows.first().and_then(|row| row.first()) == Some(&JsonValue::Int(4)))
+            })
+        },
+    );
+
+    // Every replica must hold identical rows:
+    // - Rows 1 & 2 (typed wire DateTime/DateTime64): UTC epoch nanoseconds.
+    // - Rows 3 & 4 (integer-typed wire Int64/UInt32): raw integers, matching TCP and HTTP.
+    let expected_rows = vec![
+        vec![
+            JsonValue::Int(1),
+            JsonValue::Int(expected_ns),
+            JsonValue::Int(expected_ns),
+            JsonValue::Int(expected_s_ns),
+        ],
+        vec![
+            JsonValue::Int(2),
+            JsonValue::Int(expected_ns),
+            JsonValue::Int(expected_ns),
+            JsonValue::Int(expected_s_ns),
+        ],
+        vec![
+            JsonValue::Int(3),
+            JsonValue::Int(expected_ns),
+            JsonValue::Int(expected_ns),
+            JsonValue::Int(i64::from(wall_s)),
+        ],
+        vec![
+            JsonValue::Int(4),
+            JsonValue::Int(expected_ns),
+            JsonValue::Int(expected_ns),
+            JsonValue::Int(i64::from(wall_s)),
+        ],
+    ];
+    for (idx, db) in dbs.iter().enumerate() {
+        let got = db
+            .query("SELECT id, utc, ny, dt_ny FROM tz_cluster ORDER BY id")
+            .unwrap();
+        assert_eq!(
+            got.rows, expected_rows,
+            "{label}: replica {} row mismatch",
+            idx + 1
+        );
+    }
+
+    // Coordinator Native TCP SELECT returns stripped non-UTC wire types and identical ticks.
+    let (cols, tcp_rows) =
+        ch.select("SELECT id, utc, ny, dt_ny FROM tz_cluster WHERE id <= 2 ORDER BY id");
+    assert_eq!(
+        cols,
+        vec![
+            ("id".into(), "Int32".into()),
+            ("utc".into(), "DateTime64(3, 'UTC')".into()),
+            ("ny".into(), "DateTime64(3)".into()),
+            ("dt_ny".into(), "DateTime".into()),
+        ],
+        "{label}: unexpected coordinator Native TCP SELECT wire types"
+    );
+    assert_eq!(
+        tcp_rows,
+        vec![
+            vec![
+                WireVal::I32(1),
+                WireVal::I64(wall_ms),
+                WireVal::I64(wall_ms),
+                WireVal::U32(wall_s),
+            ],
+            vec![
+                WireVal::I32(2),
+                WireVal::I64(wall_ms),
+                WireVal::I64(wall_ms),
+                WireVal::U32(wall_s),
+            ],
+        ]
+    );
+
+    // Coordinator scatter-gather HTTP JSONEachRow renders both typed rows identically.
+    let (st, body) = http_post(
+        &coord.addr,
+        "SELECT id, utc, ny, dt_ny FROM tz_cluster WHERE id <= 2 ORDER BY id FORMAT JSONEachRow",
+    );
+    assert_eq!(st, 200, "{label}: coordinator HTTP JSONEachRow failed: {body}");
+    let parsed: Vec<JsonValue> = body
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| json::parse(l).expect("valid JSONEachRow line"))
+        .collect();
+    assert_eq!(parsed.len(), 2, "{label}: expected 2 JSONEachRow lines: {body}");
+    for row in &parsed {
+        assert_eq!(
+            row.get("utc").and_then(JsonValue::as_str),
+            Some("2026-12-18 12:34:56.789")
+        );
+        assert_eq!(
+            row.get("ny").and_then(JsonValue::as_str),
+            Some("2026-12-18 12:34:56.789")
+        );
+        assert_eq!(
+            row.get("dt_ny").and_then(JsonValue::as_str),
+            Some("2026-12-18 12:34:56")
+        );
+    }
+
+    coord_tcp.stop();
+    coord.stop();
+    for srv in http_srvs {
+        srv.stop();
+    }
+    for node in nodes {
+        node.stop();
+    }
+}
+
+#[test]
+fn test_cluster_coordinator_tcp_and_http_native_parity_at_levels_1_and_2() {
+    run_cluster_tcp_http_native_parity("cluster_l1", true, 1);
+    run_cluster_tcp_http_native_parity("cluster_l2", false, APPLY_LEVEL_MAX);
 }
