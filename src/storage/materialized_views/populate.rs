@@ -573,9 +573,6 @@ impl<'a> Population<'a> {
         for chunk in rows.chunks(256) {
             self.ctx.check()?;
             for row in chunk {
-                if !mv.def.custom_row_matches_live_scope(row) {
-                    continue;
-                }
                 count += usize::from(
                     mv.ingest_row_returning_key(&CustomRowAccessor(row))
                         .is_some(),

@@ -10399,6 +10399,10 @@ struct TableManifest {
     /// Sorted, disjoint `(start_seq, end_seq)` write_seq ranges allocated by in-place
     /// `ALTER TABLE ... UPDATE` rewrites rather than new `INSERT`s.
     update_seq_ranges: Vec<(u64, u64)>,
+    /// Latest Multi-Raft insert batch `(raft_index, step_ordinal, start_seq, end_seq)` per
+    /// `shard_id` so re-applying an already-committed step forwards its exact `write_seq` range
+    /// to downstream incremental materialized views.
+    applied_raft_step_seqs: BTreeMap<u32, (u64, u32, u64, u64)>,
 }
 
 fn record_coalesced_seq_range(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) {
@@ -10488,6 +10492,21 @@ impl TableManifest {
                 })
                 .collect();
             m.insert("update_seq_ranges".into(), JsonValue::Array(arr));
+        }
+        if !self.applied_raft_step_seqs.is_empty() {
+            let mut sm = BTreeMap::new();
+            for (&sid, &(idx, step, s, e)) in &self.applied_raft_step_seqs {
+                sm.insert(
+                    sid.to_string(),
+                    JsonValue::Array(vec![
+                        JsonValue::Int(idx as i64),
+                        JsonValue::Int(i64::from(step)),
+                        JsonValue::Int(s as i64),
+                        JsonValue::Int(e as i64),
+                    ]),
+                );
+            }
+            m.insert("applied_raft_step_seqs".into(), JsonValue::Object(sm));
         }
         JsonValue::Object(m)
     }
@@ -10590,6 +10609,29 @@ impl TableManifest {
                 }
             }
         }
+        let mut applied_raft_step_seqs = BTreeMap::new();
+        if let Some(obj) = v
+            .get("applied_raft_step_seqs")
+            .and_then(|x| x.as_object())
+        {
+            for (k, val) in obj {
+                if let (Ok(sid), Some(arr)) = (k.parse::<u32>(), val.as_array())
+                    && let (Some(idx), Some(step_u64), Some(s), Some(e)) = (
+                        arr.first().and_then(JsonValue::as_u64),
+                        arr.get(1).and_then(JsonValue::as_u64),
+                        arr.get(2).and_then(JsonValue::as_u64),
+                        arr.get(3).and_then(JsonValue::as_u64),
+                    )
+                    && s > 0
+                    && e >= s
+                {
+                    let step = normalize_persisted_raft_step(
+                        u32::try_from(step_u64).unwrap_or(u32::MAX),
+                    );
+                    applied_raft_step_seqs.insert(sid, (idx, step, s, e));
+                }
+            }
+        }
         Ok(Self {
             active_seg_ids,
             next_seg_id: next_seg_id.max(1),
@@ -10599,6 +10641,7 @@ impl TableManifest {
             applied_raft_steps,
             applied_op_ids,
             update_seq_ranges,
+            applied_raft_step_seqs,
         })
     }
 }
@@ -10635,6 +10678,7 @@ struct TableState {
     applied_op_ids: HashMap<String, usize>,
     applied_op_id_order: VecDeque<String>,
     update_seq_ranges: Vec<(u64, u64)>,
+    applied_raft_step_seqs: BTreeMap<u32, (u64, u32, u64, u64)>,
     wal_frames: usize,
     wal_bytes: u64,
     last_scan_segments_total: Arc<AtomicU64>,
@@ -10705,6 +10749,7 @@ impl TableState {
             applied_op_ids: HashMap::new(),
             applied_op_id_order: VecDeque::new(),
             update_seq_ranges: Vec::new(),
+            applied_raft_step_seqs: BTreeMap::new(),
             wal_frames,
             wal_bytes,
             last_scan_segments_total: Arc::new(AtomicU64::new(0)),
@@ -10779,6 +10824,27 @@ impl TableState {
             .or_insert(raft_index);
     }
 
+    fn record_raft_step_seq(
+        &mut self,
+        shard_id: u32,
+        raft_index: u64,
+        step: u32,
+        start_seq: u64,
+        end_seq: u64,
+    ) {
+        if start_seq == 0 || end_seq < start_seq {
+            return;
+        }
+        self.applied_raft_step_seqs
+            .entry(shard_id)
+            .and_modify(|v| {
+                if (raft_index, step) >= (v.0, v.1) {
+                    *v = (raft_index, step, start_seq, end_seq);
+                }
+            })
+            .or_insert((raft_index, step, start_seq, end_seq));
+    }
+
     fn manifest_with_raft_step(&self, raft_step: Option<(u32, u64, u32)>) -> TableManifest {
         let mut applied_raft_indices = self.applied_raft_indices.clone();
         let mut applied_raft_steps = self.applied_raft_steps.clone();
@@ -10805,6 +10871,7 @@ impl TableState {
             applied_raft_steps,
             applied_op_ids: self.applied_op_ids_vec(),
             update_seq_ranges: self.update_seq_ranges.clone(),
+            applied_raft_step_seqs: self.applied_raft_step_seqs.clone(),
         }
     }
 }
@@ -11824,6 +11891,7 @@ impl CustomTableStore {
                 mut applied_raft_steps,
                 mut applied_op_ids_list,
                 update_seq_ranges,
+                mut applied_raft_step_seqs,
             ) = load_table_segments(&table_dir, &schema, key_ring.as_ref())?;
 
             let mut flushed_through_seq = catalog_flushed_seq.max(manifest_flushed_seq).max(1);
@@ -11866,6 +11934,7 @@ impl CustomTableStore {
                     applied_raft_steps: applied_raft_steps.clone(),
                     applied_op_ids: applied_op_ids_list.clone(),
                     update_seq_ranges: update_seq_ranges.clone(),
+                    applied_raft_step_seqs: applied_raft_step_seqs.clone(),
                 };
                 write_table_manifest(&table_dir, &schema.name, &manifest, key_ring.as_ref())?;
                 remove_file_if_exists(&snap_path)?;
@@ -11873,11 +11942,11 @@ impl CustomTableStore {
 
             // Fail closed on ANY WAL replay error (mid-file corruption, bad opcode, decode error,
             // crypto error, or I/O error): never quarantine `.wal` or drop acknowledged rows (`TRA-40`).
-            let (wal_rows, wal_frames, wal_bytes, wal_raft_steps, wal_raft_ops) =
+            let (wal_rows, wal_frames, wal_bytes, wal_raft_steps, wal_raft_ops, wal_raft_step_seqs) =
                 if path_exists_checked(&wal_path)? {
                     replay_wal_file(&wal_path, &schema.name, &schema, key_ring.as_ref())?
                 } else {
-                    (Vec::new(), 0, 0, BTreeMap::new(), Vec::new())
+                    (Vec::new(), 0, 0, BTreeMap::new(), Vec::new(), BTreeMap::new())
                 };
             if table_dir_missing
                 && let Some(reason) =
@@ -11910,6 +11979,16 @@ impl CustomTableStore {
                     .and_modify(|v| *v = (*v).max(idx))
                     .or_insert(idx);
             }
+            for (sid, (idx, step, s, e)) in wal_raft_step_seqs {
+                applied_raft_step_seqs
+                    .entry(sid)
+                    .and_modify(|v| {
+                        if (idx, step) >= (v.0, v.1) {
+                            *v = (idx, step, s, e);
+                        }
+                    })
+                    .or_insert((idx, step, s, e));
+            }
             applied_op_ids_list.extend(wal_raft_ops);
 
             let mut next_seq = flushed_through_seq;
@@ -11940,6 +12019,7 @@ impl CustomTableStore {
             st.applied_raft_indices = applied_raft_indices;
             st.applied_raft_steps = applied_raft_steps;
             st.update_seq_ranges = update_seq_ranges;
+            st.applied_raft_step_seqs = applied_raft_step_seqs;
             // Only the catalog value counts: a table flushed by an older binary has a manifest
             // above 1 and a catalog entry at 1, and needs a catalog record at its next flush.
             st.catalog_records_flush = catalog_flushed_seq > 1;
@@ -13732,7 +13812,13 @@ impl CustomTableStore {
             } else {
                 Vec::new()
             };
-            return Ok((0, false, coerced_out, None));
+            let recorded_seq_range = state
+                .applied_raft_step_seqs
+                .get(&shard_id)
+                .and_then(|&(ridx, stp, s, e)| {
+                    (ridx == raft_index && stp == step).then_some((s, e))
+                });
+            return Ok((0, false, coerced_out, recorded_seq_range));
         }
         if let Some(oid) = op_id
             && let Some(&orig_count) = state.applied_op_ids.get(oid)
@@ -13793,6 +13879,9 @@ impl CustomTableStore {
                 state.memtable.extend(prepared);
                 if let Some((shard_id, raft_index, step)) = raft_step {
                     state.record_raft_step(shard_id, raft_index, step);
+                    if let Some((s, e)) = seq_range {
+                        state.record_raft_step_seq(shard_id, raft_index, step, s, e);
+                    }
                 }
                 if let Some(oid) = op_id {
                     state.record_applied_op_id(oid.to_string(), count);
@@ -14584,6 +14673,7 @@ impl CustomTableStore {
             applied_raft_steps: state.applied_raft_steps.clone(),
             applied_op_ids: state.applied_op_ids_vec(),
             update_seq_ranges: state.update_seq_ranges.clone(),
+            applied_raft_step_seqs: state.applied_raft_step_seqs.clone(),
         };
         if let Err(err) =
             write_table_manifest(&table_dir, &state.schema.name, &new_manifest, kr.as_ref())
@@ -19130,6 +19220,15 @@ impl CustomTableStore {
         self.tables
             .get(table)
             .map(|st| st.applied_raft_steps.clone())
+            .unwrap_or_default()
+    }
+
+    /// Return the coalesced `write_seq` ranges allocated by `ALTER TABLE ... UPDATE` rewrites
+    /// in `table`.
+    pub fn update_seq_ranges(&self, table: &str) -> Vec<(u64, u64)> {
+        self.tables
+            .get(table)
+            .map(|st| st.update_seq_ranges.clone())
             .unwrap_or_default()
     }
 
@@ -29207,6 +29306,7 @@ impl CustomTableStore {
             applied_raft_steps: state.applied_raft_steps.clone(),
             applied_op_ids: state.applied_op_ids_vec(),
             update_seq_ranges: state.update_seq_ranges.clone(),
+            applied_raft_step_seqs: state.applied_raft_step_seqs.clone(),
         };
         if let Err(err) =
             write_table_manifest(&table_dir, &state.schema.name, &new_manifest, kr_ref)
@@ -30507,6 +30607,7 @@ impl CustomTableStore {
                 applied_raft_steps: state.applied_raft_steps.clone(),
                 applied_op_ids: state.applied_op_ids_vec(),
                 update_seq_ranges: state.update_seq_ranges.clone(),
+                applied_raft_step_seqs: state.applied_raft_step_seqs.clone(),
             };
             if let Err(err) =
                 write_table_manifest(&table_dir, &state.schema.name, &manifest, kr.as_ref())
@@ -30695,6 +30796,7 @@ impl CustomTableStore {
             applied_raft_steps: state.applied_raft_steps.clone(),
             applied_op_ids: state.applied_op_ids_vec(),
             update_seq_ranges: state.update_seq_ranges.clone(),
+            applied_raft_step_seqs: state.applied_raft_step_seqs.clone(),
         };
         if let Err(err) =
             write_table_manifest(&table_dir, &state.schema.name, &new_manifest, kr.as_ref())
@@ -32757,6 +32859,7 @@ fn load_table_segments(
     BTreeMap<u32, (u64, u32)>,
     Vec<(String, usize)>,
     Vec<(u64, u64)>,
+    BTreeMap<u32, (u64, u32, u64, u64)>,
 )> {
     let table_name = schema.name.as_str();
     if !path_exists_checked(table_dir)? {
@@ -32770,6 +32873,7 @@ fn load_table_segments(
             BTreeMap::new(),
             Vec::new(),
             Vec::new(),
+            BTreeMap::new(),
         ));
     }
     // Verify directory readability up front so `chmod 000` / `EACCES` on `custom_tables/<table>/`
@@ -32802,6 +32906,7 @@ fn load_table_segments(
     let mut applied_raft_steps = BTreeMap::new();
     let mut applied_op_ids = Vec::new();
     let mut update_seq_ranges = Vec::new();
+    let mut applied_raft_step_seqs = BTreeMap::new();
 
     if let Some(m) = manifest {
         flushed_seq = m.flushed_through_seq;
@@ -32811,6 +32916,7 @@ fn load_table_segments(
         applied_raft_steps = m.applied_raft_steps;
         applied_op_ids = m.applied_op_ids;
         update_seq_ranges = m.update_seq_ranges;
+        applied_raft_step_seqs = m.applied_raft_step_seqs;
         let active_set: HashSet<u64> = m.active_seg_ids.iter().copied().collect();
         let seg_paths: Vec<(u64, PathBuf)> = m
             .active_seg_ids
@@ -32899,6 +33005,7 @@ fn load_table_segments(
         applied_raft_steps,
         applied_op_ids,
         update_seq_ranges,
+        applied_raft_step_seqs,
     ))
 }
 
@@ -33516,6 +33623,7 @@ mod local_segment_open_tests {
             applied_raft_steps: BTreeMap::new(),
             applied_op_ids: Vec::new(),
             update_seq_ranges: Vec::new(),
+            applied_raft_step_seqs: BTreeMap::new(),
         };
         write_table_manifest(table_dir, &schema.name, &manifest, key_ring).unwrap();
     }
@@ -102912,6 +103020,7 @@ fn replay_wal_file(
     u64,
     BTreeMap<u32, (u64, u32)>,
     Vec<(String, usize)>,
+    BTreeMap<u32, (u64, u32, u64, u64)>,
 )> {
     let raw = fs::read(path)?;
     let file_len = raw.len();
@@ -102921,7 +103030,14 @@ fn replay_wal_file(
             path.display()
         );
         init_wal_file(path)?;
-        return Ok((Vec::new(), 0, WAL_HEADER_LEN as u64, BTreeMap::new(), Vec::new()));
+        return Ok((
+            Vec::new(),
+            0,
+            WAL_HEADER_LEN as u64,
+            BTreeMap::new(),
+            Vec::new(),
+            BTreeMap::new(),
+        ));
     }
     if file_len < WAL_HEADER_LEN {
         if raw.iter().all(|&b| b == 0) {
@@ -102930,7 +103046,14 @@ fn replay_wal_file(
                 path.display()
             );
             init_wal_file(path)?;
-            return Ok((Vec::new(), 0, WAL_HEADER_LEN as u64, BTreeMap::new(), Vec::new()));
+            return Ok((
+                Vec::new(),
+                0,
+                WAL_HEADER_LEN as u64,
+                BTreeMap::new(),
+                Vec::new(),
+                BTreeMap::new(),
+            ));
         }
         return Err(DbError::Corruption(format!(
             "custom table WAL '{}' has truncated/corrupt header ({file_len} < {WAL_HEADER_LEN} bytes)",
@@ -102955,6 +103078,7 @@ fn replay_wal_file(
     let mut valid_offset = WAL_HEADER_LEN;
     let mut raft_steps: BTreeMap<u32, (u64, u32)> = BTreeMap::new();
     let mut raft_ops: Vec<(String, usize)> = Vec::new();
+    let mut raft_step_seqs: BTreeMap<u32, (u64, u32, u64, u64)> = BTreeMap::new();
 
     while valid_offset < file_len {
         let rem = &raw[valid_offset..];
@@ -103033,6 +103157,10 @@ fn replay_wal_file(
             schema,
             key_ring,
         )?;
+        let frame_seq_range = decoded
+            .first()
+            .zip(decoded.last())
+            .map(|(f, l)| (f.write_seq, l.write_seq));
         rows.extend(decoded);
         if let Some((sid, ridx, step)) = frame_raft {
             raft_steps
@@ -103043,6 +103171,19 @@ fn replay_wal_file(
                     }
                 })
                 .or_insert((ridx, step));
+            if let Some((s, e)) = frame_seq_range
+                && s > 0
+                && e >= s
+            {
+                raft_step_seqs
+                    .entry(sid)
+                    .and_modify(|v| {
+                        if (ridx, step) >= (v.0, v.1) {
+                            *v = (ridx, step, s, e);
+                        }
+                    })
+                    .or_insert((ridx, step, s, e));
+            }
         }
         if let Some(op_info) = frame_op {
             raft_ops.push(op_info);
@@ -103051,7 +103192,7 @@ fn replay_wal_file(
         frames += 1;
     }
 
-    Ok((rows, frames, valid_offset as u64, raft_steps, raft_ops))
+    Ok((rows, frames, valid_offset as u64, raft_steps, raft_ops, raft_step_seqs))
 }
 
 fn remove_dir_if_exists(path: &Path) -> Result<()> {
@@ -113875,7 +114016,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let (_, _, _, wal_steps, _) =
+        let (_, _, _, wal_steps, _, _) =
             replay_wal_file(&wal_path, "old_wal", &schema("old_wal"), None).unwrap();
         assert_eq!(
             wal_steps.get(&0),

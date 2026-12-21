@@ -6108,18 +6108,26 @@ impl TrajectDb {
             }
         }
         // For pre-upgrade custom-table MVs loaded without a write_seq cursor, adopt the base
-        // table's current sequence so post-upgrade writes track forward without replaying old rows.
+        // table's current sequence (and persist when writable) so post-upgrade writes track
+        // forward without replaying old rows.
         for table_name in opened.mv_catalog.custom_table_names() {
-            if let Some(max_seq) = opened.custom_tables.current_max_write_seq(&table_name) {
-                opened
-                    .mv_catalog
-                    .adopt_legacy_custom_seq(&table_name, max_seq);
+            if let Some(max_seq) = opened.custom_tables.current_max_write_seq(&table_name)
+                && let Err(e) = opened.mv_catalog.adopt_legacy_custom_seq(
+                    &table_name,
+                    max_seq,
+                    !opened.read_only,
+                )
+            {
+                eprintln!(
+                    "[trajectdb] custom-table MV legacy cursor adoption failed for '{table_name}': {e}"
+                );
             }
         }
         // Reconcile any incremental custom-table materialized views whose durable write_seq
         // cursor lags behind rows already committed to the base custom table (e.g., crash
-        // between base-table WAL commit and MV WAL commit). Never fail database open when a
-        // table is unavailable, locked under TDE, or holds a shredded column; log and continue.
+        // between base-table WAL commit and MV WAL commit) or behind unbridged UPDATE ranges.
+        // Never fail database open when a table is unavailable, locked under TDE, or holds a
+        // shredded column; log and continue.
         for (table_name, min_seq) in opened.mv_catalog.custom_table_watermarks() {
             let Some(max_seq) = opened
                 .custom_tables
@@ -6127,22 +6135,31 @@ impl TrajectDb {
             else {
                 continue;
             };
-            if max_seq <= min_seq {
+            let update_ranges = opened.custom_tables.update_seq_ranges(&table_name);
+            let has_unbridged_updates = update_ranges.iter().any(|&(_, e)| e > min_seq);
+            if max_seq <= min_seq && !has_unbridged_updates {
                 continue;
             }
+            let table_schema = opened.custom_tables.describe_table(&table_name).ok();
             let needed_cols = opened
                 .mv_catalog
-                .needed_columns_for_custom_table(&table_name);
+                .needed_columns_for_custom_table(&table_name, table_schema.as_ref());
             let table_raft_steps = opened.custom_tables.applied_raft_steps(&table_name);
-            match opened.custom_tables.scan_rows_after_write_seq(
-                &table_name,
-                min_seq,
-                needed_cols.as_ref(),
-            ) {
-                Ok(missing) if !missing.is_empty() => {
+            let scan_res = if max_seq > min_seq {
+                opened.custom_tables.scan_rows_after_write_seq(
+                    &table_name,
+                    min_seq,
+                    needed_cols.as_ref(),
+                )
+            } else {
+                Ok(Vec::new())
+            };
+            match scan_res {
+                Ok(missing) if !missing.is_empty() || has_unbridged_updates => {
                     if let Err(e) = opened.mv_catalog.reconcile_custom_table_rows(
                         &table_name,
                         &missing,
+                        &update_ranges,
                         &table_raft_steps,
                         !opened.read_only,
                     ) {
@@ -6338,7 +6355,11 @@ impl TrajectDb {
             || crate::cluster::multi_raft::current_raft_apply_entry().is_some())
         {
             for mig in &plan.pending {
-                let stmts = split_sql_statements_checked(&mig.sql)?;
+                let stmts = if legacy_migration_split {
+                    split_sql_statements(&mig.sql)
+                } else {
+                    split_sql_statements_checked(&mig.sql)?
+                };
                 for (idx, stmt) in stmts.iter().enumerate() {
                     let Ok(parsed) = crate::query::parser::parse_query(stmt) else {
                         continue;
@@ -16019,7 +16040,10 @@ impl TrajectDb {
                 }
                 Ok(())
             });
-            if eval_res.is_err() {
+            if let Err(err) = eval_res {
+                if is_pinned && !legacy_branch_pinned_retention {
+                    return Err(err);
+                }
                 expire_sids.push(sid);
                 continue;
             }
@@ -16118,7 +16142,9 @@ impl TrajectDb {
                     }
                     Ok(())
                 });
-                if need_ivf_ids {
+                if need_ivf_ids
+                    || (!legacy_branch_pinned_retention && self.branches.is_segment_pinned(sid))
+                {
                     visit_res?;
                 } else if visit_res.is_err() {
                     continue;
@@ -47869,6 +47895,206 @@ mod tests {
                 mv_after, 15,
                 "Multi-Raft re-apply after open-time reconcile must not double-count"
             );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_mv_multi_raft_reapply_then_open_reconcile_does_not_double_count() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_raft_reapply_rev_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let make_rows = |start_id: i64, n: i64| -> Vec<BTreeMap<String, JsonValue>> {
+            (start_id..start_id + n)
+                .map(|id| {
+                    let mut r = BTreeMap::new();
+                    r.insert("id".into(), JsonValue::Int(id));
+                    r.insert("bucket".into(), JsonValue::Int(id % 3));
+                    r
+                })
+                .collect()
+        };
+
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.query("CREATE TABLE ct (id UInt64, bucket UInt8) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.query(
+                "CREATE MATERIALIZED VIEW mv_ct ENGINE = AggregatingMergeTree ORDER BY bucket POPULATE AS \
+                 SELECT bucket, countState() AS c FROM ct GROUP BY bucket",
+            )
+            .unwrap();
+            db.insert_custom_rows("ct", make_rows(1, 5)).unwrap();
+
+            // Simulate base-table WAL commit for `(shard_id=0, raft_index=77)` followed by a
+            // transient MV WAL error (leaving MV rolled back before Raft re-applies in-process).
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 77, || {
+                let (cnt, _) = db
+                    .custom_tables
+                    .insert_rows_idempotent("ct", make_rows(6, 10), None)
+                    .unwrap();
+                assert_eq!(cnt, 10);
+            });
+
+            // Re-apply `(shard_id=0, raft_index=77)` in-process BEFORE any reopen: the base table
+            // skips re-insertion but forwards the committed seq_range so the MV advances both its
+            // raft step AND its applied_custom_seq watermark.
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 77, || {
+                db.insert_custom_rows_idempotent("ct", make_rows(6, 10), None)
+                    .unwrap();
+            });
+
+            let mv_in_proc: i64 = db
+                .query("SELECT bucket, countMerge(c) FROM mv_ct GROUP BY bucket")
+                .unwrap()
+                .rows
+                .iter()
+                .map(|r| r[1].as_i64().unwrap_or(0))
+                .sum();
+            assert_eq!(mv_in_proc, 15);
+            assert_eq!(
+                db.mv_catalog.custom_mv_cursor_state("mv_ct"),
+                Some((Some(15), Vec::new()))
+            );
+        }
+
+        // Reopen: startup reconciliation MUST NOT double-count rows already folded by re-apply.
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let mv_after_open: i64 = db
+                .query("SELECT bucket, countMerge(c) FROM mv_ct GROUP BY bucket")
+                .unwrap()
+                .rows
+                .iter()
+                .map(|r| r[1].as_i64().unwrap_or(0))
+                .sum();
+            assert_eq!(
+                mv_after_open, 15,
+                "open-time reconcile after Multi-Raft re-apply must not double-count"
+            );
+            assert_eq!(
+                db.mv_catalog.custom_mv_cursor_state("mv_ct"),
+                Some((Some(15), Vec::new()))
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_mv_alter_table_update_advances_cursor_and_clears_ranges() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_update_cursor_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let make_rows = |start_id: i64, n: i64| -> Vec<BTreeMap<String, JsonValue>> {
+            (start_id..start_id + n)
+                .map(|id| {
+                    let mut r = BTreeMap::new();
+                    r.insert("id".into(), JsonValue::Int(id));
+                    r.insert("bucket".into(), JsonValue::Int(id % 3));
+                    r.insert("marker".into(), JsonValue::String("init".into()));
+                    r
+                })
+                .collect()
+        };
+
+        // 1. Live SQL ALTER TABLE UPDATE bridges applied_custom_seq past update_seq_ranges.
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.query(
+                "CREATE TABLE ct (id UInt64, bucket UInt8, marker String) \
+                 ENGINE = MergeTree ORDER BY id",
+            )
+            .unwrap();
+            db.query(
+                "CREATE MATERIALIZED VIEW mv_ct ENGINE = AggregatingMergeTree ORDER BY bucket POPULATE AS \
+                 SELECT bucket, countState() AS c FROM ct GROUP BY bucket",
+            )
+            .unwrap();
+            db.insert_custom_rows("ct", make_rows(1, 10)).unwrap();
+            db.query("ALTER TABLE ct UPDATE marker = 'v2' WHERE id <= 5")
+                .unwrap();
+            db.insert_custom_rows("ct", make_rows(11, 10)).unwrap();
+            let max_ins = db
+                .custom_tables
+                .current_insert_max_write_seq("ct")
+                .unwrap();
+            let (cursor, ranges) = db.mv_catalog.custom_mv_cursor_state("mv_ct").unwrap();
+            assert!(
+                cursor.unwrap_or(0) >= max_ins,
+                "live UPDATE must bridge cursor ({cursor:?}) >= max_insert_seq ({max_ins})"
+            );
+            assert!(
+                ranges.is_empty(),
+                "live UPDATE must not leave stuck applied_custom_ranges: {ranges:?}"
+            );
+
+            // 2. Also simulate a crash right after storage-level UPDATE (before MV cursor update),
+            // followed by another live insert so applied_custom_ranges has an out-of-order range.
+            let updated = db
+                .custom_tables
+                .update_where(
+                    "ct",
+                    |r| r.get("id").and_then(JsonValue::as_i64).unwrap_or(0) <= 3,
+                    |r| {
+                        r.insert("marker".into(), JsonValue::String("v3".into()));
+                        Ok(())
+                    },
+                    None,
+                    true,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(updated, 3);
+            db.insert_custom_rows("ct", make_rows(21, 5)).unwrap();
+        }
+
+        // First reopen bridges the unpersisted UPDATE range and clears applied_custom_ranges.
+        let expected_seq: u64;
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let mv_total: i64 = db
+                .query("SELECT bucket, countMerge(c) FROM mv_ct GROUP BY bucket")
+                .unwrap()
+                .rows
+                .iter()
+                .map(|r| r[1].as_i64().unwrap_or(0))
+                .sum();
+            assert_eq!(mv_total, 25);
+            expected_seq = db
+                .custom_tables
+                .current_insert_max_write_seq("ct")
+                .unwrap();
+            let (cursor, ranges) = db.mv_catalog.custom_mv_cursor_state("mv_ct").unwrap();
+            assert!(
+                cursor.unwrap_or(0) >= expected_seq,
+                "reopen must bridge cursor ({cursor:?}) >= max_insert_seq ({expected_seq})"
+            );
+            assert!(
+                ranges.is_empty(),
+                "reopen must clear applied_custom_ranges: {ranges:?}"
+            );
+        }
+
+        // Second reopen sees cursor >= max_seq with empty ranges (0 rows scanned).
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let (cursor, ranges) = db.mv_catalog.custom_mv_cursor_state("mv_ct").unwrap();
+            assert!(cursor.unwrap_or(0) >= expected_seq);
+            assert!(ranges.is_empty());
+            let mv_total: i64 = db
+                .query("SELECT bucket, countMerge(c) FROM mv_ct GROUP BY bucket")
+                .unwrap()
+                .rows
+                .iter()
+                .map(|r| r[1].as_i64().unwrap_or(0))
+                .sum();
+            assert_eq!(mv_total, 25);
         }
 
         let _ = fs::remove_dir_all(&dir);

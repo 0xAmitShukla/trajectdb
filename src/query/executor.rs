@@ -6284,6 +6284,13 @@ pub(crate) fn execute_statement_inner(
                 caller.is_admin,
                 caller.tenant_scope.as_deref(),
             )?;
+            let renamed_max_seq = db
+                .custom_tables()
+                .current_max_write_seq(&new_name)
+                .unwrap_or(0);
+            let _ = db
+                .mv_catalog()
+                .set_custom_source_seq(&new_name, renamed_max_seq);
             db.bump_table_idempotency_generation(&actual_old);
             if !old_name.eq_ignore_ascii_case(&actual_old) {
                 db.bump_table_idempotency_generation(&old_name);
@@ -13875,6 +13882,14 @@ fn execute_custom_table_update(
     )?;
     if let Some(err) = ctx.take_eval_error() {
         return Err(err);
+    }
+    if updated > 0 {
+        let update_ranges = db.custom_tables().update_seq_ranges(actual_name);
+        if !update_ranges.is_empty() {
+            let _ = db
+                .mv_catalog()
+                .record_custom_skipped_seq_ranges(actual_name, &update_ranges);
+        }
     }
     Ok(updated)
 }

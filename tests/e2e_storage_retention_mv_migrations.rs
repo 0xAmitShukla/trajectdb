@@ -1,5 +1,5 @@
 //! End-to-end regression tests for:
-//! 1. Migration SQL splitter nested block comments (offline, online, and lexer/parser).
+//! 1. Migration SQL splitter nested block comments (offline, online, and apply-level gating).
 //! 2. Incremental custom-table materialized view crash recovery across WAL commit and `.ctseg` flush.
 //! 3. Span retention expiry on main when copy-on-write branches pin expired segments.
 
@@ -18,7 +18,7 @@ use trajectdb::security::{RlsPolicy, RoleDef};
 use trajectdb::server::http::HttpRequest;
 use trajectdb::server::routes::handle_request;
 use trajectdb::storage::migrations::{split_sql_statements, split_sql_statements_checked};
-use trajectdb::storage::tiering::RetentionPolicy;
+use trajectdb::storage::tiering::{RetentionPolicy, RetentionRule};
 use trajectdb::DbConfig;
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -90,7 +90,7 @@ fn add_tenant_write_role(db: &TrajectDb, role_name: &str, api_key: &str, project
 }
 
 // =================================================================================================
-// 1. Migration SQL Splitter Nested Block Comments (Offline, Online, and SQL Lexer)
+// 1. Migration SQL Splitter Nested Block Comments (Offline, Online, and Apply-Level Gating)
 // =================================================================================================
 
 #[test]
@@ -231,29 +231,102 @@ INSERT INTO should_not_exist VALUES (1);
     );
     assert!(db.query("SELECT count() FROM should_not_exist").is_err());
 
-    // Apply-level gate: level 1 keeps legacy non-nested splitting in replicated apply, while
-    // level 2 enforces nested block-comment depth and unterminated-comment rejection.
+    // Apply-level gate: level 1 keeps legacy non-nested splitting in replicated apply (so a
+    // `/* logs/*.json */` path glob inside a block comment closes flat at `*/` and succeeds),
+    // while level 2 enforces nested block-comment depth (rejecting `/* logs/*.json */` as an
+    // unterminated nested comment before any statement executes) across both offline and HTTP.
+    let glob_mig_sql_http = "\
+CREATE TABLE lvl1_glob_http (id UInt64) ENGINE = MergeTree ORDER BY id;
+/* logs/*.json */
+INSERT INTO lvl1_glob_http VALUES (11);
+";
+    let glob_mig_sql_dir = "\
+CREATE TABLE lvl1_glob_dir (id UInt64) ENGINE = MergeTree ORDER BY id;
+/* logs/*.json */
+INSERT INTO lvl1_glob_dir VALUES (22);
+";
+    let mig_dir_lvl1 = temp_dir("mig_nested_lvl1");
+    fs::write(mig_dir_lvl1.join("010_lvl1_glob.sql"), glob_mig_sql_dir).unwrap();
+    let data_dir_lvl1 = temp_dir("mig_nested_data_lvl1");
+    let db_lvl1 = TrajectDb::open(DbConfig::new(&data_dir_lvl1)).unwrap();
+    let mig_dir_lvl2 = temp_dir("mig_nested_lvl2");
+    fs::write(mig_dir_lvl2.join("011_lvl2_glob.sql"), glob_mig_sql_dir).unwrap();
+    let data_dir_lvl2 = temp_dir("mig_nested_data_lvl2");
+    let db_lvl2 = TrajectDb::open(DbConfig::new(&data_dir_lvl2)).unwrap();
+    {
+        let _lvl1 = ApplyLevelScope::enter(1);
+        let mut p1 = BTreeMap::new();
+        p1.insert("version".into(), JsonValue::String("006_lvl1_glob".into()));
+        p1.insert("name".into(), JsonValue::String("lvl1_glob".into()));
+        p1.insert("sql".into(), JsonValue::String(glob_mig_sql_http.into()));
+        let r1 = handle_request(
+            &db,
+            &http_req(
+                "POST",
+                "/api/v1/admin/migrations/record",
+                "admin_mig_key",
+                JsonValue::Object(p1).to_canonical_string().into_bytes(),
+            ),
+        );
+        assert_eq!(
+            r1.status,
+            200,
+            "level 1 must keep flat block-comment splitting for HTTP migrations: {}",
+            String::from_utf8_lossy(&r1.body)
+        );
+        assert_eq!(
+            db.query("SELECT count() FROM lvl1_glob_http").unwrap().rows[0][0],
+            JsonValue::Int(1)
+        );
+
+        let dir_applied = db_lvl1.apply_migrations_dir(&mig_dir_lvl1, None).unwrap();
+        assert_eq!(dir_applied.len(), 1);
+        assert_eq!(
+            db_lvl1
+                .query("SELECT count() FROM lvl1_glob_dir")
+                .unwrap()
+                .rows[0][0],
+            JsonValue::Int(1)
+        );
+    }
     {
         let _lvl2 = ApplyLevelScope::enter(2);
-        let mut bad_lvl2 = BTreeMap::new();
-        bad_lvl2.insert("version".into(), JsonValue::String("006_lvl2_bad".into()));
-        bad_lvl2.insert("name".into(), JsonValue::String("lvl2_bad".into()));
-        bad_lvl2.insert("sql".into(), JsonValue::String(bad_sql.into()));
+        let mut p2 = BTreeMap::new();
+        p2.insert("version".into(), JsonValue::String("007_lvl2_glob".into()));
+        p2.insert("name".into(), JsonValue::String("lvl2_glob".into()));
+        p2.insert("sql".into(), JsonValue::String(glob_mig_sql_http.into()));
         let r2 = handle_request(
             &db,
             &http_req(
                 "POST",
                 "/api/v1/admin/migrations/record",
                 "admin_mig_key",
-                JsonValue::Object(bad_lvl2).to_canonical_string().into_bytes(),
+                JsonValue::Object(p2).to_canonical_string().into_bytes(),
             ),
         );
-        assert_eq!(r2.status, 400, "level 2 must reject unterminated nested comment");
+        assert_eq!(
+            r2.status, 400,
+            "level 2 must reject unterminated nested comment on HTTP migrations"
+        );
+
+        let err2 = db_lvl2
+            .apply_migrations_dir(&mig_dir_lvl2, None)
+            .unwrap_err();
+        assert!(
+            err2.to_string().contains("unterminated block comment"),
+            "level 2 apply_migrations_dir must reject unterminated nested comment, got: {err2}"
+        );
     }
 
     drop(db);
+    drop(db_lvl1);
+    drop(db_lvl2);
     let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&data_dir_lvl1);
+    let _ = fs::remove_dir_all(&data_dir_lvl2);
     let _ = fs::remove_dir_all(&mig_dir);
+    let _ = fs::remove_dir_all(&mig_dir_lvl1);
+    let _ = fs::remove_dir_all(&mig_dir_lvl2);
 }
 
 // =================================================================================================
@@ -612,6 +685,200 @@ fn custom_table_mv_reconcile_projects_columns_and_never_bricks_open() {
     let _ = fs::remove_dir_all(&dir2);
 }
 
+#[test]
+fn custom_table_mv_reconcile_preserves_tenant_scope_and_blocks_cross_tenant_rows() {
+    // Part A: A tenant-scoped role (tenant_scope = Some("t1"), empty table RLS) creates an MV
+    // whose SELECT does not mention the tenant column (`Project_ID`, mixed case). Reconcile must
+    // project the tenant column case-insensitively so `t1` rows recover while `t2` rows are
+    // excluded, and an unrelated shredded ENCRYPTED column does not block reconciliation.
+    let dir = temp_dir("mv_tenant_reconcile");
+    let master_key = [0x61u8; 32];
+    let make_tenant_rows = |start_id: i64, n: i64, proj: &str, env: &str| {
+        (start_id..start_id + n)
+            .map(|id| {
+                let mut r = BTreeMap::new();
+                r.insert("id".into(), JsonValue::Int(id));
+                r.insert("Project_ID".into(), JsonValue::String(proj.into()));
+                r.insert("Env".into(), JsonValue::String(env.into()));
+                r.insert("bucket".into(), JsonValue::Int(id % 3));
+                r.insert("secret".into(), JsonValue::String(format!("s-{id}")));
+                r
+            })
+            .collect::<Vec<_>>()
+    };
+
+    {
+        let mut cfg = DbConfig::new(&dir);
+        cfg.key_ring = Some(KeyRing::new(1, master_key));
+        let db = TrajectDb::open(cfg).unwrap();
+        add_tenant_write_role(&db, "role_t1", "k_t1", "t1");
+        db.query("CREATE ENCRYPTION KEY 'kt1'").unwrap();
+        db.query_as_role(
+            "CREATE TABLE ct_t1 (id UInt64, Project_ID String, Env String, bucket UInt8, \
+             secret String ENCRYPTED WITH KEY 'kt1') ENGINE = MergeTree ORDER BY id",
+            Some("role_t1"),
+        )
+        .unwrap();
+        db.query_as_role(
+            "CREATE MATERIALIZED VIEW mv_t1 ENGINE = AggregatingMergeTree ORDER BY bucket POPULATE AS \
+             SELECT bucket, countState() AS c FROM ct_t1 GROUP BY bucket",
+            Some("role_t1"),
+        )
+        .unwrap();
+
+        // Live insert for t1 (5 rows).
+        db.insert_custom_rows("ct_t1", make_tenant_rows(1, 5, "t1", "prod"))
+            .unwrap();
+        // Simulated crash window: commit 5 more t1 rows and 5 t2 rows to base table only.
+        db.custom_tables()
+            .insert_rows("ct_t1", make_tenant_rows(6, 5, "t1", "prod"))
+            .unwrap();
+        db.custom_tables()
+            .insert_rows("ct_t1", make_tenant_rows(11, 5, "t2", "prod"))
+            .unwrap();
+        db.custom_tables().flush_table("ct_t1").unwrap();
+        db.query("SHRED ENCRYPTION KEY 'kt1'").unwrap();
+    }
+
+    {
+        let mut cfg = DbConfig::new(&dir);
+        cfg.key_ring = Some(KeyRing::new(1, master_key));
+        let db = TrajectDb::open(cfg).unwrap();
+        let mv_total: i64 = db
+            .query_as_role(
+                "SELECT bucket, countMerge(c) FROM mv_t1 GROUP BY bucket",
+                Some("role_t1"),
+            )
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r[1].as_i64().unwrap_or(0))
+            .sum();
+        assert_eq!(
+            mv_total, 10,
+            "tenant-scoped MV must reconcile all 10 t1 rows and 0 t2 rows"
+        );
+    }
+
+    // Part B: Tenant-scoped role WITH an additional non-tenant RLS policy (`Env = 'prod'`) on a
+    // shared custom table. A trailing batch belonging solely to tenant `t2` with `Env = 'prod'`
+    // is rejected on live insert (leaving the cursor unpersisted), and MUST also be rejected by
+    // startup reconciliation after restart.
+    let dir2 = temp_dir("mv_tenant_rls_no_cross_tenant");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir2)).unwrap();
+        add_tenant_write_role(&db, "role_t1_rls", "k_t1_rls", "t1");
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_ct_env".into(),
+            table_name: "ct_rls".into(),
+            role_name: "role_t1_rls".into(),
+            filter_column: "Env".into(),
+            filter_value: "prod".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.query(
+            "CREATE TABLE ct_rls (id UInt64, Project_ID String, Env String, bucket UInt8) \
+             ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query_as_role(
+            "CREATE MATERIALIZED VIEW mv_rls ENGINE = AggregatingMergeTree ORDER BY bucket POPULATE AS \
+             SELECT bucket, countState() AS c FROM ct_rls GROUP BY bucket",
+            Some("role_t1_rls"),
+        )
+        .unwrap();
+
+        // Insert 4 matching t1/prod rows, then a trailing batch of 6 t2/prod rows (live path
+        // rejects them so matched == 0 and cursor stays at 4 on disk).
+        db.insert_custom_rows("ct_rls", make_tenant_rows(1, 4, "t1", "prod"))
+            .unwrap();
+        db.insert_custom_rows("ct_rls", make_tenant_rows(5, 6, "t2", "prod"))
+            .unwrap();
+    }
+
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir2)).unwrap();
+        let mv_total: i64 = db
+            .query_as_role(
+                "SELECT bucket, countMerge(c) FROM mv_rls GROUP BY bucket",
+                Some("role_t1_rls"),
+            )
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r[1].as_i64().unwrap_or(0))
+            .sum();
+        assert_eq!(
+            mv_total, 4,
+            "reconcile must never admit another tenant's rows when tenant_scope + non-tenant RLS are both active"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn custom_table_mv_does_not_absorb_preexisting_rows_after_rename_table() {
+    let dir = temp_dir("mv_rename_table_no_absorb");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE ct (id UInt64, bucket UInt8, marker String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_ct ENGINE = AggregatingMergeTree ORDER BY bucket POPULATE AS \
+             SELECT bucket, countState() AS c FROM ct GROUP BY bucket",
+        )
+        .unwrap();
+        db.insert_custom_rows("ct", make_ct_batch(1, 4)).unwrap();
+
+        // Populate a separate table `ct_new` with 10 pre-existing rows, then swap it into `ct`.
+        db.query(
+            "CREATE TABLE ct_new (id UInt64, bucket UInt8, marker String) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.insert_custom_rows("ct_new", make_ct_batch(100, 10))
+            .unwrap();
+
+        db.query("DROP TABLE ct").unwrap();
+        db.query("RENAME TABLE ct_new TO ct").unwrap();
+    }
+
+    // Reopen with no new inserts: MV must keep its 4 pre-swap rows and NOT absorb `ct_new`'s 10.
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let mv_total: i64 = db
+            .query("SELECT bucket, countMerge(c) FROM mv_ct GROUP BY bucket")
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r[1].as_i64().unwrap_or(0))
+            .sum();
+        assert_eq!(
+            mv_total, 4,
+            "reopen after DROP + RENAME TABLE must not absorb renamed table's pre-existing rows"
+        );
+
+        // Post-rename inserts into `ct` still flow incrementally into `mv_ct`.
+        db.insert_custom_rows("ct", make_ct_batch(200, 3)).unwrap();
+    }
+
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let mv_total: i64 = db
+            .query("SELECT bucket, countMerge(c) FROM mv_ct GROUP BY bucket")
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r[1].as_i64().unwrap_or(0))
+            .sum();
+        assert_eq!(mv_total, 7);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 // =================================================================================================
 // 3. Branch-Pinned Segments Do Not Suspend Span Retention Expiry on Main
 // =================================================================================================
@@ -854,6 +1121,84 @@ fn branch_pinned_retention_respects_apply_level_gate() {
             .unwrap();
         assert_eq!(cnt.rows[0][0], JsonValue::Int(0));
     }
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn branch_pinned_retention_rule_eval_read_error_fails_without_soft_deleting() {
+    let dir = temp_dir("branch_retention_rule_eval_err");
+    let now = now_unix_nanos();
+    let day_ns = 86_400u64 * 1_000_000_000;
+    let old_ns = now.saturating_sub(400 * day_ns);
+
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let mut protected = make_span("t-A", "KEEP_ME", old_ns);
+    protected.attributes.insert(
+        "retention_tag".into(),
+        JsonValue::String("legal_hold".into()),
+    );
+    db.ingest_spans(vec![protected]).unwrap();
+    db.flush().unwrap();
+    let br = db.create_branch("pin_err", None, "t-A", "pin").unwrap();
+    let pinned_sid = br.base_segment_ids[0];
+    let seg_path = dir
+        .join("segments")
+        .join(format!("seg_{pinned_sid:08}.tseg"));
+    let tdv_path = dir
+        .join("segments")
+        .join(format!("seg_{pinned_sid:08}.tdv"));
+
+    db.set_retention_policy(RetentionPolicy {
+        policy_id: "rule_hold".into(),
+        warm_after_secs: Some(7 * 86_400),
+        cold_after_secs: Some(30 * 86_400),
+        tape_after_secs: Some(90 * 86_400),
+        expire_after_secs: Some(365 * 86_400),
+        keep_eval_scores_forever: true,
+        rules: vec![RetentionRule {
+            rule_id: "legal_hold_rule".into(),
+            match_field: "retention_tag".into(),
+            match_value: Some("legal_hold".into()),
+            warm_after_secs: None,
+            cold_after_secs: None,
+            tape_after_secs: None,
+            expire_after_secs: Some(2000 * 86_400),
+            never_expire: true,
+        }],
+        created_ns: now,
+    })
+    .unwrap();
+
+    // Corrupt the pinned segment's bytes in-place (preserving file length while footer metadata
+    // stays loaded in memory) so `visit_live_span_bytes` returns a CRC/decode error during
+    // level-2 rule evaluation.
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut bytes = fs::read(&seg_path).unwrap();
+        assert!(bytes.len() > 64);
+        for b in &mut bytes {
+            *b ^= 0xFF;
+        }
+        let mut f = fs::OpenOptions::new().write(true).open(&seg_path).unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(&bytes).unwrap();
+        f.sync_data().unwrap();
+    }
+
+    {
+        let _lvl2 = ApplyLevelScope::enter(2);
+        let res = db.apply_retention(None, None, Some(now));
+        assert!(
+            res.is_err(),
+            "level-2 APPLY RETENTION must propagate pinned-segment read error instead of soft-deleting: {res:?}"
+        );
+    }
+    assert!(
+        !tdv_path.exists(),
+        "pinned segment must NOT be soft-deleted when rule evaluation fails to read it"
+    );
 
     drop(db);
     let _ = fs::remove_dir_all(&dir);
