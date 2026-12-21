@@ -30675,7 +30675,7 @@ impl WriteScopeType<'_> {
     }
 }
 
-/// Canonical deterministic RLS scope key (`col=val[;col2=val2]` sorted by column name, `TRA-13`).
+/// Canonical deterministic RLS scope key (`col=val[;col2=val2]` sorted by column name).
 fn canonical_rls_scope_key(policies: &[&RlsPolicy]) -> String {
     let mut pairs: Vec<(String, String)> = policies
         .iter()
@@ -30685,7 +30685,7 @@ fn canonical_rls_scope_key(policies: &[&RlsPolicy]) -> String {
                 p.filter_value.trim().to_string(),
             )
         })
-        .filter(|(c, v)| !c.is_empty() && !v.is_empty())
+        .filter(|(_, v)| !v.is_empty())
         .collect();
     pairs.sort();
     pairs.dedup();
@@ -36039,9 +36039,6 @@ fn parse_rls_scope_pairs_for_span<'a>(sp: &'a Span, scope: &'a str) -> Vec<(&'a 
             break;
         };
         let col = raw_col.trim();
-        if col.is_empty() {
-            break;
-        }
         let col_low = col.to_ascii_lowercase();
         if after_eq.contains(';')
             && let Some(actual) = extract_span_write_scope_value(sp, col, &col_low)
@@ -50889,6 +50886,200 @@ mod tests {
         .unwrap();
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].0.rls_tenant_scope(), Some("tenant_id=acme=1"));
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_filter_column_stamps_and_confines_alert_routing() {
+        use crate::query::streaming_alerts::{
+            AlertCondition, AlertRule, AlertSeverity, AlertSinkConfig,
+        };
+
+        // Unit checks on `span_alert_tenant_id` for empty-column stamps.
+        let mut sp_unit = Span::default();
+        sp_unit
+            .attributes
+            .insert("tenant_id".into(), JsonValue::String("B".into()));
+        sp_unit.stamp_rls_tenant_scope("=Y");
+        assert_eq!(span_alert_tenant_id(&sp_unit, None).as_deref(), Some("Y"));
+
+        sp_unit.stamp_rls_tenant_scope("=Y;region=X");
+        assert_eq!(span_alert_tenant_id(&sp_unit, None).as_deref(), None);
+
+        sp_unit.stamp_rls_tenant_scope("=Y;tenant_id=A");
+        assert_eq!(span_alert_tenant_id(&sp_unit, None).as_deref(), Some("A"));
+
+        sp_unit.stamp_rls_tenant_scope("=");
+        assert_eq!(span_alert_tenant_id(&sp_unit, None).as_deref(), None);
+
+        let mut sp_semi = Span::default();
+        sp_semi
+            .attributes
+            .insert("".into(), JsonValue::String("Y;Z".into()));
+        sp_semi.stamp_rls_tenant_scope("=Y;Z");
+        assert_eq!(span_alert_tenant_id(&sp_semi, None).as_deref(), Some("Y;Z"));
+
+        // End-to-end ingest & alert routing checks across admin and non-admin roles.
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_empty_col_alert_route_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        let mk_role = |name: &str, can_admin: bool| RoleDef {
+            role_name: name.into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: None,
+            created_ns: now_unix_nanos(),
+        };
+        for (name, can_admin) in [
+            ("admin_empty_col", true),
+            ("user_empty_col", false),
+            ("admin_region_empty", true),
+            ("user_region_empty", false),
+            ("user_tenant_and_empty", false),
+        ] {
+            db.create_role(mk_role(name, can_admin)).unwrap();
+        }
+        db.query("CREATE POLICY p_aec ON spans FOR admin_empty_col USING ('' = 'Y')")
+            .unwrap();
+        db.query("CREATE POLICY p_uec ON spans FOR user_empty_col USING ('' = 'Y')")
+            .unwrap();
+        for role in ["admin_region_empty", "user_region_empty"] {
+            db.query(&format!(
+                "CREATE POLICY p_{role}_r ON spans FOR {role} USING (region = 'X')"
+            ))
+            .unwrap();
+            db.query(&format!(
+                "CREATE POLICY p_{role}_e ON spans FOR {role} USING ('' = 'Y')"
+            ))
+            .unwrap();
+        }
+        db.query(
+            "CREATE POLICY p_ute_t ON spans FOR user_tenant_and_empty USING (tenant_id = 'A')",
+        )
+        .unwrap();
+        db.query("CREATE POLICY p_ute_e ON spans FOR user_tenant_and_empty USING ('' = 'Y')")
+            .unwrap();
+
+        let mk_rule = |name: &str, tenant: &str| {
+            AlertRule::new(
+                name,
+                tenant,
+                "latency_ms",
+                AlertCondition::CusumDrift {
+                    target_mean: 10.0,
+                    slack_k: 0.0,
+                    threshold_h: 5.0,
+                    reset_on_fire: false,
+                },
+                AlertSeverity::Warning,
+                0,
+                AlertSinkConfig::SseBroadcast,
+            )
+        };
+        for (rname, tenant) in [
+            ("rule_b", "B"),
+            ("rule_y", "Y"),
+            ("rule_x", "X"),
+            ("rule_a", "A"),
+        ] {
+            db.streaming_alerts
+                .create_rule(mk_rule(rname, tenant), true)
+                .unwrap();
+        }
+
+        // 1. Sole empty-column roles stamp `=Y`, route alerts strictly to Y, and never fire B.
+        for (idx, role) in ["admin_empty_col", "user_empty_col"].iter().enumerate() {
+            let tid = TraceId::new_random();
+            let mut sp = Span {
+                trace_id: tid,
+                span_id: SpanId::new_random(),
+                name: format!("sp_{role}"),
+                start_ns: 1_000,
+                end_ns: 101_000_000,
+                ..Span::default()
+            };
+            sp.attributes
+                .insert("tenant_id".into(), JsonValue::String("B".into()));
+            db.ingest_spans_as_role(vec![sp], Some(role)).unwrap();
+            let stored = db.get_trace_spans(&tid).unwrap();
+            assert_eq!(stored.len(), 1);
+            assert_eq!(
+                stored[0].rls_tenant_scope(),
+                Some("=Y"),
+                "sole empty-column role {role} must stamp `=Y`"
+            );
+            assert!(
+                db.streaming_alerts.alert_history(Some("B"), 0, 10).is_empty(),
+                "client tenant_id=B must never trigger alerts for {role}"
+            );
+            assert_eq!(
+                db.streaming_alerts.alert_history(Some("Y"), 0, 10).len(),
+                idx + 1,
+                "sole empty-column role {role} must route alerts to Y"
+            );
+        }
+
+        // 2. Combined `region='X'` + `''='Y'` stamps `=Y;region=X` and skips alert evaluation
+        // (matching alert reader refusal for multiple unrelated custom columns).
+        let y_count_before = db.streaming_alerts.alert_history(Some("Y"), 0, 10).len();
+        for role in ["admin_region_empty", "user_region_empty"] {
+            let tid = TraceId::new_random();
+            let mut sp = Span {
+                trace_id: tid,
+                span_id: SpanId::new_random(),
+                name: format!("sp_{role}"),
+                start_ns: 1_000,
+                end_ns: 101_000_000,
+                ..Span::default()
+            };
+            sp.attributes
+                .insert("tenant_id".into(), JsonValue::String("B".into()));
+            db.ingest_spans_as_role(vec![sp], Some(role)).unwrap();
+            let stored = db.get_trace_spans(&tid).unwrap();
+            assert_eq!(stored.len(), 1);
+            assert_eq!(
+                stored[0].rls_tenant_scope(),
+                Some("=Y;region=X"),
+                "multi-custom role {role} must stamp both columns"
+            );
+        }
+        assert!(db.streaming_alerts.alert_history(Some("B"), 0, 10).is_empty());
+        assert!(db.streaming_alerts.alert_history(Some("X"), 0, 10).is_empty());
+        assert_eq!(
+            db.streaming_alerts.alert_history(Some("Y"), 0, 10).len(),
+            y_count_before
+        );
+
+        // 3. Recognized tenant column (`tenant_id='A'`) plus `''='Y'` stamps `=Y;tenant_id=A`
+        // and routes strictly to A.
+        let tid_a = TraceId::new_random();
+        let sp_a = Span {
+            trace_id: tid_a,
+            span_id: SpanId::new_random(),
+            name: "sp_tenant_and_empty".into(),
+            start_ns: 1_000,
+            end_ns: 101_000_000,
+            ..Span::default()
+        };
+        db.ingest_spans_as_role(vec![sp_a], Some("user_tenant_and_empty"))
+            .unwrap();
+        let stored_a = db.get_trace_spans(&tid_a).unwrap();
+        assert_eq!(stored_a[0].rls_tenant_scope(), Some("=Y;tenant_id=A"));
+        assert_eq!(db.streaming_alerts.alert_history(Some("A"), 0, 10).len(), 1);
+        assert!(db.streaming_alerts.alert_history(Some("B"), 0, 10).is_empty());
+        assert_eq!(
+            db.streaming_alerts.alert_history(Some("Y"), 0, 10).len(),
+            y_count_before
+        );
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);
