@@ -672,6 +672,12 @@ pub struct Span {
     pub tags: Vec<String>,
     pub attributes: BTreeMap<String, JsonValue>,
     pub events: Vec<SpanEvent>,
+    /// Transient in-memory alert tenant override populated by `validate_span_write_scope` when
+    /// a writer's enforced span policies include a non-empty-value empty-column policy (which is
+    /// omitted from `__trajectdb_rls_scope` to preserve LWW key compatibility). Never serialized
+    /// to WAL, segments, or JSON and never affects `SpanLwwKey`.
+    #[doc(hidden)]
+    pub rls_alert_tenant_override: Option<Option<String>>,
 }
 
 impl Default for Span {
@@ -725,6 +731,7 @@ impl Default for Span {
             tags: Vec::new(),
             attributes: BTreeMap::new(),
             events: Vec::new(),
+            rls_alert_tenant_override: None,
         }
     }
 }
@@ -1395,6 +1402,7 @@ impl Span {
             tags,
             attributes,
             events,
+            rls_alert_tenant_override: None,
         })
     }
 

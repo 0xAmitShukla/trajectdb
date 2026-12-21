@@ -12989,6 +12989,7 @@ impl TrajectDb {
         // Always strip any client-supplied reserved RLS scope marker before stamping (`TRA-13`).
         for sp in spans.iter_mut() {
             sp.attributes.remove(crate::model::ids::ATTR_RLS_TENANT_SCOPE);
+            sp.rls_alert_tenant_override = None;
         }
         let Some(role_name) = role else {
             return Ok(());
@@ -13041,6 +13042,32 @@ impl TrajectDb {
         // so `SpanLwwKey.tenant_scope` is bound strictly to the writer's enforced RLS policy (`TRA-13`).
         let canonical_rls_scope = canonical_rls_scope_key(&span_policies);
 
+        // Empty-column span policies (`'' = '<val>'`) are intentionally omitted from
+        // `__trajectdb_rls_scope` so persisted span LWW keys stay byte-identical across upgrades,
+        // rollbacks, and mixed-version replication. Resolve the full policy set in-memory so live
+        // continuous-alert routing still confines sole empty-column policies and skips multi-custom
+        // combinations, matching alert readers without altering persisted span bytes.
+        let alert_tenant_override: Option<Option<String>> = if span_policies
+            .iter()
+            .any(|p| p.filter_column.trim().is_empty() && !p.filter_value.trim().is_empty())
+        {
+            let oidc_col = self.configured_oidc_tenant_col();
+            let policy_pairs = span_policies.iter().filter_map(|p| {
+                let val = p.filter_value.trim();
+                (!val.is_empty()).then_some((p.filter_column.trim(), val))
+            });
+            let resolved = crate::model::span::resolve_rls_scope_tenant_candidates(
+                policy_pairs,
+                oidc_col.as_deref(),
+            )
+            .into_iter()
+            .next()
+            .map(|(_, val)| val.to_string());
+            Some(resolved)
+        } else {
+            None
+        };
+
         // Pass 2: auto-stamp omitted policy fields/attributes AND stamp the reserved RLS scope key!
         for sp in spans.iter_mut() {
             for pol in &span_policies {
@@ -13051,6 +13078,7 @@ impl TrajectDb {
             if !canonical_rls_scope.is_empty() {
                 sp.stamp_rls_tenant_scope(&canonical_rls_scope);
             }
+            sp.rls_alert_tenant_override = alert_tenant_override.clone();
         }
         Ok(())
     }
@@ -30675,7 +30703,7 @@ impl WriteScopeType<'_> {
     }
 }
 
-/// Canonical deterministic RLS scope key (`col=val[;col2=val2]` sorted by column name).
+/// Canonical deterministic RLS scope key (`col=val[;col2=val2]` sorted by column name, `TRA-13`).
 fn canonical_rls_scope_key(policies: &[&RlsPolicy]) -> String {
     let mut pairs: Vec<(String, String)> = policies
         .iter()
@@ -30685,7 +30713,7 @@ fn canonical_rls_scope_key(policies: &[&RlsPolicy]) -> String {
                 p.filter_value.trim().to_string(),
             )
         })
-        .filter(|(_, v)| !v.is_empty())
+        .filter(|(c, v)| !c.is_empty() && !v.is_empty())
         .collect();
     pairs.sort();
     pairs.dedup();
@@ -36039,6 +36067,9 @@ fn parse_rls_scope_pairs_for_span<'a>(sp: &'a Span, scope: &'a str) -> Vec<(&'a 
             break;
         };
         let col = raw_col.trim();
+        if col.is_empty() {
+            break;
+        }
         let col_low = col.to_ascii_lowercase();
         if after_eq.contains(';')
             && let Some(actual) = extract_span_write_scope_value(sp, col, &col_low)
@@ -36102,6 +36133,9 @@ fn parse_rls_scope_pairs_for_span<'a>(sp: &'a Span, scope: &'a str) -> Vec<(&'a 
 ///   falling back to `"default"`).
 #[inline]
 fn span_alert_tenant_id<'a>(sp: &'a Span, oidc_col: Option<&str>) -> Option<Cow<'a, str>> {
+    if let Some(ref override_tenant) = sp.rls_alert_tenant_override {
+        return override_tenant.as_deref().map(Cow::Borrowed);
+    }
     if let Some(scope) = sp.rls_tenant_scope() {
         let pairs = parse_rls_scope_pairs_for_span(sp, scope);
         let candidates =
@@ -50897,29 +50931,20 @@ mod tests {
             AlertCondition, AlertRule, AlertSeverity, AlertSinkConfig,
         };
 
-        // Unit checks on `span_alert_tenant_id` for empty-column stamps.
+        // Unit checks on `span_alert_tenant_id`: persisted stamps reject empty-column syntax,
+        // while the transient in-memory override resolves empty-column policies directly.
         let mut sp_unit = Span::default();
         sp_unit
             .attributes
             .insert("tenant_id".into(), JsonValue::String("B".into()));
         sp_unit.stamp_rls_tenant_scope("=Y");
+        assert_eq!(span_alert_tenant_id(&sp_unit, None).as_deref(), None);
+
+        sp_unit.rls_alert_tenant_override = Some(Some("Y".into()));
         assert_eq!(span_alert_tenant_id(&sp_unit, None).as_deref(), Some("Y"));
 
-        sp_unit.stamp_rls_tenant_scope("=Y;region=X");
+        sp_unit.rls_alert_tenant_override = Some(None);
         assert_eq!(span_alert_tenant_id(&sp_unit, None).as_deref(), None);
-
-        sp_unit.stamp_rls_tenant_scope("=Y;tenant_id=A");
-        assert_eq!(span_alert_tenant_id(&sp_unit, None).as_deref(), Some("A"));
-
-        sp_unit.stamp_rls_tenant_scope("=");
-        assert_eq!(span_alert_tenant_id(&sp_unit, None).as_deref(), None);
-
-        let mut sp_semi = Span::default();
-        sp_semi
-            .attributes
-            .insert("".into(), JsonValue::String("Y;Z".into()));
-        sp_semi.stamp_rls_tenant_scope("=Y;Z");
-        assert_eq!(span_alert_tenant_id(&sp_semi, None).as_deref(), Some("Y;Z"));
 
         // End-to-end ingest & alert routing checks across admin and non-admin roles.
         let dir = std::env::temp_dir().join(format!(
@@ -50996,7 +51021,9 @@ mod tests {
                 .unwrap();
         }
 
-        // 1. Sole empty-column roles stamp `=Y`, route alerts strictly to Y, and never fire B.
+        // 1. Sole empty-column roles keep persisted `__trajectdb_rls_scope` unset (exact LWW
+        // compatibility) while live alert routing confines alerts strictly to Y (ignoring client B)
+        // on both plain and LWW ingest paths.
         for (idx, role) in ["admin_empty_col", "user_empty_col"].iter().enumerate() {
             let tid = TraceId::new_random();
             let mut sp = Span {
@@ -51014,8 +51041,8 @@ mod tests {
             assert_eq!(stored.len(), 1);
             assert_eq!(
                 stored[0].rls_tenant_scope(),
-                Some("=Y"),
-                "sole empty-column role {role} must stamp `=Y`"
+                None,
+                "sole empty-column role {role} must keep persisted stamp unchanged"
             );
             assert!(
                 db.streaming_alerts.alert_history(Some("B"), 0, 10).is_empty(),
@@ -51027,30 +51054,71 @@ mod tests {
                 "sole empty-column role {role} must route alerts to Y"
             );
         }
+        // Also verify LWW ingest path for sole empty-column role confines alerts to Y.
+        let tid_lww_empty = TraceId::new_random();
+        let mut sp_lww_empty = Span {
+            trace_id: tid_lww_empty,
+            span_id: SpanId::new_random(),
+            name: "sp_lww_empty".into(),
+            start_ns: 1_000,
+            end_ns: 101_000_000,
+            ..Span::default()
+        };
+        sp_lww_empty
+            .attributes
+            .insert("tenant_id".into(), JsonValue::String("B".into()));
+        sp_lww_empty
+            .attributes
+            .insert("_version".into(), JsonValue::Int(1));
+        db.ingest_spans_lww_as_role(vec![sp_lww_empty], Some("user_empty_col"))
+            .unwrap();
+        assert!(db.streaming_alerts.alert_history(Some("B"), 0, 10).is_empty());
+        assert_eq!(db.streaming_alerts.alert_history(Some("Y"), 0, 10).len(), 3);
 
-        // 2. Combined `region='X'` + `''='Y'` stamps `=Y;region=X` and skips alert evaluation
+        // 2. Combined `region='X'` + `''='Y'` preserves persisted stamp `region=X` (so LWW v2
+        // updates and tombstones match pre-upgrade rows cleanly) while skipping alert evaluation
         // (matching alert reader refusal for multiple unrelated custom columns).
         let y_count_before = db.streaming_alerts.alert_history(Some("Y"), 0, 10).len();
         for role in ["admin_region_empty", "user_region_empty"] {
             let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
             let mut sp = Span {
                 trace_id: tid,
-                span_id: SpanId::new_random(),
-                name: format!("sp_{role}"),
+                span_id: sid,
+                name: format!("sp_{role}_v1"),
                 start_ns: 1_000,
                 end_ns: 101_000_000,
                 ..Span::default()
             };
             sp.attributes
                 .insert("tenant_id".into(), JsonValue::String("B".into()));
-            db.ingest_spans_as_role(vec![sp], Some(role)).unwrap();
+            sp.attributes.insert("_version".into(), JsonValue::Int(1));
+            db.ingest_spans_lww_as_role(vec![sp], Some(role)).unwrap();
             let stored = db.get_trace_spans(&tid).unwrap();
             assert_eq!(stored.len(), 1);
             assert_eq!(
                 stored[0].rls_tenant_scope(),
-                Some("=Y;region=X"),
-                "multi-custom role {role} must stamp both columns"
+                Some("region=X"),
+                "multi-custom role {role} must keep exact persisted stamp `region=X`"
             );
+            // v2 update replaces v1 without duplicating rows.
+            let mut sp_v2 = Span {
+                trace_id: tid,
+                span_id: sid,
+                name: format!("sp_{role}_v2"),
+                start_ns: 1_000,
+                end_ns: 101_000_000,
+                ..Span::default()
+            };
+            sp_v2
+                .attributes
+                .insert("tenant_id".into(), JsonValue::String("B".into()));
+            sp_v2.attributes.insert("_version".into(), JsonValue::Int(2));
+            db.ingest_spans_lww_as_role(vec![sp_v2], Some(role))
+                .unwrap();
+            let stored_v2 = db.get_trace_spans(&tid).unwrap();
+            assert_eq!(stored_v2.len(), 1);
+            assert_eq!(stored_v2[0].name, format!("sp_{role}_v2"));
         }
         assert!(db.streaming_alerts.alert_history(Some("B"), 0, 10).is_empty());
         assert!(db.streaming_alerts.alert_history(Some("X"), 0, 10).is_empty());
@@ -51059,8 +51127,8 @@ mod tests {
             y_count_before
         );
 
-        // 3. Recognized tenant column (`tenant_id='A'`) plus `''='Y'` stamps `=Y;tenant_id=A`
-        // and routes strictly to A.
+        // 3. Recognized tenant column (`tenant_id='A'`) plus `''='Y'` preserves persisted stamp
+        // `tenant_id=A` and routes alerts strictly to A.
         let tid_a = TraceId::new_random();
         let sp_a = Span {
             trace_id: tid_a,
@@ -51073,7 +51141,7 @@ mod tests {
         db.ingest_spans_as_role(vec![sp_a], Some("user_tenant_and_empty"))
             .unwrap();
         let stored_a = db.get_trace_spans(&tid_a).unwrap();
-        assert_eq!(stored_a[0].rls_tenant_scope(), Some("=Y;tenant_id=A"));
+        assert_eq!(stored_a[0].rls_tenant_scope(), Some("tenant_id=A"));
         assert_eq!(db.streaming_alerts.alert_history(Some("A"), 0, 10).len(), 1);
         assert!(db.streaming_alerts.alert_history(Some("B"), 0, 10).is_empty());
         assert_eq!(
