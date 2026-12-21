@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use trajectdb::cluster::apply_level::{
-    encode_apply_level_state, APPLY_LEVEL_MAX, APPLY_LEVEL_STATE_FILE,
+    encode_apply_level_state, APPLY_LEVEL_STATE_FILE, LEVEL_REPLICATED_HTTP_RECEIPT_BYPASS,
 };
 use trajectdb::cluster::multi_raft::{
     MultiRaftClusterNode, MultiRaftNodeConfig, ShardLeaderRouter, ShardRaftConfig,
@@ -831,7 +831,13 @@ fn multi_raft_retried_dataset_promote_converges_after_replica_restart() {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create multi-raft test dir");
 
-    let next_level = APPLY_LEVEL_MAX + 1;
+    const {
+        assert!(
+            LEVEL_REPLICATED_HTTP_RECEIPT_BYPASS
+                <= trajectdb::cluster::apply_level::APPLY_LEVEL_MAX
+        );
+    }
+    let next_level = LEVEL_REPLICATED_HTTP_RECEIPT_BYPASS;
     let mut nodes = Vec::new();
     let mut dbs = Vec::new();
     for i in 1..=3u64 {
@@ -868,7 +874,6 @@ fn multi_raft_retried_dataset_promote_converges_after_replica_restart() {
             dir.join(format!("mr_{nid}")),
             db,
         );
-        scfg.apply_level_max_override = Some(next_level);
         scfg.heartbeat_ms = 35;
         scfg.election_timeout_ms = 240;
         scfg.snapshot_threshold = 0;
@@ -1005,7 +1010,6 @@ fn multi_raft_retried_dataset_promote_converges_after_replica_restart() {
         dir.join(format!("mr_{lag_nid}")),
         reopened_db.clone(),
     );
-    restart_scfg.apply_level_max_override = Some(next_level);
     restart_scfg.heartbeat_ms = 35;
     restart_scfg.election_timeout_ms = 240;
     restart_scfg.snapshot_threshold = 0;
