@@ -4,6 +4,7 @@
 //! live/tombstone writes.
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
@@ -16,6 +17,11 @@ use trajectdb::cluster::geo_replication::{
     WanCompression, WanFrameMeta, WanFrameType, WanRecordOp, WanReplicationMesh, WanStreamConfig,
     WanWalRecord,
 };
+use trajectdb::cluster::multi_raft::{
+    MultiRaftClusterNode, MultiRaftCmd, MultiRaftNodeConfig, ShardRaftConfig,
+};
+use trajectdb::cluster::raft::RaftRole;
+use trajectdb::codec::base64::base64_encode;
 use trajectdb::codec::json::JsonValue;
 use trajectdb::engine::{DbConfig, TrajectDb};
 use trajectdb::model::ids::{now_unix_nanos, SpanId, TraceId};
@@ -1564,5 +1570,533 @@ fn test_multi_raft_apply_level_gates_geo_residency_semantics() {
             st2, 200,
             "level 2 deactivates geo enforcement after dropping last policy: {body2}"
         );
+    }
+
+    // Leader pre-proposal check on a level-1 shard with PII redaction enabled must run inside the
+    // shard's apply-level scope so a leftover `.tgeo` with zero policies still refuses tenantless
+    // span batches before appending them to the Raft log (matching level-1 apply).
+    {
+        let raft_dir = TempDataDir::new("level1_propose_geo");
+        let node_dir = raft_dir.path().join("node_1");
+        let db_dir = raft_dir.path().join("db_1");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind free port");
+        let addr = listener.local_addr().unwrap().to_string();
+        drop(listener);
+
+        let mut db_cfg = DbConfig::new(&db_dir).with_region_id("us-east-1");
+        db_cfg.api_keys = vec![admin_key.into()];
+        db_cfg.enable_pii_redaction = true;
+        let shard_db = Arc::new(TrajectDb::open(db_cfg).expect("open shard db"));
+        assert_eq!(
+            http_sql(
+                &shard_db,
+                Some(admin_key),
+                "SET GEO RESIDENCY POLICY 'eu_bank' REGION 'eu-west-1' ALLOWED 'eu-central-1' MODE STRICT"
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            http_sql(
+                &shard_db,
+                Some(admin_key),
+                "DROP GEO RESIDENCY POLICY 'eu_bank'"
+            )
+            .0,
+            200
+        );
+
+        let mut ncfg = MultiRaftNodeConfig::new(1, &addr, &node_dir);
+        ncfg.heartbeat_ms = 35;
+        ncfg.election_timeout_ms = 220;
+        let node = MultiRaftClusterNode::spawn(ncfg).expect("spawn single-node cluster");
+        let mut scfg = ShardRaftConfig::new(
+            0,
+            1,
+            node.addr().to_string(),
+            HashMap::new(),
+            node_dir,
+            Arc::clone(&shard_db),
+        );
+        scfg.heartbeat_ms = 35;
+        scfg.election_timeout_ms = 220;
+        scfg.apply_level_max_override = Some(1);
+        node.add_shard_with_config(scfg).expect("attach level-1 shard");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(st) = node.shard_status(0)
+                && st.role == RaftRole::Leader
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for level-1 shard leader");
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let group = node.shard_group(0).expect("shard 0 group");
+        let mut tenantless_span = Span::default();
+        tenantless_span.trace_id = TraceId::new_random();
+        tenantless_span.span_id = SpanId::new_random();
+        tenantless_span.name = "tenantless_level1".into();
+        tenantless_span.start_ns = now_unix_nanos();
+        tenantless_span.end_ns = tenantless_span.start_ns + 1_000;
+
+        let res = group.propose_cmd_local(MultiRaftCmd::from_spans(0, &[tenantless_span]), None);
+        let err_msg = match res {
+            Err(e) => e.to_string(),
+            Ok(other) => panic!(
+                "level-1 shard leader with PII redaction and leftover .tgeo must refuse tenantless batch before proposing, got Ok({other:?})"
+            ),
+        };
+        assert!(
+            err_msg.contains("geo_residency_violation")
+                || err_msg.contains("residency")
+                || err_msg.contains("PermissionDenied"),
+            "expected geo residency refusal on level-1 propose, got: {err_msg}"
+        );
+        node.stop();
+    }
+
+    // Replicated apply at level 2 must NOT consult the node-local `trace_tenant_cache`, so an
+    // untagged robotics plan on a trace cached for a disallowed tenant behaves identically on
+    // warm and freshly restarted replicas.
+    {
+        let raft_dir = TempDataDir::new("level2_det_cache");
+        let node_dir = raft_dir.path().join("node_1");
+        let db_dir = raft_dir.path().join("db_1");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind free port");
+        let addr = listener.local_addr().unwrap().to_string();
+        drop(listener);
+
+        let mut db_cfg = DbConfig::new(&db_dir).with_region_id("us-east-1");
+        db_cfg.api_keys = vec![admin_key.into()];
+        let shard_db = Arc::new(TrajectDb::open(db_cfg).expect("open level-2 shard db"));
+        assert_eq!(
+            http_sql(
+                &shard_db,
+                Some(admin_key),
+                "SET GEO RESIDENCY POLICY 'eu_bank' REGION 'eu-west-1' ALLOWED 'eu-central-1' MODE STRICT"
+            )
+            .0,
+            200
+        );
+        // Warm trace_tenant_cache for `cached_tid` with `eu_bank` by writing a span under
+        // `us_co` first? No: `eu_bank` is disallowed in `us-east-1`, so temporarily allow
+        // `us-east-1`, ingest a span to populate `trace_tenant_cache`, then restrict to EU only.
+        assert_eq!(
+            http_sql(
+                &shard_db,
+                Some(admin_key),
+                "SET GEO RESIDENCY POLICY 'eu_bank' REGION 'eu-west-1' ALLOWED 'eu-central-1,us-east-1' MODE ACTIVE_ACTIVE"
+            )
+            .0,
+            200
+        );
+        let cached_tid = TraceId::new_random();
+        shard_db
+            .ingest_spans_lww(vec![make_lww_span(
+                "eu_bank",
+                cached_tid,
+                SpanId::new_random(),
+                "warm_cache",
+                now_unix_nanos(),
+                false,
+            )])
+            .expect("ingest span to warm trace_tenant_cache");
+        assert_eq!(
+            http_sql(
+                &shard_db,
+                Some(admin_key),
+                "SET GEO RESIDENCY POLICY 'eu_bank' REGION 'eu-west-1' ALLOWED 'eu-central-1' MODE STRICT"
+            )
+            .0,
+            200
+        );
+
+        let mut ncfg = MultiRaftNodeConfig::new(1, &addr, &node_dir);
+        ncfg.heartbeat_ms = 35;
+        ncfg.election_timeout_ms = 220;
+        let node = MultiRaftClusterNode::spawn(ncfg).expect("spawn level-2 cluster");
+        let mut scfg = ShardRaftConfig::new(
+            0,
+            1,
+            node.addr().to_string(),
+            HashMap::new(),
+            node_dir,
+            Arc::clone(&shard_db),
+        );
+        scfg.heartbeat_ms = 35;
+        scfg.election_timeout_ms = 220;
+        node.add_shard_with_config(scfg).expect("attach level-2 shard");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(st) = node.shard_status(0)
+                && st.role == RaftRole::Leader
+                && st.apply_level >= 2
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for level-2 shard leader");
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let group = node.shard_group(0).expect("shard 0 group");
+        let plan_json = format!(
+            r#"{{"trace_id":"{}","plan_id":"plan-replicated-det","goal":"pick","steps":[]}}"#,
+            cached_tid.to_hex()
+        );
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("content-type".into(), "application/json".into());
+        let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/robotics/plans".into(),
+            query: String::new(),
+            body_b64: base64_encode(plan_json.as_bytes()),
+            headers: hdrs,
+            auth_token: Some(admin_key.into()),
+            principal: None,
+        };
+        let (idx, term, n) = group
+            .propose_cmd_local(cmd, None)
+            .expect("propose level-2 plan write")
+            .expect("leader present");
+        group
+            .wait_for_commit(idx, term, n, Duration::from_secs(5))
+            .expect("replicated untagged plan must not depend on node-local trace_tenant_cache");
+        node.stop();
+    }
+}
+
+// =================================================================================================
+// 9. Deferred residency retries reuse the same batch_seq across transport send failures so the
+//    receiver's checkpoint advances contiguously with zero seen_above_hwm gaps once the peer
+//    recovers.
+// =================================================================================================
+
+#[test]
+fn test_wan_deferred_retry_reuses_batch_seq_across_send_failures() {
+    let dir_ew = TempDataDir::new("def_seq_ew");
+    let dir_us = TempDataDir::new("def_seq_us");
+    let hmac_key = [0x83u8; 32];
+
+    let (ew_db, ew_mesh) = start_attached_wan_node(dir_ew.path(), "eu-west-1", hmac_key);
+    let (us_db, us_mesh) = start_attached_wan_node(dir_us.path(), "us-east-1", hmac_key);
+
+    let ew = RegionId::new("eu-west-1").unwrap();
+    let us = RegionId::new("us-east-1").unwrap();
+    let us_addr = us_mesh.local_addr().unwrap().to_string();
+    let cli_auth = hmac_auth(hmac_key);
+    ew_mesh
+        .add_peer(us.clone(), us_addr.clone(), cli_auth.clone())
+        .unwrap();
+    us_mesh
+        .add_peer(ew.clone(), ew_mesh.local_addr().unwrap().to_string(), cli_auth)
+        .unwrap();
+
+    let global_policy =
+        "SET GEO RESIDENCY POLICY 'global_saas' REGION 'eu-west-1' ALLOWED 'us-east-1' MODE ACTIVE_ACTIVE";
+    let eu_only_policy =
+        "SET GEO RESIDENCY POLICY 'eu_bank' REGION 'eu-west-1' ALLOWED 'eu-central-1' MODE ACTIVE_ACTIVE";
+    let widened_policy =
+        "SET GEO RESIDENCY POLICY 'eu_bank' REGION 'eu-west-1' ALLOWED 'eu-central-1,us-east-1' MODE ACTIVE_ACTIVE";
+    assert_eq!(http_sql(&ew_db, None, global_policy).0, 200);
+    assert_eq!(http_sql(&us_db, None, global_policy).0, 200);
+    assert_eq!(http_sql(&ew_db, None, widened_policy).0, 200);
+    assert_eq!(http_sql(&us_db, None, eu_only_policy).0, 200);
+
+    // Batch 1: mixed global_saas (delivered at seq 1) + eu_bank (deferred on sender).
+    ew_db
+        .ingest_spans_lww(vec![
+            make_lww_span(
+                "global_saas",
+                TraceId::new_random(),
+                SpanId::new_random(),
+                "g_init",
+                now_unix_nanos(),
+                false,
+            ),
+            make_lww_span(
+                "eu_bank",
+                TraceId::new_random(),
+                SpanId::new_random(),
+                "eu_deferred_1",
+                now_unix_nanos() + 1,
+                false,
+            ),
+            make_lww_span(
+                "eu_bank",
+                TraceId::new_random(),
+                SpanId::new_random(),
+                "eu_deferred_2",
+                now_unix_nanos() + 2,
+                false,
+            ),
+        ])
+        .unwrap();
+    let r1 = ew_mesh.sync_peer(&us).expect("initial mixed sync");
+    assert_eq!(r1.records_applied_remote, 1);
+    assert_eq!(r1.violations_blocked_remote, 2);
+    let ckpt1 = us_mesh.stream().peer_checkpoint(&ew).unwrap().unwrap();
+    assert_eq!(ckpt1.high_water_seq, 1);
+    assert!(ckpt1.seen_above_hwm.is_empty());
+
+    // Bring US mesh down (closing the TCP listener) and attempt 10 sync retries while US is unreachable.
+    us_mesh.shutdown();
+    let _ = us_db.detach_wan_mesh();
+    drop(us_mesh);
+
+    for _ in 0..10 {
+        let err = ew_mesh.sync_peer(&us);
+        assert!(err.is_err(), "sync while peer listener is down must fail");
+    }
+
+    // Bring US mesh back up on the SAME address with the persisted checkpoint, widen US policy,
+    // ingest another global_saas span on EW, and sync.
+    assert_eq!(http_sql(&us_db, None, widened_policy).0, 200);
+    let us_scfg = WanStreamConfig::new(us.clone())
+        .with_compression(WanCompression::Zstd)
+        .with_checkpoint(dir_us.path().join("cluster").join("wan_checkpoint.twnc"), None)
+        .with_outbound_log_dir(dir_us.path().join("cluster").join("wan_outbound"))
+        .with_hmac_secret(hmac_key, true);
+    let us_mesh2 = Arc::new(
+        WanReplicationMesh::start(
+            &us_addr,
+            Arc::clone(&us_db),
+            Arc::new(GeoResidencyRegistry::new()),
+            us_scfg,
+            hmac_auth(hmac_key),
+        )
+        .expect("restart US WAN mesh on same address"),
+    );
+    us_db.attach_wan_mesh(Arc::clone(&us_mesh2)).unwrap();
+
+    ew_db
+        .ingest_spans_lww(vec![make_lww_span(
+            "global_saas",
+            TraceId::new_random(),
+            SpanId::new_random(),
+            "g_after_recovery",
+            now_unix_nanos() + 100,
+            false,
+        )])
+        .unwrap();
+
+    let r2 = ew_mesh
+        .sync_peer(&us)
+        .expect("sync after peer recovery must succeed for both allowed and deferred tenants");
+    assert_eq!(r2.records_applied_remote, 3);
+
+    let ckpt2 = us_mesh2.stream().peer_checkpoint(&ew).unwrap().unwrap();
+    assert!(
+        ckpt2.seen_above_hwm.is_empty(),
+        "reused deferred batch_seq must leave ZERO seen_above_hwm gap on receiver (got {:?}, hwm={})",
+        ckpt2.seen_above_hwm,
+        ckpt2.high_water_seq
+    );
+    assert_eq!(
+        ckpt2.high_water_seq, 3,
+        "checkpoint must advance contiguously from 1 -> 2 (deferred) -> 3 (new global) with no burned seqs"
+    );
+
+    let us_names: Vec<String> = span_names_by_key(&us_db).into_values().collect();
+    assert!(us_names.iter().any(|n| n == "g_init"));
+    assert!(us_names.iter().any(|n| n == "g_after_recovery"));
+    assert!(us_names.iter().any(|n| n == "eu_deferred_1"));
+    assert!(us_names.iter().any(|n| n == "eu_deferred_2"));
+
+    ew_mesh.shutdown();
+    us_mesh2.shutdown();
+    let _ = ew_db.detach_wan_mesh();
+    let _ = us_db.detach_wan_mesh();
+}
+
+// =================================================================================================
+// 10. Three-region restart with retained local outbound log entry L1 and newer peer winner P2
+//     stored on disk must reject a delayed third-region peer record P1.5 (L1 < P1.5 < P2), AND
+//     must track the `_geo_*` stamp of only the highest-version stored row (not superseded rows).
+// =================================================================================================
+
+#[test]
+fn test_wan_3region_restart_preserves_newer_peer_winner_over_stale_third_peer() {
+    let dir_ew = TempDataDir::new("three_reg_restart");
+    let hmac_key = [0x94u8; 32];
+    let ew = RegionId::new("eu-west-1").unwrap();
+    let ec = RegionId::new("eu-central-1").unwrap();
+    let us = RegionId::new("us-east-1").unwrap();
+
+    let k1_tid = TraceId::new_random();
+    let k1_sid = SpanId::new_random();
+    let k2_tid = TraceId::new_random();
+    let k2_sid = SpanId::new_random();
+
+    let (t1_5, t2);
+
+    // Phase 1: Node A (eu-west-1) registers an un-synced peer (us-east-1) so local write L1
+    // remains retained in its durable outbound log across restart; then peer winner P2 > L1
+    // from eu-central-1 applies and wins. On key k2, older peer P1 is superseded by newer local
+    // write L2 (no `_geo_*` stamp).
+    {
+        let (ew_db, ew_mesh) = start_attached_wan_node(dir_ew.path(), "eu-west-1", hmac_key);
+        let policy = "SET GEO RESIDENCY POLICY 'eu_bank' REGION 'eu-west-1' ALLOWED 'eu-central-1,us-east-1' MODE ACTIVE_ACTIVE";
+        assert_eq!(http_sql(&ew_db, None, policy).0, 200);
+        // Register un-synced peer so local writes stay retained in the durable outbound log.
+        ew_mesh
+            .add_peer(us.clone(), "127.0.0.1:1", hmac_auth(hmac_key))
+            .unwrap();
+
+        let t1 = now_unix_nanos();
+        // Key 1: local L1 retained in outbound log, then newer peer P2 applied.
+        ew_db
+            .ingest_spans_lww(vec![make_lww_span(
+                "eu_bank", k1_tid, k1_sid, "local_l1", t1, false,
+            )])
+            .unwrap();
+        let after_l1 = now_unix_nanos();
+        t1_5 = after_l1 + 200_000_000;
+        t2 = after_l1 + 400_000_000;
+        let p2_rec = WanWalRecord {
+            lsn: 1,
+            tenant_id: "eu_bank".into(),
+            stamp: LwwStamp {
+                hlc_ts_ns: t2,
+                hlc_logical: 0,
+                region_id: ec.clone(),
+                lsn: 1,
+                is_deleted: false,
+            },
+            vector_clock: RegionVectorClock::new(),
+            op: WanRecordOp::SpanUpsert {
+                span: Box::new(make_lww_span(
+                    "eu_bank",
+                    k1_tid,
+                    k1_sid,
+                    "peer_p2_winner",
+                    t2,
+                    false,
+                )),
+            },
+        };
+        let p1_k2_rec = WanWalRecord {
+            lsn: 2,
+            tenant_id: "eu_bank".into(),
+            stamp: LwwStamp {
+                hlc_ts_ns: t1,
+                hlc_logical: 0,
+                region_id: ec.clone(),
+                lsn: 2,
+                is_deleted: false,
+            },
+            vector_clock: RegionVectorClock::new(),
+            op: WanRecordOp::SpanUpsert {
+                span: Box::new(make_lww_span(
+                    "eu_bank",
+                    k2_tid,
+                    k2_sid,
+                    "peer_p1_superseded",
+                    t1,
+                    false,
+                )),
+            },
+        };
+        let f1 = encode_peer_batch_frame(&ec, &ew, 1, &[p2_rec, p1_k2_rec], &hmac_key);
+        assert!(ew_mesh.stream().apply_incoming_frame(&f1, true).unwrap().accepted);
+
+        // Supersede k2's P1 with a newer local write L2 (version t2, no `_geo_*` stamp).
+        ew_db
+            .ingest_spans_lww(vec![make_lww_span(
+                "eu_bank",
+                k2_tid,
+                k2_sid,
+                "local_l2_newer",
+                t2,
+                false,
+            )])
+            .unwrap();
+
+        let before = span_names_by_key(&ew_db);
+        assert_eq!(
+            before.get(&(k1_tid.to_hex(), k1_sid.to_hex())).map(String::as_str),
+            Some("peer_p2_winner")
+        );
+        assert_eq!(
+            before.get(&(k2_tid.to_hex(), k2_sid.to_hex())).map(String::as_str),
+            Some("local_l2_newer")
+        );
+
+        ew_mesh.shutdown();
+        let _ = ew_db.detach_wan_mesh();
+    }
+
+    // Phase 2: Restart Node A (durable outbound log still retains L1) and feed delayed P1.5
+    // (t1 < t1_5 < t2) from third region us-east-1 for BOTH k1 and k2.
+    {
+        let (ew_db, ew_mesh) = start_attached_wan_node(dir_ew.path(), "eu-west-1", hmac_key);
+        let delayed_recs = vec![
+            WanWalRecord {
+                lsn: 1,
+                tenant_id: "eu_bank".into(),
+                stamp: LwwStamp {
+                    hlc_ts_ns: t1_5,
+                    hlc_logical: 0,
+                    region_id: us.clone(),
+                    lsn: 1,
+                    is_deleted: false,
+                },
+                vector_clock: RegionVectorClock::new(),
+                op: WanRecordOp::SpanUpsert {
+                    span: Box::new(make_lww_span(
+                        "eu_bank",
+                        k1_tid,
+                        k1_sid,
+                        "peer_p15_stale",
+                        t1_5,
+                        false,
+                    )),
+                },
+            },
+            WanWalRecord {
+                lsn: 2,
+                tenant_id: "eu_bank".into(),
+                stamp: LwwStamp {
+                    hlc_ts_ns: t1_5,
+                    hlc_logical: 1,
+                    region_id: us.clone(),
+                    lsn: 2,
+                    is_deleted: false,
+                },
+                vector_clock: RegionVectorClock::new(),
+                op: WanRecordOp::SpanUpsert {
+                    span: Box::new(make_lww_span(
+                        "eu_bank",
+                        k2_tid,
+                        k2_sid,
+                        "peer_p15_stale_k2",
+                        t1_5,
+                        false,
+                    )),
+                },
+            },
+        ];
+        let f_delayed = encode_peer_batch_frame(&us, &ew, 1, &delayed_recs, &hmac_key);
+        let ack = ew_mesh.stream().apply_incoming_frame(&f_delayed, true).unwrap();
+        assert!(ack.accepted);
+
+        let after = span_names_by_key(&ew_db);
+        assert_eq!(
+            after.get(&(k1_tid.to_hex(), k1_sid.to_hex())).map(String::as_str),
+            Some("peer_p2_winner"),
+            "delayed P1.5 (L1 < P1.5 < P2) must NOT overwrite newer stored peer winner P2 after restart"
+        );
+        assert_eq!(
+            after.get(&(k2_tid.to_hex(), k2_sid.to_hex())).map(String::as_str),
+            Some("local_l2_newer"),
+            "delayed P1.5 must NOT overwrite newer local write L2 by reading superseded P1's stamp"
+        );
+
+        ew_mesh.shutdown();
+        let _ = ew_db.detach_wan_mesh();
     }
 }

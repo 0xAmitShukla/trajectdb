@@ -5923,10 +5923,7 @@ fn classify_local_http_write_response(
                     || low.contains(crate::storage::custom_tables::CREATE_OWNER_SCOPE_ERR_SUFFIX)
                     || low.contains("cannot shadow materialized view")
                     || low.contains("cross-tenant ")
-                    || low.contains("belongs to another tenant")
-                    || (crate::cluster::apply_level::apply_semantics_at_least(
-                        crate::cluster::apply_level::LEVEL_GEO_RESIDENCY_ENFORCEMENT,
-                    ) && low.contains("geo_residency_violation")));
+                    || low.contains("belongs to another tenant"));
             let is_deterministic_404 = resp.status == 404
                 && (err_class.as_deref() == Some("deterministic_client")
                     || low.contains("route not found")
@@ -11116,7 +11113,16 @@ impl ShardRaftGroup {
                 let mut spans = MultiRaftCmd::parse_spans_json(spans_json)?;
                 writes_spans = !spans.is_empty();
                 if self.db.is_pii_redaction_enabled() {
-                    self.db.enforce_geo_residency_for_spans(&spans)?;
+                    let propose_level = self
+                        .runtime
+                        .lock()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                        .effective_apply_level();
+                    {
+                        let _level =
+                            crate::cluster::apply_level::ApplyLevelScope::enter(propose_level);
+                        self.db.enforce_geo_residency_for_spans(&spans)?;
+                    }
                     let mut redacted_any = false;
                     for sp in &mut spans {
                         if crate::model::pii::redact_span_pii(sp) > 0 {

@@ -13184,9 +13184,12 @@ impl TrajectDb {
     pub fn put_rl_signal(&self, sig: RlSignal) -> Result<()> {
         self.ensure_writable()?;
         if self.geo_residency_enforcement_active() {
-            let tenant = self
-                .lookup_cached_trace_tenant(&sig.trace_id)
-                .unwrap_or_default();
+            let tenant = if self.geo_route_gate_enabled() && Self::is_in_replicated_apply() {
+                String::new()
+            } else {
+                self.lookup_cached_trace_tenant(&sig.trace_id)
+                    .unwrap_or_default()
+            };
             self.enforce_geo_residency_for_tenants(&[tenant])?;
         }
         {
@@ -13863,9 +13866,12 @@ impl TrajectDb {
         self.ensure_writable()?;
         // `PlanGraph` has no attributes or tenant column of its own, so only enforce geo
         // residency when the trace already resolves to a known tenant in `trace_tenant_cache`
-        // (HTTP callers with RLS predicates or explicit body tenants enforce before this call).
+        // outside replicated apply (HTTP callers with RLS predicates or explicit body tenants
+        // enforce deterministically before this call, and replicated apply must not depend on the
+        // node-local in-memory cache).
         if self.geo_route_gate_enabled()
             && self.geo_residency_enforcement_active()
+            && !Self::is_in_replicated_apply()
             && let Some(tenant) = self.lookup_cached_trace_tenant(&plan.trace_id)
         {
             self.enforce_geo_residency_for_tenants(&[tenant])?;
@@ -13888,9 +13894,14 @@ impl TrajectDb {
         self.put_media_blob_scoped(raw_bytes, asset, &[])
     }
 
+    fn is_in_replicated_apply() -> bool {
+        in_replicated_apply() || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+    }
+
     /// Geo-residency gate for a structured record row, run before anything is stored. The tenant
     /// comes from the record's attributes, else its `user_id` when OIDC scopes tenants by
-    /// `user_id`, else the tenant cached for `trace_id`; with none, the untenanted rule applies.
+    /// `user_id`, else (outside level-2 replicated apply) the tenant cached for `trace_id`; with
+    /// none, the untenanted rule applies.
     pub(crate) fn enforce_geo_residency_for_record(
         &self,
         attributes: &BTreeMap<String, JsonValue>,
@@ -13908,6 +13919,7 @@ impl TrajectDb {
             tenants.push(user_id.trim().to_string());
         }
         if tenants.is_empty()
+            && !(self.geo_route_gate_enabled() && Self::is_in_replicated_apply())
             && let Some(tid) = trace_id.and_then(|t| self.lookup_cached_trace_tenant(t))
         {
             tenants.push(tid);
@@ -27118,22 +27130,21 @@ impl TrajectDb {
     /// against any stored `_geo_*` stamp first and otherwise fall back to normal storage LWW so a
     /// stale peer record never overwrites a newer local row or resurrects a deleted span.
     ///
-    /// Returns the `(SpanLwwKey, effective_storage_version)` pairs that were actually applied.
+    /// Returns the ingest outcome (applied `(SpanLwwKey, effective_storage_version)` pairs plus
+    /// any deferred stateless rollup publish work so callers drop locks before publishing).
     pub(crate) fn apply_wan_winning_spans_locked(
         &self,
         dedup_guard: &std::sync::MutexGuard<'_, ()>,
         spans: Vec<Span>,
         proven_winners: &HashSet<SpanLwwKey>,
-    ) -> Result<Vec<(SpanLwwKey, u64)>> {
-        let out = self.ingest_spans_lww_with_guard(
+    ) -> Result<LwwIngestOutcome> {
+        self.ingest_spans_lww_with_guard(
             dedup_guard,
             spans,
             &[],
             SpanWriteSource::Versioned,
             Some(proven_winners),
-        )?;
-        out.finish_stateless_rollup_publish(self);
-        Ok(out.applied_versions)
+        )
     }
 
     fn ingest_spans_lww_inner(
@@ -27573,16 +27584,19 @@ impl TrajectDb {
                         stored_stamp: None,
                     });
                     entry.in_memtable = true;
-                    if let Some(st) = e_stamp
-                        && entry.stored_stamp.as_ref().is_none_or(|cur| &st > cur)
-                    {
-                        entry.stored_stamp = Some(st);
-                    }
                     if e_ver > entry.max_ver {
                         entry.max_ver = e_ver;
                         entry.is_tombstoned_only = e_del;
-                    } else if e_ver == entry.max_ver && !e_del {
-                        entry.is_tombstoned_only = false;
+                        entry.stored_stamp = e_stamp;
+                    } else if e_ver == entry.max_ver {
+                        if !e_del {
+                            entry.is_tombstoned_only = false;
+                        }
+                        if let Some(st) = e_stamp
+                            && entry.stored_stamp.as_ref().is_none_or(|cur| &st > cur)
+                        {
+                            entry.stored_stamp = Some(st);
+                        }
                     }
                 }
             }
@@ -27669,16 +27683,19 @@ impl TrajectDb {
                     cold_seg_ids: HashSet::new(),
                     stored_stamp: None,
                 });
-                if let Some(st) = e_stamp
-                    && entry.stored_stamp.as_ref().is_none_or(|cur| &st > cur)
-                {
-                    entry.stored_stamp = Some(st);
-                }
                 if e_ver > entry.max_ver {
                     entry.max_ver = e_ver;
                     entry.is_tombstoned_only = e_del;
-                } else if e_ver == entry.max_ver && !e_del {
-                    entry.is_tombstoned_only = false;
+                    entry.stored_stamp = e_stamp;
+                } else if e_ver == entry.max_ver {
+                    if !e_del {
+                        entry.is_tombstoned_only = false;
+                    }
+                    if let Some(st) = e_stamp
+                        && entry.stored_stamp.as_ref().is_none_or(|cur| &st > cur)
+                    {
+                        entry.stored_stamp = Some(st);
+                    }
                 }
                 if is_cold {
                     entry.cold_seg_ids.insert(seg_id);
@@ -27722,17 +27739,14 @@ impl TrajectDb {
                     }
                 }
                 Some(ex) => {
-                    // Only promote a peer span over a higher local storage `_version` when the
-                    // incoming span won an explicit `LwwStamp` comparison (either against the
-                    // in-memory conflict table or against a `_geo_*` stamp stored on the existing
-                    // row). When the conflict table had no entry and storage has no `_geo_*`
-                    // stamp (e.g. a local row/tombstone across a restart), fall back to normal
-                    // storage LWW so stale peer records never overwrite newer local rows or
-                    // resurrect deleted spans.
+                    // Check any `_geo_*` stamp on the highest-version stored row FIRST (even when
+                    // `proven` contains the key) so a stale peer record can never supersede a
+                    // newer peer winner already persisted on disk. Only when the highest-version
+                    // stored row has no `_geo_*` stamp (for example a local write or tombstone)
+                    // fall back to `proven` (an explicit conflict-table win in this process), and
+                    // otherwise use normal storage LWW.
                     let force_override = if let Some(proven) = wan_proven_winners {
-                        if proven.contains(&key) {
-                            true
-                        } else if let (Some(ex_stamp), Some(in_stamp)) = (
+                        if let (Some(ex_stamp), Some(in_stamp)) = (
                             ex.stored_stamp.as_ref(),
                             crate::cluster::geo_replication::stored_span_stamp(&sp),
                         ) {
@@ -27741,7 +27755,7 @@ impl TrajectDb {
                             }
                             true
                         } else {
-                            false
+                            proven.contains(&key)
                         }
                     } else {
                         false
@@ -43740,10 +43754,10 @@ impl TrajectDb {
 
 /// Return value of [`TrajectDb::ingest_spans_lww_with_guard`] carrying committed IDs, applied
 /// tombstone counts, per-key effective storage versions, and deferred stateless rollup publish work.
-struct LwwIngestOutcome {
+pub(crate) struct LwwIngestOutcome {
     live_ids: Vec<(TraceId, SpanId)>,
     applied_tombstones: usize,
-    applied_versions: Vec<(SpanLwwKey, u64)>,
+    pub(crate) applied_versions: Vec<(SpanLwwKey, u64)>,
     rollup_checkpoint: Option<bool>,
     late_publish: bool,
 }
@@ -43759,7 +43773,7 @@ impl LwwIngestOutcome {
         }
     }
 
-    fn finish_stateless_rollup_publish(&self, db: &TrajectDb) {
+    pub(crate) fn finish_stateless_rollup_publish(&self, db: &TrajectDb) {
         if let Some(covered) = self.rollup_checkpoint {
             if !db.publish_stateless_rollup_checkpoint() && !covered {
                 db.publish_stateless_rollup_snapshot();

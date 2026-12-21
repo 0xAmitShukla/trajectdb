@@ -132,12 +132,12 @@ pub const LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP: u32 = 2;
 /// before the entry instead of recording a client error and skipping the committed rows.
 pub const LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS: u32 = 2;
 
-/// First level at which Multi-Raft apply enforces geo-residency checks (and maps engine errors to
-/// HTTP 403) across computer-use, voice session/turn, media track/chunk, HTTP/MCP memory, RL
-/// signal, and robotics frame/plan writes, treats `geo_residency_violation` 403 replies as
-/// deterministic on followers, and deactivates geo-residency enforcement once the last policy is
-/// dropped when default-deny for unregistered tenants is off. Below this level, Multi-Raft apply
-/// keeps the baseline level-1 route and disk-backed predicate behavior.
+/// First level at which Multi-Raft apply enforces deterministic geo-residency checks (and maps
+/// engine errors to HTTP 403) across computer-use, voice session/turn, media track/chunk,
+/// HTTP/MCP memory, RL signal, and robotics frame/plan writes without consulting the node-local
+/// trace-tenant cache, and deactivates geo-residency enforcement once the last policy is dropped
+/// when default-deny for unregistered tenants is off. Below this level, Multi-Raft apply and
+/// leader pre-proposal checks keep the baseline level-1 route and disk-backed predicate behavior.
 pub const LEVEL_GEO_RESIDENCY_ENFORCEMENT: u32 = 2;
 
 /// First level at which Multi-Raft apply records a migration record or rollback whose statement
