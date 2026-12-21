@@ -46734,6 +46734,184 @@ mod tests {
     }
 
     #[test]
+    fn empty_filter_column_and_dedup_priority_preserve_merkle_compat() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_empty_col_merkle_compat_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        let mk_role = |name: &str, can_admin: bool| RoleDef {
+            role_name: name.into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: None,
+            created_ns: now_unix_nanos(),
+        };
+        for (name, can_admin) in [
+            ("admin_empty_col", true),
+            ("user_empty_col", false),
+            ("admin_region_empty", true),
+            ("user_region_empty", false),
+            ("role_dup_prio", false),
+        ] {
+            db.create_role(mk_role(name, can_admin)).unwrap();
+        }
+
+        // 1. SQL-created policy with empty filter_column (`USING ('' = 'Y')`).
+        db.query("CREATE POLICY p_aec ON spans FOR admin_empty_col USING ('' = 'Y')")
+            .unwrap();
+        db.query("CREATE POLICY p_uec ON spans FOR user_empty_col USING ('' = 'Y')")
+            .unwrap();
+
+        for role in ["admin_empty_col", "user_empty_col"] {
+            assert_eq!(
+                crate::query::executor::resolve_merkle_tenant_scope_candidates(
+                    &db,
+                    None,
+                    Some(role)
+                )
+                .unwrap(),
+                Some(vec!["Y".to_string()]),
+                "non-alert Merkle scope must keep empty filter_column as sole custom column for {role}"
+            );
+            assert!(
+                matches!(
+                    crate::query::executor::resolve_merkle_tenant_scope_candidates(
+                        &db,
+                        Some("B"),
+                        Some(role)
+                    ),
+                    Err(DbError::PermissionDenied(_))
+                ),
+                "non-alert Merkle scope must reject cross-tenant B for {role}"
+            );
+            assert!(
+                db.query_as_role("SHOW BRANCHES", Some(role)).is_ok(),
+                "SHOW BRANCHES must succeed for {role}"
+            );
+            assert!(
+                matches!(
+                    db.query_as_role("SHOW BRANCHES TENANT 'B'", Some(role)),
+                    Err(DbError::PermissionDenied(_))
+                ),
+                "SHOW BRANCHES TENANT 'B' must be rejected for {role}"
+            );
+        }
+        // Alert scope ignores empty filter_column (matching `canonical_rls_scope_key`): admin
+        // falls through as unstamped while non-admin fails closed in multi-tenant mode.
+        assert_eq!(
+            crate::query::executor::resolve_alert_tenant_scope_candidates(
+                &db,
+                None,
+                Some("admin_empty_col")
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            crate::query::executor::resolve_alert_tenant_scope_candidates(
+                &db,
+                Some("B"),
+                Some("admin_empty_col")
+            )
+            .unwrap(),
+            Some(vec!["B".to_string()])
+        );
+        assert!(matches!(
+            crate::query::executor::resolve_alert_tenant_scope_candidates(
+                &db,
+                None,
+                Some("user_empty_col")
+            ),
+            Err(DbError::PermissionDenied(_))
+        ));
+
+        // 2. Combined `region='X'` + `''='Y'`: Merkle keeps both custom columns (unresolved ->
+        // admin unscoped, non-admin refused), whereas alert scope ignores empty column (`X`).
+        for role in ["admin_region_empty", "user_region_empty"] {
+            db.query(&format!(
+                "CREATE POLICY p_{role}_r ON spans FOR {role} USING (region = 'X')"
+            ))
+            .unwrap();
+            db.query(&format!(
+                "CREATE POLICY p_{role}_e ON spans FOR {role} USING ('' = 'Y')"
+            ))
+            .unwrap();
+        }
+        assert_eq!(
+            crate::query::executor::resolve_merkle_tenant_scope_candidates(
+                &db,
+                Some("B"),
+                Some("admin_region_empty")
+            )
+            .unwrap(),
+            Some(vec!["B".to_string()])
+        );
+        assert!(matches!(
+            crate::query::executor::resolve_merkle_tenant_scope_candidates(
+                &db,
+                None,
+                Some("user_region_empty")
+            ),
+            Err(DbError::PermissionDenied(_))
+        ));
+        for role in ["admin_region_empty", "user_region_empty"] {
+            assert_eq!(
+                crate::query::executor::resolve_alert_tenant_scope_candidates(
+                    &db,
+                    None,
+                    Some(role)
+                )
+                .unwrap(),
+                Some(vec!["X".to_string()])
+            );
+            assert!(matches!(
+                crate::query::executor::resolve_alert_tenant_scope_candidates(
+                    &db,
+                    Some("B"),
+                    Some(role)
+                ),
+                Err(DbError::PermissionDenied(_))
+            ));
+        }
+
+        // 3. Duplicate-value priority de-dup: Merkle preserves first-seen priority (`[B, A]`),
+        // whereas alert scope takes the minimum priority per value (`[A, B]`).
+        db.query("CREATE POLICY p_dp_1 ON spans FOR role_dup_prio USING (user_id = 'A')")
+            .unwrap();
+        db.query("CREATE POLICY p_dp_2 ON spans FOR role_dup_prio USING (project_id = 'B')")
+            .unwrap();
+        db.query("CREATE POLICY p_dp_3 ON spans FOR role_dup_prio USING (tenant_id = 'A')")
+            .unwrap();
+        assert_eq!(
+            crate::query::executor::resolve_merkle_tenant_scope_candidates(
+                &db,
+                None,
+                Some("role_dup_prio")
+            )
+            .unwrap(),
+            Some(vec!["B".to_string(), "A".to_string()])
+        );
+        assert_eq!(
+            crate::query::executor::resolve_alert_tenant_scope_candidates(
+                &db,
+                None,
+                Some("role_dup_prio")
+            )
+            .unwrap(),
+            Some(vec!["A".to_string(), "B".to_string()])
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn rls_scope_stamp_bytes_match_raw_format_for_lww_upgrade_and_rollback() {
         let dir = std::env::temp_dir().join(format!(
             "tdb_rls_raw_stamp_{}_{}",

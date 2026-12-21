@@ -12668,11 +12668,138 @@ fn resolve_caller_identity(db: &TrajectDb, active_role: Option<&str>) -> Result<
     })
 }
 
-fn resolve_span_tenant_scope_candidates_inner(
+/// Fail-closed RBAC + RLS tenant scope resolver returning all authorized tenant candidates for
+/// the caller:
+/// - `Ok(Some(vec![t]))`: explicit `requested_tenant` (validated against caller's RLS scope), or
+///   single-tenant RLS scope.
+/// - `Ok(Some(vec![t1, t2, ...]))`: multi-tenant RLS scope when `requested_tenant` was omitted.
+/// - `Ok(None)`: superuser / unscoped caller with no explicit `requested_tenant`.
+pub(crate) fn resolve_merkle_tenant_scope_candidates(
     db: &TrajectDb,
     requested_tenant: Option<&str>,
     active_role: Option<&str>,
-    include_span_aliases: bool,
+) -> Result<Option<Vec<String>>> {
+    let req_clean: Option<String> = match requested_tenant {
+        Some(raw) => {
+            let t = raw.trim();
+            if t.is_empty() || t.len() > 256 {
+                return Err(DbError::InvalidArgument(
+                    "tenant filter must be non-empty and <= 256 bytes".into(),
+                ));
+            }
+            Some(t.to_string())
+        }
+        None => None,
+    };
+
+    let Some(role_name) = active_role else {
+        return Ok(req_clean.map(|t| vec![t]));
+    };
+
+    let guard = db
+        .inner
+        .read()
+        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+    let Some(role) = guard.get_role_effective(role_name)? else {
+        return Err(DbError::PermissionDenied(format!(
+            "permission denied: unknown role '{role_name}'"
+        )));
+    };
+    if role.is_superuser {
+        return Ok(req_clean.map(|t| vec![t]));
+    }
+
+    if !role.allows_table("spans") {
+        return Err(DbError::PermissionDenied(format!(
+            "role '{}' lacks SELECT privilege on table 'spans'",
+            role.role_name
+        )));
+    }
+
+    let all_policies = guard.all_policies_effective()?;
+    let oidc_col = db
+        .oidc_verifier()
+        .config_snapshot()
+        .map(|c| c.tenant_rls_column.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let mut scoped_tenants: Vec<(usize, String)> = Vec::new();
+    let mut other_col_preds: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for p in &all_policies {
+        if p.role_name.eq_ignore_ascii_case(role_name)
+            && (p.table_name == "spans" || p.table_name == "*")
+        {
+            let col_low = p.filter_column.trim().to_ascii_lowercase();
+            let val = p.filter_value.trim().to_string();
+            if val.is_empty() {
+                continue;
+            }
+            let prio_opt = match col_low.as_str() {
+                "tenant_id" => Some(0),
+                "project_id" => Some(1),
+                "org_id" => Some(2),
+                "workspace_id" => Some(3),
+                "customer_id" => Some(4),
+                "user_id" => Some(5),
+                c if oidc_col.as_deref() == Some(c) => Some(6),
+                _ => None,
+            };
+            if let Some(prio) = prio_opt {
+                if !scoped_tenants.iter().any(|(_, existing)| existing == &val) {
+                    scoped_tenants.push((prio, val));
+                }
+            } else {
+                let entry = other_col_preds.entry(col_low).or_default();
+                if !entry.iter().any(|existing| existing == &val) {
+                    entry.push(val);
+                }
+            }
+        }
+    }
+    if scoped_tenants.is_empty()
+        && other_col_preds.len() == 1
+        && let Some((_, vals)) = other_col_preds.into_iter().next()
+    {
+        for val in vals {
+            scoped_tenants.push((7, val));
+        }
+    }
+    scoped_tenants.sort_by_key(|(prio, _)| *prio);
+
+    if !scoped_tenants.is_empty() {
+        if let Some(ref req) = req_clean {
+            if !scoped_tenants.iter().any(|(_, allowed)| allowed == req) {
+                return Err(DbError::PermissionDenied(format!(
+                    "role '{}' cannot query tenant '{}' outside its RLS tenant scope",
+                    role.role_name, req
+                )));
+            }
+            return Ok(Some(vec![req.clone()]));
+        }
+        return Ok(Some(
+            scoped_tenants.into_iter().map(|(_, t)| t).collect(),
+        ));
+    }
+
+    // RT2-06 / RT4-P0-3: Fail closed for non-superuser/non-admin roles lacking a tenant RLS scope
+    // whenever RLS policies exist in the deployment (multi-tenant mode)!
+    if !role.can_admin && !all_policies.is_empty() {
+        return Err(DbError::PermissionDenied(format!(
+            "role '{}' lacks an authorized tenant RLS policy in a multi-tenant deployment",
+            role.role_name
+        )));
+    }
+
+    Ok(req_clean.map(|t| vec![t]))
+}
+
+/// Fail-closed RBAC + RLS tenant scope resolver for continuous alerts, matching the span write
+/// policy table set (`*`, `spans`, `observations`, `tracer_observation_span`) used when stamping
+/// `__trajectdb_rls_scope` on ingested spans.
+pub(crate) fn resolve_alert_tenant_scope_candidates(
+    db: &TrajectDb,
+    requested_tenant: Option<&str>,
+    active_role: Option<&str>,
 ) -> Result<Option<Vec<String>>> {
     let req_clean: Option<String> = match requested_tenant {
         Some(raw) => {
@@ -12720,14 +12847,10 @@ fn resolve_span_tenant_scope_candidates_inner(
 
     let mut policy_pairs: Vec<(&str, &str)> = Vec::new();
     for p in &all_policies {
-        let table_matches = if include_span_aliases {
-            matches!(
-                p.table_name.as_str(),
-                "*" | "spans" | "observations" | "tracer_observation_span"
-            )
-        } else {
-            matches!(p.table_name.as_str(), "*" | "spans")
-        };
+        let table_matches = matches!(
+            p.table_name.as_str(),
+            "*" | "spans" | "observations" | "tracer_observation_span"
+        );
         if p.role_name.eq_ignore_ascii_case(role_name) && table_matches {
             let col = p.filter_column.trim();
             let val = p.filter_value.trim();
@@ -12736,7 +12859,7 @@ fn resolve_span_tenant_scope_candidates_inner(
             }
         }
     }
-    let has_role_alert_policies = include_span_aliases && !policy_pairs.is_empty();
+    let has_role_alert_policies = !policy_pairs.is_empty();
     let scoped_tenants: Vec<(usize, String)> =
         crate::model::span::resolve_rls_scope_tenant_candidates(policy_pairs, oidc_col.as_deref())
             .into_iter()
@@ -12758,11 +12881,10 @@ fn resolve_span_tenant_scope_candidates_inner(
         ));
     }
 
-    // For continuous alerts (`include_span_aliases`), fail closed whenever the caller is bound by
-    // non-empty span RLS policies that cannot resolve to a tenant scope (including non-superuser
-    // `can_admin` roles), matching `span_alert_tenant_id` skipping alert evaluation for stamped
-    // spans whose scope resolves to no tenant. For non-alert Merkle/branch callers, preserve
-    // existing authorization (fail closed for non-admin roles in multi-tenant mode).
+    // Fail closed whenever the caller is bound by non-empty span RLS policies that cannot resolve
+    // to a tenant scope (including non-superuser `can_admin` roles), matching
+    // `span_alert_tenant_id` skipping alert evaluation for stamped spans whose scope resolves to
+    // no tenant.
     if has_role_alert_policies || (!role.can_admin && !all_policies.is_empty()) {
         return Err(DbError::PermissionDenied(format!(
             "role '{}' lacks an authorized tenant RLS policy in a multi-tenant deployment",
@@ -12771,31 +12893,6 @@ fn resolve_span_tenant_scope_candidates_inner(
     }
 
     Ok(req_clean.map(|t| vec![t]))
-}
-
-/// Fail-closed RBAC + RLS tenant scope resolver returning all authorized tenant candidates for
-/// the caller (evaluating `*` and `spans` policies):
-/// - `Ok(Some(vec![t]))`: explicit `requested_tenant` (validated against caller's RLS scope), or
-///   single-tenant RLS scope.
-/// - `Ok(Some(vec![t1, t2, ...]))`: multi-tenant RLS scope when `requested_tenant` was omitted.
-/// - `Ok(None)`: superuser / unscoped caller with no explicit `requested_tenant`.
-pub(crate) fn resolve_merkle_tenant_scope_candidates(
-    db: &TrajectDb,
-    requested_tenant: Option<&str>,
-    active_role: Option<&str>,
-) -> Result<Option<Vec<String>>> {
-    resolve_span_tenant_scope_candidates_inner(db, requested_tenant, active_role, false)
-}
-
-/// Fail-closed RBAC + RLS tenant scope resolver for continuous alerts, matching the span write
-/// policy table set (`*`, `spans`, `observations`, `tracer_observation_span`) used when stamping
-/// `__trajectdb_rls_scope` on ingested spans.
-pub(crate) fn resolve_alert_tenant_scope_candidates(
-    db: &TrajectDb,
-    requested_tenant: Option<&str>,
-    active_role: Option<&str>,
-) -> Result<Option<Vec<String>>> {
-    resolve_span_tenant_scope_candidates_inner(db, requested_tenant, active_role, true)
 }
 
 /// Fail-closed single-tenant resolver for continuous alert management and history queries,
