@@ -819,6 +819,20 @@ pub fn split_sql_statements_checked(sql: &str) -> Result<Vec<String>> {
     Ok(statements)
 }
 
+/// Split a migration SQL script according to the active Multi-Raft apply level.
+///
+/// At or above [`crate::cluster::apply_level::LEVEL_NESTED_MIGRATION_COMMENTS`], uses
+/// [`split_sql_statements_checked`] (nested `/* ... */` depth tracking and strict
+/// unterminated-comment rejection). Below that level, uses [`split_sql_statements`] so
+/// leader-side checks and level-1 replicas observe identical statements.
+pub fn split_migration_sql_at(level: u32, sql: &str) -> Result<Vec<String>> {
+    if level >= crate::cluster::apply_level::LEVEL_NESTED_MIGRATION_COMMENTS {
+        split_sql_statements_checked(sql)
+    } else {
+        Ok(split_sql_statements(sql))
+    }
+}
+
 /// Split a multi-statement SQL script into individual non-empty executable statements.
 ///
 /// Preserves standard non-nested `/* ... */` block-comment scanning for general CLI/query
@@ -1098,5 +1112,39 @@ INSERT INTO note VALUES (1);
         let glob_comment = "SELECT 1; /* logs/*.json */ SELECT 2;";
         let non_mig = split_sql_statements(glob_comment);
         assert_eq!(non_mig, vec!["SELECT 1".to_string(), "SELECT 2".to_string()]);
+
+        // Level-aware migration splitter switches at `LEVEL_NESTED_MIGRATION_COMMENTS`.
+        let nested_prefix = "/* a /* b */ c */ APPLY RETENTION";
+        assert_eq!(
+            split_migration_sql_at(
+                crate::cluster::apply_level::LEVEL_NESTED_MIGRATION_COMMENTS,
+                nested_prefix
+            )
+            .unwrap(),
+            vec!["APPLY RETENTION".to_string()]
+        );
+        assert_eq!(
+            split_migration_sql_at(
+                crate::cluster::apply_level::APPLY_LEVEL_MIN,
+                nested_prefix
+            )
+            .unwrap(),
+            vec!["c */ APPLY RETENTION".to_string()]
+        );
+        assert_eq!(
+            split_migration_sql_at(
+                crate::cluster::apply_level::APPLY_LEVEL_MIN,
+                glob_comment
+            )
+            .unwrap(),
+            vec!["SELECT 1".to_string(), "SELECT 2".to_string()]
+        );
+        assert!(matches!(
+            split_migration_sql_at(
+                crate::cluster::apply_level::LEVEL_NESTED_MIGRATION_COMMENTS,
+                "/* a /* b */ APPLY RETENTION"
+            ),
+            Err(DbError::QueryParse(_))
+        ));
     }
 }
