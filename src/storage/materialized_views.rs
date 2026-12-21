@@ -6069,7 +6069,13 @@ impl MaterializedViewCatalog {
             prev_custom_seq: Option<u64>,
             prev_custom_ranges: Vec<(u64, u64)>,
         }
+        struct CursorRollback {
+            name: String,
+            prev_seq: Option<u64>,
+            prev_ranges: Vec<(u64, u64)>,
+        }
         let mut dirty_deltas: Vec<PendingMvDelta> = Vec::new();
+        let mut unmatched_cursor_rollbacks: Vec<CursorRollback> = Vec::new();
 
         let MvRegistry { views, by_source, .. } = &mut *guard;
         let Some(names) = by_source.get(&MvSourceTable::Custom(table_name.to_owned())) else {
@@ -6110,11 +6116,10 @@ impl MaterializedViewCatalog {
                     // `start_seq` already existed prior to this batch, so seed the watermark at
                     // `start_seq - 1` instead of 0 to prevent replaying pre-upgrade rows on reopen.
                     mv.init_custom_seq(start_seq.saturating_sub(1));
-                } else if mv.applied_custom_seq.is_some_and(|w| end_seq <= w) {
-                    // If the base table was dropped and recreated with a fresh sequence counter
-                    // starting below our old watermark, reset the cursor before recording this batch.
-                    mv.init_custom_seq(0);
                 }
+                // Table drops/recreations/renames reset or advance the cursor explicitly via
+                // `reset_custom_source_seq` / `set_custom_source_seq`. Here, an already-covered
+                // `end_seq <= watermark` range is an idempotent no-op (never reset to 0).
                 mv.record_custom_seq_range(start_seq, end_seq);
             }
             if matched > 0 {
@@ -6147,6 +6152,14 @@ impl MaterializedViewCatalog {
                     prev_custom_seq,
                     prev_custom_ranges,
                 });
+            } else if mv.applied_custom_seq != prev_custom_seq
+                || mv.applied_custom_ranges != prev_custom_ranges
+            {
+                unmatched_cursor_rollbacks.push(CursorRollback {
+                    name: mv.def.name.clone(),
+                    prev_seq: prev_custom_seq,
+                    prev_ranges: prev_custom_ranges,
+                });
             }
         }
         drop(guard);
@@ -6160,8 +6173,9 @@ impl MaterializedViewCatalog {
                 self.append_mv_wal_delta(&d.name, d.frame_seq, &d.payload, true)
             };
             if let Err(err) = write_res {
-                // Roll back in-memory state of this and all subsequent unpersisted MVs so an
-                // in-process retry applies and persists them exactly once.
+                // Roll back in-memory state of this, all subsequent unpersisted MVs, and any
+                // zero-match sibling MVs whose cursor advanced in memory so an in-process retry
+                // applies and persists every MV cleanly without cursor skew.
                 if let Ok(mut guard) = self.mvs.write() {
                     for pending in dirty_deltas.drain(idx..) {
                         if let Some(mv) = guard.views.get_mut(&pending.name) {
@@ -6180,6 +6194,12 @@ impl MaterializedViewCatalog {
                             mv.applied_raft_steps = pending.prev_raft_steps;
                             mv.applied_custom_seq = pending.prev_custom_seq;
                             mv.applied_custom_ranges = pending.prev_custom_ranges;
+                        }
+                    }
+                    for rb in unmatched_cursor_rollbacks.drain(..) {
+                        if let Some(mv) = guard.views.get_mut(&rb.name) {
+                            mv.applied_custom_seq = rb.prev_seq;
+                            mv.applied_custom_ranges = rb.prev_ranges;
                         }
                     }
                 }

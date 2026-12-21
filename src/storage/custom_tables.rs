@@ -19255,9 +19255,14 @@ impl CustomTableStore {
             if seg.max_write_seq <= after_seq {
                 continue;
             }
-            for sr in
-                read_segment_rows_evolved(seg, &state.schema, needed_cols, true, kr.as_ref())?
-            {
+            for sr in read_segment_rows_evolved_opts(
+                seg,
+                &state.schema,
+                needed_cols,
+                true,
+                kr.as_ref(),
+                true,
+            )? {
                 if sr.write_seq > after_seq
                     && !seq_in_ranges(&state.update_seq_ranges, sr.write_seq)
                 {
@@ -19270,7 +19275,7 @@ impl CustomTableStore {
             if mr.write_seq > after_seq
                 && !seq_in_ranges(&state.update_seq_ranges, mr.write_seq)
             {
-                let mat = materialize_memtable_row(mr, &state.schema, needed_cols);
+                let mat = materialize_memtable_row_opts(mr, &state.schema, needed_cols, true);
                 let row = Arc::try_unwrap(mat.data).unwrap_or_else(|a| (*a).clone());
                 out.push((mat.write_seq, row));
             }
@@ -100290,12 +100295,31 @@ fn read_ctseg_columns(
     Ok(out)
 }
 
+#[inline]
+fn extra_key_matches_required(req: &HashSet<String>, key: &str, ci_extra_match: bool) -> bool {
+    if req.contains(key) {
+        return true;
+    }
+    ci_extra_match && req.iter().any(|r| r.eq_ignore_ascii_case(key))
+}
+
 fn read_segment_rows_evolved(
     seg: &CtsegMeta,
     schema: &CustomTableSchema,
     required_names: Option<&HashSet<String>>,
     need_write_seq: bool,
     key_ring: Option<&KeyRing>,
+) -> Result<Vec<StoredRow>> {
+    read_segment_rows_evolved_opts(seg, schema, required_names, need_write_seq, key_ring, false)
+}
+
+fn read_segment_rows_evolved_opts(
+    seg: &CtsegMeta,
+    schema: &CustomTableSchema,
+    required_names: Option<&HashSet<String>>,
+    need_write_seq: bool,
+    key_ring: Option<&KeyRing>,
+    ci_extra_match: bool,
 ) -> Result<Vec<StoredRow>> {
     let row_count = seg.row_count as usize;
     if row_count == 0 {
@@ -100342,7 +100366,9 @@ fn read_segment_rows_evolved(
                 }
             }
             Some(req) => {
-                if req.iter().any(|name| !declared_names.contains(name.as_str())) {
+                if (ci_extra_match && schema.allow_extra_columns && !req.is_empty())
+                    || req.iter().any(|name| !declared_names.contains(name.as_str()))
+                {
                     need_extra = true;
                 }
             }
@@ -100460,7 +100486,7 @@ fn read_segment_rows_evolved(
                     continue;
                 }
                 if let Some(req) = required_names
-                    && !req.contains(&k)
+                    && !extra_key_matches_required(req, &k, ci_extra_match)
                 {
                     continue;
                 }
@@ -100481,6 +100507,15 @@ fn materialize_memtable_row(
     mr: &StoredRow,
     schema: &CustomTableSchema,
     required_names: Option<&HashSet<String>>,
+) -> StoredRow {
+    materialize_memtable_row_opts(mr, schema, required_names, false)
+}
+
+fn materialize_memtable_row_opts(
+    mr: &StoredRow,
+    schema: &CustomTableSchema,
+    required_names: Option<&HashSet<String>>,
+    ci_extra_match: bool,
 ) -> StoredRow {
     if required_names.is_none() && schema.col_cleared_before_seq.is_empty() {
         return mr.clone();
@@ -100511,7 +100546,7 @@ fn materialize_memtable_row(
                 continue;
             }
             if let Some(req) = required_names
-                && !req.contains(k)
+                && !extra_key_matches_required(req, k, ci_extra_match)
             {
                 continue;
             }
@@ -103314,6 +103349,10 @@ fn verify_ctseg_raw_checksums(
     Ok(())
 }
 
+/// Result tuple of [`CustomTableStore::insert_rows_idempotent_returning_coerced_with_seq_in`]:
+/// `(inserted_count, replayed, coerced_rows, assigned_write_seq_range)`.
+pub(crate) type CustomInsertWithSeq = (usize, bool, Vec<CustomRow>, Option<(u64, u64)>);
+
 /// Deep integrity scrub of `<data_dir>/custom_tables`: verifies `catalog.json`, every table's
 /// `manifest.json` (and active segment presence), every `.ctseg` segment (header/dir CRC32C,
 /// full-file CRC32C footer, column block CRC32C/AEAD/decompress), every `.wal` file, and
@@ -103321,11 +103360,6 @@ fn verify_ctseg_raw_checksums(
 /// and offline `trajectdb scrub` NEVER report healthy over a tampered custom table!
 ///
 /// Returns `true` when `cancel` was observed between tables or segments.
-/// Result tuple of [`CustomTableStore::insert_rows_idempotent_returning_coerced_with_seq_in`]:
-/// `(inserted_count, replayed, coerced_rows, assigned_write_seq_range)`.
-pub(crate) type CustomInsertWithSeq = (usize, bool, Vec<CustomRow>, Option<(u64, u64)>);
-
-/// Scrub every custom table under `data_dir/custom_tables/`.
 #[cfg(test)]
 pub(crate) fn scrub_custom_tables_dir(
     data_dir: &Path,

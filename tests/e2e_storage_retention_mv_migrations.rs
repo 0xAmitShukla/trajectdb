@@ -760,26 +760,45 @@ fn custom_table_mv_reconcile_preserves_tenant_scope_and_blocks_cross_tenant_rows
         );
     }
 
-    // Part B: Tenant-scoped role WITH an additional non-tenant RLS policy (`Env = 'prod'`) on a
-    // shared custom table. A trailing batch belonging solely to tenant `t2` with `Env = 'prod'`
-    // is rejected on live insert (leaving the cursor unpersisted), and MUST also be rejected by
-    // startup reconciliation after restart.
+    // Part B: Tenant-scoped role WITH an additional non-tenant RLS policy (`env = 'prod'`) on a
+    // default `allow_extra_columns = true` table that declares an `ENCRYPTED` column (`secret`)
+    // and declared `env`, while the tenant key arrives as an UNDECLARED mixed-case extra
+    // (`Project_ID`). Because an ENCRYPTED column exists, startup reconcile takes the projected
+    // scan branch (NOT full rows) and MUST still project undeclared mixed-case `Project_ID`
+    // across both WAL memtable and flushed `.ctseg` segments while excluding shredded `secret`,
+    // rejecting trailing `t2/prod` rows after restart.
     let dir2 = temp_dir("mv_tenant_rls_no_cross_tenant");
+    let make_extra_tenant_rows = |start_id: i64, n: i64, proj: &str, env: &str| {
+        (start_id..start_id + n)
+            .map(|id| {
+                let mut r = BTreeMap::new();
+                r.insert("id".into(), JsonValue::Int(id));
+                r.insert("Project_ID".into(), JsonValue::String(proj.into()));
+                r.insert("env".into(), JsonValue::String(env.into()));
+                r.insert("bucket".into(), JsonValue::Int(id % 3));
+                r.insert("secret".into(), JsonValue::String(format!("s-{id}")));
+                r
+            })
+            .collect::<Vec<_>>()
+    };
     {
-        let db = TrajectDb::open(DbConfig::new(&dir2)).unwrap();
+        let mut cfg = DbConfig::new(&dir2);
+        cfg.key_ring = Some(KeyRing::new(1, master_key));
+        let db = TrajectDb::open(cfg).unwrap();
         add_tenant_write_role(&db, "role_t1_rls", "k_t1_rls", "t1");
         db.create_policy(RlsPolicy {
             policy_name: "pol_ct_env".into(),
             table_name: "ct_rls".into(),
             role_name: "role_t1_rls".into(),
-            filter_column: "Env".into(),
+            filter_column: "env".into(),
             filter_value: "prod".into(),
             created_ns: now_unix_nanos(),
         })
         .unwrap();
+        db.query("CREATE ENCRYPTION KEY 'krls'").unwrap();
         db.query(
-            "CREATE TABLE ct_rls (id UInt64, Project_ID String, Env String, bucket UInt8) \
-             ENGINE = MergeTree ORDER BY id",
+            "CREATE TABLE ct_rls (id UInt64, env String, bucket UInt8, \
+             secret String ENCRYPTED WITH KEY 'krls') ENGINE = MergeTree ORDER BY id",
         )
         .unwrap();
         db.query_as_role(
@@ -789,16 +808,24 @@ fn custom_table_mv_reconcile_preserves_tenant_scope_and_blocks_cross_tenant_rows
         )
         .unwrap();
 
-        // Insert 4 matching t1/prod rows, then a trailing batch of 6 t2/prod rows (live path
-        // rejects them so matched == 0 and cursor stays at 4 on disk).
-        db.insert_custom_rows("ct_rls", make_tenant_rows(1, 4, "t1", "prod"))
+        // Insert 4 matching t1/prod rows, then a flushed trailing batch of 3 t2/prod rows and an
+        // unflushed WAL memtable trailing batch of 3 t2/prod rows (live path rejects both so
+        // matched == 0 and cursor stays at 4 on disk). Because `ct_rls` declares an ENCRYPTED
+        // column (`secret`), reconcile takes the projected scan branch (not full rows) across both
+        // flushed `.ctseg` segments and WAL memtable rows.
+        db.insert_custom_rows("ct_rls", make_extra_tenant_rows(1, 4, "t1", "prod"))
             .unwrap();
-        db.insert_custom_rows("ct_rls", make_tenant_rows(5, 6, "t2", "prod"))
+        db.insert_custom_rows("ct_rls", make_extra_tenant_rows(5, 3, "t2", "prod"))
+            .unwrap();
+        db.custom_tables().flush_table("ct_rls").unwrap();
+        db.insert_custom_rows("ct_rls", make_extra_tenant_rows(8, 3, "t2", "prod"))
             .unwrap();
     }
 
     {
-        let db = TrajectDb::open(DbConfig::new(&dir2)).unwrap();
+        let mut cfg = DbConfig::new(&dir2);
+        cfg.key_ring = Some(KeyRing::new(1, master_key));
+        let db = TrajectDb::open(cfg).unwrap();
         let mv_total: i64 = db
             .query_as_role(
                 "SELECT bucket, countMerge(c) FROM mv_rls GROUP BY bucket",
@@ -811,12 +838,101 @@ fn custom_table_mv_reconcile_preserves_tenant_scope_and_blocks_cross_tenant_rows
             .sum();
         assert_eq!(
             mv_total, 4,
-            "reconcile must never admit another tenant's rows when tenant_scope + non-tenant RLS are both active"
+            "projected reconcile over allow_extra + ENCRYPTED table must reject t2 rows carrying undeclared Project_ID (flushed + memtable)"
+        );
+
+        // Now add another trailing batch of t2/prod rows, flush to `.ctseg`, and shred 'krls'
+        // to prove projection excludes shredded `secret` while still projecting undeclared
+        // `Project_ID` and rejecting `t2/prod` rows on reopen.
+        db.insert_custom_rows("ct_rls", make_extra_tenant_rows(11, 3, "t2", "prod"))
+            .unwrap();
+        db.custom_tables().flush_table("ct_rls").unwrap();
+        db.query("SHRED ENCRYPTION KEY 'krls'").unwrap();
+    }
+
+    {
+        let mut cfg = DbConfig::new(&dir2);
+        cfg.key_ring = Some(KeyRing::new(1, master_key));
+        let db = TrajectDb::open(cfg).unwrap();
+        let mv_total: i64 = db
+            .query_as_role(
+                "SELECT bucket, countMerge(c) FROM mv_rls GROUP BY bucket",
+                Some("role_t1_rls"),
+            )
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r[1].as_i64().unwrap_or(0))
+            .sum();
+        assert_eq!(
+            mv_total, 4,
+            "projected reconcile with shredded unrelated ENCRYPTED column must still reject t2 rows carrying undeclared Project_ID"
+        );
+    }
+
+    // Part C: Tenant-scoped role (empty table RLS) on an `allow_extra_columns = true` table with
+    // an ENCRYPTED column where the tenant key is an undeclared mixed-case extra (`Project_ID`):
+    // startup reconcile must recover both flushed `.ctseg` and WAL memtable `t1` rows (10 total)
+    // and exclude `t2` rows.
+    let dir3 = temp_dir("mv_tenant_extra_recover");
+    {
+        let mut cfg = DbConfig::new(&dir3);
+        cfg.key_ring = Some(KeyRing::new(1, master_key));
+        let db = TrajectDb::open(cfg).unwrap();
+        add_tenant_write_role(&db, "role_t1_ex", "k_t1_ex", "t1");
+        db.query("CREATE ENCRYPTION KEY 'kex'").unwrap();
+        db.query_as_role(
+            "CREATE TABLE ct_ex (id UInt64, bucket UInt8, \
+             secret String ENCRYPTED WITH KEY 'kex') ENGINE = MergeTree ORDER BY id",
+            Some("role_t1_ex"),
+        )
+        .unwrap();
+        db.query_as_role(
+            "CREATE MATERIALIZED VIEW mv_ex ENGINE = AggregatingMergeTree ORDER BY bucket POPULATE AS \
+             SELECT bucket, countState() AS c FROM ct_ex GROUP BY bucket",
+            Some("role_t1_ex"),
+        )
+        .unwrap();
+
+        db.insert_custom_rows("ct_ex", make_extra_tenant_rows(1, 4, "t1", "prod"))
+            .unwrap();
+        // Simulated crash window: commit 3 flushed t1 rows, 3 memtable t1 rows, and 4 t2 rows
+        // directly to base table without feeding MV.
+        db.custom_tables()
+            .insert_rows("ct_ex", make_extra_tenant_rows(5, 3, "t1", "prod"))
+            .unwrap();
+        db.custom_tables().flush_table("ct_ex").unwrap();
+        db.custom_tables()
+            .insert_rows("ct_ex", make_extra_tenant_rows(8, 3, "t1", "prod"))
+            .unwrap();
+        db.custom_tables()
+            .insert_rows("ct_ex", make_extra_tenant_rows(11, 4, "t2", "prod"))
+            .unwrap();
+    }
+
+    {
+        let mut cfg = DbConfig::new(&dir3);
+        cfg.key_ring = Some(KeyRing::new(1, master_key));
+        let db = TrajectDb::open(cfg).unwrap();
+        let mv_total: i64 = db
+            .query_as_role(
+                "SELECT bucket, countMerge(c) FROM mv_ex GROUP BY bucket",
+                Some("role_t1_ex"),
+            )
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r[1].as_i64().unwrap_or(0))
+            .sum();
+        assert_eq!(
+            mv_total, 10,
+            "tenant-scoped MV over allow_extra + ENCRYPTED table must recover all 10 t1 rows (flushed + memtable) carrying undeclared Project_ID"
         );
     }
 
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&dir2);
+    let _ = fs::remove_dir_all(&dir3);
 }
 
 #[test]

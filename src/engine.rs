@@ -15948,6 +15948,10 @@ impl TrajectDb {
         // Precompute trace-wide matching retention rules and trace max timestamp across all
         // live segments and active memtable so a rule matching one span protects its entire trace
         // (even sibling spans in the same or other segments).
+        let has_pinned_rule_eval = !legacy_branch_pinned_retention
+            && rule_eval_expire_sids
+                .iter()
+                .any(|&sid| self.branches.is_segment_pinned(sid));
         let mut trace_matched_rules: HashMap<TraceId, Vec<bool>> = HashMap::new();
         let mut trace_max_start: HashMap<TraceId, u64> = HashMap::new();
         if !rule_eval_expire_sids.is_empty() && !policy.rules.is_empty() {
@@ -15973,11 +15977,17 @@ impl TrajectDb {
                 if seg.live_row_count() == 0 {
                     continue;
                 }
-                if let Ok(seg_spans) = seg.read_all_spans() {
-                    let seg_max_ts = seg.zonemap.max_start_ns;
-                    for sp in &seg_spans {
-                        observe_trace_span(sp, seg_max_ts);
+                match seg.read_all_spans() {
+                    Ok(seg_spans) => {
+                        let seg_max_ts = seg.zonemap.max_start_ns;
+                        for sp in &seg_spans {
+                            observe_trace_span(sp, seg_max_ts);
+                        }
                     }
+                    Err(err) if has_pinned_rule_eval => {
+                        return Err(map_replicated_retention_read_error(err));
+                    }
+                    Err(_) => {}
                 }
             }
             for sp in db.snapshot_all_memtable() {
@@ -16042,7 +16052,7 @@ impl TrajectDb {
             });
             if let Err(err) = eval_res {
                 if is_pinned && !legacy_branch_pinned_retention {
-                    return Err(err);
+                    return Err(map_replicated_retention_read_error(err));
                 }
                 expire_sids.push(sid);
                 continue;
@@ -16142,9 +16152,9 @@ impl TrajectDb {
                     }
                     Ok(())
                 });
-                if need_ivf_ids
-                    || (!legacy_branch_pinned_retention && self.branches.is_segment_pinned(sid))
-                {
+                if !legacy_branch_pinned_retention && self.branches.is_segment_pinned(sid) {
+                    visit_res.map_err(map_replicated_retention_read_error)?;
+                } else if need_ivf_ids {
                     visit_res?;
                 } else if visit_res.is_err() {
                     continue;
@@ -40551,6 +40561,21 @@ pub(crate) fn map_replicated_hydration_error(err: DbError) -> DbError {
     DbError::Storage(REPLICATED_HYDRATION_STORAGE_MSG.to_string())
 }
 
+/// Convert any node-local segment read or decode error during level-2 replicated `APPLY RETENTION`
+/// over branch-pinned segments into a halting `DbError::Storage` so every error variant (including
+/// `Codec`, `Json`, `InvalidArgument`, and `NotFound`) halts Multi-Raft apply instead of recording
+/// a deterministic failure and advancing past the entry.
+pub(crate) fn map_replicated_retention_read_error(err: DbError) -> DbError {
+    if !crate::cluster::apply_level::replicated_node_local_halt_active() {
+        return err;
+    }
+    eprintln!("[trajectdb] replicated apply retention segment read failed: {err}");
+    DbError::Storage(
+        "replicated apply retention segment read failed; halting apply until segment storage is restored"
+            .to_string(),
+    )
+}
+
 fn hydrate_attr_value_inner(
     v: &mut JsonValue,
     merkle: &crate::storage::merkle_dag::MerkleReadHandle,
@@ -48097,6 +48122,271 @@ mod tests {
             assert_eq!(mv_total, 25);
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_mv_sibling_zero_match_reapply_does_not_reset_cursor_to_zero() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_sibling_reapply_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let make_tagged = |start_id: i64, n: i64, tag: &str| -> Vec<BTreeMap<String, JsonValue>> {
+            (start_id..start_id + n)
+                .map(|id| {
+                    let mut r = BTreeMap::new();
+                    r.insert("id".into(), JsonValue::Int(id));
+                    r.insert("bucket".into(), JsonValue::Int(id % 2));
+                    r.insert("tag".into(), JsonValue::String(tag.into()));
+                    r
+                })
+                .collect()
+        };
+
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.query(
+                "CREATE TABLE ct (id UInt64, bucket UInt8, tag String) \
+                 ENGINE = MergeTree ORDER BY id",
+            )
+            .unwrap();
+            db.query(
+                "CREATE MATERIALIZED VIEW mv_a ENGINE = AggregatingMergeTree ORDER BY bucket POPULATE AS \
+                 SELECT bucket, countState() AS c FROM ct WHERE tag = 'a' GROUP BY bucket",
+            )
+            .unwrap();
+            db.query(
+                "CREATE MATERIALIZED VIEW mv_b ENGINE = AggregatingMergeTree ORDER BY bucket POPULATE AS \
+                 SELECT bucket, countState() AS c FROM ct WHERE tag = 'b' GROUP BY bucket",
+            )
+            .unwrap();
+
+            // Seed both sibling views: seq 1..=5 ('b'), seq 6..=10 ('a').
+            db.insert_custom_rows("ct", make_tagged(1, 5, "b")).unwrap();
+            db.insert_custom_rows("ct", make_tagged(6, 5, "a")).unwrap();
+
+            // Force a transient I/O error on `mv_a.wal` during Multi-Raft apply `(0, 99)` of a
+            // batch matching `mv_a` (5 rows) and matching 0 rows on sibling `mv_b`.
+            let mv_a_wal = dir.join("mv_states").join("mv_a.wal");
+            let saved_wal = fs::read(&mv_a_wal).unwrap();
+            fs::remove_file(&mv_a_wal).unwrap();
+            fs::create_dir(&mv_a_wal).unwrap();
+
+            let err = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 99, || {
+                db.insert_custom_rows_idempotent("ct", make_tagged(11, 5, "a"), None)
+            });
+            assert!(err.is_err(), "expected transient MV WAL error on mv_a");
+
+            // Restore `mv_a.wal` and re-apply `(0, 99)` in-process.
+            fs::remove_dir(&mv_a_wal).unwrap();
+            fs::write(&mv_a_wal, saved_wal).unwrap();
+
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 99, || {
+                db.insert_custom_rows_idempotent("ct", make_tagged(11, 5, "a"), None)
+                    .unwrap();
+            });
+
+            // Sibling `mv_b` cursor must NEVER reset to 0 on re-apply.
+            let (b_cursor, b_ranges) = db.mv_catalog.custom_mv_cursor_state("mv_b").unwrap();
+            assert_eq!(b_cursor, Some(15), "mv_b cursor must stay contiguous at 15, not reset to 0");
+            assert!(b_ranges.is_empty(), "mv_b ranges must be empty: {b_ranges:?}");
+
+            // Persist `mv_b` with a new matching 'b' batch (seq 16..=17).
+            db.insert_custom_rows("ct", make_tagged(16, 2, "b"))
+                .unwrap();
+        }
+
+        // Reopen: `mv_b` must hold exactly 7 rows (5 + 2), NOT 12 (double-counted history).
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let mv_a_total: i64 = db
+                .query("SELECT bucket, countMerge(c) FROM mv_a GROUP BY bucket")
+                .unwrap()
+                .rows
+                .iter()
+                .map(|r| r[1].as_i64().unwrap_or(0))
+                .sum();
+            let mv_b_total: i64 = db
+                .query("SELECT bucket, countMerge(c) FROM mv_b GROUP BY bucket")
+                .unwrap()
+                .rows
+                .iter()
+                .map(|r| r[1].as_i64().unwrap_or(0))
+                .sum();
+            assert_eq!(mv_a_total, 10, "mv_a must count exactly 10 'a' rows");
+            assert_eq!(
+                mv_b_total, 7,
+                "zero-match sibling mv_b must never reset cursor to 0 or double-count on reopen"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn branch_pinned_retention_replicated_read_errors_halt_as_storage_including_sibling_precompute()
+    {
+        // Part 1: Verify `map_replicated_retention_read_error` maps every error class (including
+        // Codec/Json/InvalidArgument/NotFound) to halting `DbError::Storage` inside level-2
+        // replicated apply, while passing through unchanged at level 1 or outside replicated apply.
+        let samples = || {
+            vec![
+                DbError::Codec("corrupt frame".into()),
+                DbError::Json("bad json".into()),
+                DbError::InvalidArgument("bad span".into()),
+                DbError::NotFound("missing cold object".into()),
+                DbError::Io(std::io::Error::other("disk io")),
+            ]
+        };
+        for err in samples() {
+            assert!(!matches!(
+                map_replicated_retention_read_error(err),
+                DbError::Storage(_)
+            ));
+        }
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 50, || {
+            {
+                let _lvl1 = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+                for err in samples() {
+                    assert!(!matches!(
+                        map_replicated_retention_read_error(err),
+                        DbError::Storage(_)
+                    ));
+                }
+            }
+            {
+                let _lvl2 = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+                for err in samples() {
+                    assert!(
+                        matches!(map_replicated_retention_read_error(err), DbError::Storage(_)),
+                        "level-2 replicated retention read error must map to halting Storage"
+                    );
+                }
+            }
+        });
+
+        // Part 2: Trace-wide rule precompute with a healthy pinned expired segment (Seg 1) and an
+        // unreadable unpinned sibling segment (Seg 2) holding a rule-protecting span of the SAME
+        // trace. At level 2 in replicated apply, `apply_retention` MUST halt with
+        // `DbError::Storage` instead of ignoring Seg 2 and soft-deleting Seg 1.
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_ret_sibling_precompute_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let now = now_unix_nanos();
+        let day_ns = 86_400u64 * 1_000_000_000;
+        let old_ns = now.saturating_sub(400 * day_ns);
+        let recent_ns = now.saturating_sub(day_ns);
+
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let shared_trace = TraceId::new_random();
+
+        // Seg 1: expired span (no rule attribute) pinned by branch `b_pin`.
+        let mut s_old = Span {
+            trace_id: shared_trace,
+            span_id: SpanId::new_random(),
+            kind: crate::model::span::SpanKind::Llm,
+            name: "old_span".into(),
+            start_ns: old_ns,
+            end_ns: old_ns + 1_000_000,
+            status: crate::model::span::SpanStatus::Ok,
+            ..Span::default()
+        };
+        s_old
+            .attributes
+            .insert("project_id".into(), JsonValue::String("t-A".into()));
+        db.ingest_spans(vec![s_old]).unwrap();
+        db.flush().unwrap();
+        let br = db.create_branch("b_pin", None, "t-A", "pin").unwrap();
+        let pinned_sid = br.base_segment_ids[0];
+        let pinned_tdv = dir
+            .join("segments")
+            .join(format!("seg_{pinned_sid:08}.tdv"));
+
+        // Seg 2: recent unpinned sibling span of the SAME trace with `retention_tag = legal_hold`.
+        let mut s_new = Span {
+            trace_id: shared_trace,
+            span_id: SpanId::new_random(),
+            kind: crate::model::span::SpanKind::Llm,
+            name: "new_span".into(),
+            start_ns: recent_ns,
+            end_ns: recent_ns + 1_000_000,
+            status: crate::model::span::SpanStatus::Ok,
+            ..Span::default()
+        };
+        s_new
+            .attributes
+            .insert("project_id".into(), JsonValue::String("t-A".into()));
+        s_new
+            .attributes
+            .insert("retention_tag".into(), JsonValue::String("legal_hold".into()));
+        db.ingest_spans(vec![s_new]).unwrap();
+        db.flush().unwrap();
+
+        let sibling_seg_path = {
+            let g = db.inner.read().unwrap();
+            g.columnar
+                .segments
+                .iter()
+                .find(|s| s.zonemap.segment_id != pinned_sid)
+                .expect("unpinned sibling segment exists")
+                .path
+                .clone()
+        };
+
+        db.set_retention_policy(crate::storage::tiering::RetentionPolicy {
+            policy_id: "rule_hold".into(),
+            warm_after_secs: Some(7 * 86_400),
+            cold_after_secs: Some(30 * 86_400),
+            tape_after_secs: Some(90 * 86_400),
+            expire_after_secs: Some(365 * 86_400),
+            keep_eval_scores_forever: true,
+            rules: vec![crate::storage::tiering::RetentionRule {
+                rule_id: "legal_hold_rule".into(),
+                match_field: "retention_tag".into(),
+                match_value: Some("legal_hold".into()),
+                warm_after_secs: None,
+                cold_after_secs: None,
+                tape_after_secs: None,
+                expire_after_secs: Some(2000 * 86_400),
+                never_expire: true,
+            }],
+            created_ns: now,
+        })
+        .unwrap();
+
+        // Corrupt ONLY the unpinned sibling segment in-place while pinned Seg 1 remains intact.
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut bytes = fs::read(&sibling_seg_path).unwrap();
+            for b in &mut bytes {
+                *b ^= 0xFF;
+            }
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .open(&sibling_seg_path)
+                .unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f.write_all(&bytes).unwrap();
+            f.sync_data().unwrap();
+        }
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 51, || {
+            let _lvl2 = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+            let res = db.apply_retention(None, None, Some(now));
+            assert!(
+                matches!(res, Err(DbError::Storage(_))),
+                "level-2 replicated apply_retention must halt with DbError::Storage when sibling precompute fails: {res:?}"
+            );
+        });
+        assert!(
+            !pinned_tdv.exists(),
+            "pinned segment must NOT be soft-deleted when trace-wide rule precompute fails to read a sibling segment"
+        );
+
+        drop(db);
         let _ = fs::remove_dir_all(&dir);
     }
 }
