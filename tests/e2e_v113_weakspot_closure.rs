@@ -1640,6 +1640,13 @@ fn test_fix5_single_pass_radix_self_join_exactness_and_io() {
         }
 
         // B1b. Restored sparse self-join with case-sensitive `hasToken(a.Body, 'failed')`.
+        //      Side A (`a.ServiceName = 'frontend' AND hasToken(a.Body, 'failed')`) and Side B
+        //      (`b.ServiceName = 'payment'`) execute concurrently against the shared `block_cache`.
+        //      Because `ServiceName` and `Body` are adjacent in `.ctseg`, Side A coalesces both
+        //      into 1 GET; if Side A populates `block_cache` before Side B probes `ServiceName`,
+        //      Side B hits cache (1 filter GET + 2 sparse `TraceId` GETs = 3 GETs/seg), otherwise
+        //      Side B issues its own `ServiceName` GET (2 filter GETs + 2 sparse `TraceId` GETs =
+        //      4 GETs/seg).
         {
             let db = open_cold_remote_db(tmp_reader.path(), &counting, prefix).unwrap();
             let res = db
@@ -1656,6 +1663,7 @@ fn test_fix5_single_pass_radix_self_join_exactness_and_io() {
             let mut total_body_bytes = 0u64;
             for (seg_key, cols) in &sparse_maps {
                 let (tid_off, tid_len) = cols["TraceId"];
+                let (svc_off, svc_len) = cols["ServiceName"];
                 let (body_off, body_len) = cols["Body"];
                 let (body_gets, body_bytes) = col_range_io(&io, seg_key, body_off, body_len);
                 total_body_gets += body_gets;
@@ -1668,6 +1676,16 @@ fn test_fix5_single_pass_radix_self_join_exactness_and_io() {
                     body_bytes, body_len,
                     "Sparse self-join hasToken must read Body exactly once (1x block size) on {seg_key}"
                 );
+                let (svc_gets, svc_bytes) = col_range_io(&io, seg_key, svc_off, svc_len);
+                assert!(
+                    (1..=2).contains(&svc_gets),
+                    "Sparse self-join hasToken ServiceName GETs must be 1..=2 on {seg_key}, got {svc_gets}"
+                );
+                assert_eq!(
+                    svc_bytes,
+                    svc_len * svc_gets,
+                    "Sparse self-join hasToken ServiceName reads must be full-block on {seg_key}"
+                );
                 let (tid_gets, tid_bytes) = col_range_io(&io, seg_key, tid_off, tid_len);
                 assert!(
                     tid_gets <= 2,
@@ -1678,16 +1696,20 @@ fn test_fix5_single_pass_radix_self_join_exactness_and_io() {
                     "Sparse tile pruning (hasToken) must read < 50% of TraceId ({} B) on {seg_key}, read {tid_bytes} B",
                     tid_len / 2
                 );
+                let seg_gets = io.per_key_gets.get(seg_key).copied().unwrap_or(0);
+                assert!(
+                    (3..=4).contains(&seg_gets),
+                    "Sparse self-join hasToken per-segment .ctseg GETs must be 3..=4 on {seg_key}, got {seg_gets} ({io:?})"
+                );
             }
             assert_eq!(
                 total_body_gets, NUM_SEGS as u64,
                 "Sparse self-join hasToken must read Body once per segment"
             );
             assert!(total_body_bytes > 0);
-            assert_eq!(
-                io.ctseg_gets,
-                (NUM_SEGS as u64) * 4,
-                "Sparse self-join hasToken .ctseg GETs must match exact measured count, got {io:?}"
+            assert!(
+                ((NUM_SEGS as u64) * 3..=(NUM_SEGS as u64) * 4).contains(&io.ctseg_gets),
+                "Sparse self-join hasToken .ctseg GETs must be 3..=4 per segment, got {io:?}"
             );
             assert_eq!(
                 io.ctidx_gets, NUM_SEGS as u64,
@@ -1701,6 +1723,9 @@ fn test_fix5_single_pass_radix_self_join_exactness_and_io() {
         }
 
         // B2b. Restored full-segment self-join with case-sensitive `hasToken(a.Body, 'failed')`.
+        //      Same concurrent Side A / Side B `block_cache` overlap on `ServiceName`: 1 filter
+        //      GET + 1 full `TraceId` GET = 2 GETs/seg if Side A caches `ServiceName` before Side
+        //      B probes it, or 2 filter GETs + 1 full `TraceId` GET = 3 GETs/seg otherwise.
         {
             let db = open_cold_remote_db(tmp_reader.path(), &counting, prefix).unwrap();
             let res = db
@@ -1717,6 +1742,7 @@ fn test_fix5_single_pass_radix_self_join_exactness_and_io() {
             let mut total_body_bytes = 0u64;
             for (seg_key, cols) in &full_maps {
                 let (tid_off, tid_len) = cols["TraceId"];
+                let (svc_off, svc_len) = cols["ServiceName"];
                 let (body_off, body_len) = cols["Body"];
                 let (body_gets, body_bytes) = col_range_io(&io, seg_key, body_off, body_len);
                 total_body_gets += body_gets;
@@ -1729,6 +1755,16 @@ fn test_fix5_single_pass_radix_self_join_exactness_and_io() {
                     body_bytes, body_len,
                     "Full self-join hasToken must read Body exactly once (1x block size) on {seg_key}"
                 );
+                let (svc_gets, svc_bytes) = col_range_io(&io, seg_key, svc_off, svc_len);
+                assert!(
+                    (1..=2).contains(&svc_gets),
+                    "Full self-join hasToken ServiceName GETs must be 1..=2 on {seg_key}, got {svc_gets}"
+                );
+                assert_eq!(
+                    svc_bytes,
+                    svc_len * svc_gets,
+                    "Full self-join hasToken ServiceName reads must be full-block on {seg_key}"
+                );
                 let (tid_gets, tid_bytes) = col_range_io(&io, seg_key, tid_off, tid_len);
                 assert_eq!(
                     tid_gets, 1,
@@ -1738,16 +1774,20 @@ fn test_fix5_single_pass_radix_self_join_exactness_and_io() {
                     tid_bytes, tid_len,
                     "Single-pass TraceId (hasToken) must read exactly 1× block size on {seg_key}"
                 );
+                let seg_gets = io.per_key_gets.get(seg_key).copied().unwrap_or(0);
+                assert!(
+                    (2..=3).contains(&seg_gets),
+                    "Full self-join hasToken per-segment .ctseg GETs must be 2..=3 on {seg_key}, got {seg_gets} ({io:?})"
+                );
             }
             assert_eq!(
                 total_body_gets, NUM_SEGS as u64,
                 "Full self-join hasToken must read Body once per segment"
             );
             assert!(total_body_bytes > 0);
-            assert_eq!(
-                io.ctseg_gets,
-                (NUM_SEGS as u64) * 3,
-                "Full self-join hasToken .ctseg GETs must match exact measured count, got {io:?}"
+            assert!(
+                ((NUM_SEGS as u64) * 2..=(NUM_SEGS as u64) * 3).contains(&io.ctseg_gets),
+                "Full self-join hasToken .ctseg GETs must be 2..=3 per segment, got {io:?}"
             );
             assert_eq!(
                 io.ctidx_gets, NUM_SEGS as u64,
