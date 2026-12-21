@@ -2034,8 +2034,7 @@ fn test_cdc_dlq_entry_and_byte_caps_evict_with_counters_and_reopen_below_limit()
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("cdc_sinks.tcdc");
 
-    let mut mgr = CdcSinkManager::new_with_limits(4, 2_200);
-    mgr.register_sink(CdcSinkDef {
+    let make_sink = || CdcSinkDef {
         sink_id: "cs_cap".into(),
         tenant_id: String::new(),
         target: CdcSinkTarget::Webhook {
@@ -2051,86 +2050,88 @@ fn test_cdc_dlq_entry_and_byte_caps_evict_with_counters_and_reopen_below_limit()
         batch_size: 1,
         enabled: true,
         created_ns: now_unix_nanos(),
-    })
-    .unwrap();
-
-    // Push 8 failed entries (~450 bytes serialized each) so both byte cap and entry cap evict.
-    let payload = "p".repeat(250);
-    for i in 1..=8u64 {
+    };
+    let make_outcome = |i: u64, payload: &str| {
         let sp = Span {
             trace_id: TraceId((i as u128).to_be_bytes()),
             span_id: SpanId(i.to_be_bytes()),
             name: format!("cap_span_{i}"),
             kind: SpanKind::Llm,
             model: "gpt-4o".into(),
-            output_text: payload.clone(),
+            output_text: payload.to_string(),
             start_ns: 1_760_700_000_000_000_000 + i * 1_000,
             end_ns: 1_760_700_000_001_000_000 + i * 1_000,
             ..Default::default()
         };
-        let rec = CdcRecord::from_span(i, CdcOp::Insert, &sp);
-        let outcome = CdcUnlockedDeliveryOutcome {
+        CdcUnlockedDeliveryOutcome {
             delivery_id: format!("del-cap-{i}"),
             sink_id: "cs_cap".into(),
             tenant_id: String::new(),
             batch_start_seq: i,
             batch_end_seq: i,
-            records: vec![rec],
+            records: vec![CdcRecord::from_span(i, CdcOp::Insert, &sp)],
             delivered: false,
             attempts: 1,
             http_status: Some(503),
             last_error: Some("503".into()),
-        };
-        let _ = mgr.apply_delivery_outcome(outcome);
+        }
+    };
+
+    // 1. Entry cap (max_dlq_entries = 3, generous byte cap): pushing 5 keeps 3 and evicts 2.
+    let mut entry_mgr = CdcSinkManager::new_with_limits(3, 1_000_000);
+    entry_mgr.register_sink(make_sink()).unwrap();
+    for i in 1..=5u64 {
+        let rep = entry_mgr
+            .apply_delivery_outcome(make_outcome(i, "short"))
+            .unwrap();
+        assert!(rep.dlq_enqueued);
+    }
+    assert_eq!(entry_mgr.dlq().len(), 3, "entry cap must retain 3 entries");
+    assert_eq!(entry_mgr.dlq_evicted_entries(), 2);
+    assert_eq!(entry_mgr.dlq_evicted_records(), 2);
+
+    // 2. Byte cap (max_dlq_entries = 100, max_dlq_bytes = 2_200): retains >= 1 entry under cap
+    //    and evicts older entries with explicit counters.
+    let mut mgr = CdcSinkManager::new_with_limits(100, 2_200);
+    mgr.register_sink(make_sink()).unwrap();
+    let payload = "p".repeat(250);
+    for i in 1..=8u64 {
+        let rep = mgr
+            .apply_delivery_outcome(make_outcome(i, &payload))
+            .unwrap();
+        assert!(rep.dlq_enqueued, "each ~1 KiB entry must fit under 2200 B cap");
     }
 
-    assert!(mgr.dlq().len() <= 4, "DLQ must enforce max_dlq_entries");
+    assert!(
+        !mgr.dlq().is_empty() && mgr.dlq().len() < 8,
+        "byte cap must retain recent entries and evict older ones, len={}",
+        mgr.dlq().len()
+    );
     assert!(
         mgr.dlq_bytes() <= 2_200,
         "DLQ must enforce max_dlq_bytes, got {}",
         mgr.dlq_bytes()
     );
-    assert!(
-        mgr.dlq_evicted_entries() >= 4,
-        "evicted entry counter must reflect evictions, got {}",
-        mgr.dlq_evicted_entries()
+    assert_eq!(
+        mgr.dlq_evicted_entries(),
+        (8 - mgr.dlq().len()) as u64,
+        "evicted entry counter must equal exact evictions"
     );
     assert_eq!(mgr.dlq_evicted_records(), mgr.dlq_evicted_entries());
     let sink_st = mgr.get_sink("cs_cap").unwrap();
     assert_eq!(sink_st.dlq_evicted_entries, mgr.dlq_evicted_entries());
     assert_eq!(sink_st.dlq_evicted_records, mgr.dlq_evicted_records());
 
-    // A single oversized entry exceeding max_dlq_bytes is not stored and increments eviction counters.
+    // 3. A single oversized entry exceeding max_dlq_bytes is rejected and increments eviction counters.
     let before_evicted = mgr.dlq_evicted_entries();
-    let big_sp = Span {
-        trace_id: TraceId(999u128.to_be_bytes()),
-        span_id: SpanId(999u64.to_be_bytes()),
-        name: "oversized".into(),
-        kind: SpanKind::Llm,
-        output_text: "z".repeat(3_000),
-        start_ns: 1_760_700_001_000_000_000,
-        end_ns: 1_760_700_001_001_000_000,
-        ..Default::default()
-    };
     let big_rep = mgr
-        .apply_delivery_outcome(CdcUnlockedDeliveryOutcome {
-            delivery_id: "del-cap-oversized".into(),
-            sink_id: "cs_cap".into(),
-            tenant_id: String::new(),
-            batch_start_seq: 99,
-            batch_end_seq: 99,
-            records: vec![CdcRecord::from_span(99, CdcOp::Insert, &big_sp)],
-            delivered: false,
-            attempts: 1,
-            http_status: None,
-            last_error: Some("err".into()),
-        })
+        .apply_delivery_outcome(make_outcome(99, &"z".repeat(3_000)))
         .unwrap();
     assert!(!big_rep.dlq_enqueued);
     assert_eq!(mgr.dlq_evicted_entries(), before_evicted + 1);
     assert!(mgr.dlq_bytes() <= 2_200);
 
-    // Bounded persistence stays strictly below MAX_STREAMING_STATE_FILE_BYTES and reloads cleanly.
+    // 4. Bounded persistence stays strictly below MAX_STREAMING_STATE_FILE_BYTES and reloads cleanly.
     mgr.save_to_path_bounded(&path, None).unwrap();
     let disk_len = std::fs::metadata(&path).unwrap().len() as usize;
     assert!(disk_len < MAX_STREAMING_STATE_FILE_BYTES);

@@ -43293,24 +43293,22 @@ impl TrajectDb {
                 let kr = match self.require_unlocked_tde_keyring() {
                     Ok(kr) => kr,
                     Err(e) => {
-                        let mut delivered_outcomes = Vec::new();
-                        let mut undelivered = Vec::new();
-                        for outcome in outcomes {
-                            if outcome.delivered {
-                                delivered_outcomes.push(outcome);
-                            } else {
-                                undelivered.extend(outcome.records);
+                        // Apply ALL outcomes (both delivered batches and failed batches -> DLQ)
+                        // in memory and set `cdc_sinks_dirty = true` so the next unlocked drain,
+                        // replay, or shutdown persists them to `cdc_sinks.tcdc`. Applying failed
+                        // chunks to the in-memory DLQ instead of re-queuing them behind an
+                        // advanced `last_delivered_seq` prevents cursor-skip record loss.
+                        if let Ok(mut mgr) = self.cdc_sinks.write() {
+                            let mut changed = false;
+                            for outcome in outcomes {
+                                if mgr.apply_delivery_outcome(outcome).is_some() {
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                self.cdc_sinks_dirty.store(true, Ordering::Release);
                             }
                         }
-                        if !delivered_outcomes.is_empty()
-                            && let Ok(mut mgr) = self.cdc_sinks.write()
-                        {
-                            for outcome in delivered_outcomes {
-                                let _ = mgr.apply_delivery_outcome(outcome);
-                            }
-                            self.cdc_sinks_dirty.store(true, Ordering::Release);
-                        }
-                        self.requeue_cdc_records_front(sink_id, undelivered);
                         return Err(e);
                     }
                 };
@@ -43465,9 +43463,11 @@ impl TrajectDb {
         self.replay_cdc_sink_dlq_with_cancel(sink_id, Some(&self.http_cdc_replay_cancel), None)
     }
 
-    /// HTTP-bounded DLQ replay: enforces both server shutdown cancellation and a bounded
-    /// wall-clock deadline (`max_query_ms` clamped to 1 s..=60 s, default 60 s) so a black-holed
-    /// downstream target cannot hang graceful shutdown or hold a governor permit indefinitely.
+    /// HTTP-bounded DLQ replay: polls the per-sink lock with cancellation and deadline checks
+    /// (`max_query_ms` clamped to 1 s..=60 s, default 60 s). Webhook replays enforce the overall
+    /// wall-clock deadline and poll shutdown cancellation in 200 ms read slices; Kafka and NATS
+    /// replays check cancellation and remaining budget between entries, retries, and
+    /// connect/publish phases while capping each socket operation timeout to the remaining budget.
     pub fn replay_cdc_sink_dlq_http(&self, sink_id: &str) -> Result<(usize, usize)> {
         let budget_ms = self
             .inner
@@ -43550,19 +43550,33 @@ impl TrajectDb {
             ));
         }
         let sink_lock = self.cdc_sink_lock(sink_id)?;
-        let _delivery_guard = sink_lock
-            .lock()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        if is_cancelled() {
-            return Err(DbError::QueryCancelled(
-                "CDC DLQ replay cancelled during shutdown".into(),
-            ));
-        }
-        if deadline_reached() {
-            return Err(DbError::Timeout(
-                "CDC DLQ replay exceeded request deadline".into(),
-            ));
-        }
+        let _delivery_guard = if cancel.is_some() || deadline.is_some() {
+            loop {
+                if is_cancelled() {
+                    return Err(DbError::QueryCancelled(
+                        "CDC DLQ replay cancelled during shutdown".into(),
+                    ));
+                }
+                if deadline_reached() {
+                    return Err(DbError::Timeout(
+                        "CDC DLQ replay exceeded request deadline".into(),
+                    ));
+                }
+                match sink_lock.try_lock() {
+                    Ok(guard) => break guard,
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(std::sync::TryLockError::Poisoned(e)) => {
+                        return Err(DbError::LockPoisoned(e.to_string()));
+                    }
+                }
+            }
+        } else {
+            sink_lock
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+        };
         {
             let _tde_guard = self
                 .tde_transition_lock
@@ -48770,6 +48784,253 @@ mod tests {
         let qr = db.query("SELECT COUNT(*) FROM spans").unwrap();
         assert_eq!(qr.rows[0][0].as_i64().unwrap(), 100);
 
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cdc_locked_keyring_partial_delivery_preserves_failed_chunk_in_dlq() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_cdc_lock_partial_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        listener.set_nonblocking(true).unwrap();
+
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let req_idx = Arc::new(AtomicUsize::new(0));
+        let fail_first_only = Arc::new(AtomicBool::new(true));
+        let tde_for_srv = db.tde_required.clone();
+        let stop_flag = stop_srv.clone();
+        let idx_flag = req_idx.clone();
+        let fail_flag = fail_first_only.clone();
+
+        let srv = std::thread::spawn(move || {
+            while !stop_flag.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let mut hdr_end = None;
+                        let mut content_len = 0usize;
+                        loop {
+                            match stream.read(&mut tmp) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&tmp[..n]);
+                                    if hdr_end.is_none()
+                                        && let Some(pos) =
+                                            buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        hdr_end = Some(pos + 4);
+                                        let hs = String::from_utf8_lossy(&buf[..pos]);
+                                        for line in hs.lines() {
+                                            if let Some((k, v)) = line.split_once(':')
+                                                && k.trim().eq_ignore_ascii_case("content-length")
+                                            {
+                                                content_len = v.trim().parse().unwrap_or(0);
+                                            }
+                                        }
+                                    }
+                                    if let Some(he) = hdr_end
+                                        && buf.len() >= he + content_len
+                                    {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let n = idx_flag.fetch_add(1, Ordering::AcqRel);
+                        if n == 0 && fail_flag.load(Ordering::Acquire) {
+                            // Chunk 1 (seqs 1..=50): non-retryable 400 failure.
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        } else {
+                            if n == 1 {
+                                // Chunk 2 (seqs 51..=100): lock TDE keyring before commit step!
+                                tde_for_srv.store(true, Ordering::Release);
+                            }
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                            );
+                        }
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        db.register_cdc_sink(CdcSinkDef {
+            sink_id: "cs_lock".into(),
+            tenant_id: String::new(),
+            target: crate::streaming::cdc_sink::CdcSinkTarget::Webhook {
+                url: format!("http://{addr}/cdc"),
+                hmac_secret: None,
+                headers: BTreeMap::new(),
+                secret_headers: BTreeMap::new(),
+                timeout_ms: 2_000,
+                max_retries: 0,
+                initial_backoff_ms: 10,
+                allow_private_endpoints_for_test: true,
+            },
+            batch_size: 50,
+            enabled: true,
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+
+        let spans: Vec<Span> = (1..=100u64)
+            .map(|i| Span {
+                trace_id: TraceId((i as u128).to_be_bytes()),
+                span_id: SpanId(i.to_be_bytes()),
+                name: format!("lock_partial_{i}"),
+                kind: SpanKind::Llm,
+                model: "gpt-4o".into(),
+                start_ns: 1_760_900_000_000_000_000 + i * 1_000,
+                end_ns: 1_760_900_000_001_000_000 + i * 1_000,
+                ..Default::default()
+            })
+            .collect();
+        db.ingest_spans(spans).unwrap();
+
+        let drain_err = db
+            .drain_cdc_sinks_once()
+            .expect_err("locked TDE keyring at commit must return PermissionDenied");
+        assert!(matches!(drain_err, DbError::PermissionDenied(_)));
+        assert!(db.cdc_sinks_dirty.load(Ordering::Acquire));
+
+        let stats_locked = db.cdc_sink_stats().unwrap();
+        assert_eq!(
+            stats_locked
+                .get("delivered_records")
+                .and_then(|v| v.as_u64()),
+            Some(50),
+            "chunk 2 delivered outcome must be preserved: {stats_locked:?}"
+        );
+        assert_eq!(
+            stats_locked.get("dlq_depth").and_then(|v| v.as_u64()),
+            Some(1),
+            "chunk 1 failed outcome must land in DLQ instead of cursor-skipped outbox: {stats_locked:?}"
+        );
+        assert_eq!(
+            stats_locked.get("dlq_records").and_then(|v| v.as_u64()),
+            Some(50)
+        );
+
+        // Unlock keyring and drain once to persist the dirty catalog cleanly to disk.
+        db.tde_required.store(false, Ordering::Release);
+        let _ = db.drain_cdc_sinks_once().unwrap();
+        assert!(!db.cdc_sinks_dirty.load(Ordering::Acquire));
+        drop(db);
+
+        // Reopen and verify both chunk 2 delivered count and chunk 1 DLQ entry persisted, then replay DLQ.
+        let reopened = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let stats_reopened = reopened.cdc_sink_stats().unwrap();
+        assert_eq!(
+            stats_reopened
+                .get("delivered_records")
+                .and_then(|v| v.as_u64()),
+            Some(50)
+        );
+        assert_eq!(
+            stats_reopened.get("dlq_records").and_then(|v| v.as_u64()),
+            Some(50)
+        );
+        fail_first_only.store(false, Ordering::Release);
+        let (replayed_ok, rem) = reopened.replay_cdc_sink_dlq("cs_lock").unwrap();
+        assert_eq!((replayed_ok, rem), (1, 0));
+        assert_eq!(
+            reopened
+                .cdc_sink_stats()
+                .unwrap()
+                .get("delivered_records")
+                .and_then(|v| v.as_u64()),
+            Some(100)
+        );
+
+        stop_srv.store(true, Ordering::Release);
+        let _ = srv.join();
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cdc_replay_dlq_cancels_and_times_out_while_sink_lock_held() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_cdc_lock_cancel_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.register_cdc_sink(CdcSinkDef {
+            sink_id: "cs_busy".into(),
+            tenant_id: String::new(),
+            target: crate::streaming::cdc_sink::CdcSinkTarget::Webhook {
+                url: "http://127.0.0.1:9/unused".into(),
+                hmac_secret: None,
+                headers: BTreeMap::new(),
+                secret_headers: BTreeMap::new(),
+                timeout_ms: 5_000,
+                max_retries: 0,
+                initial_backoff_ms: 10,
+                allow_private_endpoints_for_test: true,
+            },
+            batch_size: 10,
+            enabled: true,
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+
+        // Hold the per-sink serialization lock on this thread to simulate a long worker pass.
+        let lock = db.cdc_sink_lock("cs_busy").unwrap();
+        let _held = lock.lock().unwrap();
+
+        // 1. Deadline expires promptly while waiting for the lock.
+        let t_dl = Instant::now();
+        let err_dl = db
+            .replay_cdc_sink_dlq_with_cancel(
+                "cs_busy",
+                None,
+                Some(Instant::now() + std::time::Duration::from_millis(80)),
+            )
+            .expect_err("replay waiting on held sink lock must respect deadline");
+        assert!(matches!(err_dl, DbError::Timeout(_)));
+        assert!(t_dl.elapsed() < std::time::Duration::from_millis(400));
+
+        // 2. Shutdown cancel interrupts HTTP replay waiting on the held sink lock in < 200ms.
+        let db_replay = db.clone();
+        let h = std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let res = db_replay.replay_cdc_sink_dlq_http("cs_busy");
+            (res, t0.elapsed())
+        });
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        db.cancel_cdc_dlq_replays();
+        let (res, elapsed) = h.join().unwrap();
+        assert!(
+            matches!(res, Err(DbError::QueryCancelled(_))),
+            "expected QueryCancelled, got {res:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(200),
+            "HTTP replay cancel while sink lock held took {elapsed:?}"
+        );
+
+        drop(_held);
         drop(db);
         let _ = fs::remove_dir_all(&dir);
     }

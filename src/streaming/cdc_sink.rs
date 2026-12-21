@@ -2409,11 +2409,23 @@ impl CdcSinkManager {
                     };
                     attempts += 1;
                     let res = KafkaWireClient::connect(&cfg, tls_cfg).and_then(|mut c| {
+                        if is_cancelled() {
+                            return Err(DbError::QueryCancelled(
+                                "delivery cancelled during shutdown".into(),
+                            ));
+                        }
+                        let prod_timeout_ms = match remaining_budget_ms() {
+                            Some(0) => {
+                                return Err(DbError::Timeout("delivery deadline exceeded".into()));
+                            }
+                            Some(rem) => (*timeout_ms).min(rem),
+                            None => *timeout_ms,
+                        };
                         c.produce(
                             topic,
                             *partition,
                             *acks,
-                            eff_timeout_ms.min(i32::MAX as u64) as i32,
+                            prod_timeout_ms.min(i32::MAX as u64) as i32,
                             &produce_recs,
                         )
                     });
@@ -2494,6 +2506,14 @@ impl CdcSinkManager {
                     };
                     attempts += 1;
                     let res = NatsJetStreamClient::connect(&cfg, tls_cfg).and_then(|mut c| {
+                        if is_cancelled() {
+                            return Err(DbError::QueryCancelled(
+                                "delivery cancelled during shutdown".into(),
+                            ));
+                        }
+                        if remaining_budget_ms() == Some(0) {
+                            return Err(DbError::Timeout("delivery deadline exceeded".into()));
+                        }
                         if *jetstream_ack {
                             c.jetstream_publish(subject, Some(&nats_hdrs), &body_bytes)?;
                         } else {
