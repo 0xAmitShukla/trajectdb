@@ -5852,6 +5852,22 @@ fn extract_local_http_sql(req: &HttpRequest) -> Option<(String, crate::query::le
     Some((trimmed.to_string(), dialect))
 }
 
+/// Resolve a dictionary name against an active database into its bare catalog key.
+/// Dictionaries exist only in `default`; non-default qualifications return `None`.
+fn resolve_default_dict_name<'a>(name: &'a str, active_db: &str) -> Option<&'a str> {
+    if let Some((db_part, obj_part)) = name.split_once('.') {
+        if db_part.eq_ignore_ascii_case("default") && !obj_part.is_empty() {
+            Some(obj_part)
+        } else {
+            None
+        }
+    } else if active_db.eq_ignore_ascii_case("default") {
+        Some(name)
+    } else {
+        None
+    }
+}
+
 fn is_idempotent_http_ddl_replay_applied(
     db: &TrajectDb,
     req: &HttpRequest,
@@ -5869,15 +5885,11 @@ fn is_idempotent_http_ddl_replay_applied(
     else {
         return false;
     };
-    let qualified_name = if !name.contains('.') {
-        match crate::server::routes::parse_query_param(&req.query, "database") {
-            Some(db_name) if !db_name.is_empty() && !db_name.eq_ignore_ascii_case("default") => {
-                format!("{db_name}.{name}")
-            }
-            _ => name.clone(),
-        }
-    } else {
-        name.clone()
+    let active_db = crate::server::routes::parse_query_param(&req.query, "database")
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "default".to_string());
+    let Some(bare_name) = resolve_default_dict_name(&name, &active_db) else {
+        return false;
     };
     let err_low = err.to_string().to_ascii_lowercase();
     let is_missing_or_denied = matches!(err, DbError::NotFound(_))
@@ -5885,10 +5897,10 @@ fn is_idempotent_http_ddl_replay_applied(
             && !err_low.contains("unknown role")
             && !err_low.contains("unknown caller_role"));
     is_missing_or_denied
-        && matches!(db.dictionaries().get_dictionary(&qualified_name), Ok(None))
+        && matches!(db.dictionaries().get_dictionary(bare_name), Ok(None))
         && matches!(
             db.dictionaries()
-                .get_dictionary(&qualified_name.to_ascii_lowercase()),
+                .get_dictionary(&bare_name.to_ascii_lowercase()),
             Ok(None)
         )
 }
@@ -5917,14 +5929,17 @@ fn is_idempotent_ddl_replay_applied_stmt(
                 })
         }
         Statement::DropDictionary { name, .. } => {
+            let Some(bare_name) = resolve_default_dict_name(&name, "default") else {
+                return false;
+            };
             let is_missing_or_denied = matches!(err, DbError::NotFound(_))
                 || (matches!(err, DbError::PermissionDenied(_))
                     && !err_low.contains("unknown role")
                     && !err_low.contains("unknown caller_role"));
             is_missing_or_denied
-                && matches!(db.dictionaries().get_dictionary(&name), Ok(None))
+                && matches!(db.dictionaries().get_dictionary(bare_name), Ok(None))
                 && matches!(
-                    db.dictionaries().get_dictionary(&name.to_ascii_lowercase()),
+                    db.dictionaries().get_dictionary(&bare_name.to_ascii_lowercase()),
                     Ok(None)
                 )
         }
@@ -10061,10 +10076,10 @@ impl ShardRaftGroup {
             let sql_to_parse = ch_prepared.as_deref().unwrap_or(trimmed_sql).trim();
             if !sql_to_parse.is_empty() {
                 let dialect = if is_clickhouse_sql
-                    || req
-                        .headers
-                        .get("x-trajectdb-sql-dialect")
-                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("clickhouse"))
+                    || req.headers.iter().any(|(k, v)| {
+                        k.eq_ignore_ascii_case("x-trajectdb-sql-dialect")
+                            && v.trim().eq_ignore_ascii_case("clickhouse")
+                    })
                 {
                     crate::query::lexer::SqlDialect::ClickHouse
                 } else {
@@ -10144,11 +10159,10 @@ impl ShardRaftGroup {
             {
                 let trimmed = sql.trim();
                 if !trimmed.is_empty() {
-                    let dialect = if req
-                        .headers
-                        .get("x-trajectdb-sql-dialect")
-                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("clickhouse"))
-                    {
+                    let dialect = if req.headers.iter().any(|(k, v)| {
+                        k.eq_ignore_ascii_case("x-trajectdb-sql-dialect")
+                            && v.trim().eq_ignore_ascii_case("clickhouse")
+                    }) {
                         crate::query::lexer::SqlDialect::ClickHouse
                     } else {
                         crate::query::lexer::SqlDialect::Standard
@@ -10793,12 +10807,27 @@ impl ShardRaftGroup {
                     .unwrap_or("default");
                 let is_inline_dict = matches!(stmt, Statement::InsertInto { .. })
                     && eff_db.eq_ignore_ascii_case("default")
-                    && (self.db.dictionaries().get_dictionary(table)?.is_some()
-                        || self
-                            .db
-                            .dictionaries()
-                            .get_dictionary(&table.to_ascii_lowercase())?
-                            .is_some());
+                    && self
+                        .db
+                        .dictionaries()
+                        .get_dictionary(table)?
+                        .or_else(|| {
+                            self.db
+                                .dictionaries()
+                                .get_dictionary(&table.to_ascii_lowercase())
+                                .ok()
+                                .flatten()
+                        })
+                        .is_some_and(|dict_def| {
+                            is_admin
+                                || dict_def
+                                    .check_owner_access(
+                                        active_role,
+                                        false,
+                                        tenant_scope.as_deref(),
+                                    )
+                                    .is_ok()
+                        });
                 if self.db.custom_tables().resolve_table_name(table).is_some() {
                     self.db.custom_tables().check_table_database(table, eff_db)?;
                 } else if !is_inline_dict && !is_known_builtin_or_non_custom(table)? {
@@ -39075,13 +39104,19 @@ mod routed_replication_tests {
             })
             .unwrap();
         }
-        // Seed writer's own inline dictionary so dynamic-name bypass attempts can reference it.
+        // Seed writer's own inline dictionary so dynamic-name lookups can reference it.
+        // Grant table access explicitly; per-name write grants and revokes still apply.
         let _ = commit_cmd(MultiRaftCmd::ExecuteDdl {
             fencing_term: 0,
             sql: "CREATE DICTIONARY own_dict (id UInt64, salary String DEFAULT '') \
                   PRIMARY KEY id SOURCE(INLINE()) LIFETIME(0) LAYOUT(HASHED())"
                 .into(),
             caller_role: Some("writer".into()),
+        });
+        let _ = commit_cmd(MultiRaftCmd::ExecuteDdl {
+            fencing_term: 0,
+            sql: "GRANT SELECT ON own_dict TO writer".into(),
+            caller_role: None,
         });
         let last_idx = commit_cmd(MultiRaftCmd::ExecuteDdl {
             fencing_term: 0,
@@ -39263,6 +39298,59 @@ mod routed_replication_tests {
             );
         }
 
+        // Verify inline-dictionary INSERT honors per-name write revokes and preserves level-1
+        // replicated apply parity when a role lacks table write grants.
+        let ungranted_idx = commit_cmd(MultiRaftCmd::ExecuteDdl {
+            fencing_term: 0,
+            sql: "CREATE DICTIONARY ungranted_dict (id UInt64, v String DEFAULT '') \
+                  PRIMARY KEY id SOURCE(INLINE()) LIFETIME(0) LAYOUT(HASHED())"
+                .into(),
+            caller_role: Some("writer".into()),
+        });
+        wait_all_applied(ungranted_idx);
+        {
+            let _lvl1 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED,
+            );
+            let res_l1_ungranted = dbs[0].query_as_role_replicated_apply(
+                "INSERT INTO ungranted_dict VALUES (1, 'nope')",
+                Some("writer"),
+            );
+            assert!(
+                res_l1_ungranted.is_err(),
+                "level-1 replicated apply must still require table grant for inline dictionary INSERT: {res_l1_ungranted:?}"
+            );
+        }
+        let revoke_idx = commit_cmd(MultiRaftCmd::ExecuteDdl {
+            fencing_term: 0,
+            sql: "REVOKE WRITE ON own_dict FROM writer".into(),
+            caller_role: None,
+        });
+        wait_all_applied(revoke_idx);
+        {
+            let l = wait_leader();
+            let revoked_insert = groups[l].propose_cmd_local(
+                MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 0,
+                    sql: "INSERT INTO own_dict VALUES (2, 'revoked')".into(),
+                    caller_role: Some("writer".into()),
+                },
+                None,
+            );
+            assert!(
+                revoked_insert.is_err(),
+                "per-name REVOKE WRITE on own_dict must refuse owner INSERT on leader: {revoked_insert:?}"
+            );
+            let direct_revoked = dbs[0].query_as_role(
+                "INSERT INTO own_dict VALUES (2, 'revoked')",
+                Some("writer"),
+            );
+            assert!(
+                direct_revoked.is_err(),
+                "per-name REVOKE WRITE on own_dict must refuse direct owner INSERT: {direct_revoked:?}"
+            );
+        }
+
         for n in &nodes {
             n.stop();
         }
@@ -39308,10 +39396,9 @@ mod routed_replication_tests {
             auth_method: "api_key".into(),
         };
 
-        // Replicated ClickHouse HTTP write (`POST /?database=analytics&...`) with non-default DB
-        // and ClickHouse dialect, delivered twice without IF EXISTS (initial drop + duplicate
-        // replay that fails with 403/404 on dev), followed by a REST `/api/v1/query` replay and a
-        // subsequent valid write.
+        // Replicated ClickHouse HTTP write (`POST /?database=default&...`) with default DB and
+        // ClickHouse dialect, delivered twice without IF EXISTS (initial drop + duplicate replay),
+        // followed by a REST `/api/v1/query` replay and a subsequent valid write.
         let ch_drop_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
             fencing_term: 0,
             method: "POST".into(),
@@ -39420,7 +39507,7 @@ mod routed_replication_tests {
                 "503 on `{sql}` must never be swallowed as idempotent replay"
             );
         }
-        // Only DROP DICTIONARY with 403/404 and absent post-condition is accepted.
+        // Only DROP DICTIONARY in default DB with 403/404 and absent post-condition is accepted.
         let drop_req = make_req("DROP DICTIONARY missing_dict");
         assert!(is_idempotent_http_ddl_replay_applied(
             &db,
@@ -39434,12 +39521,80 @@ mod routed_replication_tests {
             403,
             &DbError::PermissionDenied("permission denied".into()),
         ));
+        assert!(is_idempotent_http_ddl_replay_applied(
+            &db,
+            &make_req("DROP DICTIONARY default.missing_dict"),
+            403,
+            &DbError::PermissionDenied("permission denied".into()),
+        ));
+        // Qualified `default.<existing>` MUST resolve to the bare store key so a PermissionDenied
+        // while the dictionary still exists is NEVER swallowed as replay.
+        db.query(
+            "CREATE DICTIONARY existing_dict (id UInt64, v String DEFAULT '') \
+             PRIMARY KEY id SOURCE(INLINE()) LIFETIME(0) LAYOUT(HASHED())",
+        )
+        .unwrap();
+        assert!(!is_idempotent_http_ddl_replay_applied(
+            &db,
+            &make_req("DROP DICTIONARY default.existing_dict"),
+            403,
+            &DbError::PermissionDenied("permission denied".into()),
+        ));
+        assert!(!is_idempotent_ddl_replay_applied_stmt(
+            &db,
+            crate::query::ast::Statement::DropDictionary {
+                name: "default.existing_dict".into(),
+                if_exists: false,
+            },
+            &DbError::PermissionDenied("permission denied".into()),
+        ));
+        // Non-default database DROP DICTIONARY (via ?database=analytics or analytics.<name>) is
+        // never an idempotent replay of a default-DB dictionary drop.
+        let non_default_db_req = HttpRequest {
+            method: "POST".into(),
+            path: "/".into(),
+            query: "database=analytics&query=DROP%20DICTIONARY%20missing_dict".into(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        };
+        assert!(!is_idempotent_http_ddl_replay_applied(
+            &db,
+            &non_default_db_req,
+            404,
+            &DbError::NotFound("object 'analytics.missing_dict' not found".into()),
+        ));
+        assert!(!is_idempotent_http_ddl_replay_applied(
+            &db,
+            &make_req("DROP DICTIONARY analytics.missing_dict"),
+            404,
+            &DbError::NotFound("object 'analytics.missing_dict' not found".into()),
+        ));
         assert!(!is_idempotent_http_ddl_replay_applied(
             &db,
             &make_req("DROP DATABASE analytics"),
             404,
             &DbError::NotFound("database 'analytics' not found".into()),
         ));
+
+        // Fault-latched node must still allow non-writing PREPARE/EXECUTE SELECT and return
+        // permission denied (not 503) for unauthorized ALTER TABLE.
+        {
+            let sub = dir.join("fault_latched_non_write");
+            let ldb = Arc::new(TrajectDb::open(DbConfig::new(sub.join("db"))).unwrap());
+            ldb.query("CREATE TABLE t (id UInt64) ENGINE = MergeTree() ORDER BY id")
+                .unwrap();
+            ldb.query("CREATE ROLE ro_user API_KEY 'k-ro-fault-latch'")
+                .unwrap();
+            ldb.set_forced_read_only_for_test(true);
+            ldb.query("PREPARE p_ro AS SELECT 1").unwrap();
+            let res = ldb.query("EXECUTE p_ro").unwrap();
+            assert_eq!(res.rows.len(), 1);
+            let unauth = ldb.query_as_role("ALTER TABLE t REMOVE TTL", Some("ro_user"));
+            assert!(
+                !matches!(unauth, Err(DbError::Unavailable { .. })),
+                "unauthorized ALTER TABLE on fault-latched node must fail with auth error, not 503: {unauth:?}"
+            );
+        }
 
         // Follower set read-only: ApplyLocalHttpWrite for REMOVE TTL and DROP DATABASE MUST halt
         // with last_apply_error Some and last_applied below the entry.
@@ -39632,6 +39787,7 @@ mod routed_replication_tests {
             Some("writer"),
         )
         .unwrap();
+        db.query("GRANT SELECT ON own_d TO writer").unwrap();
         db.query_as_role("INSERT INTO own_d VALUES (1, 'ok')", Some("writer")).unwrap();
         db.query_as_role(
             "CREATE TABLE t_del (id UInt64) ENGINE = MergeTree() ORDER BY id",

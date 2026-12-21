@@ -2530,26 +2530,7 @@ fn enforce_statement_privileges(
         _ => None,
     };
     if let Some(tbl) = dml_target_table {
-        let is_owned_inline_dict = matches!(stmt, Statement::InsertInto { .. })
-            && role.can_write
-            && db.custom_tables().describe_table(tbl).is_err()
-            && db
-                .custom_tables()
-                .describe_table(&tbl.to_ascii_lowercase())
-                .is_err()
-            && !db
-                .list_user_tables()
-                .unwrap_or_default()
-                .iter()
-                .any(|t| t.name.eq_ignore_ascii_case(tbl))
-            && (db.dictionaries().get_dictionary(tbl).ok().flatten().is_some()
-                || db
-                    .dictionaries()
-                    .get_dictionary(&tbl.to_ascii_lowercase())
-                    .ok()
-                    .flatten()
-                    .is_some());
-        if !role.allows_write(tbl) && !is_owned_inline_dict {
+        if !role.allows_write(tbl) {
             return Err(DbError::InvalidArgument(format!(
                 "permission denied for role '{role_name}' on table '{tbl}'"
             )));
@@ -5334,6 +5315,7 @@ pub(crate) fn execute_statement_inner(
             let database = database.as_deref().unwrap_or(active_db);
             let caller = resolve_caller_identity(db, active_role)?;
             let rls_policies = check_dml_table_and_rls(db, active_role, &table)?;
+            db.ensure_writable()?;
             let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
             if let Some(ref scope) = dict_access
                 && !db.dictionaries().is_empty()
@@ -6231,18 +6213,7 @@ pub(crate) fn execute_statement_inner(
         } => {
             let database = database.as_deref().unwrap_or(active_db);
             let caller = resolve_caller_identity(db, active_role)?;
-            let is_inline_dict_target = resolve_custom_table_name(db, &table).is_none()
-                && database.eq_ignore_ascii_case("default")
-                && (db.dictionaries().get_dictionary(&table)?.is_some()
-                    || db
-                        .dictionaries()
-                        .get_dictionary(&table.to_ascii_lowercase())?
-                        .is_some());
-            let rls_policies = if is_inline_dict_target {
-                Vec::new()
-            } else {
-                check_dml_table_and_rls(db, active_role, &table)?
-            };
+            let rls_policies = check_dml_table_and_rls(db, active_role, &table)?;
             let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
             let empty_ctx = EvalContext {
                 dictionaries: Some(Arc::clone(db.dictionaries())),
@@ -100107,15 +100078,18 @@ fn ensure_sql_writable_if_mutating(
     stmt: &Statement,
     qctx: &QueryExecutionContext,
 ) -> Result<()> {
-    if is_read_only_stmt(stmt) {
+    if !db.is_read_only() && !qctx.read_only_request {
         return Ok(());
     }
-    if qctx.read_only_request && !db.is_read_only() {
-        return Err(DbError::PermissionDenied(
-            "read-only request: write and DDL statements are not permitted".into(),
-        ));
+    if !is_read_only_stmt(stmt) {
+        let msg = if qctx.read_only_request && !db.is_read_only() {
+            "read-only request: write and DDL statements are not permitted"
+        } else {
+            "read-only replica: writes are not permitted"
+        };
+        return Err(DbError::PermissionDenied(msg.into()));
     }
-    db.ensure_writable()
+    Ok(())
 }
 
 /// Reject multi-statement transaction control (`BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`) on
