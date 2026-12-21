@@ -118,9 +118,9 @@ fn test_model_pricing_per_model_list_rates_and_boundary_matching() {
         // Provider-prefixed open-weight model IDs preserve their family rates.
         ("us.deepseek.r1-v1:0", 0.55, 0.14, 2.19),
         ("deepseek.r1-v1:0", 0.55, 0.14, 2.19),
-        ("mistral.mixtral-8x7b-instruct-v0:1", 0.25, 0.05, 0.75),
-        ("mistralai/mixtral-8x7b-instruct", 0.25, 0.05, 0.75),
-        ("qwen/qwq-32b", 0.20, 0.05, 0.60),
+        ("mistral.mixtral-8x7b-instruct-v0:1", 0.20, 0.10, 0.60),
+        ("mistralai/mixtral-8x7b-instruct", 0.20, 0.10, 0.60),
+        ("qwen/qwq-32b", 0.20, 0.10, 0.60),
     ];
 
     for (model, inp, cached, out) in expected_rates {

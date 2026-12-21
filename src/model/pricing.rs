@@ -388,7 +388,10 @@ pub fn lookup_pricing(model: &str) -> Option<ModelPricing> {
     // DeepSeek and open-weight families (matched on full lowercased model ID so
     // router/Bedrock prefixes like `us.deepseek.r1-v1:0`, `mistral.mixtral-...`,
     // `mistralai/mixtral-...`, and `qwen/qwq-32b` keep their family rates).
-    if lower.contains("deepseek-r1") {
+    if lower.contains("deepseek-r1")
+        || lower.contains("deepseek.r1")
+        || lower.contains("deepseek/r1")
+    {
         return Some(ModelPricing {
             input_per_million: 0.55,
             cache_read_per_million: 0.14,
@@ -406,7 +409,11 @@ pub fn lookup_pricing(model: &str) -> Option<ModelPricing> {
             reasoning_per_million: 1.10,
         });
     }
-    if lower.contains("llama") || lower.contains("qwen") || lower.contains("mistral") {
+    if lower.contains("llama")
+        || lower.contains("qwen")
+        || lower.contains("mistral")
+        || lower.contains("mixtral")
+    {
         return Some(ModelPricing {
             input_per_million: 0.20,
             cache_read_per_million: 0.10,
