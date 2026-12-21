@@ -1695,3 +1695,179 @@ fn test_live_pg_streaming_and_two_phase_drop_readd_and_retype() {
     handle.join().unwrap().unwrap();
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Live-PostgreSQL regression test: when the mirror lags behind a later `RENAME COLUMN` or
+/// `DROP COLUMN` and replays a spilled streamed transaction (`T1`, DML only) followed by an
+/// intervening pre-DDL transaction (`Tx`) and then the DDL transaction (`T2`), `StreamCommit`
+/// must not apply `T2`'s RENAME/DROP early from live `pg_attribute`.
+#[test]
+fn test_live_pg_stream_commit_with_ahead_rename_and_drop_after_lag() {
+    let dir = temp_dir("stream_ahead_ddl");
+    let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
+        if require_live_pg() {
+            panic!("TDB_REQUIRE_LIVE_PG=1 is set but local postgres/initdb binaries are unavailable");
+        }
+        eprintln!(
+            "SKIPPING test_live_pg_stream_commit_with_ahead_rename_and_drop_after_lag: local postgres unavailable"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    };
+
+    pg.exec_sql(
+        r#"
+        CREATE TABLE t_ren_lag(id int PRIMARY KEY, y text, note text);
+        INSERT INTO t_ren_lag VALUES (1, 'init1', ''), (2, 'init2', ''), (3, 'init3', '');
+        CREATE TABLE t_drop_lag(id int PRIMARY KEY, y text, note text);
+        INSERT INTO t_drop_lag VALUES (1, 'init1', ''), (2, 'init2', ''), (3, 'init3', '');
+        CREATE TABLE filler_lag(id int PRIMARY KEY, pad text);
+        CREATE PUBLICATION p_ahead_lag FOR TABLE t_ren_lag, t_drop_lag, filler_lag;
+        "#,
+    );
+
+    let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("tdb"))).unwrap());
+    let sink = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
+    let ck_path = dir.join("slot_ahead_lag.pgcd");
+
+    let make_cfg = |spill_thresh: Option<usize>| {
+        let mut cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            pg.port,
+            "postgres",
+            &pg.user,
+            &pg.password,
+            "slot_ahead_lag",
+            "p_ahead_lag",
+            &ck_path,
+        );
+        cfg.pg_tls_mode = PgTlsMode::Disable;
+        cfg.network_policy = NetworkEndpointPolicy {
+            allow_private_endpoints_for_test: true,
+        };
+        cfg.tables = vec![
+            "public.t_ren_lag".into(),
+            "public.t_drop_lag".into(),
+            "public.filler_lag".into(),
+        ];
+        cfg.compat_columns = PgCdcCompatColumns::PeerDb;
+        cfg.pgoutput_proto_version = 4;
+        cfg.pgoutput_streaming = true;
+        cfg.tx_spill_threshold_bytes = spill_thresh;
+        cfg.flush_interval = Duration::from_millis(50);
+        cfg.status_interval = Duration::from_millis(250);
+        cfg
+    };
+
+    // Session 1: complete initial snapshot, then stop the mirror so PG moves ahead while lagging.
+    let runner1 = Arc::new(PgMirrorRunner::new(make_cfg(None), sink.clone()).unwrap());
+    let m1 = runner1.metrics();
+    let s1 = Arc::new(AtomicBool::new(false));
+    let r1_bg = Arc::clone(&runner1);
+    let s1_bg = Arc::clone(&s1);
+    let h1 = thread::spawn(move || r1_bg.run_until_shutdown(s1_bg));
+    wait_until(Duration::from_secs(20), "session 1 snapshot complete", || {
+        m1.snapshot_complete.load(Ordering::Acquire)
+    });
+    s1.store(true, Ordering::Release);
+    h1.join().unwrap().unwrap();
+
+    // While the mirror is stopped, commit:
+    //   T1 (streamed >64kB, DML only on t_ren_lag and t_drop_lag)
+    //   Tx (regular pre-DDL UPDATE on t_ren_lag.y and t_drop_lag.y)
+    //   T2 (RENAME y -> z on t_ren_lag and DROP COLUMN y on t_drop_lag + post-DDL UPDATEs)
+    pg.exec_sql(
+        "BEGIN; \
+         UPDATE t_ren_lag SET y = 'from_t1', note = 'n1' WHERE id = 1; \
+         UPDATE t_drop_lag SET y = 'stale_t1', note = 'n1' WHERE id = 1; \
+         INSERT INTO filler_lag SELECT g, repeat('x', 512) FROM generate_series(1, 300) g; \
+         COMMIT;",
+    );
+    pg.exec_sql(
+        "BEGIN; \
+         UPDATE t_ren_lag SET y = 'from_tx', note = 'n2' WHERE id = 2; \
+         UPDATE t_drop_lag SET y = 'stale_tx', note = 'n2' WHERE id = 2; \
+         COMMIT;",
+    );
+    pg.exec_sql(
+        "BEGIN; \
+         ALTER TABLE t_ren_lag RENAME COLUMN y TO z; \
+         UPDATE t_ren_lag SET z = 'from_t2', note = 'n3' WHERE id = 3; \
+         ALTER TABLE t_drop_lag DROP COLUMN y; \
+         UPDATE t_drop_lag SET note = 'n3' WHERE id = 3; \
+         COMMIT;",
+    );
+
+    // Session 2: restart with spill enabled (1-byte threshold so T1 spills to disk) while live
+    // pg_attribute already shows t_ren_lag.z and t_drop_lag without y.
+    let runner2 = Arc::new(PgMirrorRunner::new(make_cfg(Some(1)), sink).unwrap());
+    let m2 = runner2.metrics();
+    let s2 = Arc::new(AtomicBool::new(false));
+    let r2_bg = Arc::clone(&runner2);
+    let s2_bg = Arc::clone(&s2);
+    let h2 = thread::spawn(move || r2_bg.run_until_shutdown(s2_bg));
+
+    wait_until(Duration::from_secs(30), "lagged streaming + DDL caught up", || {
+        h2.is_finished()
+            || (query_i64(
+                &db,
+                "SELECT COUNT(*) FROM `t_ren_lag` FINAL WHERE `id` = 3 AND `note` = 'n3'",
+            ) == 1
+                && query_i64(
+                    &db,
+                    "SELECT COUNT(*) FROM `t_drop_lag` FINAL WHERE `id` = 3 AND `note` = 'n3'",
+                ) == 1)
+    });
+    assert!(
+        !h2.is_finished(),
+        "mirror stopped unexpectedly while replaying spilled T1 ahead of later RENAME/DROP"
+    );
+    assert!(
+        m2.streamed_tx_committed_total.load(Ordering::Acquire) >= 1,
+        "expected >= 1 streamed tx committed"
+    );
+    assert!(
+        m2.tx_spills_total.load(Ordering::Acquire) >= 1,
+        "expected spilled T1"
+    );
+
+    for (id, expected) in [(1, "from_t1"), (2, "from_tx"), (3, "from_t2")] {
+        let res = db
+            .query(&format!(
+                "SELECT `z` FROM `t_ren_lag` FINAL WHERE `id` = {id}"
+            ))
+            .unwrap();
+        assert_eq!(
+            res.rows[0][0].as_str(),
+            Some(expected),
+            "t_ren_lag id={id} must preserve value under renamed column z"
+        );
+    }
+
+    // Re-add `y` on t_drop_lag in PostgreSQL and update row 3; rows 1 and 2 must remain NULL
+    // (proving pre-DROP T1 and Tx did not leak undeclared `y` keys).
+    pg.exec_sql(
+        "ALTER TABLE t_drop_lag ADD COLUMN y text; \
+         UPDATE t_drop_lag SET y = 'fresh' WHERE id = 3;",
+    );
+    wait_until(Duration::from_secs(20), "re-added y replicated", || {
+        h2.is_finished()
+            || db
+                .query("SELECT `y` FROM `t_drop_lag` FINAL WHERE `id` = 3")
+                .ok()
+                .and_then(|r| r.rows.first().and_then(|row| row.first()).and_then(|v| v.as_str()).map(|s| s == "fresh"))
+                .unwrap_or(false)
+    });
+    assert!(!h2.is_finished(), "mirror stopped after re-add of dropped column");
+    assert_eq!(
+        query_i64(
+            &db,
+            "SELECT COUNT(*) FROM `t_drop_lag` FINAL WHERE `id` IN (1, 2) AND `y` IS NULL"
+        ),
+        2,
+        "pre-DROP T1 and Tx values must not resurrect after re-add"
+    );
+
+    s2.store(true, Ordering::Release);
+    h2.join().unwrap().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
