@@ -27894,6 +27894,7 @@ impl CustomTableStore {
             state,
             required_compact_cols.as_ref(),
             true,
+            true,
             kr.as_ref(),
         )?;
         let rows_read = all_rows.len();
@@ -100293,6 +100294,24 @@ fn read_segment_rows_evolved(
     need_write_seq: bool,
     key_ring: Option<&KeyRing>,
 ) -> Result<Vec<StoredRow>> {
+    read_segment_rows_evolved_with_extra(
+        seg,
+        schema,
+        required_names,
+        false,
+        need_write_seq,
+        key_ring,
+    )
+}
+
+fn read_segment_rows_evolved_with_extra(
+    seg: &CtsegMeta,
+    schema: &CustomTableSchema,
+    required_names: Option<&HashSet<String>>,
+    preserve_extra_columns: bool,
+    need_write_seq: bool,
+    key_ring: Option<&KeyRing>,
+) -> Result<Vec<StoredRow>> {
     let row_count = seg.row_count as usize;
     if row_count == 0 {
         return Ok(Vec::new());
@@ -100331,15 +100350,19 @@ fn read_segment_rows_evolved(
     }
 
     if seg.cols_by_id.contains_key(&EXTRA_COL_ID) {
-        match required_names {
-            None => {
-                if schema.allow_extra_columns {
-                    need_extra = true;
+        if preserve_extra_columns && schema.allow_extra_columns {
+            need_extra = true;
+        } else {
+            match required_names {
+                None => {
+                    if schema.allow_extra_columns {
+                        need_extra = true;
+                    }
                 }
-            }
-            Some(req) => {
-                if req.iter().any(|name| !declared_names.contains(name.as_str())) {
-                    need_extra = true;
+                Some(req) => {
+                    if req.iter().any(|name| !declared_names.contains(name.as_str())) {
+                        need_extra = true;
+                    }
                 }
             }
         }
@@ -100455,7 +100478,8 @@ fn read_segment_rows_evolved(
                 if declared_names.contains(k.as_str()) {
                     continue;
                 }
-                if let Some(req) = required_names
+                if !preserve_extra_columns
+                    && let Some(req) = required_names
                     && !req.contains(&k)
                 {
                     continue;
@@ -100477,6 +100501,15 @@ fn materialize_memtable_row(
     mr: &StoredRow,
     schema: &CustomTableSchema,
     required_names: Option<&HashSet<String>>,
+) -> StoredRow {
+    materialize_memtable_row_with_extra(mr, schema, required_names, false)
+}
+
+fn materialize_memtable_row_with_extra(
+    mr: &StoredRow,
+    schema: &CustomTableSchema,
+    required_names: Option<&HashSet<String>>,
+    preserve_extra_columns: bool,
 ) -> StoredRow {
     if required_names.is_none() && schema.col_cleared_before_seq.is_empty() {
         return mr.clone();
@@ -100506,7 +100539,8 @@ fn materialize_memtable_row(
             if declared_names.contains(k.as_str()) {
                 continue;
             }
-            if let Some(req) = required_names
+            if !preserve_extra_columns
+                && let Some(req) = required_names
                 && !req.contains(k)
             {
                 continue;
@@ -100533,27 +100567,34 @@ fn read_all_rows_evolved_locked(
     need_write_seq: bool,
     key_ring: Option<&KeyRing>,
 ) -> Result<Vec<StoredRow>> {
-    read_all_rows_evolved_projected_locked(state, None, need_write_seq, key_ring)
+    read_all_rows_evolved_projected_locked(state, None, false, need_write_seq, key_ring)
 }
 
 fn read_all_rows_evolved_projected_locked(
     state: &TableState,
     required_names: Option<&HashSet<String>>,
+    preserve_extra_columns: bool,
     need_write_seq: bool,
     key_ring: Option<&KeyRing>,
 ) -> Result<Vec<StoredRow>> {
     let mut combined = Vec::with_capacity(state.total_row_count());
     for seg in &state.segments {
-        combined.extend(read_segment_rows_evolved(
+        combined.extend(read_segment_rows_evolved_with_extra(
             seg,
             &state.schema,
             required_names,
+            preserve_extra_columns,
             need_write_seq,
             key_ring,
         )?);
     }
     for mr in &state.memtable {
-        combined.push(materialize_memtable_row(mr, &state.schema, required_names));
+        combined.push(materialize_memtable_row_with_extra(
+            mr,
+            &state.schema,
+            required_names,
+            preserve_extra_columns,
+        ));
     }
     Ok(combined)
 }

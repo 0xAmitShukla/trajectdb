@@ -1860,3 +1860,117 @@ fn coordinator_span_probe_pins_standard_dialect_against_clickhouse_header() {
     srv0.stop();
     srv1.stop();
 }
+
+
+// =============================================================================
+// 15. Projected OPTIMIZE / compaction after SHRED preserves undeclared __extra columns
+// =============================================================================
+
+#[test]
+fn optimize_after_shred_preserves_undeclared_extra_columns() {
+    let dir = TempDirGuard::new("opt_after_shred_extra_cols");
+    let open_db = || {
+        let mut cfg = DbConfig::new(dir.path());
+        cfg.key_ring = Some(KeyRing::new(1, [0x77; 32]));
+        TrajectDb::open(cfg).expect("open db")
+    };
+
+    {
+        let db = open_db();
+        db.query("CREATE ENCRYPTION KEY 'pii'").expect("create key");
+        db.query(
+            "CREATE TABLE t_extra (id UInt64, ssn String ENCRYPTED WITH KEY 'pii', note String) \
+             ENGINE = MergeTree ORDER BY id",
+        )
+        .expect("create table");
+
+        // Segment 1: flushed row carrying undeclared extra column `tag = 'x'`.
+        let mut r1 = BTreeMap::new();
+        r1.insert("id".to_string(), JsonValue::Int(1));
+        r1.insert("ssn".to_string(), JsonValue::String("111-11-1111".to_string()));
+        r1.insert("note".to_string(), JsonValue::String("n1".to_string()));
+        r1.insert("tag".to_string(), JsonValue::String("x".to_string()));
+        db.custom_tables()
+            .insert_rows("t_extra", vec![r1])
+            .expect("insert r1");
+        db.custom_tables().flush_table("t_extra").expect("flush 1");
+
+        // Segment 2: second flushed segment carrying undeclared extra column `tag = 'y'`.
+        let mut r2 = BTreeMap::new();
+        r2.insert("id".to_string(), JsonValue::Int(2));
+        r2.insert("ssn".to_string(), JsonValue::String("222-22-2222".to_string()));
+        r2.insert("note".to_string(), JsonValue::String("n2".to_string()));
+        r2.insert("tag".to_string(), JsonValue::String("y".to_string()));
+        db.custom_tables()
+            .insert_rows("t_extra", vec![r2])
+            .expect("insert r2");
+        db.custom_tables().flush_table("t_extra").expect("flush 2");
+
+        // Unflushed memtable row carrying undeclared extra column `tag = 'z'` (flushed by SHRED
+        // into segment 3 before OPTIMIZE TABLE FINAL merges all three segments).
+        let mut r3 = BTreeMap::new();
+        r3.insert("id".to_string(), JsonValue::Int(3));
+        r3.insert("ssn".to_string(), JsonValue::String("333-33-3333".to_string()));
+        r3.insert("note".to_string(), JsonValue::String("n3".to_string()));
+        r3.insert("tag".to_string(), JsonValue::String("z".to_string()));
+        db.custom_tables()
+            .insert_rows("t_extra", vec![r3])
+            .expect("insert r3");
+
+        // Shred key 'pii', then run OPTIMIZE TABLE FINAL so compaction reads all segments under
+        // the retired-column projection while preserving EXTRA_COL_ID.
+        db.query("SHRED ENCRYPTION KEY 'pii'").expect("shred pii");
+
+        db.query("OPTIMIZE TABLE t_extra FINAL")
+            .expect("OPTIMIZE TABLE FINAL after SHRED must succeed");
+
+        // Promote the undeclared `tag` column via ALTER TABLE ADD COLUMN and verify every row
+        // survived compaction intact while the shredded `ssn` column still fails closed.
+        db.query("ALTER TABLE t_extra ADD COLUMN tag String")
+            .expect("add column tag");
+        let res = db
+            .query("SELECT id, note, tag FROM t_extra ORDER BY id")
+            .expect("select surviving columns");
+        assert_eq!(
+            res.rows,
+            vec![
+                vec![
+                    JsonValue::Int(1),
+                    JsonValue::String("n1".to_string()),
+                    JsonValue::String("x".to_string()),
+                ],
+                vec![
+                    JsonValue::Int(2),
+                    JsonValue::String("n2".to_string()),
+                    JsonValue::String("y".to_string()),
+                ],
+                vec![
+                    JsonValue::Int(3),
+                    JsonValue::String("n3".to_string()),
+                    JsonValue::String("z".to_string()),
+                ],
+            ],
+            "undeclared __extra column `tag` must survive projected compaction after SHRED"
+        );
+        let ssn_err = db
+            .query("SELECT ssn FROM t_extra")
+            .expect_err("shredded column must still fail closed");
+        assert!(
+            matches!(ssn_err, trajectdb::error::DbError::PermissionDenied(_)),
+            "expected PermissionDenied for shredded column, got {ssn_err:?}"
+        );
+    }
+
+    // Reopen and verify the compacted segment persisted `tag` durably on disk.
+    {
+        let db = open_db();
+        let res = db
+            .query("SELECT id, note, tag FROM t_extra ORDER BY id")
+            .expect("select after reopen");
+        assert_eq!(res.rows.len(), 3);
+        assert_eq!(res.rows[0][2].as_str(), Some("x"));
+        assert_eq!(res.rows[1][2].as_str(), Some("y"));
+        assert_eq!(res.rows[2][2].as_str(), Some("z"));
+        assert!(db.query("SELECT ssn FROM t_extra").is_err());
+    }
+}
