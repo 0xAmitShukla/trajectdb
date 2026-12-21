@@ -11018,6 +11018,10 @@ impl ShardRaftGroup {
         // leadership check, so a follower still answers `NotLeader`. Committing it would make
         // every replica fail it at apply, and that failure halts apply instead of being recorded.
         let mut writes_spans = false;
+        // Apply level under which leader geo-residency pre-checks ran; verified against
+        // `stamp_level` under the runtime lock before appending so a concurrent apply-level
+        // adoption cannot stamp level 2 onto an entry pre-checked at level 1.
+        let mut geo_pre_checked_level: Option<u32> = None;
         match &mut cmd {
             MultiRaftCmd::ExecuteDdl {
                 sql, caller_role, ..
@@ -11118,6 +11122,7 @@ impl ShardRaftGroup {
                         .lock()
                         .map_err(|e| DbError::LockPoisoned(e.to_string()))?
                         .effective_apply_level();
+                    geo_pre_checked_level = Some(propose_level);
                     {
                         let _level =
                             crate::cluster::apply_level::ApplyLevelScope::enter(propose_level);
@@ -11372,6 +11377,7 @@ impl ShardRaftGroup {
                         .lock()
                         .map_err(|e| DbError::LockPoisoned(e.to_string()))?
                         .effective_apply_level();
+                    geo_pre_checked_level = Some(propose_level);
                     let _level =
                         crate::cluster::apply_level::ApplyLevelScope::enter(propose_level);
                     crate::server::routes::pre_check_local_http_write_geo_residency(
@@ -11760,6 +11766,14 @@ impl ShardRaftGroup {
             // stamped compaction op. Also mark the owner the leader resolved, after its capability
             // check passed above. An owned entry keeps the strict value stamp like any other entry.
             let stamp_level = rt.effective_apply_level();
+            if let Some(checked_level) = geo_pre_checked_level
+                && checked_level < stamp_level
+            {
+                return Err(DbError::Conflict(format!(
+                    "shard {} apply level advanced from {checked_level} to {stamp_level} during proposal; retry write",
+                    self.shard_id
+                )));
+            }
             let cmd_bytes = stamped.to_log_bytes_issued(
                 stamp_level,
                 issuer,

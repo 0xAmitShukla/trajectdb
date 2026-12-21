@@ -4,7 +4,6 @@
 //! live/tombstone writes.
 
 use std::collections::{BTreeMap, HashMap};
-use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
@@ -27,6 +26,7 @@ use trajectdb::engine::{DbConfig, TrajectDb};
 use trajectdb::model::eval::{EvalScore, ScoreSource};
 use trajectdb::model::ids::{now_unix_nanos, SpanId, TraceId};
 use trajectdb::model::span::{Span, SpanKind, SpanStatus};
+use trajectdb::security::OidcConfig;
 use trajectdb::server::http::HttpRequest;
 use trajectdb::server::routes::handle_request;
 
@@ -1580,10 +1580,6 @@ fn test_multi_raft_apply_level_gates_geo_residency_semantics() {
         let raft_dir = TempDataDir::new("level1_propose_geo");
         let node_dir = raft_dir.path().join("node_1");
         let db_dir = raft_dir.path().join("db_1");
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind free port");
-        let addr = listener.local_addr().unwrap().to_string();
-        drop(listener);
-
         let mut db_cfg = DbConfig::new(&db_dir).with_region_id("us-east-1");
         db_cfg.api_keys = vec![admin_key.into()];
         db_cfg.enable_pii_redaction = true;
@@ -1607,7 +1603,7 @@ fn test_multi_raft_apply_level_gates_geo_residency_semantics() {
             200
         );
 
-        let mut ncfg = MultiRaftNodeConfig::new(1, &addr, &node_dir);
+        let mut ncfg = MultiRaftNodeConfig::new(1, "127.0.0.1:0", &node_dir);
         ncfg.heartbeat_ms = 35;
         ncfg.election_timeout_ms = 220;
         let node = MultiRaftClusterNode::spawn(ncfg).expect("spawn single-node cluster");
@@ -1666,10 +1662,6 @@ fn test_multi_raft_apply_level_gates_geo_residency_semantics() {
         let raft_dir = TempDataDir::new("level2_det_cache");
         let node_dir = raft_dir.path().join("node_1");
         let db_dir = raft_dir.path().join("db_1");
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind free port");
-        let addr = listener.local_addr().unwrap().to_string();
-        drop(listener);
-
         let mut db_cfg = DbConfig::new(&db_dir).with_region_id("us-east-1");
         db_cfg.api_keys = vec![admin_key.into()];
         let shard_db = Arc::new(TrajectDb::open(db_cfg).expect("open level-2 shard db"));
@@ -1715,7 +1707,7 @@ fn test_multi_raft_apply_level_gates_geo_residency_semantics() {
             200
         );
 
-        let mut ncfg = MultiRaftNodeConfig::new(1, &addr, &node_dir);
+        let mut ncfg = MultiRaftNodeConfig::new(1, "127.0.0.1:0", &node_dir);
         ncfg.heartbeat_ms = 35;
         ncfg.election_timeout_ms = 220;
         let node = MultiRaftClusterNode::spawn(ncfg).expect("spawn level-2 cluster");
@@ -2383,20 +2375,10 @@ fn test_multi_raft_3node_level2_geo_residency_cache_free_and_no_follower_halt() 
     let dir = TempDataDir::new("mr3_l2_geo_det");
     let admin_key = "adm_mr3_l2_geo_01";
 
-    // Bind 3 ephemeral ports up front and release right before spawning to minimize port races.
-    let listeners: Vec<TcpListener> = (0..3)
-        .map(|_| TcpListener::bind("127.0.0.1:0").expect("bind free port"))
-        .collect();
-    let addrs: Vec<(u64, String)> = listeners
-        .iter()
-        .enumerate()
-        .map(|(i, l)| ((i + 1) as u64, l.local_addr().unwrap().to_string()))
-        .collect();
-    drop(listeners);
-
     let mut nodes: Vec<Arc<MultiRaftClusterNode>> = Vec::with_capacity(3);
     let mut dbs: Vec<Arc<TrajectDb>> = Vec::with_capacity(3);
-    for &(id, ref addr) in &addrs {
+    let mut node_dirs: Vec<PathBuf> = Vec::with_capacity(3);
+    for id in 1u64..=3 {
         let node_dir = dir.path().join(format!("node_{id}"));
         let db_dir = dir.path().join(format!("db_{id}"));
         let mut db_cfg = DbConfig::new(&db_dir).with_region_id("us-east-1");
@@ -2420,29 +2402,37 @@ fn test_multi_raft_3node_level2_geo_residency_cache_free_and_no_follower_halt() 
             .0,
             200
         );
-
+        let mut ncfg = MultiRaftNodeConfig::new(id, "127.0.0.1:0", &node_dir);
+        ncfg.heartbeat_ms = 35;
+        ncfg.election_timeout_ms = 240;
+        let node = MultiRaftClusterNode::spawn(ncfg).expect("spawn replica node");
+        nodes.push(node);
+        dbs.push(db);
+        node_dirs.push(node_dir);
+    }
+    let addrs: Vec<(u64, String)> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| ((i + 1) as u64, n.addr().to_string()))
+        .collect();
+    for (i, node) in nodes.iter().enumerate() {
+        let id = (i + 1) as u64;
         let peers: HashMap<u64, String> = addrs
             .iter()
             .filter(|&&(pid, _)| pid != id)
             .map(|(pid, paddr)| (*pid, paddr.clone()))
             .collect();
-        let mut ncfg = MultiRaftNodeConfig::new(id, addr, &node_dir);
-        ncfg.heartbeat_ms = 35;
-        ncfg.election_timeout_ms = 240;
-        let node = MultiRaftClusterNode::spawn(ncfg).expect("spawn replica node");
         let mut scfg = ShardRaftConfig::new(
             0,
             id,
             node.addr().to_string(),
             peers,
-            node_dir,
-            Arc::clone(&db),
+            node_dirs[i].clone(),
+            Arc::clone(&dbs[i]),
         );
         scfg.heartbeat_ms = 35;
         scfg.election_timeout_ms = 240;
         node.add_shard_with_config(scfg).expect("attach shard 0");
-        nodes.push(node);
-        dbs.push(db);
     }
 
     // Wait for a leader and for all 3 replicas to adopt apply level 2.
@@ -2660,7 +2650,268 @@ fn test_multi_raft_3node_level2_geo_residency_cache_free_and_no_follower_halt() 
         .expect("commit admin score batch");
     wait_all_applied_clean(idx_sc, "admin score batch on level-2 shard");
 
+    // 6. MCP `POST /mcp` `trajectdb_store_memory`: disallowed and node-0-cached-only requests
+    //    are refused pre-log (`geo_residency_violation`), while allowed `us_co` succeeds cleanly.
+    let mcp_eu_body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"trajectdb_store_memory","arguments":{"content":"mcp-eu","user_id":"u1","attributes":{"tenant_id":"eu_bank"}}}}"#;
+    let err_mcp_eu = propose_http_raw("/mcp", mcp_eu_body)
+        .expect_err("MCP store_memory for eu_bank must be refused before entering Raft log");
+    assert!(
+        err_mcp_eu.to_string().contains("geo_residency_violation"),
+        "expected geo_residency_violation on MCP eu_bank store_memory, got: {err_mcp_eu}"
+    );
+    let mcp_cached_body = format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"trajectdb_store_memory","arguments":{{"content":"mcp-cached-only","user_id":"u1","source_trace_id":"{}"}}}}}}"#,
+        cached_tid.to_hex()
+    );
+    let err_mcp_cached = propose_http_raw("/mcp", &mcp_cached_body)
+        .expect_err("MCP untenanted store_memory must be refused before Raft log (cache-free)");
+    assert!(
+        err_mcp_cached.to_string().contains("geo_residency_violation"),
+        "expected geo_residency_violation on MCP untenanted store_memory, got: {err_mcp_cached}"
+    );
+    let mcp_us_body = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"trajectdb_store_memory","arguments":{"content":"mcp-us-ok","user_id":"u1","attributes":{"tenant_id":"us_co"}}}}"#;
+    let (idx_mcp, rec_mcp) = propose_http("/mcp", mcp_us_body);
+    assert_eq!(rec_mcp.http_status, Some(200), "allowed MCP store_memory must return 200: {rec_mcp:?}");
+    wait_all_applied_clean(idx_mcp, "allowed MCP store_memory");
+    for (i, db) in dbs.iter().enumerate() {
+        assert_eq!(
+            table_row_count(db, "memories"),
+            2,
+            "replica {i} must have 2 memories (REST + MCP allowed writes)"
+        );
+    }
+
+    // 7. Untenanted `/api/v1/media` upload referencing `score_tid` (cached as `us_co` on all 3
+    //    replicas from step 5) must preserve trace-cache resolution (201, zero 500/halts).
+    let media_body = format!(
+        r#"{{"data_text":"hello-media-cached","trace_id":"{}"}}"#,
+        score_tid.to_hex()
+    );
+    let (idx_med, rec_med) = propose_http("/api/v1/media", &media_body);
+    assert_eq!(
+        rec_med.http_status,
+        Some(201),
+        "untenanted /api/v1/media upload on cached us_co trace must return 201: {rec_med:?}"
+    );
+    wait_all_applied_clean(idx_med, "untenanted /api/v1/media on cached trace");
+
+    // 8a. Partial admin metadata rename on an existing `us_co` media track omits `attributes`;
+    //     leader pre-check must merge against the stored header and accept (201) across all 3 replicas.
+    let create_track_body = format!(
+        r#"{{"trace_id":"{}","track_id":"mt-us-1","track_name":"orig-name","modality":"AUDIO","attributes":{{"tenant_id":"us_co"}}}}"#,
+        score_tid.to_hex()
+    );
+    let (idx_tr1, rec_tr1) = propose_http("/api/v1/media/tracks", &create_track_body);
+    assert_eq!(rec_tr1.http_status, Some(201), "create us_co media track must return 201: {rec_tr1:?}");
+    wait_all_applied_clean(idx_tr1, "create us_co media track");
+
+    let rename_track_body = r#"{"track_id":"mt-us-1","track_name":"renamed-us"}"#;
+    let (idx_tr2, rec_tr2) = propose_http("/api/v1/media/tracks", rename_track_body);
+    assert_eq!(
+        rec_tr2.http_status,
+        Some(201),
+        "partial admin rename on stored us_co media track must return 201: {rec_tr2:?}"
+    );
+    wait_all_applied_clean(idx_tr2, "partial admin rename on stored us_co media track");
+    for (i, db) in dbs.iter().enumerate() {
+        let meta = db
+            .get_media_track_meta("mt-us-1")
+            .expect("get renamed media track meta");
+        assert_eq!(
+            meta.track_name, "renamed-us",
+            "replica {i} must persist renamed media track metadata"
+        );
+    }
+
     for n in nodes {
         n.stop();
+    }
+
+    // 8b. OIDC `user_id` tenant column + stored disallowed `eu_bank` media track: an update body
+    //     naming only `user_id = "us_co"` must merge against stored `attributes.tenant_id = "eu_bank"`
+    //     and be refused BEFORE entering the Raft log (zero follower halts!).
+    {
+        let dir_oidc = TempDataDir::new("mr3_l2_oidc_track");
+        let mut o_nodes: Vec<Arc<MultiRaftClusterNode>> = Vec::with_capacity(3);
+        let mut o_dbs: Vec<Arc<TrajectDb>> = Vec::with_capacity(3);
+        let mut o_dirs: Vec<PathBuf> = Vec::with_capacity(3);
+        let eu_tid = TraceId::new_random();
+        for id in 1u64..=3 {
+            let node_dir = dir_oidc.path().join(format!("node_{id}"));
+            let db_dir = dir_oidc.path().join(format!("db_{id}"));
+            let mut db_cfg = DbConfig::new(&db_dir).with_region_id("us-east-1");
+            db_cfg.api_keys = vec![admin_key.into()];
+            db_cfg.oidc_config = Some(OidcConfig {
+                issuer: "https://idp.example.com".into(),
+                audience: "trajectdb".into(),
+                allowed_algs: vec!["HS256".into()],
+                clock_skew_secs: 60,
+                jwks: Vec::new(),
+                hs256_secret: Some("test-hs256-secret-32-bytes-minimum!".into()),
+                role_claim: "role".into(),
+                tenant_claim: "tenant_id".into(),
+                tenant_rls_column: "user_id".into(),
+                default_role: "reader".into(),
+                admin_roles: Vec::new(),
+                write_roles: Vec::new(),
+                jwks_uri: None,
+            });
+            let db = Arc::new(TrajectDb::open(db_cfg).expect("open oidc replica db"));
+            // Seed `mt-eu-oidc` with stored `attributes.tenant_id = "eu_bank"` before tightening
+            // `eu_bank` residency to EU-only.
+            assert_eq!(
+                http_sql(
+                    &db,
+                    Some(admin_key),
+                    "SET GEO RESIDENCY POLICY 'us_co' REGION 'us-east-1' ALLOWED 'us-east-1' MODE STRICT"
+                )
+                .0,
+                200
+            );
+            let seed_track_body = format!(
+                r#"{{"trace_id":"{}","track_id":"mt-eu-oidc","modality":"AUDIO","attributes":{{"tenant_id":"eu_bank"}}}}"#,
+                eu_tid.to_hex()
+            );
+            assert_eq!(
+                http_post(&db, Some(admin_key), "/api/v1/media/tracks", &seed_track_body).0,
+                201
+            );
+            assert_eq!(
+                http_sql(
+                    &db,
+                    Some(admin_key),
+                    "SET GEO RESIDENCY POLICY 'eu_bank' REGION 'eu-west-1' ALLOWED 'eu-central-1' MODE STRICT"
+                )
+                .0,
+                200
+            );
+
+            let mut ncfg = MultiRaftNodeConfig::new(id, "127.0.0.1:0", &node_dir);
+            ncfg.heartbeat_ms = 35;
+            ncfg.election_timeout_ms = 240;
+            let node = MultiRaftClusterNode::spawn(ncfg).expect("spawn oidc replica");
+            o_nodes.push(node);
+            o_dbs.push(db);
+            o_dirs.push(node_dir);
+        }
+        let addrs: Vec<(u64, String)> = o_nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| ((i + 1) as u64, n.addr().to_string()))
+            .collect();
+        for (i, node) in o_nodes.iter().enumerate() {
+            let id = (i + 1) as u64;
+            let peers: HashMap<u64, String> = addrs
+                .iter()
+                .filter(|&&(pid, _)| pid != id)
+                .map(|(pid, paddr)| (*pid, paddr.clone()))
+                .collect();
+            let mut scfg = ShardRaftConfig::new(
+                0,
+                id,
+                node.addr().to_string(),
+                peers,
+                o_dirs[i].clone(),
+                Arc::clone(&o_dbs[i]),
+            );
+            scfg.heartbeat_ms = 35;
+            scfg.election_timeout_ms = 240;
+            node.add_shard_with_config(scfg).expect("attach oidc shard 0");
+        }
+
+        let dl = Instant::now() + Duration::from_secs(10);
+        let o_leader_idx = loop {
+            let mut leader = None;
+            let mut all_l2 = true;
+            for (i, n) in o_nodes.iter().enumerate() {
+                if let Ok(st) = n.shard_status(0) {
+                    if st.role == RaftRole::Leader {
+                        leader = Some(i);
+                    }
+                    if st.apply_level < 2 {
+                        all_l2 = false;
+                    }
+                } else {
+                    all_l2 = false;
+                }
+            }
+            if let Some(li) = leader
+                && all_l2
+            {
+                break li;
+            }
+            assert!(Instant::now() < dl, "timed out waiting for OIDC 3-node level-2 leader");
+            thread::sleep(Duration::from_millis(25));
+        };
+
+        let o_leader = o_nodes[o_leader_idx].shard_group(0).expect("oidc leader shard");
+        let make_cmd = |body: &str| {
+            let mut hdrs = BTreeMap::new();
+            hdrs.insert("content-type".into(), "application/json".into());
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/media/tracks".into(),
+                query: String::new(),
+                body_b64: base64_encode(body.as_bytes()),
+                headers: hdrs,
+                auth_token: Some(admin_key.into()),
+                principal: None,
+            }
+        };
+
+        // Update naming only `user_id = "us_co"` on stored `eu_bank` track MUST be refused pre-log!
+        let err_oidc = o_leader
+            .propose_cmd_local(
+                make_cmd(r#"{"track_id":"mt-eu-oidc","user_id":"us_co"}"#),
+                None,
+            )
+            .expect_err("OIDC user_id update on stored eu_bank track must be refused pre-log");
+        assert!(
+            err_oidc.to_string().contains("geo_residency_violation"),
+            "expected geo_residency_violation on merged OIDC media track update, got: {err_oidc}"
+        );
+
+        // Follow-up allowed `us_co` track create must commit cleanly on all 3 replicas with 0 halts!
+        let ok_body = format!(
+            r#"{{"trace_id":"{}","track_id":"mt-us-oidc","modality":"AUDIO","user_id":"us_co"}}"#,
+            TraceId::new_random().to_hex()
+        );
+        let (idx_ok, term_ok, n_ok) = o_leader
+            .propose_cmd_local(make_cmd(&ok_body), None)
+            .expect("propose allowed oidc track")
+            .expect("leader present");
+        let rec_ok = o_leader
+            .wait_for_commit(idx_ok, term_ok, n_ok, Duration::from_secs(5))
+            .expect("commit allowed oidc track");
+        assert_eq!(rec_ok.http_status, Some(201));
+
+        let dl2 = Instant::now() + Duration::from_secs(8);
+        loop {
+            let mut ready = true;
+            for (i, n) in o_nodes.iter().enumerate() {
+                let st = n.shard_status(0).expect("oidc status");
+                assert!(st.last_apply_error.is_none(), "oidc replica {i} halted: {:?}", st.last_apply_error);
+                assert!(st.apply_results_mismatch_peers.is_empty());
+                if st.last_applied < idx_ok {
+                    ready = false;
+                }
+            }
+            if ready {
+                break;
+            }
+            assert!(Instant::now() < dl2, "timed out waiting for OIDC replicas to apply");
+            thread::sleep(Duration::from_millis(20));
+        }
+        for (i, db) in o_dbs.iter().enumerate() {
+            assert!(
+                db.get_media_track_meta("mt-us-oidc").is_ok(),
+                "oidc replica {i} must store mt-us-oidc"
+            );
+        }
+
+        for n in o_nodes {
+            n.stop();
+        }
     }
 }

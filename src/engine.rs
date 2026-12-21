@@ -13952,7 +13952,7 @@ impl TrajectDb {
         user_id: &str,
         trace_id: Option<&TraceId>,
     ) -> Result<()> {
-        self.enforce_geo_residency_for_record(attributes, user_id, trace_id)
+        self.enforce_geo_residency_for_record_with_cache(attributes, user_id, trace_id, true)
     }
 
     pub(crate) fn put_media_blob_scoped(
@@ -14421,19 +14421,8 @@ impl TrajectDb {
                     "media track changed during update, refresh and retry".into(),
                 ));
             }
-            if let Some(mut current) = current {
-                macro_rules! update_fields {
-                    ($($field:ident),+ $(,)?) => {
-                        $(if fields.get(stringify!($field)).is_some() {
-                            current.$field = track.$field;
-                        })+
-                    };
-                }
-                update_fields!(
-                    trace_id, session_id, user_id, track_name, modality, codec,
-                    sample_rate_hz, channels, width, height, fps, start_ns, attributes,
-                );
-                track = current;
+            if let Some(current) = current {
+                track = merge_media_track_update(current, track, fields);
             }
         }
         if self.geo_route_gate_enabled() {
@@ -43780,6 +43769,40 @@ impl TrajectDb {
 
 /// Return value of [`TrajectDb::ingest_spans_lww_with_guard`] carrying committed IDs, applied
 /// tombstone counts, per-key effective storage versions, and deferred stateless rollup publish work.
+/// Merge body-named metadata fields from `incoming` into an existing stored `MediaTrack` header,
+/// preserving stored metadata (such as `attributes` and `user_id`) for any omitted fields.
+/// Shared by both `save_media_track` and the Multi-Raft leader geo-residency pre-check so both
+/// paths evaluate the exact same merged header.
+pub(crate) fn merge_media_track_update(
+    mut current: MediaTrack,
+    incoming: MediaTrack,
+    fields: &JsonValue,
+) -> MediaTrack {
+    macro_rules! update_fields {
+        ($($field:ident),+ $(,)?) => {
+            $(if fields.get(stringify!($field)).is_some() {
+                current.$field = incoming.$field;
+            })+
+        };
+    }
+    update_fields!(
+        trace_id,
+        session_id,
+        user_id,
+        track_name,
+        modality,
+        codec,
+        sample_rate_hz,
+        channels,
+        width,
+        height,
+        fps,
+        start_ns,
+        attributes,
+    );
+    current
+}
+
 pub(crate) struct LwwIngestOutcome {
     live_ids: Vec<(TraceId, SpanId)>,
     applied_tombstones: usize,

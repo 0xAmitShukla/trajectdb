@@ -3495,6 +3495,46 @@ fn authorize_existing_media_track(
     }
 }
 
+fn pre_check_memory_json_geo_residency(
+    db: &TrajectDb,
+    val: &JsonValue,
+    principal: &AuthenticatedPrincipal,
+) -> crate::error::Result<()> {
+    let Ok(preds) = resolve_ingest_rls_predicates(db, principal, "memories") else {
+        return Ok(());
+    };
+    if validate_raw_json_rls_fields(val, &preds, "memories").is_err() {
+        return Ok(());
+    }
+    let Ok(mut mem) = MemoryRecord::from_json(val) else {
+        return Ok(());
+    };
+    if !principal.is_superuser {
+        if validate_and_stamp_memory_rls(principal, std::slice::from_mut(&mut mem)).is_err() {
+            return Ok(());
+        }
+        if validate_and_stamp_attrs_rls(
+            &mut mem.attributes,
+            Some(&mut mem.user_id),
+            Some(&mut mem.agent_name),
+            &preds,
+            "memories",
+        )
+        .is_err()
+        {
+            return Ok(());
+        }
+    }
+    db.enforce_geo_residency_for_memory_with_cache(&mem, false)?;
+    if let Some(old_id) = val.get("supersedes").and_then(|x| x.as_str())
+        && let Ok(guard) = db.inner.read()
+        && let Ok(Some(existing_old)) = guard.eval_lsm.get_memory(old_id)
+    {
+        db.enforce_geo_residency_for_memory_with_cache(&existing_old, false)?;
+    }
+    Ok(())
+}
+
 /// Leader pre-proposal geo-residency check for replicated `ApplyLocalHttpWrite` structured write
 /// routes at apply level 2+. Uses the exact same cache-free deterministic tenant extraction as
 /// level-2 replicated apply so disallowed writes are refused before entering the Raft log without
@@ -3657,6 +3697,9 @@ pub(crate) fn pre_check_local_http_write_geo_residency(
             {
                 return Ok(());
             }
+            if let Ok(existing) = db.get_media_track_meta(&track.track_id) {
+                track = crate::engine::merge_media_track_update(existing, track, &val);
+            }
             db.enforce_geo_residency_for_record_with_cache(
                 &track.attributes,
                 &track.user_id,
@@ -3744,38 +3787,16 @@ pub(crate) fn pre_check_local_http_write_geo_residency(
             }
         }
         "/api/v1/memories" => {
-            let Ok(preds) = resolve_ingest_rls_predicates(db, principal, "memories") else {
-                return Ok(());
-            };
-            if validate_raw_json_rls_fields(&val, &preds, "memories").is_err() {
-                return Ok(());
-            }
-            let Ok(mut mem) = MemoryRecord::from_json(&val) else {
-                return Ok(());
-            };
-            if !principal.is_superuser {
-                if validate_and_stamp_memory_rls(principal, std::slice::from_mut(&mut mem)).is_err()
-                {
-                    return Ok(());
-                }
-                if validate_and_stamp_attrs_rls(
-                    &mut mem.attributes,
-                    Some(&mut mem.user_id),
-                    Some(&mut mem.agent_name),
-                    &preds,
-                    "memories",
-                )
-                .is_err()
-                {
-                    return Ok(());
-                }
-            }
-            db.enforce_geo_residency_for_memory_with_cache(&mem, false)?;
-            if let Some(old_id) = val.get("supersedes").and_then(|x| x.as_str())
-                && let Ok(guard) = db.inner.read()
-                && let Ok(Some(existing_old)) = guard.eval_lsm.get_memory(old_id)
+            pre_check_memory_json_geo_residency(db, &val, principal)?;
+        }
+        "/mcp" => {
+            if principal.can_write
+                && val.get("method").and_then(|v| v.as_str()) == Some("tools/call")
+                && let Some(params) = val.get("params")
+                && params.get("name").and_then(|v| v.as_str()) == Some("trajectdb_store_memory")
             {
-                db.enforce_geo_residency_for_memory_with_cache(&existing_old, false)?;
+                let args = params.get("arguments").cloned().unwrap_or(JsonValue::Null);
+                pre_check_memory_json_geo_residency(db, &args, principal)?;
             }
         }
         "/api/v1/rl/signals" => {
