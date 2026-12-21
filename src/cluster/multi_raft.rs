@@ -42993,20 +42993,40 @@ mod routed_replication_tests {
         // instead of entering Raft and halting the unrefreshed follower.
         let dml_sql =
             "INSERT INTO out_tbl VALUES (1, dictGet('file_dict','secret',toUInt64(1))), (2, dictGet('file_dict','secret',toUInt64(2)))";
-        let exec_res = groups[leader].propose_cmd_local(
+        let propose_expect_denied = |cmd: MultiRaftCmd, label: &str| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "{label}: timed out waiting for level-2 leader refusal"
+                );
+                let l = wait_level2_leader();
+                // Ensure the current leader has passively refreshed (if leadership moved).
+                let _ = dbs[l].query("SELECT dictGet('file_dict','secret',toUInt64(1))");
+                match groups[l].propose_cmd_local(cmd.clone(), None) {
+                    Err(DbError::PermissionDenied(_)) => return,
+                    Ok(Err(_))
+                    | Err(DbError::Unavailable { .. })
+                    | Err(DbError::Timeout(_))
+                    | Err(DbError::ResourceExhausted(_)) => {
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    other => panic!(
+                        "{label}: passive local refresh must not make leader admit legacy FILE dict under row policy: {other:?}"
+                    ),
+                }
+            }
+        };
+        propose_expect_denied(
             MultiRaftCmd::ExecuteDdl {
                 fencing_term: 0,
                 sql: dml_sql.into(),
                 caller_role: Some("writer".into()),
             },
-            None,
-        );
-        assert!(
-            matches!(exec_res, Err(DbError::PermissionDenied(_))),
-            "passive local refresh must not make leader admit legacy FILE dict under row policy (ExecuteDdl): {exec_res:?}"
+            "ExecuteDdl",
         );
         let http_body = format!(r#"{{"query":"{dml_sql}"}}"#);
-        let http_res = groups[leader].propose_cmd_local(
+        propose_expect_denied(
             MultiRaftCmd::ApplyLocalHttpWrite {
                 fencing_term: 0,
                 method: "POST".into(),
@@ -43020,11 +43040,7 @@ mod routed_replication_tests {
                 auth_token: Some("k-lvl2-file-writer".into()),
                 principal: None,
             },
-            None,
-        );
-        assert!(
-            matches!(http_res, Err(DbError::PermissionDenied(_))),
-            "passive local refresh must not make leader admit legacy FILE dict under row policy (HTTP): {http_res:?}"
+            "HTTP",
         );
 
         // Explicit replicated `RELOAD DICTIONARY file_dict` upgrades ALL replicas atomically at
@@ -43107,6 +43123,251 @@ mod routed_replication_tests {
         }
         drop(groups);
         drop(dbs);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn level_1_create_and_reload_match_legacy_persistence_until_level_2_reload() {
+        use crate::cluster::apply_level::{
+            APPLY_LEVEL_UNSTAMPED, ApplyLevelScope, LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+        };
+
+        let dir = temp_dir("lvl1_dict_legacy_persistence_parity");
+        fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("l1_file.jsonl");
+        fs::write(
+            &file_path,
+            "{\"id\":1,\"project_id\":\"proj_a\",\"secret\":\"f_val\"}\n",
+        )
+        .unwrap();
+        let file_path_sql = file_path.to_string_lossy().replace('\\', "/");
+        let db_dir = dir.join("db");
+
+        {
+            let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).unwrap());
+            db.dictionaries()
+                .set_allowed_file_dirs(vec![dir.clone()])
+                .unwrap();
+            db.query("CREATE ROLE reader API_KEY 'k-l1-persist-reader'")
+                .unwrap();
+            db.query("CREATE POLICY p_spans ON spans FOR reader USING (project_id = 'proj_a')")
+                .unwrap();
+            db.query(
+                "CREATE TABLE src_tbl (id UInt64, project_id String, secret String) \
+                 ENGINE = MergeTree() ORDER BY id",
+            )
+            .unwrap();
+            db.query("INSERT INTO src_tbl VALUES (1, 'proj_a', 't_val')")
+                .unwrap();
+            db.query("GRANT SELECT ON src_tbl TO reader").unwrap();
+            db.query("GRANT SELECT ON l1_file_dict TO reader").unwrap();
+            db.query("GRANT SELECT ON l1_inline_dict TO reader").unwrap();
+
+            // Simulate a rolling upgrade window: CREATE and RELOAD apply inside a level-1 Raft
+            // entry. Persisted JSON must omit raw_rls_v, observed_extra_cols, and source_table_id
+            // just like 1.12.0 so upgraded and ex-1.12.0 voters hold identical state.
+            with_raft_apply_entry_for_test(0, 1, || {
+                let _l1 = ApplyLevelScope::enter(APPLY_LEVEL_UNSTAMPED);
+                db.query_as_role_replicated_apply(
+                    &format!(
+                        "CREATE DICTIONARY l1_file_dict (id UInt64, project_id String DEFAULT '', secret String DEFAULT '') \
+                         PRIMARY KEY id SOURCE(FILE(path '{file_path_sql}' format 'JSONEachRow')) \
+                         LIFETIME(60) LAYOUT(HASHED())"
+                    ),
+                    None,
+                )
+                .unwrap();
+                db.query_as_role_replicated_apply(
+                    "CREATE DICTIONARY l1_tbl_dict (id UInt64, project_id String DEFAULT '', secret String DEFAULT '') \
+                     PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'src_tbl')) LIFETIME(0) LAYOUT(HASHED())",
+                    None,
+                )
+                .unwrap();
+                db.query_as_role_replicated_apply(
+                    "CREATE DICTIONARY l1_inline_dict (id UInt64, project_id String DEFAULT '', secret String DEFAULT '') \
+                     PRIMARY KEY id SOURCE(INLINE()) LIFETIME(0) LAYOUT(HASHED())",
+                    None,
+                )
+                .unwrap();
+                db.query_as_role_replicated_apply("RELOAD DICTIONARY l1_file_dict", None)
+                    .unwrap();
+                db.query_as_role_replicated_apply("RELOAD DICTIONARY l1_tbl_dict", None)
+                    .unwrap();
+            });
+
+            for name in ["l1_file_dict", "l1_tbl_dict", "l1_inline_dict"] {
+                let raw = fs::read_to_string(db_dir.join("dictionaries").join(format!("{name}.json")))
+                    .unwrap();
+                let val = json::parse(&raw).unwrap();
+                assert!(
+                    val.get("raw_rls_v").is_none(),
+                    "level-1 {name} must not persist raw_rls_v (1.12.0 rolling-upgrade parity)"
+                );
+                assert!(
+                    val.get("source_table_id").is_none(),
+                    "level-1 {name} must not persist source_table_id (1.12.0 parity)"
+                );
+                assert!(
+                    val.get("observed_extra_cols").is_none(),
+                    "level-1 {name} must not persist observed_extra_cols (1.12.0 parity)"
+                );
+            }
+        }
+
+        // Reopen: all level-1-created dictionaries fail closed under row policies identically on
+        // every replica until upgraded by an explicit level-2 RELOAD DICTIONARY.
+        {
+            let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).unwrap());
+            db.dictionaries()
+                .set_allowed_file_dirs(vec![dir.clone()])
+                .unwrap();
+            for name in ["l1_file_dict", "l1_tbl_dict", "l1_inline_dict"] {
+                let res = db.query_as_role(
+                    &format!("SELECT dictGet('{name}','secret',toUInt64(1))"),
+                    Some("reader"),
+                );
+                assert!(
+                    matches!(res, Err(DbError::PermissionDenied(_))),
+                    "level-1 persisted {name} must remain fail-closed under RLS after reopen: {res:?}"
+                );
+            }
+
+            with_raft_apply_entry_for_test(0, 2, || {
+                let _l2 = ApplyLevelScope::enter(LEVEL_DICTIONARY_READ_ACCESS_CONTROL);
+                db.query_as_role_replicated_apply("RELOAD DICTIONARY l1_file_dict", None)
+                    .unwrap();
+                db.query_as_role_replicated_apply("RELOAD DICTIONARY l1_tbl_dict", None)
+                    .unwrap();
+            });
+
+            for (name, expected) in [("l1_file_dict", "f_val"), ("l1_tbl_dict", "t_val")] {
+                let raw = fs::read_to_string(db_dir.join("dictionaries").join(format!("{name}.json")))
+                    .unwrap();
+                let val = json::parse(&raw).unwrap();
+                assert_eq!(
+                    val.get("raw_rls_v").and_then(|v| v.as_u64()),
+                    Some(3),
+                    "level-2 reload of {name} must persist raw_rls_v = 3"
+                );
+                let got = db
+                    .query_as_role(
+                        &format!("SELECT dictGet('{name}','secret',toUInt64(1))"),
+                        Some("reader"),
+                    )
+                    .unwrap();
+                assert_eq!(got.rows[0][0], JsonValue::String(expected.into()));
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn level_1_file_dict_passive_refresh_preserves_case_sensitive_loading() {
+        use crate::cluster::apply_level::{
+            APPLY_LEVEL_UNSTAMPED, ApplyLevelScope, LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+        };
+
+        let dir = temp_dir("lvl1_file_dict_passive_case");
+        fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("mixed_case.jsonl");
+        fs::write(
+            &file_path,
+            "{\"id\":1,\"Secret\":\"mixed_v1\",\"tag\":\"t1\"}\n",
+        )
+        .unwrap();
+        let file_path_sql = file_path.to_string_lossy().replace('\\', "/");
+        let db_dir = dir.join("db");
+
+        // Create FILE dictionary inside a level-1 Raft apply entry: key `"Secret"` does NOT
+        // match declared `"secret"` case-sensitively, so `"secret"` gets DEFAULT `'fallback'`.
+        {
+            let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).unwrap());
+            db.dictionaries()
+                .set_allowed_file_dirs(vec![dir.clone()])
+                .unwrap();
+            with_raft_apply_entry_for_test(0, 1, || {
+                let _l1 = ApplyLevelScope::enter(APPLY_LEVEL_UNSTAMPED);
+                db.query_as_role_replicated_apply(
+                    &format!(
+                        "CREATE DICTIONARY case_file_dict \
+                         (id UInt64, secret String DEFAULT 'fallback', tag String DEFAULT '') \
+                         PRIMARY KEY id SOURCE(FILE(path '{file_path_sql}' format 'JSONEachRow')) \
+                         LIFETIME(60) LAYOUT(HASHED())"
+                    ),
+                    None,
+                )
+                .unwrap();
+            });
+            let v = db
+                .query("SELECT dictGet('case_file_dict','secret',toUInt64(1)), dictGet('case_file_dict','tag',toUInt64(1))")
+                .unwrap();
+            assert_eq!(v.rows[0][0], JsonValue::String("fallback".into()));
+            assert_eq!(v.rows[0][1], JsonValue::String("t1".into()));
+        }
+
+        // Backdate last_loaded_epoch_secs so LIFETIME is expired and update the source file.
+        let dict_json_path = db_dir.join("dictionaries").join("case_file_dict.json");
+        let raw = fs::read_to_string(&dict_json_path).unwrap();
+        let mut val = json::parse(&raw).unwrap();
+        if let JsonValue::Object(ref mut root) = val
+            && let Some(JsonValue::Object(def_map)) = root.get_mut("def")
+        {
+            def_map.insert("last_loaded_epoch_secs".into(), JsonValue::Int(1));
+        }
+        fs::write(&dict_json_path, val.to_canonical_string()).unwrap();
+        fs::write(
+            &file_path,
+            "{\"id\":1,\"Secret\":\"mixed_v2\",\"tag\":\"t2\"}\n",
+        )
+        .unwrap();
+
+        // Reopen and trigger passive LIFETIME refresh outside any ApplyLevelScope.
+        {
+            let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).unwrap());
+            db.dictionaries()
+                .set_allowed_file_dirs(vec![dir.clone()])
+                .unwrap();
+            assert!(db.dictionaries().is_expired("case_file_dict").unwrap());
+
+            // Passive refresh runs on read: `"tag"` updates to `"t2"` (proving refresh actually
+            // ran!), yet `"secret"` MUST stay `'fallback'` (case-sensitive!) so passive refresh
+            // never diverges values from an unrefreshed replica.
+            let after_passive = db
+                .query("SELECT dictGet('case_file_dict','secret',toUInt64(1)), dictGet('case_file_dict','tag',toUInt64(1))")
+                .unwrap();
+            assert!(
+                !db.dictionaries().is_expired("case_file_dict").unwrap(),
+                "passive LIFETIME refresh must have executed"
+            );
+            assert_eq!(
+                after_passive.rows[0][1],
+                JsonValue::String("t2".into()),
+                "passive refresh must pick up exact-case updated fields"
+            );
+            assert_eq!(
+                after_passive.rows[0][0],
+                JsonValue::String("fallback".into()),
+                "passive LIFETIME refresh on a level-1 FILE dict must stay case-sensitive"
+            );
+
+            // Explicit level-2 RELOAD DICTIONARY deterministically upgrades to case-insensitive
+            // matching across all replicas.
+            with_raft_apply_entry_for_test(0, 2, || {
+                let _l2 = ApplyLevelScope::enter(LEVEL_DICTIONARY_READ_ACCESS_CONTROL);
+                db.query_as_role_replicated_apply("RELOAD DICTIONARY case_file_dict", None)
+                    .unwrap();
+            });
+            let after_l2 = db
+                .query("SELECT dictGet('case_file_dict','secret',toUInt64(1))")
+                .unwrap();
+            assert_eq!(
+                after_l2.rows[0][0],
+                JsonValue::String("mixed_v2".into()),
+                "explicit level-2 RELOAD DICTIONARY must enable case-insensitive matching"
+            );
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 

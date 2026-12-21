@@ -834,6 +834,10 @@ struct LoadedDictionary {
 
 impl LoadedDictionary {
     fn new(def: DictionaryDef) -> Self {
+        let level2_rls = crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+        );
+        let is_table_source = matches!(def.source, DictionarySource::Table(_));
         let attr_index = def
             .attributes
             .iter()
@@ -856,8 +860,8 @@ impl LoadedDictionary {
             observed_source_extra_cols: BTreeSet::new(),
             observed_extra_cols_overflowed: false,
             source_table_identity: None,
-            has_raw_rls_values: true,
-            has_observed_extra_cols: true,
+            has_raw_rls_values: level2_rls,
+            has_observed_extra_cols: !is_table_source || level2_rls,
         }
     }
 
@@ -1124,9 +1128,10 @@ impl LoadedDictionary {
     }
 
     fn upsert_row(&mut self, row: &BTreeMap<String, DictValue>) -> Result<()> {
-        let case_insensitive_match = crate::cluster::apply_level::apply_semantics_at_least(
-            crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
-        );
+        let case_insensitive_match = self.has_raw_rls_values
+            && crate::cluster::apply_level::apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+            );
         let mut pk_vals = Vec::with_capacity(self.def.primary_keys.len());
         let mut overrides: HashMap<String, Option<DictValue>> = HashMap::new();
         for pk in &self.def.primary_keys {
@@ -1307,6 +1312,8 @@ impl LoadedDictionary {
         {
             loaded.source_table_identity = Some(src_id.to_string());
         }
+        loaded.has_raw_rls_values = has_raw_rls_values;
+        loaded.has_observed_extra_cols = has_observed_extra_cols;
         if let Some(arr) = v.get("rows").and_then(|x| x.as_array()) {
             for item in arr {
                 if let JsonValue::Object(map) = item {
@@ -1315,8 +1322,6 @@ impl LoadedDictionary {
                 }
             }
         }
-        loaded.has_raw_rls_values = has_raw_rls_values;
-        loaded.has_observed_extra_cols = has_observed_extra_cols;
         Ok(loaded)
     }
 }
@@ -1907,7 +1912,11 @@ impl DictionaryStore {
     /// `RENAME TABLE`) so stale cached rows can never be re-exposed if a different table is later
     /// created under the same name before an explicit `RELOAD DICTIONARY`.
     pub fn invalidate_table_source(&self, table_name: &str) {
-        if self.is_read_only() {
+        if self.is_read_only()
+            || !crate::cluster::apply_level::apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+            )
+        {
             return;
         }
         let target_low = table_name
@@ -2224,21 +2233,29 @@ impl DictionaryStore {
         preserve_legacy_rls_flag: bool,
     ) -> Result<usize> {
         self.ensure_writable()?;
-        let def_snapshot = {
+        let (def_snapshot, prev_has_raw_rls_values) = {
             let guard = self
                 .dicts
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            guard
+            let d = guard
                 .get(dict_name)
-                .map(|d| d.def.clone())
-                .ok_or_else(|| DbError::NotFound(format!("dictionary '{dict_name}' not found")))?
+                .ok_or_else(|| DbError::NotFound(format!("dictionary '{dict_name}' not found")))?;
+            (d.def.clone(), d.has_raw_rls_values)
         };
 
         if let DictionarySource::JsonFile(ref path) = def_snapshot.source {
             let allowed = self.allowed_file_dirs()?;
             let canon = validate_dict_file_path(path, &allowed, !allowed.is_empty())?;
             let mut fresh = LoadedDictionary::new(def_snapshot);
+            // Passive LIFETIME auto-refresh is driven by local wall-clock reads outside any Raft
+            // apply scope and must preserve both `!has_raw_rls_values` AND case-sensitive key
+            // matching (`upsert_row` checks `self.has_raw_rls_values`) for any legacy or
+            // level-1-loaded dictionary. Only explicit `RELOAD DICTIONARY` /
+            // `SYSTEM RELOAD DICTIONARIES` at level 2+ (or direct standalone) upgrades it.
+            if preserve_legacy_rls_flag && !prev_has_raw_rls_values {
+                fresh.has_raw_rls_values = false;
+            }
             load_json_file_bounded(&canon, &mut fresh)?;
             let now = now_unix_nanos();
             fresh.def.last_reloaded_ns = now;
@@ -2251,13 +2268,10 @@ impl DictionaryStore {
             let loaded = guard
                 .get_mut(dict_name)
                 .ok_or_else(|| DbError::NotFound(format!("dictionary '{dict_name}' not found")))?;
-            // Passive LIFETIME auto-refresh is driven by local wall-clock reads and must never
-            // flip a pre-upgrade (`!has_raw_rls_values`) dictionary to `true`, because that would
-            // let a refreshed Multi-Raft leader allow a level-2 row-policy `dictGet` that an
-            // unrefreshed follower still denies. Only explicit `RELOAD DICTIONARY` /
-            // `SYSTEM RELOAD DICTIONARIES` (replicated via Multi-Raft) upgrades `has_raw_rls_values`.
-            if preserve_legacy_rls_flag && !loaded.has_raw_rls_values {
-                fresh.has_raw_rls_values = false;
+            if preserve_legacy_rls_flag && !loaded.has_raw_rls_values && fresh.has_raw_rls_values {
+                // The dictionary transitioned to legacy (e.g. a concurrent level-1 replace)
+                // while reading outside the lock; do not overwrite with a level-2 load.
+                return Ok(loaded.entries.len());
             }
             self.persist_dict_file(&fresh)?;
             let count = fresh.entries.len();
@@ -2383,7 +2397,9 @@ impl DictionaryStore {
         let src_identity = source_table_identity(&src_schema.table_uuid, src_schema.created_ns);
         let rows = custom_tables.scan_rows_arc(&table_name, true)?;
         let mut fresh = LoadedDictionary::new(def_snapshot);
-        fresh.source_table_identity = Some(src_identity);
+        if fresh.has_raw_rls_values {
+            fresh.source_table_identity = Some(src_identity);
+        }
         for row in rows {
             if let Some(ref tenant) = effective_tenant
                 && !custom_row_matches_tenant(&row, tenant)
@@ -2393,7 +2409,10 @@ impl DictionaryStore {
             if !is_admin && !rls_filters.is_empty() && !custom_row_matches_rls_filters(&row, rls_filters) {
                 continue;
             }
-            if src_schema.allow_extra_columns && !fresh.observed_extra_cols_overflowed {
+            if fresh.has_raw_rls_values
+                && src_schema.allow_extra_columns
+                && !fresh.observed_extra_cols_overflowed
+            {
                 for col_name in row.keys() {
                     if col_name.starts_with("__trajectdb_") {
                         continue;
