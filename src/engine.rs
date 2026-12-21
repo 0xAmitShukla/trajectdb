@@ -46802,37 +46802,42 @@ mod tests {
                 "SHOW BRANCHES TENANT 'B' must be rejected for {role}"
             );
         }
-        // Alert scope ignores empty filter_column (matching `canonical_rls_scope_key`): admin
-        // falls through as unstamped while non-admin fails closed in multi-tenant mode.
-        assert_eq!(
-            crate::query::executor::resolve_alert_tenant_scope_candidates(
-                &db,
-                None,
-                Some("admin_empty_col")
-            )
-            .unwrap(),
-            None
-        );
-        assert_eq!(
-            crate::query::executor::resolve_alert_tenant_scope_candidates(
-                &db,
-                Some("B"),
-                Some("admin_empty_col")
-            )
-            .unwrap(),
-            Some(vec!["B".to_string()])
-        );
-        assert!(matches!(
-            crate::query::executor::resolve_alert_tenant_scope_candidates(
-                &db,
-                None,
-                Some("user_empty_col")
-            ),
-            Err(DbError::PermissionDenied(_))
-        ));
+        // Alert scope preserves confinement to `Y` for a sole empty-column policy (no cross-tenant
+        // widening for `can_admin` and no spurious refusal for non-admin).
+        for role in ["admin_empty_col", "user_empty_col"] {
+            assert_eq!(
+                crate::query::executor::resolve_alert_tenant_scope_candidates(
+                    &db,
+                    None,
+                    Some(role)
+                )
+                .unwrap(),
+                Some(vec!["Y".to_string()]),
+                "alert scope must confine sole empty-column policy to Y for {role}"
+            );
+            assert!(
+                matches!(
+                    crate::query::executor::resolve_alert_tenant_scope_candidates(
+                        &db,
+                        Some("B"),
+                        Some(role)
+                    ),
+                    Err(DbError::PermissionDenied(_))
+                ),
+                "alert scope must reject cross-tenant B for {role}"
+            );
+            assert!(
+                matches!(
+                    db.query_as_role("SHOW ALERT HISTORY TENANT 'B'", Some(role)),
+                    Err(DbError::PermissionDenied(_))
+                ),
+                "SHOW ALERT HISTORY TENANT 'B' must be rejected for {role}"
+            );
+        }
 
-        // 2. Combined `region='X'` + `''='Y'`: Merkle keeps both custom columns (unresolved ->
-        // admin unscoped, non-admin refused), whereas alert scope ignores empty column (`X`).
+        // 2. Combined `region='X'` + `''='Y'`: both resolvers see two distinct custom columns
+        // (`region` and `""`); Merkle keeps dev behavior (admin unscoped, non-admin refused),
+        // while alert scope fails closed for both `can_admin` and non-admin.
         for role in ["admin_region_empty", "user_region_empty"] {
             db.query(&format!(
                 "CREATE POLICY p_{role}_r ON spans FOR {role} USING (region = 'X')"
@@ -46861,41 +46866,52 @@ mod tests {
             Err(DbError::PermissionDenied(_))
         ));
         for role in ["admin_region_empty", "user_region_empty"] {
-            assert_eq!(
-                crate::query::executor::resolve_alert_tenant_scope_candidates(
-                    &db,
-                    None,
-                    Some(role)
-                )
-                .unwrap(),
-                Some(vec!["X".to_string()])
-            );
-            assert!(matches!(
-                crate::query::executor::resolve_alert_tenant_scope_candidates(
-                    &db,
-                    Some("B"),
-                    Some(role)
+            assert!(
+                matches!(
+                    crate::query::executor::resolve_alert_tenant_scope_candidates(
+                        &db,
+                        None,
+                        Some(role)
+                    ),
+                    Err(DbError::PermissionDenied(_))
                 ),
-                Err(DbError::PermissionDenied(_))
-            ));
+                "alert scope must fail closed on two custom columns for {role}"
+            );
+            assert!(
+                matches!(
+                    crate::query::executor::resolve_alert_tenant_scope_candidates(
+                        &db,
+                        Some("B"),
+                        Some(role)
+                    ),
+                    Err(DbError::PermissionDenied(_))
+                ),
+                "alert scope must reject cross-tenant B for {role}"
+            );
         }
 
-        // 3. Duplicate-value priority de-dup: Merkle preserves first-seen priority (`[B, A]`),
-        // whereas alert scope takes the minimum priority per value (`[A, B]`).
+        // 3. Duplicate-value priority de-dup: `all_policies_effective` iterates a `HashMap`, so
+        // Merkle's first-seen de-dup can yield either `["A", "B"]` or `["B", "A"]` depending on
+        // hash seed (same authorized 2-tenant set), whereas alert scope deterministically lowers
+        // duplicate values to minimum priority (`["A", "B"]`).
         db.query("CREATE POLICY p_dp_1 ON spans FOR role_dup_prio USING (user_id = 'A')")
             .unwrap();
         db.query("CREATE POLICY p_dp_2 ON spans FOR role_dup_prio USING (project_id = 'B')")
             .unwrap();
         db.query("CREATE POLICY p_dp_3 ON spans FOR role_dup_prio USING (tenant_id = 'A')")
             .unwrap();
+        let merkle_cands = crate::query::executor::resolve_merkle_tenant_scope_candidates(
+            &db,
+            None,
+            Some("role_dup_prio"),
+        )
+        .unwrap()
+        .expect("role_dup_prio must resolve candidate set on Merkle");
+        assert_eq!(merkle_cands.len(), 2);
+        let merkle_set: BTreeSet<String> = merkle_cands.into_iter().collect();
         assert_eq!(
-            crate::query::executor::resolve_merkle_tenant_scope_candidates(
-                &db,
-                None,
-                Some("role_dup_prio")
-            )
-            .unwrap(),
-            Some(vec!["B".to_string(), "A".to_string()])
+            merkle_set,
+            BTreeSet::from(["A".to_string(), "B".to_string()])
         );
         assert_eq!(
             crate::query::executor::resolve_alert_tenant_scope_candidates(

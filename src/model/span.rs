@@ -775,7 +775,7 @@ where
     for (raw_col, raw_val) in pairs {
         let col_low = raw_col.trim().to_ascii_lowercase();
         let val = raw_val.trim();
-        if col_low.is_empty() || val.is_empty() {
+        if val.is_empty() {
             continue;
         }
         if let Some(prio) = rls_tenant_column_priority(&col_low, oidc_col) {

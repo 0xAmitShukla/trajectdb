@@ -12854,7 +12854,7 @@ pub(crate) fn resolve_alert_tenant_scope_candidates(
         if p.role_name.eq_ignore_ascii_case(role_name) && table_matches {
             let col = p.filter_column.trim();
             let val = p.filter_value.trim();
-            if !col.is_empty() && !val.is_empty() {
+            if !val.is_empty() {
                 policy_pairs.push((col, val));
             }
         }
