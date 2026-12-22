@@ -6291,6 +6291,155 @@ pub type TransferCandidate = (u64, String, u64);
 /// Current leader term paired with transfer candidates ranked healthiest/most-caught-up first.
 pub type RankedTransferCandidates = (u64, Vec<TransferCandidate>);
 
+const PROPOSER_HTTP_IDEMP_MAX_ENTRIES: usize = 16_384;
+const PROPOSER_HTTP_IDEMP_COMPLETED_TTL: Duration = Duration::from_secs(600);
+const PROPOSER_HTTP_IDEMP_INFLIGHT_TTL: Duration = Duration::from_secs(60);
+
+enum ProposerHttpIdempSlot {
+    InFlight {
+        started: Instant,
+    },
+    Completed {
+        stored: Instant,
+        receipt: ProposeReceipt,
+    },
+}
+
+enum ProposerHttpIdempCheck {
+    Proceed,
+    InFlight,
+    Replay(ProposeReceipt),
+}
+
+/// Term-scoped, bounded, in-memory HTTP `Idempotency-Key` receipt cache owned by a
+/// [`ShardRaftGroup`] leader's proposer path. Deduplicates retried allowlisted
+/// `ApplyLocalHttpWrite` proposals before a duplicate Raft log entry is appended, while keeping
+/// state-machine apply deterministic across replicas and follower restarts.
+#[derive(Default)]
+struct ProposerHttpIdempCache {
+    term: u64,
+    entries: HashMap<String, ProposerHttpIdempSlot>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl ProposerHttpIdempCache {
+    fn reset_if_term_changed(&mut self, cur_term: u64) {
+        if self.term != cur_term {
+            self.entries.clear();
+            self.order.clear();
+            self.term = cur_term;
+        }
+    }
+
+    fn begin(&mut self, key: &str, cur_term: u64) -> ProposerHttpIdempCheck {
+        self.reset_if_term_changed(cur_term);
+        let now = Instant::now();
+        if let Some(slot) = self.entries.get(key) {
+            match slot {
+                ProposerHttpIdempSlot::Completed { stored, receipt } => {
+                    if now.duration_since(*stored) <= PROPOSER_HTTP_IDEMP_COMPLETED_TTL {
+                        let mut out = receipt.clone();
+                        out.idempotency_replayed = true;
+                        return ProposerHttpIdempCheck::Replay(out);
+                    }
+                }
+                ProposerHttpIdempSlot::InFlight { started } => {
+                    if now.duration_since(*started) <= PROPOSER_HTTP_IDEMP_INFLIGHT_TTL {
+                        return ProposerHttpIdempCheck::InFlight;
+                    }
+                }
+            }
+            self.entries.remove(key);
+        }
+        while self.entries.len() >= PROPOSER_HTTP_IDEMP_MAX_ENTRIES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        if self.order.len() > PROPOSER_HTTP_IDEMP_MAX_ENTRIES * 2 {
+            self.order.retain(|k| self.entries.contains_key(k));
+        }
+        let k = key.to_string();
+        self.entries
+            .insert(k.clone(), ProposerHttpIdempSlot::InFlight { started: now });
+        self.order.push_back(k);
+        ProposerHttpIdempCheck::Proceed
+    }
+
+    fn finish(&mut self, key: &str, cur_term: u64, completed: Option<ProposeReceipt>) {
+        if self.term != cur_term {
+            return;
+        }
+        match completed {
+            Some(mut receipt) => {
+                receipt.idempotency_replayed = false;
+                self.entries.insert(
+                    key.to_string(),
+                    ProposerHttpIdempSlot::Completed {
+                        stored: Instant::now(),
+                        receipt,
+                    },
+                );
+            }
+            None => {
+                if matches!(
+                    self.entries.get(key),
+                    Some(ProposerHttpIdempSlot::InFlight { .. })
+                ) {
+                    self.entries.remove(key);
+                }
+            }
+        }
+    }
+}
+
+struct ProposerHttpIdempGuard<'a> {
+    group: &'a ShardRaftGroup,
+    key: Option<String>,
+    term: u64,
+}
+
+impl<'a> ProposerHttpIdempGuard<'a> {
+    fn new(group: &'a ShardRaftGroup, key: String, term: u64) -> Self {
+        Self {
+            group,
+            key: Some(key),
+            term,
+        }
+    }
+
+    fn disarm(&mut self) -> Option<(String, u64)> {
+        self.key.take().map(|k| (k, self.term))
+    }
+
+    fn commit(mut self, receipt: ProposeReceipt) {
+        if let Some(k) = self.key.take() {
+            self.group
+                .finish_proposer_http_idemp(&k, self.term, Some(receipt));
+        }
+    }
+}
+
+impl Drop for ProposerHttpIdempGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(k) = self.key.take() {
+            self.group.finish_proposer_http_idemp(&k, self.term, None);
+        }
+    }
+}
+
+enum LocalProposeResult {
+    Appended {
+        index: u64,
+        term: u64,
+        span_count: usize,
+        http_idemp: Option<(String, u64)>,
+    },
+    Replayed(ProposeReceipt),
+    NotLeader(NotLeader),
+}
+
 /// Independent per-shard Raft consensus group backed by durable `RaftNode`, local `TrajectDb`,
 /// and crash-atomic `FencingGuard`.
 pub struct ShardRaftGroup {
@@ -6310,6 +6459,8 @@ pub struct ShardRaftGroup {
     runtime: Arc<Mutex<ShardRaftRuntime>>,
     pending_snapshot: Mutex<Option<PendingSnapshotAssembly>>,
     pending_stream_snapshot: Mutex<Option<PendingStreamInstall>>,
+    /// Term-scoped proposer-side HTTP `Idempotency-Key` receipt cache (never touched by apply).
+    proposer_http_idemp: Mutex<ProposerHttpIdempCache>,
     commit_cv: Arc<Condvar>,
     shutdown: Arc<AtomicBool>,
     election_timeout_ms: u64,
@@ -6576,6 +6727,7 @@ impl ShardRaftGroup {
             runtime: Arc::new(Mutex::new(rt)),
             pending_snapshot: Mutex::new(None),
             pending_stream_snapshot: Mutex::new(None),
+            proposer_http_idemp: Mutex::new(ProposerHttpIdempCache::default()),
             commit_cv: Arc::new(Condvar::new()),
             shutdown: Arc::new(AtomicBool::new(false)),
             election_timeout_ms: cfg.election_timeout_ms,
@@ -11346,6 +11498,27 @@ impl ShardRaftGroup {
         self.propose_cmd_local_issued(cmd, expected_fencing_term, None)
     }
 
+    fn begin_proposer_http_idemp(&self, key: &str, cur_term: u64) -> ProposerHttpIdempCheck {
+        let mut cache = self
+            .proposer_http_idemp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.begin(key, cur_term)
+    }
+
+    fn finish_proposer_http_idemp(
+        &self,
+        key: &str,
+        cur_term: u64,
+        completed: Option<ProposeReceipt>,
+    ) {
+        let mut cache = self
+            .proposer_http_idemp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.finish(key, cur_term, completed);
+    }
+
     /// [`Self::propose_cmd_local`] that records `issuer` as `issued_by` in the log entry.
     pub fn propose_cmd_local_issued(
         &self,
@@ -11353,13 +11526,25 @@ impl ShardRaftGroup {
         expected_fencing_term: Option<u64>,
         issuer: Option<&ProposalIssuer>,
     ) -> Result<std::result::Result<(u64, u64, usize), NotLeader>> {
-        self.propose_cmd_local_within(
+        match self.propose_cmd_local_within(
             cmd,
             expected_fencing_term,
             issuer,
             CATALOG_CHANGE_APPLY_WAIT,
             &mut false,
-        )
+            false,
+        )? {
+            LocalProposeResult::Appended {
+                index,
+                term,
+                span_count,
+                ..
+            } => Ok(Ok((index, term, span_count))),
+            LocalProposeResult::NotLeader(nl) => Ok(Err(nl)),
+            LocalProposeResult::Replayed(receipt) => {
+                Ok(Ok((receipt.index, receipt.term, receipt.applied_spans)))
+            }
+        }
     }
 
     /// [`Self::propose_cmd_local_issued`], with the wait for earlier schema changes to apply
@@ -11382,7 +11567,8 @@ impl ShardRaftGroup {
         issuer: Option<&ProposalIssuer>,
         catalog_wait: Duration,
         reached_log: &mut bool,
-    ) -> Result<std::result::Result<(u64, u64, usize), NotLeader>> {
+        enable_http_idemp: bool,
+    ) -> Result<LocalProposeResult> {
         // The wait for `catalog_order` below counts against `catalog_wait` as well.
         let catalog_deadline = Instant::now() + catalog_wait;
         // Hard-reject stale explicit fencing token EVEN on followers!
@@ -11435,7 +11621,7 @@ impl ShardRaftGroup {
                     leader_hint: self.leader_addr_hint(rt.node.leader_id),
                     current_term: rt.node.current_term,
                 };
-                return Ok(Err(nl));
+                return Ok(LocalProposeResult::NotLeader(nl));
             }
         }
         // Order this proposal against schema changes (`CatalogEffect`): hold `catalog_order` from
@@ -11493,6 +11679,7 @@ impl ShardRaftGroup {
         // leadership check, so a follower still answers `NotLeader`. Committing it would make
         // every replica fail it at apply, and that failure halts apply instead of being recorded.
         let mut writes_spans = false;
+        let mut http_idemp_key: Option<String> = None;
         match &mut cmd {
             MultiRaftCmd::ExecuteDdl {
                 sql, caller_role, ..
@@ -11792,6 +11979,13 @@ impl ShardRaftGroup {
                     }
                 };
                 self.pre_authorize_local_http_write(&auth_req, &verified)?;
+                if enable_http_idemp {
+                    http_idemp_key = crate::server::routes::proposer_http_idempotency_key(
+                        &self.db,
+                        &auth_req,
+                        verified.resolved_role.as_deref(),
+                    );
+                }
                 erasure = replicated_request_is_erasure(&auth_req);
                 writes_spans = is_span_ingest_http_write(&auth_req.method, &auth_req.path);
                 // Resolve a raw image's owner here, from the body and the caller's scope, and
@@ -12016,6 +12210,7 @@ impl ShardRaftGroup {
 
         run_before_append_test_hook();
 
+        let mut idemp_guard: Option<ProposerHttpIdempGuard<'_>> = None;
         let (idx, term, is_single_node, span_count) = {
             // TRA-312: a no-version dataset POST is numbered from the stored latest version plus
             // the log entries above `last_applied`. `apply_committed` writes entries to the DB
@@ -12047,7 +12242,7 @@ impl ShardRaftGroup {
                     leader_hint: self.leader_addr_hint(rt.node.leader_id),
                     current_term: rt.node.current_term,
                 };
-                return Ok(Err(nl));
+                return Ok(LocalProposeResult::NotLeader(nl));
             }
             if writes_spans && let Some(reason) = self.db.main_wal_writes_disabled_reason() {
                 return Err(DbError::PermissionDenied(reason.into()));
@@ -12152,7 +12347,7 @@ impl ShardRaftGroup {
                     .or_else(|| self.fencing_guard.highest_observed(self.shard_id))
                     .map(|t| t.leader_id)
                     .filter(|&lid| lid != 0 && lid != self.node_id);
-                return Ok(Err(NotLeader {
+                return Ok(LocalProposeResult::NotLeader(NotLeader {
                     shard_id: self.shard_id,
                     leader_id: hint_lid,
                     leader_hint: self.leader_addr_hint(hint_lid),
@@ -12168,9 +12363,30 @@ impl ShardRaftGroup {
             {
                 if existing_term == cur_term && rt.node.term_at(existing_idx) == existing_term {
                     let span_count = cmd.span_count_hint();
-                    return Ok(Ok((existing_idx, existing_term, span_count)));
+                    return Ok(LocalProposeResult::Appended {
+                        index: existing_idx,
+                        term: existing_term,
+                        span_count,
+                        http_idemp: None,
+                    });
                 }
                 rt.in_flight_custom_ops.remove(oid);
+            }
+            if let Some(ref ck) = http_idemp_key {
+                match self.begin_proposer_http_idemp(ck, cur_term) {
+                    ProposerHttpIdempCheck::Replay(cached) => {
+                        return Ok(LocalProposeResult::Replayed(cached));
+                    }
+                    ProposerHttpIdempCheck::InFlight => {
+                        return Err(DbError::Conflict(
+                            "a Multi-Raft write with this Idempotency-Key is already in flight; retry shortly"
+                                .into(),
+                        ));
+                    }
+                    ProposerHttpIdempCheck::Proceed => {
+                        idemp_guard = Some(ProposerHttpIdempGuard::new(self, ck.clone(), cur_term));
+                    }
+                }
             }
             self.normalize_dataset_http_command(&mut cmd, &rt)?;
             // Span batches with `parts`: keep them once `span_parts_v1` is active, or activate it
@@ -12290,7 +12506,15 @@ impl ShardRaftGroup {
         if is_single_node {
             let _ = self.apply_committed()?;
         }
-        Ok(Ok((idx, term, span_count)))
+        let http_idemp = idemp_guard
+            .as_mut()
+            .and_then(ProposerHttpIdempGuard::disarm);
+        Ok(LocalProposeResult::Appended {
+            index: idx,
+            term,
+            span_count,
+            http_idemp,
+        })
     }
 
     /// Block on `commit_cv` until `target_idx` in `proposed_term` is committed AND applied to `TrajectDb`
@@ -13304,6 +13528,7 @@ impl MultiRaftManager {
             issuer,
             catalog_change_wait_within(timeout),
             &mut reached_log,
+            true,
         ) {
             Err(e) => {
                 // Sampled only for a refusal before the log, and only after the pre-checks read
@@ -13323,16 +13548,42 @@ impl MultiRaftManager {
                     refused_before_log: !reached_log,
                 }
             }
-            Ok(Err(not_leader)) => ClassifiedProposal {
+            Ok(LocalProposeResult::NotLeader(not_leader)) => ClassifiedProposal {
                 result: Ok(ProposeOutcome::NotLeader(not_leader)),
                 not_found_class: None,
                 refused_before_log: false,
             },
-            Ok(Ok((target_idx, proposed_term, span_count))) => {
+            Ok(LocalProposeResult::Replayed(receipt)) => ClassifiedProposal {
+                result: Ok(ProposeOutcome::Committed(receipt)),
+                not_found_class: None,
+                refused_before_log: false,
+            },
+            Ok(LocalProposeResult::Appended {
+                index: target_idx,
+                term: proposed_term,
+                span_count,
+                http_idemp,
+            }) => {
+                let mut idemp_guard = http_idemp
+                    .map(|(ck, t)| ProposerHttpIdempGuard::new(group, ck, t));
                 self.wake_peers();
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 match group.wait_for_commit(target_idx, proposed_term, span_count, remaining) {
                     Ok(receipt) => {
+                        if receipt
+                            .http_status
+                            .is_some_and(|st| (200..300).contains(&st))
+                            && let Some(guard) = idemp_guard.take()
+                        {
+                            guard.commit(receipt.clone());
+                        } else if receipt.http_status.is_none()
+                            && let Some(mut guard) = idemp_guard.take()
+                        {
+                            // Write committed but response status was evicted before readback;
+                            // keep the InFlight reservation until TTL expiry or term change so
+                            // retries receive 409 Conflict instead of double-appending.
+                            let _ = guard.disarm();
+                        }
                         // Immediately push updated `leader_commit` so followers apply without heartbeat delay!
                         self.wake_peers();
                         ClassifiedProposal {
@@ -13342,6 +13593,14 @@ impl MultiRaftManager {
                         }
                     }
                     Err(e) => {
+                        if matches!(e, DbError::Timeout(_) | DbError::LockPoisoned(_))
+                            && let Some(mut guard) = idemp_guard.take()
+                        {
+                            // Entry may still commit in the Raft log; keep the InFlight reservation
+                            // until TTL expiry or term change so retries receive 409 Conflict
+                            // instead of appending a duplicate entry.
+                            let _ = guard.disarm();
+                        }
                         let not_found_class = matches!(e, DbError::NotFound(_))
                             .then_some(PROPOSE_DEFINITE_ERROR_CLASS);
                         ClassifiedProposal {
@@ -14897,7 +15156,14 @@ impl MultiRaftTransport {
                     ) => HttpResponse::error_json(400, &msg),
                     Err(DbError::PayloadTooLarge(msg)) => HttpResponse::error_json(413, &msg),
                     Err(DbError::NotFound(msg)) => HttpResponse::error_json(404, &msg),
-                    Err(DbError::Conflict(msg)) => HttpResponse::error_json(409, &msg),
+                    Err(DbError::Conflict(msg)) => {
+                        let resp = HttpResponse::error_json(409, &msg);
+                        if msg.contains("Idempotency-Key") {
+                            resp.with_header("Retry-After", "1")
+                        } else {
+                            resp
+                        }
+                    }
                     // The gate's typed refusal runs before the append, so it is tagged
                     // unprocessed. Its class is sent too, for a router that reads only the class;
                     // a router that reads the tag also reads the class `unavailable` (an
@@ -46260,6 +46526,338 @@ mod routed_replication_tests {
         for n in &nodes {
             n.stop();
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replicated_http_receipt_bypass_follows_apply_level_and_proposer_cache_dedups() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, APPLY_LEVEL_MIN, LEVEL_REPLICATED_HTTP_RECEIPT_BYPASS,
+        };
+        use crate::engine::AuthenticatedPrincipal;
+        use crate::server::routes::{
+            handle_request_with_principal, skip_process_local_http_receipt,
+        };
+
+        let dir = temp_dir("replicated_http_receipt_level_gate");
+        let db = TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap();
+
+        // 1. Standalone (and guarded Multi-Raft nodes outside replicated apply) never skip
+        //    process-local HTTP receipts.
+        assert!(!skip_process_local_http_receipt());
+        db.set_multi_raft_replica_guard(true);
+        assert!(!skip_process_local_http_receipt());
+        db.set_multi_raft_replica_guard(false);
+
+        // 2. Inside replicated apply:
+        //    - Level 1 preserves exact `dev` receipt semantics: newly added routes
+        //      (`/api/v1/datasets/promote`, `/api/v1/experiments`) and trailing-slash legacy
+        //      paths (`/api/v1/annotations/`) do NOT write or replay `db.idempotency`, while
+        //      dev's original allowlist (matched on raw `req.path`), MCP, SQL, and CH insert
+        //      keep legacy receipt checks.
+        //    - Level 2 (`LEVEL_REPLICATED_HTTP_RECEIPT_BYPASS`) skips `db.idempotency` on all
+        //      replicated HTTP writes.
+        //    - Direct (non-replicated) requests still deduplicate newly added routes cleanly.
+        let trace_id = TraceId::new_random().to_hex();
+        let body = format!(
+            r#"{{"name":"gate_ds","trace_ids":["{trace_id}"],"description":"v"}}"#
+        );
+        let mut headers = HashMap::new();
+        headers.insert("content-type".to_string(), "application/json".to_string());
+        headers.insert("idempotency-key".to_string(), "gate-key-1".to_string());
+        let req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/datasets/promote".into(),
+            query: String::new(),
+            headers,
+            body: body.into_bytes(),
+        };
+
+        let mk_principal = || AuthenticatedPrincipal {
+            actor: "test-superuser".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "test",
+            forwarding_credential: None,
+        };
+
+        let is_replayed = |r: &HttpResponse| {
+            r.extra_headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("x-idempotency-replayed") && v == "true")
+        };
+
+        let mut exp_headers = HashMap::new();
+        exp_headers.insert("content-type".to_string(), "application/json".to_string());
+        exp_headers.insert("idempotency-key".to_string(), "gate-exp-1".to_string());
+        let exp_req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/experiments".into(),
+            query: String::new(),
+            headers: exp_headers,
+            body: br#"{"name":"gate_exp","dataset_name":"gate_ds","model":"gpt-5"}"#.to_vec(),
+        };
+
+        let mut slash_ann_headers = HashMap::new();
+        slash_ann_headers.insert("content-type".to_string(), "application/json".to_string());
+        slash_ann_headers.insert("idempotency-key".to_string(), "gate-ann-slash-1".to_string());
+        let slash_ann_req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/annotations/".into(),
+            query: String::new(),
+            headers: slash_ann_headers,
+            body: format!(
+                r#"{{"trace_id":"{trace_id}","label":"good","annotator":"a1","annotation_id":"ann_slash_1"}}"#
+            )
+            .into_bytes(),
+        };
+
+        // Level 1: newly added routes (/datasets/promote, /experiments) and trailing-slash
+        // paths (/annotations/) must NOT write or replay process-local receipts, matching dev.
+        {
+            let _rep = crate::engine::ReplicatedApplyGuard::enter(0);
+            let _l1 = ApplyLevelScope::enter(APPLY_LEVEL_MIN);
+            assert!(!skip_process_local_http_receipt());
+            let r1 = handle_request_with_principal(&db, &req, mk_principal());
+            assert_eq!(r1.status, 201);
+            assert!(!is_replayed(&r1));
+            let r2 = handle_request_with_principal(&db, &req, mk_principal());
+            assert_eq!(r2.status, 201);
+            assert!(
+                !is_replayed(&r2),
+                "level-1 apply must not replay newly added /api/v1/datasets/promote"
+            );
+
+            let e1 = handle_request_with_principal(&db, &exp_req, mk_principal());
+            assert_eq!(e1.status, 201);
+            assert!(!is_replayed(&e1));
+            let e2 = handle_request_with_principal(&db, &exp_req, mk_principal());
+            assert_eq!(e2.status, 201);
+            assert!(
+                !is_replayed(&e2),
+                "level-1 apply must not replay newly added /api/v1/experiments"
+            );
+
+            // Pre-seed a receipt under the normalized path `/api/v1/annotations`:
+            // at level 1, `/api/v1/annotations/` (trailing slash) matches raw `req.path`
+            // against dev's legacy allowlist and must NOT replay the normalized receipt.
+            assert!(matches!(
+                db.begin_idempotency("_|POST|/api/v1/annotations|gate-ann-slash-1"),
+                crate::engine::IdempCheck::Proceed
+            ));
+            db.finish_idempotency(
+                "_|POST|/api/v1/annotations|gate-ann-slash-1",
+                Some(crate::engine::CachedIdempResponse {
+                    status: 201,
+                    content_type: "application/json",
+                    body: br#"{"cached":true}"#.to_vec(),
+                }),
+            );
+            let sa1 = handle_request_with_principal(&db, &slash_ann_req, mk_principal());
+            assert_eq!(sa1.status, 404);
+            assert!(
+                !is_replayed(&sa1),
+                "level-1 apply must match raw req.path like dev (no trailing-slash normalization)"
+            );
+        }
+        assert_eq!(
+            db.get_dataset("gate_ds", None).unwrap().unwrap().version,
+            2,
+            "level-1 apply of two keyed promotes must advance dataset to version 2 like dev"
+        );
+
+        // Direct (non-replicated) requests on newly added routes still deduplicate cleanly!
+        let d1 = handle_request_with_principal(&db, &req, mk_principal());
+        assert_eq!(d1.status, 201);
+        assert!(!is_replayed(&d1));
+        let d2 = handle_request_with_principal(&db, &req, mk_principal());
+        assert_eq!(d2.status, 201);
+        assert!(
+            is_replayed(&d2),
+            "direct non-replicated /api/v1/datasets/promote must deduplicate"
+        );
+        assert_eq!(
+            db.get_dataset("gate_ds", None).unwrap().unwrap().version,
+            3
+        );
+        let de1 = handle_request_with_principal(&db, &exp_req, mk_principal());
+        assert_eq!(de1.status, 201);
+        assert!(!is_replayed(&de1));
+        let de2 = handle_request_with_principal(&db, &exp_req, mk_principal());
+        assert_eq!(de2.status, 201);
+        assert!(
+            is_replayed(&de2),
+            "direct non-replicated /api/v1/experiments must deduplicate"
+        );
+
+        // Level 2: even though `gate-key-1` is now sitting in `db.idempotency` from the direct
+        // call above, replicated apply at `LEVEL_REPLICATED_HTTP_RECEIPT_BYPASS` bypasses it
+        // so restarted and non-restarted replicas execute deterministically -> version 4.
+        {
+            let _rep = crate::engine::ReplicatedApplyGuard::enter(0);
+            let _l2 = ApplyLevelScope::enter(LEVEL_REPLICATED_HTTP_RECEIPT_BYPASS);
+            assert!(skip_process_local_http_receipt());
+            let r3 = handle_request_with_principal(&db, &req, mk_principal());
+            assert_eq!(r3.status, 201);
+            assert!(
+                !is_replayed(&r3),
+                "level-2 apply must bypass process-local receipt cache"
+            );
+        }
+        assert_eq!(
+            db.get_dataset("gate_ds", None).unwrap().unwrap().version,
+            4
+        );
+
+        // 2b. Verify all four receipt-gated sites (REST /api/v1/annotations, POST /mcp,
+        //     SQL INSERT on /api/v1/query, and ClickHouse INSERT on POST /) match legacy
+        //     dev semantics at level 1 and bypass db.idempotency at level 2.
+        let mk_post = |path: &str, query: &str, key: &str, ct: &str, body: String| {
+            let mut h = HashMap::new();
+            h.insert("content-type".to_string(), ct.to_string());
+            h.insert("idempotency-key".to_string(), key.to_string());
+            HttpRequest {
+                method: "POST".into(),
+                path: path.into(),
+                query: query.into(),
+                headers: h,
+                body: body.into_bytes(),
+            }
+        };
+        let ddl_req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            headers: [("content-type".to_string(), "application/json".to_string())]
+                .into_iter()
+                .collect(),
+            body: br#"{"query":"CREATE TABLE gate_tbl (id UInt64) ENGINE = MergeTree() ORDER BY id"}"#
+                .to_vec(),
+        };
+        assert_eq!(handle_request_with_principal(&db, &ddl_req, mk_principal()).status, 200);
+
+        let ann_req = mk_post(
+            "/api/v1/annotations",
+            "",
+            "gate-ann-1",
+            "application/json",
+            format!(
+                r#"{{"trace_id":"{trace_id}","label":"good","annotator":"a1","annotation_id":"ann_gate_1"}}"#
+            ),
+        );
+        let mcp_req = mk_post(
+            "/mcp",
+            "",
+            "gate-mcp-1",
+            "application/json",
+            r#"{"jsonrpc":"2.0","id":"g1","method":"tools/call","params":{"name":"trajectdb_store_memory","arguments":{"user_id":"u1","agent_name":"a1","tier":"PROCEDURAL","content":"gate mcp"}}}"#.to_string(),
+        );
+        let sql_req = mk_post(
+            "/api/v1/query",
+            "",
+            "gate-sql-1",
+            "application/json",
+            r#"{"query":"INSERT INTO gate_tbl VALUES (7)"}"#.to_string(),
+        );
+        let ch_req = mk_post(
+            "/",
+            "query=INSERT%20INTO%20gate_tbl%20FORMAT%20JSONEachRow",
+            "gate-ch-1",
+            "text/plain",
+            "{\"id\":8}\n".to_string(),
+        );
+
+        // Level 1: all four sites hit db.idempotency and replay on the second apply.
+        {
+            let _rep = crate::engine::ReplicatedApplyGuard::enter(0);
+            let _l1 = ApplyLevelScope::enter(APPLY_LEVEL_MIN);
+            for (name, r) in [
+                ("REST /api/v1/annotations", &ann_req),
+                ("POST /mcp", &mcp_req),
+                ("SQL /api/v1/query", &sql_req),
+                ("CH POST /", &ch_req),
+            ] {
+                let first = handle_request_with_principal(&db, r, mk_principal());
+                assert!((200..300).contains(&first.status), "{name} l1 first: {}", first.status);
+                let second = handle_request_with_principal(&db, r, mk_principal());
+                assert!((200..300).contains(&second.status), "{name} l1 second: {}", second.status);
+                assert!(is_replayed(&second), "{name} must replay at level 1");
+            }
+        }
+        assert_eq!(
+            db.query("SELECT count(*) FROM gate_tbl WHERE id = 7").unwrap().rows[0][0].as_i64(),
+            Some(1)
+        );
+        assert_eq!(
+            db.query("SELECT count(*) FROM gate_tbl WHERE id = 8").unwrap().rows[0][0].as_i64(),
+            Some(1)
+        );
+
+        // Level 2: all four sites bypass db.idempotency inside replicated apply.
+        {
+            let _rep = crate::engine::ReplicatedApplyGuard::enter(0);
+            let _l2 = ApplyLevelScope::enter(LEVEL_REPLICATED_HTTP_RECEIPT_BYPASS);
+            for (name, r) in [
+                ("REST /api/v1/annotations", &ann_req),
+                ("POST /mcp", &mcp_req),
+                ("SQL /api/v1/query", &sql_req),
+                ("CH POST /", &ch_req),
+            ] {
+                let res = handle_request_with_principal(&db, r, mk_principal());
+                assert!((200..300).contains(&res.status), "{name} l2: {}", res.status);
+                assert!(!is_replayed(&res), "{name} must bypass db.idempotency at level 2");
+            }
+        }
+        assert_eq!(
+            db.query("SELECT count(*) FROM gate_tbl WHERE id = 7").unwrap().rows[0][0].as_i64(),
+            Some(2)
+        );
+        assert_eq!(
+            db.query("SELECT count(*) FROM gate_tbl WHERE id = 8").unwrap().rows[0][0].as_i64(),
+            Some(2)
+        );
+
+        // 3. Proposer-side HTTP receipt cache: in-flight -> InFlight (409),
+        //    completed 2xx -> Replay (idempotency_replayed=true), new term -> reset.
+        let mut cache = ProposerHttpIdempCache::default();
+        assert!(matches!(
+            cache.begin("_|POST|/api/v1/datasets/promote|k1", 5),
+            ProposerHttpIdempCheck::Proceed
+        ));
+        assert!(matches!(
+            cache.begin("_|POST|/api/v1/datasets/promote|k1", 5),
+            ProposerHttpIdempCheck::InFlight
+        ));
+        let receipt = ProposeReceipt {
+            shard_id: 0,
+            index: 12,
+            term: 5,
+            leader_id: 1,
+            fencing_token: FencingToken::new(5, 1, 12),
+            applied_spans: 0,
+            http_status: Some(201),
+            http_body_b64: Some(base64_encode(br#"{"version":1}"#)),
+            idempotency_replayed: false,
+        };
+        cache.finish("_|POST|/api/v1/datasets/promote|k1", 5, Some(receipt));
+        match cache.begin("_|POST|/api/v1/datasets/promote|k1", 5) {
+            ProposerHttpIdempCheck::Replay(r) => {
+                assert!(r.idempotency_replayed);
+                assert_eq!(r.index, 12);
+                assert_eq!(r.http_status, Some(201));
+            }
+            _ => panic!("expected Replay for completed proposer receipt"),
+        }
+        // Advancing term clears old-term proposer receipts.
+        assert!(matches!(
+            cache.begin("_|POST|/api/v1/datasets/promote|k1", 6),
+            ProposerHttpIdempCheck::Proceed
+        ));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
