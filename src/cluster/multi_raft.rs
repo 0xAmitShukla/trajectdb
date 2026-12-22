@@ -6152,7 +6152,7 @@ fn is_idempotent_ddl_replay_applied_stmt(
             matches!(err, DbError::NotFound(_))
                 && db.custom_tables().sql_table_name(&name).is_none()
                 && db.inner.read().is_ok_and(|guard| {
-                    matches!(guard.eval_lsm.get_user_table(&name.to_ascii_lowercase()), Ok(None))
+                    matches!(guard.eval_lsm.user_table_exists(&name.to_ascii_lowercase()), Ok(false))
                 })
         }
         Statement::DropDictionary { name, .. } => {
@@ -11179,7 +11179,7 @@ impl ShardRaftGroup {
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             Ok(guard.eval_lsm.get_materialized_view(&low)?.is_some()
-                || guard.eval_lsm.get_user_table(&low)?.is_some())
+                || guard.eval_lsm.user_table_exists(&low)?)
         };
 
         match stmt {

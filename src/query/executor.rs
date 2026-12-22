@@ -14,7 +14,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::codec::json::JsonValue;
-use crate::engine::{load_effective_table_in, BuiltinColumnExtension, TrajectDb, DEFAULT_TX_SESSION};
+use crate::engine::{
+    effective_table_exists_in, load_effective_table_columns_in, load_effective_table_in,
+    BuiltinColumnExtension, TrajectDb, DEFAULT_TX_SESSION,
+};
 use crate::error::{DbError, Result};
 use crate::eval::stats::{
     pass_pow_k, percentile, percentile_disc_in_place, percentile_in_place, unbiased_pass_at_k,
@@ -7304,7 +7307,7 @@ fn execute_statement_inner_body(
                     return Err(DbError::InvalidArgument(format!("cannot create reserved table '{db_name}.{name}'")));
                 }
                 let guard = db.inner.read().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                if crate::engine::load_effective_table_in(&guard, session_id, &name.to_ascii_lowercase())?.is_some() {
+                if effective_table_exists_in(&guard, session_id, &name.to_ascii_lowercase())? {
                     return Err(DbError::InvalidArgument(format!(
                         "cannot create '{db_name}.{name}': table name is in use in database 'default'"
                     )));
@@ -8237,26 +8240,25 @@ fn execute_statement_inner_body(
                             session_id,
                             action_qctx,
                         )?;
-                        let deleted = db.mutate_user_table_in(session_id, &table, |tbl| {
-                            prepare_relational_comparisons(&mut where_clause, &tbl.columns)?;
-                            let before = tbl.rows.len();
-                            let mut kept = Vec::with_capacity(tbl.rows.len());
-                            for row in &tbl.rows {
-                                if !rls_policies.is_empty() && !row_satisfies_rls(row, &rls_policies) {
-                                    kept.push(row.clone());
-                                    continue;
+                        let deleted = db.delete_from_user_table_in(
+                            session_id,
+                            &table,
+                            move |cols| {
+                                prepare_relational_comparisons(&mut where_clause, cols)?;
+                                Ok(where_clause)
+                            },
+                            |wc, row| {
+                                if !rls_policies.is_empty() && !row_satisfies_rls(row, &rls_policies)
+                                {
+                                    return Ok(false);
                                 }
-                                let should_del = eval_bool(&where_clause, row, &ctx);
+                                let should_del = eval_bool(wc, row, &ctx);
                                 if let Some(err) = ctx.take_eval_error() {
                                     return Err(err);
                                 }
-                                if !should_del {
-                                    kept.push(row.clone());
-                                }
-                            }
-                            tbl.rows = kept;
-                            Ok(before - tbl.rows.len())
-                        })?;
+                                Ok(should_del)
+                            },
+                        )?;
                         affected += deleted;
                     }
                     AlterTableAction::Update {
@@ -8290,44 +8292,43 @@ fn execute_statement_inner_body(
                                 action_qctx,
                             )?;
                         }
-                        let updated = db.mutate_user_table_in(session_id, &table, |tbl| {
-                            prepare_relational_comparisons(&mut where_clause, &tbl.columns)?;
-                            let mut count = 0usize;
-                            let mut next_rows = Vec::with_capacity(tbl.rows.len());
-                            for row in &tbl.rows {
-                                if !rls_policies.is_empty() && !row_satisfies_rls(row, &rls_policies) {
-                                    next_rows.push(row.clone());
-                                    continue;
+                        let updated = db.update_user_table_in(
+                            session_id,
+                            &table,
+                            move |cols| {
+                                prepare_relational_comparisons(&mut where_clause, cols)?;
+                                Ok(where_clause)
+                            },
+                            |wc, row| {
+                                if !rls_policies.is_empty() && !row_satisfies_rls(row, &rls_policies)
+                                {
+                                    return Ok(None);
                                 }
-                                let matches = eval_bool(&where_clause, row, &ctx);
+                                let matches = eval_bool(wc, row, &ctx);
                                 if let Some(err) = ctx.take_eval_error() {
                                     return Err(err);
                                 }
-                                if matches {
-                                    let mut next_row = row.clone();
-                                    for (col, expr) in &assignments {
-                                        let val = eval_expr_temp(expr, row, &ctx);
-                                        if let Some(err) = ctx.take_eval_error() {
-                                            return Err(err);
-                                        }
-                                        next_row.insert(col.clone(), val);
-                                    }
-                                    if !rls_policies.is_empty()
-                                        && !row_satisfies_rls(&next_row, &rls_policies)
-                                    {
-                                        return Err(DbError::PermissionDenied(format!(
-                                            "updated row violates row-level security policy for table '{table}'"
-                                        )));
-                                    }
-                                    next_rows.push(next_row);
-                                    count += 1;
-                                } else {
-                                    next_rows.push(row.clone());
+                                if !matches {
+                                    return Ok(None);
                                 }
-                            }
-                            tbl.rows = next_rows;
-                            Ok(count)
-                        })?;
+                                let mut next_row = row.clone();
+                                for (col, expr) in &assignments {
+                                    let val = eval_expr_temp(expr, row, &ctx);
+                                    if let Some(err) = ctx.take_eval_error() {
+                                        return Err(err);
+                                    }
+                                    next_row.insert(col.clone(), val);
+                                }
+                                if !rls_policies.is_empty()
+                                    && !row_satisfies_rls(&next_row, &rls_policies)
+                                {
+                                    return Err(DbError::PermissionDenied(format!(
+                                        "updated row violates row-level security policy for table '{table}'"
+                                    )));
+                                }
+                                Ok(Some(next_row))
+                            },
+                        )?;
                         affected += updated;
                     }
                     other => {
@@ -8406,11 +8407,7 @@ fn execute_statement_inner_body(
                     "only an admin/superuser may TRUNCATE legacy user table '{name}'"
                 )));
             }
-            match db.mutate_user_table_in(session_id, &name, |tbl| {
-                let n = tbl.rows.len();
-                tbl.rows.clear();
-                Ok(n)
-            }) {
+            match db.truncate_user_table_in(session_id, &name) {
                 Ok(n) => {
                     db.bump_table_idempotency_generation(&name);
                     db.bump_data_generation();
@@ -8657,18 +8654,18 @@ fn execute_statement_inner_body(
                 db.bump_data_generation();
                 return Ok(ok_status_res("INSERT", inserted as i64, start));
             }
-            let loaded_table = {
+            let loaded_cols = {
                 let guard = db
                     .inner
                     .read()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                load_effective_table_in(&guard, session_id, &table.to_ascii_lowercase())?
+                load_effective_table_columns_in(&guard, session_id, &table.to_ascii_lowercase())?
             };
-            let Some(t) = loaded_table else {
+            let Some(t_cols) = loaded_cols else {
                 ensure_custom_table_available_for_sql(db, &table, "INSERT")?;
                 return Err(DbError::NotFound(format!("table '{table}' not found")));
             };
-            let schema_cols: Vec<String> = t.columns.into_iter().map(|c| c.name).collect();
+            let schema_cols: Vec<String> = t_cols.into_iter().map(|c| c.name).collect();
             let target_cols = if columns.is_empty() {
                 schema_cols
             } else {
@@ -8800,46 +8797,40 @@ fn execute_statement_inner_body(
                 return Ok(ok_status_res("UPDATE", updated as i64, start));
             }
             qctx.check()?;
-            let updated = db.mutate_user_table_in(session_id, &table, |tbl| {
-                prepare_user_predicate(&mut where_clause, &tbl.columns)?;
-                let mut count = 0usize;
-                let mut next_rows = Vec::with_capacity(tbl.rows.len());
-                for row in &tbl.rows {
+            let updated = db.update_user_table_in(
+                session_id,
+                &table,
+                move |cols| {
+                    prepare_user_predicate(&mut where_clause, cols)?;
+                    Ok(where_clause)
+                },
+                |wc, row| {
                     if !rls_policies.is_empty() && !row_satisfies_rls(row, &rls_policies) {
-                        next_rows.push(row.clone());
-                        continue;
+                        return Ok(None);
                     }
-                    let matches = where_clause
-                        .as_ref()
-                        .map(|w| eval_bool(w, row, &ctx))
-                        .unwrap_or(true);
+                    let matches = wc.as_ref().map(|w| eval_bool(w, row, &ctx)).unwrap_or(true);
                     if let Some(err) = ctx.take_eval_error() {
                         return Err(err);
                     }
-                    if matches {
-                        let mut next_row = row.clone();
-                        for (col, expr) in &assignments {
-                            let val = eval_expr_temp(expr, row, &ctx);
-                            if let Some(err) = ctx.take_eval_error() {
-                                return Err(err);
-                            }
-                            next_row.insert(col.clone(), val);
-                        }
-                        if !rls_policies.is_empty() && !row_satisfies_rls(&next_row, &rls_policies)
-                        {
-                            return Err(DbError::InvalidArgument(format!(
-                                "updated row violates row-level security policy for table '{table}'"
-                            )));
-                        }
-                        next_rows.push(next_row);
-                        count += 1;
-                    } else {
-                        next_rows.push(row.clone());
+                    if !matches {
+                        return Ok(None);
                     }
-                }
-                tbl.rows = next_rows;
-                Ok(count)
-            })?;
+                    let mut next_row = row.clone();
+                    for (col, expr) in &assignments {
+                        let val = eval_expr_temp(expr, row, &ctx);
+                        if let Some(err) = ctx.take_eval_error() {
+                            return Err(err);
+                        }
+                        next_row.insert(col.clone(), val);
+                    }
+                    if !rls_policies.is_empty() && !row_satisfies_rls(&next_row, &rls_policies) {
+                        return Err(DbError::InvalidArgument(format!(
+                            "updated row violates row-level security policy for table '{table}'"
+                        )));
+                    }
+                    Ok(Some(next_row))
+                },
+            )?;
             db.bump_data_generation();
             Ok(ok_status_res("UPDATE", updated as i64, start))
         }
@@ -8950,30 +8941,25 @@ fn execute_statement_inner_body(
                 db.sync_catalog_to_stateless_s3()?;
                 return Ok(ok_status_res("DELETE", deleted as i64, start));
             }
-            let deleted = db.mutate_user_table_in(session_id, &table, |tbl| {
-                prepare_user_predicate(&mut where_clause, &tbl.columns)?;
-                let before = tbl.rows.len();
-                let mut kept = Vec::with_capacity(tbl.rows.len());
-                for row in tbl.rows.drain(..) {
+            let deleted = db.delete_from_user_table_in(
+                session_id,
+                &table,
+                move |cols| {
+                    prepare_user_predicate(&mut where_clause, cols)?;
+                    Ok(where_clause)
+                },
+                |wc, row| {
                     // Rows outside this role's RLS tenant slice MUST NOT be deleted!
-                    if !rls_policies.is_empty() && !row_satisfies_rls(&row, &rls_policies) {
-                        kept.push(row);
-                        continue;
+                    if !rls_policies.is_empty() && !row_satisfies_rls(row, &rls_policies) {
+                        return Ok(false);
                     }
-                    let should_del = where_clause
-                        .as_ref()
-                        .map(|w| eval_bool(w, &row, &ctx))
-                        .unwrap_or(true);
+                    let should_del = wc.as_ref().map(|w| eval_bool(w, row, &ctx)).unwrap_or(true);
                     if let Some(err) = ctx.take_eval_error() {
                         return Err(err);
                     }
-                    if !should_del {
-                        kept.push(row);
-                    }
-                }
-                tbl.rows = kept;
-                Ok(before - tbl.rows.len())
-            })?;
+                    Ok(should_del)
+                },
+            )?;
             db.bump_data_generation();
             Ok(ok_status_res("DELETE", deleted as i64, start))
         }
@@ -10530,8 +10516,8 @@ fn execute_statement_inner_body(
                             .into_iter()
                             .map(|c| (c, "String".into()))
                             .collect()
-                    } else if let Some(ut) = load_effective_table_in(&g, session_id, &low)? {
-                        ut.columns
+                    } else if let Some(ut_cols) = load_effective_table_columns_in(&g, session_id, &low)? {
+                        ut_cols
                             .into_iter()
                             .map(|c| {
                                 let ch_ty = CustomColType::parse_ch_type(&c.col_type)
@@ -22321,10 +22307,10 @@ fn resolve_table_ref_known_cols(
             {
                 return Some(mv.columns.clone());
             }
-            if let Ok(Some(ut)) = guard.eval_lsm.get_user_table(&low)
-                && !ut.columns.is_empty()
+            if let Ok(Some(ut_cols)) = guard.eval_lsm.get_user_table_columns(&low)
+                && !ut_cols.is_empty()
             {
-                return Some(ut.columns.iter().map(|c| c.name.clone()).collect());
+                return Some(ut_cols.into_iter().map(|c| c.name).collect());
             }
         }
         None
@@ -22980,11 +22966,11 @@ fn resolve_outer_dml_cols(db: &TrajectDb, table: &str) -> Option<HashSet<String>
         );
     }
     if let Ok(guard) = db.inner.read()
-        && let Ok(Some(ut)) = guard.eval_lsm.get_user_table(&low)
-        && !ut.columns.is_empty()
+        && let Ok(Some(ut_cols)) = guard.eval_lsm.get_user_table_columns(&low)
+        && !ut_cols.is_empty()
     {
         return Some(
-            ut.columns
+            ut_cols
                 .iter()
                 .map(|c| c.name.to_ascii_lowercase())
                 .collect(),
@@ -104298,8 +104284,8 @@ fn estimate_table_rows_locked(
             if let Ok(Some(cnt)) = db.custom_tables().count_rows_fast(candidate, false) {
                 return cnt.max(1);
             }
-            if let Ok(Some(tbl)) = inner.eval_lsm.get_user_table(candidate) {
-                return (tbl.rows.len() as u64).max(1);
+            if let Ok(Some(cnt)) = inner.eval_lsm.user_table_row_count(candidate) {
+                return (cnt as u64).max(1);
             }
             1_000
         }
