@@ -4424,7 +4424,20 @@ fn handle_put_memory(
     let supersedes = val.get("supersedes").and_then(|x| x.as_str());
     match store_memory_authorized(db, principal, &val, mem, supersedes) {
         Ok(saved) => HttpResponse::json(201, saved.to_json().to_canonical_string()),
-        Err(err) => HttpResponse::error_json(err.status, &err.msg),
+        Err(err) => {
+            let mut resp = HttpResponse::error_json(err.status, &err.msg);
+            if err.is_geo_residency_violation
+                && crate::cluster::apply_level::apply_semantics_at_least(
+                    crate::cluster::apply_level::LEVEL_GEO_RESIDENCY_ENFORCEMENT,
+                )
+            {
+                resp.extra_headers.push((
+                    "X-TrajectDB-Error-Class".into(),
+                    "geo_residency_violation".into(),
+                ));
+            }
+            resp
+        }
     }
 }
 
@@ -15858,10 +15871,26 @@ fn parse_http_json_object_or_empty(req: &HttpRequest) -> std::result::Result<Jso
 }
 
 fn db_err_json_resp(e: &crate::error::DbError) -> HttpResponse {
-    HttpResponse::json(e.http_status(), e.to_json().to_canonical_string())
+    let mut resp = HttpResponse::json(e.http_status(), e.to_json().to_canonical_string());
+    if matches!(
+        e,
+        crate::error::DbError::PermissionDenied(m) if m.starts_with("geo_residency_violation:")
+    ) && crate::cluster::apply_level::apply_semantics_at_least(
+        crate::cluster::apply_level::LEVEL_GEO_RESIDENCY_ENFORCEMENT,
+    ) {
+        resp.extra_headers.push((
+            "X-TrajectDB-Error-Class".into(),
+            "geo_residency_violation".into(),
+        ));
+    }
+    resp
 }
 
 fn db_err_to_http_resp(e: crate::error::DbError) -> HttpResponse {
+    let is_geo_violation = matches!(
+        &e,
+        crate::error::DbError::PermissionDenied(m) if m.starts_with("geo_residency_violation:")
+    );
     let status = match &e {
         crate::error::DbError::InvalidArgument(msg)
             if msg.to_ascii_lowercase().contains("permission denied") =>
@@ -15870,7 +15899,18 @@ fn db_err_to_http_resp(e: crate::error::DbError) -> HttpResponse {
         }
         other => other.http_status(),
     };
-    HttpResponse::error_json(status, &e.to_string())
+    let mut resp = HttpResponse::error_json(status, &e.to_string());
+    if is_geo_violation
+        && crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_GEO_RESIDENCY_ENFORCEMENT,
+        )
+    {
+        resp.extra_headers.push((
+            "X-TrajectDB-Error-Class".into(),
+            "geo_residency_violation".into(),
+        ));
+    }
+    resp
 }
 
 fn json_opt_tenant(val: &JsonValue) -> crate::error::Result<Option<String>> {

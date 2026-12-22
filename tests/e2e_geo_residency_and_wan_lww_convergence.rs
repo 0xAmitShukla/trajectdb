@@ -2778,9 +2778,11 @@ fn test_multi_raft_3node_level2_geo_residency_cache_free_and_no_follower_halt() 
         .0,
         200
     );
-    let mcp_drift_body = r#"{"jsonrpc":"2.0","id":77,"method":"tools/call","params":{"name":"trajectdb_store_memory","arguments":{"memory_id":"mem-mcp-drift","content":"mcp-drift-ok","user_id":"u1","attributes":{"tenant_id":"us_co"}}}}"#;
+    let mcp_drift_body = r#"{"jsonrpc":"2.0","id":"cross-tenant x","method":"tools/call","params":{"name":"trajectdb_store_memory","arguments":{"memory_id":"mem-mcp-drift","content":"mcp-drift-ok","user_id":"u1","attributes":{"tenant_id":"us_co"}}}}"#;
+    let mcp_l1_body = r#"{"jsonrpc":"2.0","id":78,"method":"tools/call","params":{"name":"trajectdb_store_memory","arguments":{"memory_id":"mem-mcp-l1-control","content":"mcp-l1-ok","user_id":"u1","attributes":{"tenant_id":"us_co"}}}}"#;
     // Direct check on the stricter follower with an `Idempotency-Key`:
-    // (a) Under apply level 1, the geo error class header is NOT emitted (level-1 parity).
+    // (a) Under apply level 1, `geo_route_gate_enabled()` is false, so a distinct memory write
+    //     does not enforce the level-2 geo gate and emits no `X-TrajectDB-Error-Class`.
     // (b) Under apply level 2, BOTH attempt 1 and attempt 2 with the same `Idempotency-Key`
     //     MUST emit `X-TrajectDB-Error-Class: geo_residency_violation` and MUST NOT replay a
     //     cached headerless 200 response.
@@ -2803,7 +2805,7 @@ fn test_multi_raft_3node_level2_geo_residency_cache_free_and_no_follower_halt() 
         let _l1 = ApplyLevelScope::enter(1);
         let resp_l1 = handle_request(
             &dbs[drift_follower_idx],
-            &make_mcp_req(admin_key, mcp_drift_body, Some("mcp-geo-l1-key")),
+            &make_mcp_req(admin_key, mcp_l1_body, Some("mcp-geo-l1-key")),
         );
         assert_eq!(resp_l1.status, 200);
         assert!(
@@ -2811,7 +2813,7 @@ fn test_multi_raft_3node_level2_geo_residency_cache_free_and_no_follower_halt() 
                 k.eq_ignore_ascii_case("X-TrajectDB-Error-Class")
                     && v == "geo_residency_violation"
             }),
-            "level-1 apply must NOT tag MCP geo refusal with X-TrajectDB-Error-Class"
+            "level-1 apply must NOT tag MCP memory reply with X-TrajectDB-Error-Class"
         );
     }
     for attempt in 1..=2 {
@@ -2836,8 +2838,9 @@ fn test_multi_raft_3node_level2_geo_residency_cache_free_and_no_follower_halt() 
         );
     }
 
-    // Replicated Multi-Raft proposal WITH `Idempotency-Key` header: leader accepts (200),
-    // stricter follower halts cleanly on first apply AND stays halted across Raft retries!
+    // Replicated Multi-Raft proposal WITH `Idempotency-Key` AND caller-echoed JSON-RPC
+    // `"id": "cross-tenant x"`: leader accepts (200), stricter follower halts cleanly on first
+    // apply AND stays halted across Raft retries (never fooled by echoed `"cross-tenant "`).
     let mut mcp_drift_hdrs = BTreeMap::new();
     mcp_drift_hdrs.insert("content-type".into(), "application/json".into());
     mcp_drift_hdrs.insert("idempotency-key".into(), "mcp-geo-drift-key-1".into());
@@ -2901,6 +2904,51 @@ fn test_multi_raft_3node_level2_geo_residency_cache_free_and_no_follower_halt() 
         "halted follower must NOT advance past idx_mcp_drift ({idx_mcp_drift}) on retry, got {}",
         st_after_retry.last_applied
     );
+
+    // 8g. Structured-route HTTP 403 echo bypass guard: on the second follower, enable
+    //     default-deny for unregistered tenants while the leader leaves it off. A write to
+    //     `POST /api/v1/memories` carrying `tenant_id: "cross-tenant x"` succeeds on the leader
+    //     (201) and returns HTTP 403 (`unregistered tenant 'cross-tenant x' denied`) tagged
+    //     `X-TrajectDB-Error-Class: geo_residency_violation` on the stricter follower, which
+    //     MUST halt apply rather than treating the echoed `"cross-tenant "` text as a
+    //     deterministic RLS conflict.
+    let drift_follower_2 = (0..3)
+        .find(|&i| i != leader_idx && i != drift_follower_idx)
+        .expect("second follower exists");
+    dbs[drift_follower_2]
+        .set_geo_default_deny_unregistered(true)
+        .expect("enable default-deny on second follower");
+    let xt_mem_body = r#"{"memory_id":"mem-xt-drift-403","content":"xt-ok","user_id":"u1","attributes":{"tenant_id":"cross-tenant x"}}"#;
+    let (idx_xt_mem, rec_xt_mem) = propose_http("/api/v1/memories", xt_mem_body);
+    assert_eq!(
+        rec_xt_mem.http_status,
+        Some(201),
+        "leader must accept POST /api/v1/memories for unregistered tenant 'cross-tenant x': {rec_xt_mem:?}"
+    );
+    let dl_drift2 = Instant::now() + Duration::from_secs(8);
+    loop {
+        let st = nodes[drift_follower_2]
+            .shard_status(0)
+            .expect("second drift follower status");
+        if let Some(ref err_msg) = st.last_apply_error {
+            assert!(
+                err_msg.contains("geo_residency_violation"),
+                "stricter follower 2 must halt with geo_residency_violation on HTTP 403 with tenant 'cross-tenant x', got: {err_msg}"
+            );
+            assert!(
+                st.last_applied < idx_xt_mem,
+                "halted follower 2 must NOT advance past idx_xt_mem ({idx_xt_mem}), got {}",
+                st.last_applied
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < dl_drift2,
+            "timed out waiting for stricter follower 2 ({drift_follower_2}) to halt on HTTP 403 geo refusal (last_applied={}, target={idx_xt_mem})",
+            st.last_applied
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
 
     for n in nodes {
         n.stop();

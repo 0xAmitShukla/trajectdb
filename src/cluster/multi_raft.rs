@@ -5888,16 +5888,18 @@ fn classify_local_http_write_response(
                 ) =>
             {
                 // Geo-residency refusals depend on node-local residency policy (not ordered by the
-                // Raft log). Even when wrapped in an HTTP 200 JSON-RPC envelope (MCP tools/call),
-                // a follower whose policy is stricter than the leader's MUST halt apply instead of
-                // silently advancing and diverging from the leader (at apply level 2+).
-                let detail = body_str
-                    .clone()
-                    .unwrap_or_else(|| String::from_utf8_lossy(&resp.body).into_owned());
-                return Err(DbError::PermissionDenied(format!(
-                    "Multi-Raft LocalHttpWrite {method} {path} refused by local geo residency policy (HTTP {}): {detail}",
-                    resp.status
-                )));
+                // Raft log). On any non-proposing replica (follower), return a fixed Storage-class
+                // error containing no caller-controlled body text so `from_apply_error` ALWAYS
+                // halts apply (even if caller-supplied JSON-RPC `id` or `tenant_id` echoes strings
+                // like `"cross-tenant "` or `"belongs to another tenant"`). On the proposing
+                // leader, record and return the original client refusal reply unchanged.
+                if !is_locally_proposed {
+                    return Err(DbError::Storage(format!(
+                        "Multi-Raft LocalHttpWrite {method} {path} refused by node-local geo residency policy (geo_residency_violation, HTTP {})",
+                        resp.status
+                    )));
+                }
+                return Ok(());
             }
             "not_found" if !is_locally_proposed => {
                 return Err(DbError::NotFound(format!(
