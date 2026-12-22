@@ -7939,6 +7939,7 @@ impl MerkleDagStore {
     }
 
     fn stage_chunk_for_solid(&mut self, hash: Hash256, raw: &[u8]) -> Result<u64> {
+        self.unmark_erased_journal_hash(&hash);
         let target_bytes = self.solid_block_target_bytes();
         let should_flush = {
             let mut idx = self
@@ -8182,6 +8183,9 @@ impl MerkleDagStore {
             }
             (idx_w.chunks.len(), idx_w.nodes.len())
         };
+        for &(h, _, _) in &pre.toc_entries {
+            self.unmark_erased_journal_hash(&h);
+        }
         self.stats.total_physical_bytes += entry_len;
         self.refresh_index_stats(ram_chunks, ram_nodes);
         self.spill_if_needed()?;
@@ -8246,6 +8250,7 @@ impl MerkleDagStore {
             idx_w.cache_insert(hash, raw.to_vec());
             (idx_w.chunks.len(), idx_w.nodes.len())
         };
+        self.unmark_erased_journal_hash(&hash);
         self.stats.total_physical_bytes += entry_len;
         self.refresh_index_stats(ram_chunks, ram_nodes);
         self.spill_if_needed()?;
@@ -8272,6 +8277,7 @@ impl MerkleDagStore {
         if self.remote_store.is_some() {
             self.pending_remote_dags.push((node.node_hash, rec));
         }
+        self.unmark_erased_journal_hash(&node.node_hash);
         self.stats.total_physical_bytes += 109;
         Ok(())
     }

@@ -86,10 +86,11 @@ pub(super) struct ReclaimState {
     reclaim_rescued: HashSet<Hash256>,
     // Append-only journal of hashes physically reclaimed by GDPR sweeps (`dropped_purge`)
     // within the current `lww_reclaim.epoch`. Populated only at sweep publish time (never in
-    // `queue_purge`, while `chunks/purge.pending` blocks BASE merging) so content-shared hashes
-    // kept live for other users are never excluded, and used by `RESTORE PITR ... BASE` to
-    // exclude physically erased GDPR chunks while still merging unrelated LWW-reclaimed chunks.
+    // `queue_purge`, while `chunks/purge.pending` blocks BASE merging) and pruned if a later
+    // write legitimately re-creates identical content, so content-shared and re-created hashes
+    // remain recoverable via `RESTORE PITR ... BASE` while unreferenced GDPR drops stay excluded.
     erased_journal: HashSet<Hash256>,
+    erased_journal_dirty: bool,
     // Pre-existing unreferenced ("orphan") independent uploads captured on first writable open
     // of an older store. Stored outside `chunks/` so routine LWW sweeps never delete them even
     // if a later span deduplicates against the same bytes, while explicit GDPR erasures stay
@@ -773,7 +774,42 @@ impl MerkleDagStore {
         let standalone_path = self.dir.join(STANDALONE);
         Self::append_pin_records_path(&standalone_path, &mut self.reclaim.new_pins)?;
         let reclaim_path = self.dir.with_file_name(RECLAIM_PENDING);
-        Self::append_pin_records_path(&reclaim_path, &mut self.reclaim.new_reclaim_pending)
+        Self::append_pin_records_path(&reclaim_path, &mut self.reclaim.new_reclaim_pending)?;
+        if self.reclaim.erased_journal_dirty {
+            let erased_path = self.dir.with_file_name(LWW_ERASED);
+            if self.reclaim.erased_journal.is_empty() {
+                if erased_path.try_exists()? {
+                    fs::remove_file(&erased_path)?;
+                    if let Some(parent) = erased_path.parent().filter(|p| !p.as_os_str().is_empty())
+                    {
+                        crate::storage::kernel_io::sync_dir(parent)?;
+                    }
+                }
+            } else {
+                let bytes: Vec<u8> = self
+                    .reclaim
+                    .erased_journal
+                    .iter()
+                    .copied()
+                    .flat_map(hash_record)
+                    .collect();
+                atomic_write_bytes(&erased_path, &bytes)?;
+                if let Some(parent) = erased_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    crate::storage::kernel_io::sync_dir(parent)?;
+                }
+            }
+            self.reclaim.erased_journal_dirty = false;
+        }
+        Ok(())
+    }
+
+    /// Prune a hash from `erased_journal` when a later write legitimately re-creates or
+    /// re-references content-identical bytes/DAG nodes, scheduling an atomic rewrite of
+    /// `lww_reclaim.erased` on the next `flush_pins()`.
+    pub(super) fn unmark_erased_journal_hash(&mut self, hash: &Hash256) {
+        if self.reclaim.erased_journal.remove(hash) {
+            self.reclaim.erased_journal_dirty = true;
+        }
     }
 
     fn append_pin_records_path(path: &Path, buf: &mut Vec<u8>) -> Result<()> {
@@ -1015,6 +1051,7 @@ impl MerkleDagStore {
         cap: usize,
         after_epoch_seal: impl FnOnce() -> Result<()>,
     ) -> Result<Option<[u8; 16]>> {
+        self.flush_pins()?;
         let mut newly = Vec::new();
         let mut seen = HashSet::new();
         for h in hashes {
@@ -1034,6 +1071,7 @@ impl MerkleDagStore {
             let next_epoch =
                 rotate_lww_epoch_and_clear_erased_with(&self.dir, after_epoch_seal)?;
             self.reclaim.erased_journal.clear();
+            self.reclaim.erased_journal_dirty = false;
             return Ok(Some(next_epoch));
         }
         let mut buf = Vec::with_capacity(newly.len() * 36);
@@ -1150,12 +1188,13 @@ impl MerkleDagStore {
     /// 3. `src`'s `lww_reclaim.epoch` is sealed to `src/chunks` (valid OS file identity,
     ///    `chunks/repacked` consistency, and anchor pack/DAG prefix fingerprints) and
     ///    `src/lww_reclaim.erased` (if present) passes full CRC validation, and
-    /// 4. Either `backup/lww_reclaim.epoch` matches `src/lww_reclaim.epoch` (with any
-    ///    `backup/chunks/purge.pending` also passing strict CRC validation, so
-    ///    `merge_missing_from_excluding` excludes every hash in `src/lww_reclaim.erased` and
-    ///    `backup/chunks/purge.pending`), OR `backup` predates this release (no
-    ///    `backup/lww_reclaim.epoch`) and neither `src` nor `backup` has ever run a GDPR repack
-    ///    (`chunks/repacked` absent on both, and `backup/chunks/purge.pending` absent).
+    /// 4. Either `backup/lww_reclaim.epoch` matches `src/lww_reclaim.epoch` (so
+    ///    `merge_missing_from_excluding` excludes every hash in `src/lww_reclaim.erased`, which
+    ///    records all physically dropped GDPR hashes in this epoch without excluding
+    ///    content-shared hashes that were kept live from any `backup/chunks/purge.pending`),
+    ///    OR `backup` predates this release (no `backup/lww_reclaim.epoch`) and neither `src`
+    ///    nor `backup` has ever run a GDPR repack (`chunks/repacked` absent on both, and
+    ///    `backup/chunks/purge.pending` absent).
     pub(crate) fn can_merge_base_backup_chunks(src: &Path, backup: &Path) -> Result<bool> {
         if !src.join(LWW_REPACKED).try_exists()? {
             return Ok(false);
@@ -1175,12 +1214,7 @@ impl MerkleDagStore {
             return Ok(false);
         };
         match read_lww_epoch(&backup.join(LWW_EPOCH))? {
-            Some(bak_epoch) => {
-                if bak_epoch != src_epoch {
-                    return Ok(false);
-                }
-                Ok(read_hashes(&bak_chunks.join(PENDING)).is_ok())
-            }
+            Some(bak_epoch) => Ok(bak_epoch == src_epoch),
             None => Ok(!src_chunks.join(REPACKED).try_exists()?
                 && !bak_chunks.join(REPACKED).try_exists()?
                 && !bak_chunks.join(PENDING).try_exists()?),
@@ -1194,17 +1228,25 @@ impl MerkleDagStore {
     }
 
     /// Merge chunks and DAG nodes present in `other_dir` that are missing from this store,
-    /// never merging any hash present in `other_dir/purge.pending` or `excluded`.
+    /// never merging any hash present in `excluded`.
+    ///
+    /// Intentionally does NOT read `other_dir/purge.pending`: `queue_purge` writes the erased
+    /// user's full expanded closure (including content-shared hashes still live for other users)
+    /// into `chunks/purge.pending`. For same-epoch `RESTORE PITR ... BASE`,
+    /// `can_merge_base_backup_chunks` already fails closed while `src/chunks/purge.pending`
+    /// exists, and once the GDPR sweep publishes, every hash actually physically dropped in this
+    /// epoch is recorded in `src/lww_reclaim.erased` (`excluded`), while content-shared hashes
+    /// kept live for other users remain mergeable. For pre-release backups without
+    /// `lww_reclaim.epoch`, `can_merge_base_backup_chunks` requires `backup/chunks/purge.pending`
+    /// to be absent.
     pub(crate) fn merge_missing_from_excluding(
         &mut self,
         other_dir: &Path,
-        extra_excluded: &HashSet<Hash256>,
+        excluded: &HashSet<Hash256>,
     ) -> Result<usize> {
         if !other_dir.is_dir() {
             return Ok(0);
         }
-        let mut excluded = read_hashes(&other_dir.join(PENDING))?;
-        excluded.extend(extra_excluded.iter().copied());
         let other = Self::open_with_pin_recovery(
             other_dir,
             self.key_ring.clone(),
@@ -1543,6 +1585,7 @@ impl MerkleDagStore {
 
     pub(crate) fn reference_payload(&mut self, hash: &Hash256) {
         self.reclaim.erased.remove(hash);
+        self.unmark_erased_journal_hash(hash);
         if let Some(watch) = &self.reclaim.reclaim_watch
             && watch.contains(hash)
         {
@@ -1726,6 +1769,7 @@ impl MerkleDagStore {
             } else {
                 rotate_lww_epoch_and_clear_erased(&self.dir)?;
                 self.reclaim.erased_journal.clear();
+                self.reclaim.erased_journal_dirty = false;
             }
         }
         Ok(())

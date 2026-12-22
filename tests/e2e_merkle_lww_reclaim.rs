@@ -2166,9 +2166,13 @@ fn pitr_base_restore_preserves_content_shared_chunks_and_dag_after_gdpr_and_lww_
         lsn_before_bob_del,
         None,
     );
+    let err_msg = err_pre_bob
+        .expect_err("restoring before DELETE USER bob must refuse to resurrect Bob's unshared erased payloads")
+        .to_string()
+        .to_ascii_lowercase();
     assert!(
-        err_pre_bob.is_err(),
-        "restoring before DELETE USER bob must refuse to resurrect Bob's unshared erased payloads"
+        err_msg.contains("not found") || err_msg.contains("missing"),
+        "expected missing-payload hydration error for erased Bob payload, got: {err_msg}"
     );
     assert!(!restored_pre_bob.exists());
 
@@ -2210,5 +2214,326 @@ fn pitr_base_restore_preserves_content_shared_chunks_and_dag_after_gdpr_and_lww_
         "Bob's unshared erased DAG node must NOT be merged from backup"
     );
     assert!(restored.verify_integrity()?.is_healthy());
+    drop(restored);
+    // Verify at the physical chunk-store layer (independent of replayed DELETE USER visibility)
+    // that Bob's unshared erased payloads were never merged into `restored_ok/chunks/`.
+    let restored_merkle = MerkleDagStore::open(restored_ok.join("chunks"))?;
+    assert!(
+        restored_merkle.read_blob(bob_unique_out).is_err(),
+        "Bob's unshared erased output chunk must be physically absent from restored chunks/"
+    );
+    assert!(
+        restored_merkle.reconstruct_messages(bob_unique_dag).is_err(),
+        "Bob's unshared erased DAG node must be physically absent from restored chunks/"
+    );
+    Ok(())
+}
+
+/// Regression test: a `BACKUP TO B` taken *while* `chunks/purge.pending` exists (after
+/// `DELETE USER bob`, before GDPR `VACUUM` runs) captures Bob's full expanded closure—including
+/// hashes content-shared with Alice—in `B/chunks/purge.pending`. Once GDPR `VACUUM` keeps those
+/// shared hashes live for Alice (recording only Bob's unshared `dropped_purge` in
+/// `src/lww_reclaim.erased`) and a later LWW `VACUUM` reclaims Alice's superseded `X=v1`,
+/// `RESTORE PITR ... BASE B` MUST still merge the shared hashes from `B` (not blindly exclude
+/// `B/chunks/purge.pending`) while keeping Bob's unshared erased payloads physically excluded.
+#[test]
+fn pitr_base_backup_taken_during_pending_purge_preserves_content_shared_hashes() -> Result<()> {
+    let f = Fixture::new("lww_pitr_base_pending_purge_backup");
+    fs::create_dir_all(&f.0)?;
+    let src_dir = f.0.join("src");
+    let backup_dir = f.0.join("backup_pending_purge");
+    let restored_ok = f.0.join("restored_alice_x_v1");
+
+    let mut cfg = DbConfig::new(&src_dir);
+    cfg.auto_sketch_embeddings = false;
+    cfg.copy_allowed_dir = Some(f.0.clone());
+
+    let tid_x = TraceId::new_random();
+    let sid_x = SpanId::new_random();
+    let tid_anchor = TraceId::new_random();
+    let sid_anchor = SpanId::new_random();
+    let tid_post_bak = TraceId::new_random();
+    let sid_post_bak = SpanId::new_random();
+    let tid_bob_shared = TraceId::new_random();
+    let sid_bob_shared = SpanId::new_random();
+    let tid_bob_unique = TraceId::new_random();
+    let sid_bob_unique = SpanId::new_random();
+
+    let mut x_v1 = make_lww_span(tid_x, sid_x, 20, 1, 24, 12);
+    x_v1.user_id = "alice".into();
+    let mut x_v2 = make_lww_span(tid_x, sid_x, 20, 2, 24, 12);
+    x_v2.user_id = "alice".into();
+
+    let mut bob_shared = make_lww_span(tid_bob_shared, sid_bob_shared, 20, 1, 24, 12);
+    bob_shared.user_id = "bob".into();
+    bob_shared.output_text = x_v1.output_text.clone();
+    bob_shared.input_messages = x_v1.input_messages.clone();
+
+    let mut bob_unique = make_lww_span(tid_bob_unique, sid_bob_unique, 21, 1, 24, 12);
+    bob_unique.user_id = "bob".into();
+
+    let mut anchor = make_lww_span(tid_anchor, sid_anchor, 22, 1, 24, 12);
+    anchor.user_id = "anchor".into();
+
+    let mut post_bak = make_lww_span(tid_post_bak, sid_post_bak, 23, 1, 24, 12);
+    post_bak.user_id = "anchor".into();
+
+    let (target_lsn, bob_unique_out, bob_unique_dag) = {
+        let db = TrajectDb::open(cfg.clone())?;
+
+        // WAL segment #1 holds Alice X=v1 + Bob's shared & unique spans.
+        db.ingest_spans_lww(vec![x_v1.clone(), bob_shared.clone(), bob_unique.clone()])?;
+        db.flush()?;
+        let logs_through_shared = list_wal_archive_files(&src_dir)?;
+        assert!(!logs_through_shared.is_empty());
+
+        let x_v1_stored = db.get_trace_spans(&tid_x)?[0].clone();
+        let shared_out = x_v1_stored.output_blob_ref.expect("shared output");
+        let shared_dag = x_v1_stored.context_dag_head.expect("shared dag");
+        let bob_shared_stored = db.get_trace_spans(&tid_bob_shared)?[0].clone();
+        assert_eq!(bob_shared_stored.output_blob_ref, Some(shared_out));
+        assert_eq!(bob_shared_stored.context_dag_head, Some(shared_dag));
+        let bob_unique_stored = db.get_trace_spans(&tid_bob_unique)?[0].clone();
+        let b_out = bob_unique_stored.output_blob_ref.expect("bob unique out");
+        let b_dag = bob_unique_stored.context_dag_head.expect("bob unique dag");
+
+        // WAL segment #2 holds lineage anchor + `DELETE USER 'bob'` (leaving purge.pending!).
+        db.ingest_spans_lww(vec![anchor.clone()])?;
+        db.delete_user_data("bob")?;
+        assert!(src_dir.join("chunks").join("purge.pending").is_file());
+
+        // Take BACKUP TO B *while* chunks/purge.pending exists (it contains `shared_out` & `shared_dag`!).
+        db.backup_to(&backup_dir)?;
+        assert!(
+            backup_dir.join("chunks").join("purge.pending").is_file(),
+            "test precondition: backup B must capture chunks/purge.pending"
+        );
+
+        // Write a post-backup span so RESTORE PITR exercises WAL replay after `base_lsn`.
+        db.ingest_spans_lww(vec![post_bak.clone()])?;
+        db.flush()?;
+        let lsn_target = db.wal_last_lsn();
+
+        // GDPR VACUUM keeps shared hashes live for Alice and drops only Bob's unshared hashes.
+        let vac_gdpr = db.vacuum()?;
+        assert_eq!(
+            vac_gdpr.get("merkle_reclaim").and_then(JsonValue::as_str),
+            Some("reclaimed_local")
+        );
+        assert!(!src_dir.join("chunks").join("purge.pending").exists());
+        assert!(db.read_multimodal_blob(b_out).is_err());
+        assert!(db.read_multimodal_blob(shared_out).is_ok());
+        assert!(db.reconstruct_messages(shared_dag).is_ok());
+
+        // Alice rewrites X to v2, WAL segment #1 rotates out, routine LWW VACUUM reclaims shared hashes.
+        db.ingest_spans_lww(vec![x_v2.clone()])?;
+        db.flush()?;
+        db.query("OPTIMIZE TABLE spans")?;
+        for old_wal in &logs_through_shared {
+            if old_wal.exists() {
+                fs::remove_file(old_wal)?;
+            }
+        }
+        let vac_lww = db.vacuum()?;
+        assert_eq!(
+            vac_lww.get("merkle_reclaim").and_then(JsonValue::as_str),
+            Some("reclaimed_local")
+        );
+        assert!(db.read_multimodal_blob(shared_out).is_err());
+        assert!(db.reconstruct_messages(shared_dag).is_err());
+        drop(db);
+        (lsn_target, b_out, b_dag)
+    };
+
+    TrajectDb::restore_point_in_time_from_backup_with_keyring(
+        &src_dir,
+        &backup_dir,
+        &restored_ok,
+        target_lsn,
+        None,
+    )?;
+    let mut rcfg = DbConfig::new(&restored_ok);
+    rcfg.auto_sketch_embeddings = false;
+    let restored = TrajectDb::open(rcfg)?;
+    let got_x = restored.get_trace_spans_hydrated(&tid_x)?;
+    assert_eq!(got_x.len(), 1);
+    assert_eq!(got_x[0].output_text, x_v1.output_text);
+    assert_eq!(got_x[0].input_messages, x_v1.input_messages);
+    assert_eq!(
+        restored.get_trace_spans_hydrated(&tid_post_bak)?[0].output_text,
+        post_bak.output_text
+    );
+    assert!(restored.get_trace_spans(&tid_bob_unique)?.is_empty());
+    assert!(restored.verify_integrity()?.is_healthy());
+    drop(restored);
+
+    let restored_merkle = MerkleDagStore::open(restored_ok.join("chunks"))?;
+    assert!(
+        restored_merkle.read_blob(bob_unique_out).is_err(),
+        "Bob's unshared erased output chunk must stay physically excluded"
+    );
+    assert!(
+        restored_merkle.reconstruct_messages(bob_unique_dag).is_err(),
+        "Bob's unshared erased DAG node must stay physically excluded"
+    );
+    Ok(())
+}
+
+/// Regression test: if Bob is the sole holder of content-addressed chunks and multi-message DAG
+/// nodes (e.g. a shared system prompt prefix + output), Bob is GDPR-erased and swept (recording
+/// those hashes in `lww_reclaim.erased`), and later Alice writes byte-identical content (re-interning
+/// those hashes), `lww_reclaim.erased` MUST durably prune the re-created hashes (across restart)
+/// so a subsequent same-epoch `BACKUP` + Alice overwrite + LWW `VACUUM` + `RESTORE PITR ... BASE`
+/// succeeds for Alice's live LSN while Bob's unshared erased payloads remain physically excluded.
+#[test]
+fn pitr_base_restore_succeeds_after_gdpr_erased_content_is_recreated_by_another_user()
+-> Result<()> {
+    let f = Fixture::new("lww_pitr_base_recreated_gdpr_hash");
+    fs::create_dir_all(&f.0)?;
+    let src_dir = f.0.join("src");
+    let backup_dir = f.0.join("backup_after_recreate");
+    let restored_ok = f.0.join("restored_alice_v1");
+
+    let mut cfg = DbConfig::new(&src_dir);
+    cfg.auto_sketch_embeddings = false;
+    cfg.copy_allowed_dir = Some(f.0.clone());
+
+    let tid_bob_prompt = TraceId::new_random();
+    let sid_bob_prompt = SpanId::new_random();
+    let tid_bob_other = TraceId::new_random();
+    let sid_bob_other = SpanId::new_random();
+    let tid_alice = TraceId::new_random();
+    let sid_alice = SpanId::new_random();
+    let tid_anchor = TraceId::new_random();
+    let sid_anchor = SpanId::new_random();
+
+    let shared_msgs = vec![
+        ChatMessage::new(
+            "system",
+            format!("sys-prompt-{}", pseudo_payload(777_001, 16)),
+        ),
+        ChatMessage::new("user", format!("user-turn-{}", pseudo_payload(777_002, 16))),
+    ];
+    let shared_output = format!("shared-out-{}", pseudo_payload(777_003, 24));
+
+    let mut bob_prompt = make_lww_span(tid_bob_prompt, sid_bob_prompt, 30, 1, 24, 12);
+    bob_prompt.user_id = "bob".into();
+    bob_prompt.input_messages = shared_msgs.clone();
+    bob_prompt.output_text = shared_output.clone();
+
+    let mut bob_other = make_lww_span(tid_bob_other, sid_bob_other, 31, 1, 24, 12);
+    bob_other.user_id = "bob".into();
+
+    let mut alice_v1 = make_lww_span(tid_alice, sid_alice, 32, 1, 24, 12);
+    alice_v1.user_id = "alice".into();
+    alice_v1.input_messages = shared_msgs.clone();
+    alice_v1.output_text = shared_output.clone();
+
+    let mut alice_v2 = make_lww_span(tid_alice, sid_alice, 32, 2, 24, 12);
+    alice_v2.user_id = "alice".into();
+
+    let mut anchor = make_lww_span(tid_anchor, sid_anchor, 33, 1, 24, 12);
+    anchor.user_id = "anchor".into();
+
+    let (lsn_alice_v1, bob_other_out, bob_other_dag) = {
+        let db = TrajectDb::open(cfg.clone())?;
+
+        // 1. Bob is the sole holder of `shared_msgs` (2-node DAG) + `shared_output` + `bob_other`.
+        db.ingest_spans_lww(vec![bob_prompt.clone(), bob_other.clone()])?;
+        db.flush()?;
+        let bp_stored = db.get_trace_spans(&tid_bob_prompt)?[0].clone();
+        let prompt_out = bp_stored.output_blob_ref.expect("prompt out");
+        let prompt_dag = bp_stored.context_dag_head.expect("prompt dag");
+        let bo_stored = db.get_trace_spans(&tid_bob_other)?[0].clone();
+        let b_other_out = bo_stored.output_blob_ref.expect("bob other out");
+        let b_other_dag = bo_stored.context_dag_head.expect("bob other dag");
+
+        // 2. GDPR-erase Bob and VACUUM so ALL of Bob's hashes enter `lww_reclaim.erased`.
+        db.delete_user_data("bob")?;
+        let vac_gdpr = db.vacuum()?;
+        assert_eq!(
+            vac_gdpr.get("merkle_reclaim").and_then(JsonValue::as_str),
+            Some("reclaimed_local")
+        );
+        assert!(db.read_multimodal_blob(prompt_out).is_err());
+        assert!(db.reconstruct_messages(prompt_dag).is_err());
+        assert!(db.read_multimodal_blob(b_other_out).is_err());
+        assert!(src_dir.join("lww_reclaim.erased").is_file());
+        let ep = fs::read(src_dir.join("lww_reclaim.epoch"))?;
+
+        // 3. Alice later writes byte-identical `shared_msgs` + `shared_output` (re-interning
+        //    the output chunk, both message chunks, and both DAG nodes).
+        db.ingest_spans_lww(vec![alice_v1.clone()])?;
+        db.flush()?;
+        let alice_stored = db.get_trace_spans(&tid_alice)?[0].clone();
+        assert_eq!(alice_stored.output_blob_ref, Some(prompt_out));
+        assert_eq!(alice_stored.context_dag_head, Some(prompt_dag));
+        let logs_through_alice_v1 = list_wal_archive_files(&src_dir)?;
+        drop(db);
+
+        // 4. Reopen across restart to verify `lww_reclaim.erased` pruning is durable on disk.
+        let db = TrajectDb::open(cfg.clone())?;
+        assert_eq!(fs::read(src_dir.join("lww_reclaim.epoch"))?, ep);
+        db.ingest_spans_lww(vec![anchor.clone()])?;
+        db.flush()?;
+        db.backup_to(&backup_dir)?;
+        let lsn_v1 = db.wal_last_lsn();
+
+        // 5. Alice rewrites to v2, WAL holding Alice v1 rotates out, routine LWW VACUUM drops
+        //    the re-created chunks & DAG nodes.
+        db.ingest_spans_lww(vec![alice_v2.clone()])?;
+        db.flush()?;
+        db.query("OPTIMIZE TABLE spans")?;
+        for old_wal in &logs_through_alice_v1 {
+            if old_wal.exists() {
+                fs::remove_file(old_wal)?;
+            }
+        }
+        let vac_lww = db.vacuum()?;
+        assert_eq!(
+            vac_lww.get("merkle_reclaim").and_then(JsonValue::as_str),
+            Some("reclaimed_local")
+        );
+        assert_eq!(fs::read(src_dir.join("lww_reclaim.epoch"))?, ep);
+        assert!(db.read_multimodal_blob(prompt_out).is_err());
+        assert!(db.reconstruct_messages(prompt_dag).is_err());
+        drop(db);
+        (lsn_v1, b_other_out, b_other_dag)
+    };
+
+    // 6. RESTORE PITR ... BASE to `lsn_alice_v1` MUST SUCCEED and hydrate Alice's full 2-turn
+    //    context DAG and output text cleanly, while `bob_other` stays physically excluded!
+    TrajectDb::restore_point_in_time_from_backup_with_keyring(
+        &src_dir,
+        &backup_dir,
+        &restored_ok,
+        lsn_alice_v1,
+        None,
+    )?;
+    let mut rcfg = DbConfig::new(&restored_ok);
+    rcfg.auto_sketch_embeddings = false;
+    let restored = TrajectDb::open(rcfg)?;
+    let got_alice = restored.get_trace_spans_hydrated(&tid_alice)?;
+    assert_eq!(got_alice.len(), 1);
+    assert_eq!(got_alice[0].output_text, shared_output);
+    assert_eq!(got_alice[0].input_messages, shared_msgs);
+    assert_eq!(
+        restored.get_trace_spans_hydrated(&tid_anchor)?[0].output_text,
+        anchor.output_text
+    );
+    assert!(restored.get_trace_spans(&tid_bob_prompt)?.is_empty());
+    assert!(restored.get_trace_spans(&tid_bob_other)?.is_empty());
+    assert!(restored.verify_integrity()?.is_healthy());
+    drop(restored);
+
+    let restored_merkle = MerkleDagStore::open(restored_ok.join("chunks"))?;
+    assert!(
+        restored_merkle.read_blob(bob_other_out).is_err(),
+        "Bob's unshared erased output chunk must remain physically excluded"
+    );
+    assert!(
+        restored_merkle.reconstruct_messages(bob_other_dag).is_err(),
+        "Bob's unshared erased DAG node must remain physically excluded"
+    );
     Ok(())
 }
