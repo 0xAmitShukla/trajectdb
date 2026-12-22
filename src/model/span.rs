@@ -672,11 +672,13 @@ pub struct Span {
     pub tags: Vec<String>,
     pub attributes: BTreeMap<String, JsonValue>,
     pub events: Vec<SpanEvent>,
-    /// Transient in-memory alert tenant override populated by `validate_span_write_scope` when
-    /// a writer's enforced span policies include a non-empty-value empty-column policy (which is
-    /// omitted from `__trajectdb_rls_scope` to preserve LWW key compatibility). Never serialized
-    /// to WAL, segments, public JSON, or `attributes`, and never affects `SpanLwwKey`; carried
-    /// only across trusted internal replication JSON (`to_internal_json` / `from_internal_json`).
+    /// Transient in-memory alert tenant override populated by `validate_span_write_scope` (for
+    /// writers carrying an empty-column policy, which is omitted from `__trajectdb_rls_scope` to
+    /// preserve LWW key compatibility) and by `write_spans_to_branch_as_role` (for policy-stamped
+    /// branch overlay spans). Never serialized to WAL, segments, public JSON, or `attributes`, and
+    /// never affects `SpanLwwKey`; carried only across trusted internal replication JSON
+    /// (`to_internal_json` / `from_internal_json`) and on-disk branch catalog JSON
+    /// (`BranchMeta::to_catalog_json` / `span_from_catalog_json`).
     #[doc(hidden)]
     pub rls_alert_tenant_override: Option<Option<String>>,
 }

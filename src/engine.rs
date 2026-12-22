@@ -39915,6 +39915,23 @@ impl TrajectDb {
                 self.ingest_spans_lww_inner(spans, &write_policies, SpanWriteSource::Versioned)?;
             return Ok(live_ids);
         }
+        // On-disk branch overlays reload through public `Span::from_json`, which strips
+        // `__trajectdb_rls_scope` so persisted LWW keys remain unchanged from `dev`. Resolve the
+        // authoritative policy-derived alert tenant now for any policy-stamped overlay span so
+        // `BranchMeta::to_catalog_json` preserves it across restarts before `merge_branch`.
+        if spans
+            .iter()
+            .any(|sp| sp.rls_alert_tenant_override.is_none() && sp.rls_tenant_scope().is_some())
+        {
+            let alert_oidc_col = self.configured_oidc_tenant_col();
+            for sp in &mut spans {
+                if sp.rls_alert_tenant_override.is_none() && sp.rls_tenant_scope().is_some() {
+                    sp.rls_alert_tenant_override = Some(
+                        span_alert_tenant_id(sp, alert_oidc_col.as_deref()).map(Cow::into_owned),
+                    );
+                }
+            }
+        }
         let ids: Vec<(TraceId, SpanId)> = spans.iter().map(|s| (s.trace_id, s.span_id)).collect();
         self.branches.write_spans_to_branch(branch, tenant_id, spans)?;
         self.bump_data_generation();
@@ -53506,9 +53523,10 @@ mod tests {
         }
 
         // 2. Branch overlay persistence across restart + merge_branch:
-        // Both sole `'' = 'Y'` (`Some(Some("Y"))`) and `region = 'X' + '' = 'Y'` (`Some(None)`)
-        // survive branch catalog serialization across a restart and preserve exact alert routing
-        // when merged into `main`.
+        // Policy-scoped overlay spans — sole `'' = 'Y'`, `region = 'X' + '' = 'Y'`, ordinary
+        // `project_id = 'PROJ_A'`, sole custom `region = 'X'`, and multi-custom `region = 'X' +
+        // team = 'Z'` — preserve exact alert routing across a restart while keeping persisted
+        // `__trajectdb_rls_scope` / `SpanLwwKey` identical to `dev`.
         let dir_br = std::env::temp_dir().join(format!(
             "tdb_branch_restart_alert_{}_{}",
             std::process::id(),
@@ -53517,9 +53535,18 @@ mod tests {
         let _ = fs::remove_dir_all(&dir_br);
         let tid_br_empty = TraceId::new_random();
         let tid_br_multi = TraceId::new_random();
+        let tid_br_proj = TraceId::new_random();
+        let tid_br_region_only = TraceId::new_random();
+        let tid_br_two_custom = TraceId::new_random();
         {
             let db = TrajectDb::open(DbConfig::new(&dir_br)).unwrap();
-            for role in ["br_empty_y", "br_region_empty"] {
+            for role in [
+                "br_empty_y",
+                "br_region_empty",
+                "br_proj_a",
+                "br_region_only",
+                "br_two_custom",
+            ] {
                 db.create_role(RoleDef {
                     role_name: role.into(),
                     is_superuser: false,
@@ -53537,40 +53564,73 @@ mod tests {
                 .unwrap();
             db.query("CREATE POLICY p_bre_e ON spans FOR br_region_empty USING ('' = 'Y')")
                 .unwrap();
-
-            db.create_branch("feat_empty", None, "Y", "empty col test")
+            db.query("CREATE POLICY p_bpa ON spans FOR br_proj_a USING (project_id = 'PROJ_A')")
                 .unwrap();
-            db.create_branch("feat_multi", None, "Y", "multi custom test")
+            db.query("CREATE POLICY p_bro ON spans FOR br_region_only USING (region = 'X')")
+                .unwrap();
+            db.query("CREATE POLICY p_btc_r ON spans FOR br_two_custom USING (region = 'X')")
+                .unwrap();
+            db.query("CREATE POLICY p_btc_t ON spans FOR br_two_custom USING (team = 'Z')")
                 .unwrap();
 
-            let mut sp1 = Span {
-                trace_id: tid_br_empty,
-                span_id: SpanId::new_random(),
-                name: "branch_empty_y".into(),
-                start_ns: 1_000,
-                end_ns: 101_000_000,
-                ..Span::default()
+            for br in [
+                "feat_empty",
+                "feat_multi",
+                "feat_proj",
+                "feat_region_only",
+                "feat_two_custom",
+            ] {
+                db.create_branch(br, None, "Y", "branch alert test")
+                    .unwrap();
+            }
+
+            let mk_b_span = |tid: TraceId, name: &str| {
+                let mut sp = Span {
+                    trace_id: tid,
+                    span_id: SpanId::new_random(),
+                    name: name.into(),
+                    start_ns: 1_000,
+                    end_ns: 101_000_000,
+                    ..Span::default()
+                };
+                sp.attributes
+                    .insert("tenant_id".into(), JsonValue::String("B".into()));
+                sp
             };
-            sp1.attributes
-                .insert("tenant_id".into(), JsonValue::String("B".into()));
-            db.write_spans_to_branch_as_role("feat_empty", "Y", vec![sp1], Some("br_empty_y"))
-                .unwrap();
 
-            let mut sp2 = Span {
-                trace_id: tid_br_multi,
-                span_id: SpanId::new_random(),
-                name: "branch_multi_custom".into(),
-                start_ns: 1_000,
-                end_ns: 101_000_000,
-                ..Span::default()
-            };
-            sp2.attributes
-                .insert("tenant_id".into(), JsonValue::String("B".into()));
+            db.write_spans_to_branch_as_role(
+                "feat_empty",
+                "Y",
+                vec![mk_b_span(tid_br_empty, "branch_empty_y")],
+                Some("br_empty_y"),
+            )
+            .unwrap();
             db.write_spans_to_branch_as_role(
                 "feat_multi",
                 "Y",
-                vec![sp2],
+                vec![mk_b_span(tid_br_multi, "branch_multi_custom")],
                 Some("br_region_empty"),
+            )
+            .unwrap();
+            db.write_spans_to_branch_as_role(
+                "feat_proj",
+                "Y",
+                vec![mk_b_span(tid_br_proj, "branch_proj_a")],
+                Some("br_proj_a"),
+            )
+            .unwrap();
+            db.write_spans_to_branch_as_role(
+                "feat_region_only",
+                "Y",
+                vec![mk_b_span(tid_br_region_only, "branch_region_only")],
+                Some("br_region_only"),
+            )
+            .unwrap();
+            db.write_spans_to_branch_as_role(
+                "feat_two_custom",
+                "Y",
+                vec![mk_b_span(tid_br_two_custom, "branch_two_custom")],
+                Some("br_two_custom"),
             )
             .unwrap();
 
@@ -53579,6 +53639,7 @@ mod tests {
             for (child, parent) in [
                 ("child_empty", "feat_empty"),
                 ("child_multi", "feat_multi"),
+                ("child_proj", "feat_proj"),
             ] {
                 let child_meta = db
                     .create_branch(child, Some(parent), "Y", "public json check")
@@ -53602,23 +53663,47 @@ mod tests {
         // Reopen database from disk so overlays reload via `span_from_catalog_json`.
         {
             let db = TrajectDb::open(DbConfig::new(&dir_br)).unwrap();
-            for (rname, tenant) in [("rule_b", "B"), ("rule_y", "Y"), ("rule_x", "X")] {
+            for (rname, tenant) in [
+                ("rule_b", "B"),
+                ("rule_y", "Y"),
+                ("rule_x", "X"),
+                ("rule_z", "Z"),
+                ("rule_proj_a", "PROJ_A"),
+            ] {
                 db.streaming_alerts
                     .create_rule(mk_rule(rname, tenant), true)
                     .unwrap();
             }
-            db.merge_branch("feat_empty", "main", "Y", MergeConflictPolicy::SourceWins)
-                .unwrap();
-            db.merge_branch("feat_multi", "main", "Y", MergeConflictPolicy::SourceWins)
-                .unwrap();
+            for br in [
+                "feat_empty",
+                "feat_multi",
+                "feat_proj",
+                "feat_region_only",
+                "feat_two_custom",
+            ] {
+                db.merge_branch(br, "main", "Y", MergeConflictPolicy::SourceWins)
+                    .unwrap();
+            }
 
             assert!(
                 db.streaming_alerts.alert_history(Some("B"), 0, 10).is_empty(),
                 "merged branch spans must never fire client tenant B after restart"
             );
+            assert_eq!(
+                db.streaming_alerts
+                    .alert_history(Some("PROJ_A"), 0, 10)
+                    .len(),
+                1,
+                "merged project_id='PROJ_A' branch span must route strictly to PROJ_A after restart"
+            );
+            assert_eq!(
+                db.streaming_alerts.alert_history(Some("X"), 0, 10).len(),
+                1,
+                "only sole region='X' branch span must route to X (not region='X'+''='Y' or region='X'+team='Z')"
+            );
             assert!(
-                db.streaming_alerts.alert_history(Some("X"), 0, 10).is_empty(),
-                "merged region='X' + ''='Y' branch span must skip tenant X alerts after restart"
+                db.streaming_alerts.alert_history(Some("Z"), 0, 10).is_empty(),
+                "merged region='X' + team='Z' branch span must skip tenant Z alerts after restart"
             );
             assert_eq!(
                 db.streaming_alerts.alert_history(Some("Y"), 0, 10).len(),
@@ -53626,14 +53711,15 @@ mod tests {
                 "merged sole ''='Y' branch span must route strictly to Y after restart"
             );
             // Persisted __trajectdb_rls_scope / SpanLwwKey bytes after restart match dev unchanged.
-            assert_eq!(
-                db.get_trace_spans(&tid_br_empty).unwrap()[0].rls_tenant_scope(),
-                None
-            );
-            assert_eq!(
-                db.get_trace_spans(&tid_br_multi).unwrap()[0].rls_tenant_scope(),
-                None
-            );
+            for tid in [
+                tid_br_empty,
+                tid_br_multi,
+                tid_br_proj,
+                tid_br_region_only,
+                tid_br_two_custom,
+            ] {
+                assert_eq!(db.get_trace_spans(&tid).unwrap()[0].rls_tenant_scope(), None);
+            }
         }
 
         let _ = fs::remove_dir_all(&dir_src);
