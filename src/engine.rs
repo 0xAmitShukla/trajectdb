@@ -4747,9 +4747,7 @@ impl TrajectDb {
                     key_ring.clone(),
                 )?;
                 ct.set_retired_named_keys(initial_retired_named_keys);
-                if config.block_cache_bytes == 0 {
-                    ct.set_block_cache_capacity_bytes(0);
-                }
+                ct.set_block_cache_capacity_bytes(config.block_cache_bytes);
                 Arc::new(ct)
             } else {
                 let ct = CustomTableStore::open_with_keyring_profile_and_retired_keys(
@@ -4759,9 +4757,7 @@ impl TrajectDb {
                     &wal_replay_retired_named_keys,
                     initial_retired_named_keys,
                 )?;
-                if config.block_cache_bytes == 0 {
-                    ct.set_block_cache_capacity_bytes(0);
-                }
+                ct.set_block_cache_capacity_bytes(config.block_cache_bytes);
                 Arc::new(ct)
             }
         } else {
@@ -4772,9 +4768,7 @@ impl TrajectDb {
                 &wal_replay_retired_named_keys,
                 initial_retired_named_keys,
             )?;
-            if config.block_cache_bytes == 0 {
-                ct.set_block_cache_capacity_bytes(0);
-            }
+            ct.set_block_cache_capacity_bytes(config.block_cache_bytes);
             // A local table or segment written before a restart may never have reached the
             // object store, so the timed publisher must publish once more (`TRA-392`).
             if !read_only && config.object_store_primary && effective_cold_store.is_some() {
@@ -4782,6 +4776,10 @@ impl TrajectDb {
             }
             Arc::new(ct)
         };
+        crate::storage::custom_tables::configure_ct_heavy_scan_memory_budget(
+            config.max_query_memory_bytes,
+            config.block_cache_bytes,
+        );
         // Record in the catalog any flush that only a table directory shows (a crash between a
         // flush's manifest and its catalog record, or a flush by an earlier release). Only the
         // holder of the data directory lock writes; read-only openers share the directory.
@@ -7101,6 +7099,10 @@ impl TrajectDb {
         &self.mv_catalog
     }
 
+    pub(crate) fn has_stateless_s3(&self) -> bool {
+        self.stateless_s3.is_some()
+    }
+
     /// Access the ClickHouse-compatible In-Memory Dictionary catalog (`dictGet`/`dictHas`).
     pub fn dictionaries(&self) -> &Arc<crate::storage::dictionaries::DictionaryStore> {
         &self.dictionaries
@@ -8923,6 +8925,33 @@ impl TrajectDb {
         op_id: Option<&str>,
     ) -> Result<(usize, bool)> {
         self.insert_custom_rows_idempotent_in(table, None, rows, op_id)
+    }
+
+    /// Run every non-mutating check enforced by [`Self::insert_custom_rows_idempotent_in`]
+    /// (writability, internal-attribute stripping, cross-region geo-residency, TDE/KMS write
+    /// keys, and strict schema/container/vector row coercion) without writing to WAL or memtable.
+    pub(crate) fn validate_custom_rows_for_insert_in(
+        &self,
+        table: &str,
+        database: Option<&str>,
+        mut rows: Vec<crate::storage::custom_tables::CustomRow>,
+    ) -> Result<()> {
+        self.ensure_writable()?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        for row in &mut rows {
+            row.retain(|k, _| !crate::model::ids::is_internal_raw_id_attr(k));
+        }
+        self.enforce_geo_residency_for_maps(&rows)?;
+        let actual = self
+            .mv_catalog
+            .has_mvs()
+            .then(|| self.custom_tables.resolve_table_name(table))
+            .flatten();
+        let resolved_table = actual.as_deref().unwrap_or(table);
+        self.custom_tables
+            .validate_rows_for_insert_in(resolved_table, database, rows)
     }
 
     pub(crate) fn insert_custom_rows_idempotent_in(

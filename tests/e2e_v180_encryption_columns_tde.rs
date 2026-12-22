@@ -114,12 +114,18 @@ struct DirEntryMeta {
     crc_pos: usize,
 }
 
-/// Parse a whole directory that holds entries only (a decrypted Whole-DB TDE directory never
-/// carries a trailer).
+/// Parse a decrypted Whole-DB TDE directory: entries followed by either nothing or a valid
+/// CRC32C-verified `CTS1` integer stats trailer (never a `CTX1` tile-index trailer).
 fn parse_plain_ctseg_dir_entries(plain_dir: &[u8]) -> Vec<DirEntryMeta> {
-    let dir_end = plain_dir.len();
     let (out, pos) = parse_plain_ctseg_dir_entries_with_len(plain_dir);
-    assert_eq!(pos, dir_end);
+    let tail = &plain_dir[pos..];
+    if !tail.is_empty() {
+        assert!(tail.len() >= 12 && &tail[0..4] == b"CTS1", "TDE directory may only carry CTS1 trailer");
+        let count = u16::from_le_bytes(tail[6..8].try_into().unwrap()) as usize;
+        assert_eq!(tail.len(), 8 + count * 28 + 4, "CTS1 trailer exact length");
+        let crc = u32::from_le_bytes(tail[tail.len() - 4..].try_into().unwrap());
+        assert_eq!(crc32c(&tail[..tail.len() - 4]), crc, "CTS1 trailer CRC32C");
+    }
     out
 }
 
@@ -173,20 +179,41 @@ fn parse_plain_ctseg_dir_entries_with_len(plain_dir: &[u8]) -> (Vec<DirEntryMeta
     (out, pos)
 }
 
-/// The plaintext directory bytes after the last entry are either nothing or exactly one
-/// CRC-valid tile-index trailer frame (`ctseg_tile_index = 1` tables):
-/// `b"CTX1" | u16 version | u16 flags | u32 payload_len | payload | u32 crc32c(payload)`.
-fn assert_ctseg_dir_tail(tail: &[u8]) {
-    if tail.is_empty() {
-        return;
+/// The plaintext directory bytes after the last entry are empty or valid CRC32C-verified additive
+/// trailer frames (`CTX1` tile-index and/or `CTS1` per-column integer stats).
+fn assert_ctseg_dir_tail(mut tail: &[u8]) {
+    let mut saw_ctx1 = false;
+    let mut saw_cts1 = false;
+    while !tail.is_empty() {
+        assert!(
+            tail.len() >= 12,
+            "{} stray bytes after the .ctseg directory entries",
+            tail.len()
+        );
+        if &tail[0..4] == b"CTX1" && !saw_ctx1 {
+            assert!(tail.len() >= 16, "truncated CTX1 trailer");
+            let payload_len = u32::from_le_bytes(tail[8..12].try_into().unwrap()) as usize;
+            let frame_len = 16 + payload_len;
+            assert!(frame_len <= tail.len(), "tile-index trailer length");
+            let payload = &tail[12..12 + payload_len];
+            let crc = u32::from_le_bytes(tail[12 + payload_len..frame_len].try_into().unwrap());
+            assert_eq!(crc32c(payload), crc, "tile-index trailer CRC32C");
+            saw_ctx1 = true;
+            tail = &tail[frame_len..];
+        } else if &tail[0..4] == b"CTS1" && !saw_cts1 {
+            let ver = u16::from_le_bytes(tail[4..6].try_into().unwrap());
+            assert_eq!(ver, 1, "unexpected CTS1 trailer version");
+            let count = u16::from_le_bytes(tail[6..8].try_into().unwrap()) as usize;
+            let frame_len = 8 + count * 28 + 4;
+            assert!(frame_len <= tail.len(), "CTS1 trailer length");
+            let crc = u32::from_le_bytes(tail[frame_len - 4..frame_len].try_into().unwrap());
+            assert_eq!(crc32c(&tail[..frame_len - 4]), crc, "CTS1 trailer CRC32C");
+            saw_cts1 = true;
+            tail = &tail[frame_len..];
+        } else {
+            panic!("unexpected bytes after the .ctseg directory entries: {:?}", &tail[0..4]);
+        }
     }
-    assert!(tail.len() >= 16, "{} stray bytes after the .ctseg directory entries", tail.len());
-    assert_eq!(&tail[0..4], b"CTX1", "unexpected bytes after the .ctseg directory entries");
-    let payload_len = u32::from_le_bytes(tail[8..12].try_into().unwrap()) as usize;
-    assert_eq!(tail.len(), 16 + payload_len, "tile-index trailer length");
-    let payload = &tail[12..12 + payload_len];
-    let crc = u32::from_le_bytes(tail[12 + payload_len..].try_into().unwrap());
-    assert_eq!(crc32c(payload), crc, "tile-index trailer CRC32C");
 }
 
 #[allow(dead_code)]

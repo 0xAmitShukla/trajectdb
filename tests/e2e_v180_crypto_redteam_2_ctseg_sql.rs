@@ -155,7 +155,15 @@ fn parse_plain_dir_entries(plain_dir: &[u8]) -> Vec<PlainDirEntry> {
             block_crc32c,
         });
     }
-    assert_eq!(pos, plain_dir.len());
+    let tail = &plain_dir[pos..];
+    if !tail.is_empty() {
+        assert!(
+            tail.len() >= 12 && &tail[0..4] == b"CTS1",
+            "unexpected trailing bytes in decrypted directory"
+        );
+        let count = u16::from_le_bytes(tail[6..8].try_into().unwrap()) as usize;
+        assert_eq!(tail.len(), 8 + count * 28 + 4, "CTS1 trailer exact length");
+    }
     out
 }
 

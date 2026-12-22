@@ -5184,7 +5184,7 @@ pub(crate) fn span_satisfies_rls_policies(span: &Span, policies: &[RlsPolicy]) -
     row_satisfies_rls(&span_to_row(span), policies)
 }
 
-fn row_satisfies_rls(row: &BTreeMap<String, JsonValue>, policies: &[RlsPolicy]) -> bool {
+pub(crate) fn row_satisfies_rls(row: &BTreeMap<String, JsonValue>, policies: &[RlsPolicy]) -> bool {
     policies.iter().all(|pol| {
         row.get(&pol.filter_column)
             .or_else(|| {
@@ -9446,8 +9446,45 @@ fn execute_statement_inner_body(
             format,
         } => {
             let allowed_dir = db.copy_allowed_dir()?;
-            let imported_rows = read_copy_file(&path, &allowed_dir, &format)?;
-            let count = db.insert_into_table_in(session_id, &table, imported_rows)?;
+            let count = {
+                #[cfg(feature = "full")]
+                {
+                    if format.eq_ignore_ascii_case("PARQUET")
+                        && !crate::storage::custom_tables::ct_int_expr_legacy()
+                        && let Some(actual_name) = resolve_custom_table_name(db, &table)
+                    {
+                        let caller = resolve_caller_identity(db, active_role)?;
+                        let rls_policies = check_dml_table_and_rls(db, active_role, &table)?;
+                        let schema = db.custom_tables().describe_table(&actual_name)?;
+                        if !caller.is_admin
+                            && (schema.owner_role.is_some() || schema.tenant_scope.is_some())
+                        {
+                            schema.check_owner_access(
+                                caller.role_name.as_deref(),
+                                caller.is_admin,
+                                caller.tenant_scope.as_deref(),
+                            )?;
+                        }
+                        crate::ingest::parquet_copy::copy_parquet_into_table_checked(
+                            db,
+                            &actual_name,
+                            &path,
+                            &allowed_dir,
+                            active_role,
+                            caller.is_superuser,
+                            &rls_policies,
+                        )?
+                    } else {
+                        let imported_rows = read_copy_file(&path, &allowed_dir, &format)?;
+                        db.insert_into_table_in(session_id, &table, imported_rows)?
+                    }
+                }
+                #[cfg(not(feature = "full"))]
+                {
+                    let imported_rows = read_copy_file(&path, &allowed_dir, &format)?;
+                    db.insert_into_table_in(session_id, &table, imported_rows)?
+                }
+            };
             Ok(QueryResult {
                 columns: vec!["table".into(), "format".into(), "rows_imported".into()],
                 rows: vec![vec![
@@ -32081,6 +32118,8 @@ fn execute_select_with_ctes_depth(
     } else {
         None
     };
+    let _ct_deadline_guard =
+        crate::storage::custom_tables::enter_ct_query_deadline(qctx.deadline);
     if depth > MAX_SELECT_DEPTH {
         return Err(DbError::InvalidArgument(format!(
             "query exceeded maximum nesting depth ({MAX_SELECT_DEPTH})"
@@ -62968,6 +63007,8 @@ fn try_custom_table_fast_agg(
 ) -> Result<Option<QueryResult>> {
     use crate::storage::custom_tables::{CustomFastAgg, CustomGroupKey};
 
+    qctx.check()?;
+
     let jshred = JshredResolver::new(
         db.custom_tables(),
         table,
@@ -63324,8 +63365,137 @@ fn try_custom_table_fast_agg(
         }
     };
 
+    fn try_const_group_key_lit(ge: &Expr) -> Option<Literal> {
+        match ge {
+            Expr::Literal(lit) => Some(lit.clone()),
+            Expr::UnaryNeg(inner) => match inner.as_ref() {
+                Expr::Literal(Literal::Int(k)) => k.checked_neg().map(Literal::Int),
+                Expr::Literal(Literal::Float(f)) => Some(Literal::Float(-*f)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn const_lit_to_json(lit: &Literal) -> JsonValue {
+        match lit {
+            Literal::Null => JsonValue::Null,
+            Literal::Bool(b) => JsonValue::Bool(*b),
+            Literal::Int(i) => JsonValue::Int(*i),
+            Literal::Float(f) => JsonValue::Float(*f),
+            Literal::Str(s) => JsonValue::String(s.clone()),
+        }
+    }
+
+    // Functional-Dependency `GROUP BY` Key Elimination:
+    // 1. Collect all bare column keys in `resolved_gb` into `group_keys` first.
+    // 2. Any other `GROUP BY` expression `ge` that is a strictly pure, deterministic, infallible
+    //    expression referencing ONLY columns already present as bare `GROUP BY` keys (e.g.
+    //    `GROUP BY ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3`, `col * 2`, `ABS(col)`,
+    //    `CAST(col AS ...)`) is functionally determined by those bare keys: omit it from the
+    //    hash-aggregation key sent to `CustomTableStore` and evaluate it lazily ONLY on the
+    //    final post-`ORDER BY` / post-`LIMIT` surviving groups!
+    fn try_rewrite_fd_group_expr(
+        expr: &Expr,
+        resolve_expr_col: &impl Fn(&Expr) -> Option<String>,
+        bare_col_to_gidx: &HashMap<String, usize>,
+    ) -> Option<Expr> {
+        if let Some(col_name) = resolve_expr_col(expr) {
+            let gi = *bare_col_to_gidx.get(&col_name.to_ascii_lowercase())?;
+            return Some(Expr::Column(format!("__fg_{gi}")));
+        }
+        match expr {
+            Expr::Literal(_) => Some(expr.clone()),
+            Expr::UnaryNeg(inner) => Some(Expr::UnaryNeg(Box::new(try_rewrite_fd_group_expr(
+                inner,
+                resolve_expr_col,
+                bare_col_to_gidx,
+            )?))),
+            Expr::Binary {
+                left,
+                op: op @ (BinOp::Add | BinOp::Sub | BinOp::Mul),
+                right,
+            } => {
+                Some(Expr::Binary {
+                    left: Box::new(try_rewrite_fd_group_expr(
+                        left,
+                        resolve_expr_col,
+                        bare_col_to_gidx,
+                    )?),
+                    op: *op,
+                    right: Box::new(try_rewrite_fd_group_expr(
+                        right,
+                        resolve_expr_col,
+                        bare_col_to_gidx,
+                    )?),
+                })
+            }
+            Expr::Function { name, args }
+                if name.eq_ignore_ascii_case("ABS") && args.len() == 1 =>
+            {
+                Some(Expr::Function {
+                    name: name.clone(),
+                    args: vec![try_rewrite_fd_group_expr(
+                        &args[0],
+                        resolve_expr_col,
+                        bare_col_to_gidx,
+                    )?],
+                })
+            }
+            Expr::Cast {
+                expr: inner,
+                target_type,
+            } if CustomColType::parse_ch_type(target_type).is_ok() => Some(Expr::Cast {
+                expr: Box::new(try_rewrite_fd_group_expr(
+                    inner,
+                    resolve_expr_col,
+                    bare_col_to_gidx,
+                )?),
+                target_type: target_type.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    // Collect bare column keys first so FD-elimination can rewrite dependent expressions to
+    // `__fg_<gi>`, while stripping constant keys (e.g. `GROUP BY 1, URL` -> `GROUP BY URL`)
+    // whenever at least one dynamic key is present!
+    let allow_fd_const_opt = !crate::storage::custom_tables::ct_int_expr_legacy();
     let mut group_keys: Vec<CustomGroupKey> = Vec::with_capacity(resolved_gb.len());
+    let mut bare_col_to_gidx: HashMap<String, usize> = HashMap::new();
+    if allow_fd_const_opt {
     for ge in &resolved_gb {
+        if let Some(col_name) = resolve_expr_col(ge) {
+            let low = col_name.to_ascii_lowercase();
+            bare_col_to_gidx.entry(low).or_insert_with(|| {
+                let gi = group_keys.len();
+                group_keys.push(CustomGroupKey::Column(col_name));
+                gi
+            });
+        }
+    }
+    }
+    let mut fd_eliminated: Vec<(Expr, Expr)> = Vec::new();
+    let mut const_gb_lits: Vec<Literal> = Vec::new();
+    for ge in &resolved_gb {
+        if allow_fd_const_opt {
+            if resolve_expr_col(ge).is_some() {
+                continue;
+            }
+            if let Some(lit) = try_const_group_key_lit(ge) {
+                const_gb_lits.push(lit);
+                continue;
+            }
+            if !bare_col_to_gidx.is_empty()
+                && let Some(rw_fd) =
+                    try_rewrite_fd_group_expr(ge, &resolve_expr_col, &bare_col_to_gidx)
+            {
+                if !fd_eliminated.iter().any(|(orig, _)| orig == ge) {
+                    fd_eliminated.push((ge.clone(), rw_fd));
+                }
+                continue;
+            }
+        }
         let Some(gk) = parse_group_key(ge) else {
             return Ok(None);
         };
@@ -63334,9 +63504,25 @@ fn try_custom_table_fast_agg(
         }
     }
 
+    // Guard: if ALL `GROUP BY` keys are constants (e.g. `GROUP BY 1`), keep them intact so
+    // empty-table SQL semantics (`SELECT 1, COUNT(*) FROM empty GROUP BY 1` -> 0 rows) stay exact!
+    if group_keys.is_empty() && !const_gb_lits.is_empty() {
+        for lit in const_gb_lits {
+            let gk = match lit {
+                Literal::Int(k) => CustomGroupKey::ConstInt(k),
+                Literal::Str(s) => CustomGroupKey::ConstStr(s),
+                _ => return Ok(None),
+            };
+            if !group_keys.iter().any(|existing| existing == &gk) {
+                group_keys.push(gk);
+            }
+        }
+    }
+
     enum OutKind {
         GroupKey(usize),
         Agg(usize),
+        ConstVal(Literal, JsonValue),
         DerivedExpr(Expr),
     }
     let mut out_names: Vec<String> = Vec::with_capacity(stmt.projections.len());
@@ -63500,6 +63686,17 @@ fn try_custom_table_fast_agg(
             out_kinds.push(OutKind::GroupKey(g_idx));
             continue;
         }
+        if let Some(lit) = try_const_group_key_lit(expr) {
+            let val = const_lit_to_json(&lit);
+            out_names.push(cname);
+            out_kinds.push(OutKind::ConstVal(lit, val));
+            continue;
+        }
+        if let Some((_, rw_fd)) = fd_eliminated.iter().find(|(orig, _)| orig == expr) {
+            out_names.push(cname);
+            out_kinds.push(OutKind::DerivedExpr(rw_fd.clone()));
+            continue;
+        }
         if let Some(agg) = parse_fast_agg(expr) {
             let idx = fast_aggs.len();
             fast_aggs.push(agg);
@@ -63574,6 +63771,7 @@ fn try_custom_table_fast_agg(
                 match &out_kinds[pos] {
                     OutKind::GroupKey(gi) => Some(Expr::Column(format!("__fg_{gi}"))),
                     OutKind::Agg(ai) => Some(Expr::Column(format!("__fa_{ai}"))),
+                    OutKind::ConstVal(lit, _) => Some(Expr::Literal(lit.clone())),
                     OutKind::DerivedExpr(de) => Some(de.clone()),
                 }
             }
@@ -63824,6 +64022,18 @@ fn try_custom_table_fast_agg(
                             .iter()
                             .position(|k| matches!(k, OutKind::GroupKey(idx) if *idx == g_idx));
                     }
+                    if let Some(lit) = try_const_group_key_lit(e) {
+                        return out_kinds
+                            .iter()
+                            .position(|k| matches!(k, OutKind::ConstVal(cl, _) if cl == &lit));
+                    }
+                    if let Some((_, rw_fd)) = fd_eliminated.iter().find(|(orig, _)| orig == e)
+                        && let Some(pos) = out_kinds
+                            .iter()
+                            .position(|k| matches!(k, OutKind::DerivedExpr(de) if de == rw_fd))
+                    {
+                        return Some(pos);
+                    }
                 }
                 let resolved = resolve_col(&key_name).or_else(|| resolve_col(&ob.column))?;
                 let g_idx = group_keys.iter().position(|gk| {
@@ -63950,6 +64160,11 @@ fn try_custom_table_fast_agg(
                             desc,
                         });
                     }
+                    OutKind::ConstVal(_, _) => {
+                        // Constant projection has identical value on every output row; skip as a
+                        // no-op sort key so `ORDER BY 1, c DESC LIMIT 10` still pushes down Top-K!
+                        continue;
+                    }
                     OutKind::DerivedExpr(_) => return None,
                 }
             }
@@ -64062,6 +64277,9 @@ fn try_custom_table_fast_agg(
         None
     }
 
+    // Check cancellation/deadline right before entering `CustomTableStore` fast aggregation.
+    qctx.check()?;
+
     let mut having_pushed_down = false;
     let mut groups_opt = None;
     if let Some(ref ct_hv) = ct_having_opt {
@@ -64158,6 +64376,9 @@ fn try_custom_table_fast_agg(
         }
     }
 
+    // Respect cancellation/deadline immediately after `CustomTableStore` returns before post-agg work.
+    qctx.check()?;
+
     let fast_raw_ns_cols: Option<Arc<HashSet<String>>> = {
         let mut s = HashSet::new();
         for (i, gk) in group_keys.iter().enumerate() {
@@ -64210,7 +64431,19 @@ fn try_custom_table_fast_agg(
         let mut synth = BTreeMap::new();
         let g_names: Vec<String> = (0..group_keys.len()).map(|i| format!("__fg_{i}")).collect();
         let a_names: Vec<String> = (0..fast_aggs.len()).map(|i| format!("__fa_{i}")).collect();
+        let mut hav_checked = 0usize;
+        let mut hav_cancel_err: Option<DbError> = None;
         groups.retain(|(gkeys, vals)| {
+            if hav_cancel_err.is_some() {
+                return false;
+            }
+            if (hav_checked & 4095) == 0
+                && let Err(e) = qctx.check()
+            {
+                hav_cancel_err = Some(e);
+                return false;
+            }
+            hav_checked += 1;
             synth.clear();
             for (k, v) in g_names.iter().zip(gkeys.iter()) {
                 synth.insert(k.clone(), v.clone());
@@ -64220,6 +64453,9 @@ fn try_custom_table_fast_agg(
             }
             eval_bool(hav_rw, &synth, &hav_ctx)
         });
+        if let Some(err) = hav_cancel_err {
+            return Err(err);
+        }
         if let Some(err) = hav_ctx.take_eval_error() {
             return Err(err);
         }
@@ -64229,34 +64465,130 @@ fn try_custom_table_fast_agg(
     // out of `groups` with zero `JsonValue::String` cloning (huge win on 100k–250k group queries!).
     let mut gkey_used = vec![false; group_keys.len()];
     let mut agg_used = vec![false; fast_aggs.len()];
-    let mut has_derived_proj = false;
-    let mut can_move_cells = true;
-    for kind in &out_kinds {
-        match kind {
-            OutKind::GroupKey(g_idx) => {
-                if *g_idx >= gkey_used.len() || gkey_used[*g_idx] {
-                    can_move_cells = false;
-                    break;
+    let has_derived_proj = out_kinds
+        .iter()
+        .any(|k| matches!(k, OutKind::DerivedExpr(_)));
+    let mut can_move_cells = !has_derived_proj;
+    if can_move_cells {
+        for kind in &out_kinds {
+            match kind {
+                OutKind::GroupKey(g_idx) => {
+                    if *g_idx >= gkey_used.len() || gkey_used[*g_idx] {
+                        can_move_cells = false;
+                        break;
+                    }
+                    gkey_used[*g_idx] = true;
                 }
-                gkey_used[*g_idx] = true;
-            }
-            OutKind::Agg(idx) => {
-                if *idx >= agg_used.len() || agg_used[*idx] {
-                    can_move_cells = false;
-                    break;
+                OutKind::Agg(idx) => {
+                    if *idx >= agg_used.len() || agg_used[*idx] {
+                        can_move_cells = false;
+                        break;
+                    }
+                    agg_used[*idx] = true;
                 }
-                agg_used[*idx] = true;
-            }
-            OutKind::DerivedExpr(_) => {
-                has_derived_proj = true;
-                can_move_cells = false;
+                OutKind::ConstVal(_, _) => {}
+                OutKind::DerivedExpr(_) => unreachable!(),
             }
         }
     }
 
+    fn expr_is_infallible_derived(expr: &Expr) -> bool {
+        match expr {
+            Expr::Column(_) | Expr::Literal(_) => true,
+            Expr::UnaryNeg(inner) => expr_is_infallible_derived(inner),
+            Expr::Binary {
+                left,
+                op: BinOp::Add | BinOp::Sub | BinOp::Mul,
+                right,
+            } => {
+                expr_is_infallible_derived(left) && expr_is_infallible_derived(right)
+            }
+            Expr::Function { name, args }
+                if name.eq_ignore_ascii_case("ABS") && args.len() == 1 =>
+            {
+                expr_is_infallible_derived(&args[0])
+            }
+            _ => false,
+        }
+    }
+
+    // When all derived projections are pure infallible expressions (e.g. FD-eliminated
+    // `col - 1, col - 2`) and `ORDER BY` only references direct `GroupKey`/`Agg` columns,
+    // sort and apply `OFFSET`/`LIMIT` before evaluating derived expressions. Gated on
+    // `allow_fd_const_opt` so replicated apply and fallible derived expressions (such as
+    // `TIME_BUCKET(k, 0)`) preserve exact full-group error semantics.
+    let mut ordered_and_sliced_early = false;
+    if allow_fd_const_opt
+        && has_derived_proj
+        && out_kinds.iter().all(|k| match k {
+            OutKind::DerivedExpr(e) => expr_is_infallible_derived(e),
+            _ => true,
+        })
+        && order_col_indices
+            .iter()
+            .all(|&(idx, _, _)| !matches!(out_kinds[idx], OutKind::DerivedExpr(_)))
+    {
+        if !order_col_indices.is_empty() {
+            let cmp_groups = |a: &(Vec<JsonValue>, Vec<JsonValue>),
+                              b: &(Vec<JsonValue>, Vec<JsonValue>)| {
+                for &(idx, desc, nf) in &order_col_indices {
+                    let va = match &out_kinds[idx] {
+                        OutKind::GroupKey(gi) => a.0.get(*gi).unwrap_or(&JsonValue::Null),
+                        OutKind::Agg(ai) => &a.1[*ai],
+                        OutKind::ConstVal(_, v) => v,
+                        OutKind::DerivedExpr(_) => unreachable!(),
+                    };
+                    let vb = match &out_kinds[idx] {
+                        OutKind::GroupKey(gi) => b.0.get(*gi).unwrap_or(&JsonValue::Null),
+                        OutKind::Agg(ai) => &b.1[*ai],
+                        OutKind::ConstVal(_, v) => v,
+                        OutKind::DerivedExpr(_) => unreachable!(),
+                    };
+                    let cmp = compare_json_ordered(va, vb, desc, nf);
+                    if cmp != Ordering::Equal {
+                        return cmp;
+                    }
+                }
+                Ordering::Equal
+            };
+            if let Some(lim) = stmt.limit {
+                let k = stmt.offset.saturating_add(lim);
+                if k == 0 {
+                    groups.clear();
+                } else if groups.len() > k.saturating_mul(2) {
+                    groups.select_nth_unstable_by(k - 1, cmp_groups);
+                    groups.truncate(k);
+                    groups.sort_by(cmp_groups);
+                } else {
+                    groups.sort_by(cmp_groups);
+                }
+            } else {
+                groups.sort_by(cmp_groups);
+            }
+        }
+        if stmt.offset > 0 {
+            if stmt.offset >= groups.len() {
+                groups.clear();
+            } else {
+                groups.drain(0..stmt.offset);
+            }
+        }
+        if let Some(lim) = stmt.limit {
+            groups.truncate(lim);
+        }
+        ordered_and_sliced_early = true;
+    }
+
+    if ordered_and_sliced_early || !fd_eliminated.is_empty() {
+        crate::storage::custom_tables::note_ct_sota_fast_path_hit();
+    }
+
     let mut rows: Vec<Vec<JsonValue>> = Vec::with_capacity(groups.len());
     if can_move_cells {
-        for (mut gkeys, mut vals) in groups {
+        for (row_i, (mut gkeys, mut vals)) in groups.into_iter().enumerate() {
+            if (row_i & 4095) == 0 {
+                qctx.check()?;
+            }
             let mut r = Vec::with_capacity(out_kinds.len());
             for kind in &out_kinds {
                 match kind {
@@ -64270,6 +64602,7 @@ fn try_custom_table_fast_agg(
                     OutKind::Agg(idx) => {
                         r.push(std::mem::replace(&mut vals[*idx], JsonValue::Null));
                     }
+                    OutKind::ConstVal(_, v) => r.push(v.clone()),
                     OutKind::DerivedExpr(_) => unreachable!(),
                 }
             }
@@ -64308,7 +64641,10 @@ fn try_custom_table_fast_agg(
         let g_names: Vec<String> = (0..group_keys.len()).map(|i| format!("__fg_{i}")).collect();
         let a_names: Vec<String> = (0..fast_aggs.len()).map(|i| format!("__fa_{i}")).collect();
         let mut synth = BTreeMap::new();
-        for (gkeys, vals) in groups {
+        for (row_i, (gkeys, vals)) in groups.into_iter().enumerate() {
+            if (row_i & 4095) == 0 {
+                qctx.check()?;
+            }
             synth.clear();
             for (k, v) in g_names.iter().zip(gkeys.iter()) {
                 synth.insert(k.clone(), v.clone());
@@ -64323,6 +64659,7 @@ fn try_custom_table_fast_agg(
                         r.push(gkeys.get(*g_idx).cloned().unwrap_or(JsonValue::Null));
                     }
                     OutKind::Agg(idx) => r.push(vals[*idx].clone()),
+                    OutKind::ConstVal(_, v) => r.push(v.clone()),
                     OutKind::DerivedExpr(de) => r.push(eval_expr(de, &synth, &proj_ctx)),
                 }
             }
@@ -64332,7 +64669,10 @@ fn try_custom_table_fast_agg(
             return Err(err);
         }
     } else {
-        for (gkeys, vals) in groups {
+        for (row_i, (gkeys, vals)) in groups.into_iter().enumerate() {
+            if (row_i & 4095) == 0 {
+                qctx.check()?;
+            }
             let mut r = Vec::with_capacity(out_kinds.len());
             for kind in &out_kinds {
                 match kind {
@@ -64340,6 +64680,7 @@ fn try_custom_table_fast_agg(
                         r.push(gkeys.get(*g_idx).cloned().unwrap_or(JsonValue::Null));
                     }
                     OutKind::Agg(idx) => r.push(vals[*idx].clone()),
+                    OutKind::ConstVal(_, v) => r.push(v.clone()),
                     OutKind::DerivedExpr(_) => unreachable!(),
                 }
             }
@@ -64347,41 +64688,43 @@ fn try_custom_table_fast_agg(
         }
     }
 
-    if !order_col_indices.is_empty() {
-        let cmp_rows = |a: &Vec<JsonValue>, b: &Vec<JsonValue>| {
-            for &(idx, desc, nf) in &order_col_indices {
-                let cmp = compare_json_ordered(&a[idx], &b[idx], desc, nf);
-                if cmp != Ordering::Equal {
-                    return cmp;
+    if !ordered_and_sliced_early {
+        if !order_col_indices.is_empty() {
+            let cmp_rows = |a: &Vec<JsonValue>, b: &Vec<JsonValue>| {
+                for &(idx, desc, nf) in &order_col_indices {
+                    let cmp = compare_json_ordered(&a[idx], &b[idx], desc, nf);
+                    if cmp != Ordering::Equal {
+                        return cmp;
+                    }
                 }
-            }
-            Ordering::Equal
-        };
-        // O(N) Top-K partial selection when `LIMIT` is much smaller than group count!
-        if let Some(lim) = stmt.limit {
-            let k = stmt.offset.saturating_add(lim);
-            if k == 0 {
-                rows.clear();
-            } else if rows.len() > k.saturating_mul(2) {
-                rows.select_nth_unstable_by(k - 1, cmp_rows);
-                rows.truncate(k);
-                rows.sort_by(cmp_rows);
+                Ordering::Equal
+            };
+            // O(N) Top-K partial selection when `LIMIT` is much smaller than group count!
+            if let Some(lim) = stmt.limit {
+                let k = stmt.offset.saturating_add(lim);
+                if k == 0 {
+                    rows.clear();
+                } else if rows.len() > k.saturating_mul(2) {
+                    rows.select_nth_unstable_by(k - 1, cmp_rows);
+                    rows.truncate(k);
+                    rows.sort_by(cmp_rows);
+                } else {
+                    rows.sort_by(cmp_rows);
+                }
             } else {
                 rows.sort_by(cmp_rows);
             }
-        } else {
-            rows.sort_by(cmp_rows);
         }
-    }
-    if stmt.offset > 0 {
-        if stmt.offset >= rows.len() {
-            rows.clear();
-        } else {
-            rows.drain(0..stmt.offset);
+        if stmt.offset > 0 {
+            if stmt.offset >= rows.len() {
+                rows.clear();
+            } else {
+                rows.drain(0..stmt.offset);
+            }
         }
-    }
-    if let Some(lim) = stmt.limit {
-        rows.truncate(lim);
+        if let Some(lim) = stmt.limit {
+            rows.truncate(lim);
+        }
     }
 
     let (_, seg_pruned, seg_scanned) = db
@@ -118441,7 +118784,7 @@ mod tests {
             ]
         );
 
-        // Q28: REGEXP_REPLACE group key + HAVING + AVG(STRLEN(Referer)) + MIN(Referer)
+        // Q28: REGEXP_REPLACE & ClickHouse replaceRegexpOne group key + HAVING + AVG(STRLEN(Referer)) + MIN(Referer)
         let q28 = db
             .query(
                 "SELECT REGEXP_REPLACE(Referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, \
@@ -118456,6 +118799,7 @@ mod tests {
             q28.rows[0][3],
             JsonValue::String("http://google.com/other".into())
         );
+
 
         // Q29: 90x SUM(ResolutionWidth + 0..89)
         let sum_cols: Vec<String> = (0..90)
@@ -118476,7 +118820,7 @@ mod tests {
             assert_eq!(q29.rows[0][k as usize], JsonValue::Int(base_sum + 5 * k));
         }
 
-        // Q34: SELECT 1, URL, COUNT(*) GROUP BY 1, URL
+        // Q34: SELECT 1, URL, COUNT(*) GROUP BY 1, URL (including HAVING pushdown & ORDER BY const)
         let q34 = db
             .query("SELECT 1, URL, COUNT(*) AS c FROM hits GROUP BY 1, URL ORDER BY c DESC, URL ASC LIMIT 2")
             .unwrap();
@@ -118487,6 +118831,46 @@ mod tests {
                 vec![JsonValue::Int(1), JsonValue::String("https://db.io/b".into()), JsonValue::Int(2)],
             ]
         );
+        let q34_having = db
+            .query("SELECT 1 AS one, URL, COUNT(*) AS c FROM hits GROUP BY 1, URL HAVING c > 1 ORDER BY 1, c DESC, URL ASC LIMIT 2")
+            .unwrap();
+        assert_eq!(q34_having.rows, q34.rows);
+        let q34_str_const = db
+            .query("SELECT 'tag', URL, COUNT(*) AS c FROM hits GROUP BY 'tag', URL HAVING c > 1 ORDER BY c DESC, URL ASC LIMIT 2")
+            .unwrap();
+        assert_eq!(
+            q34_str_const.rows,
+            vec![
+                vec![JsonValue::String("tag".into()), JsonValue::String("https://café.io/a".into()), JsonValue::Int(2)],
+                vec![JsonValue::String("tag".into()), JsonValue::String("https://db.io/b".into()), JsonValue::Int(2)],
+            ]
+        );
+        // Empty-table all-constant GROUP BY semantics: GROUP BY 1 -> 0 rows, ungrouped -> 1 row!
+        db.query("CREATE TABLE empty_hits (URL String, ClientIP Int64) ENGINE = MergeTree() ORDER BY ClientIP")
+            .unwrap();
+        let empty_gb1 = db
+            .query("SELECT 1, COUNT(*) FROM empty_hits GROUP BY 1")
+            .unwrap();
+        assert!(empty_gb1.rows.is_empty());
+        let empty_ungrouped = db.query("SELECT 1, COUNT(*) FROM empty_hits").unwrap();
+        assert_eq!(empty_ungrouped.rows, vec![vec![JsonValue::Int(1), JsonValue::Int(0)]]);
+        let nonempty_gb1 = db.query("SELECT 1, COUNT(*) FROM hits GROUP BY 1").unwrap();
+        assert_eq!(nonempty_gb1.rows, vec![vec![JsonValue::Int(1), JsonValue::Int(5)]]);
+        // Cancellation check on try_custom_table_fast_agg via QueryExecutionContext
+        let cancel_flag = Arc::new(AtomicBool::new(true));
+        let cancelled_qctx =
+            QueryExecutionContext::new(None, 256 * 1024 * 1024, Some(cancel_flag));
+        let cancelled_res = execute_statement_with_ctx(
+            &db,
+            crate::query::parser::parse_query(
+                "SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL ORDER BY c DESC LIMIT 2",
+            )
+            .unwrap(),
+            None,
+            "test_cancel",
+            &cancelled_qctx,
+        );
+        assert!(cancelled_res.is_err(), "pre-cancelled qctx must abort fast agg");
 
         // Q35: ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3 (bijection + distinct columns!)
         let q35 = db

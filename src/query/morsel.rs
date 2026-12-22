@@ -215,7 +215,10 @@ impl ScopedWorkerPool {
             let job_ptr: JobPtr = {
                 let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
-                    let mut picked: Option<JobPtr> = None;
+                    // Pick the eligible job with the fewest active helper workers (breaking ties
+                    // by arrival order) so concurrent analytical queries share pool workers fairly
+                    // instead of letting the head job monopolize every worker and starve peers.
+                    let mut picked: Option<(JobPtr, usize)> = None;
                     let mut idx = 0usize;
                     while idx < st.queue.len() {
                         let jp = st.queue[idx];
@@ -230,13 +233,20 @@ impl ScopedWorkerPool {
                         }
                         let cur_active = job.active_workers.load(Ordering::Relaxed);
                         if cur_active < job.max_helpers {
-                            job.active_workers.store(cur_active + 1, Ordering::Relaxed);
-                            picked = Some(jp);
-                            break;
+                            if cur_active == 0 {
+                                picked = Some((jp, 0));
+                                break;
+                            }
+                            if picked.is_none_or(|(_, best)| cur_active < best) {
+                                picked = Some((jp, cur_active));
+                            }
                         }
                         idx += 1;
                     }
-                    if let Some(jp) = picked {
+                    if let Some((jp, cur_active)) = picked {
+                        // SAFETY: `jp` is still present in `st.queue` under `st`.
+                        let job = unsafe { &*jp.0 };
+                        job.active_workers.store(cur_active + 1, Ordering::Relaxed);
                         break jp;
                     }
                     if st.shutdown {
@@ -492,6 +502,7 @@ where
     // caller, so they inherit the caller's dedicated replicated-apply compatibility flags (without
     // forwarding the full apply context) and any active query budget.
     let legacy = crate::storage::custom_tables::ct_int_expr_legacy();
+    let v2_store_blocked = crate::storage::custom_tables::ct_compact_v2_store_blocked();
     let join_legacy = crate::query::executor::join_exact_int_agg_legacy();
     let traj_legacy = crate::query::executor::trajectory_prefilter_legacy();
     let apply_state = crate::cluster::apply_level::capture_worker_apply_level_state();
@@ -504,22 +515,27 @@ where
         crate::cluster::apply_level::with_worker_apply_level_state(apply_state, || {
             crate::cluster::apply_level::with_worker_skip_eval_budget(skip_eval_budget, || {
                 crate::cluster::apply_level::with_worker_legacy_range_truncate(legacy_range, || {
-                    crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || {
-                        crate::query::lexer::with_backtick_quoted_ident_legacy(
-                            backtick_legacy,
-                            || {
-                                crate::query::executor::with_join_exact_int_agg_legacy(
-                                    join_legacy,
+                    crate::storage::custom_tables::with_ct_compact_v2_store_blocked(
+                        v2_store_blocked,
+                        || {
+                            crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || {
+                                crate::query::lexer::with_backtick_quoted_ident_legacy(
+                                    backtick_legacy,
                                     || {
-                                        crate::query::executor::with_trajectory_prefilter_legacy(
-                                            traj_legacy,
-                                            || f(idx),
+                                        crate::query::executor::with_join_exact_int_agg_legacy(
+                                            join_legacy,
+                                            || {
+                                                crate::query::executor::with_trajectory_prefilter_legacy(
+                                                    traj_legacy,
+                                                    || f(idx),
+                                                )
+                                            },
                                         )
                                     },
                                 )
-                            },
-                        )
-                    })
+                            })
+                        },
+                    )
                 })
             })
         })
@@ -537,6 +553,7 @@ where
 {
     // Same inheritance as `run_scoped`.
     let legacy = crate::storage::custom_tables::ct_int_expr_legacy();
+    let v2_store_blocked = crate::storage::custom_tables::ct_compact_v2_store_blocked();
     let join_legacy = crate::query::executor::join_exact_int_agg_legacy();
     let traj_legacy = crate::query::executor::trajectory_prefilter_legacy();
     let apply_state = crate::cluster::apply_level::capture_worker_apply_level_state();
@@ -549,22 +566,27 @@ where
         crate::cluster::apply_level::with_worker_apply_level_state(apply_state, || {
             crate::cluster::apply_level::with_worker_skip_eval_budget(skip_eval_budget, || {
                 crate::cluster::apply_level::with_worker_legacy_range_truncate(legacy_range, || {
-                    crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || {
-                        crate::query::lexer::with_backtick_quoted_ident_legacy(
-                            backtick_legacy,
-                            || {
-                                crate::query::executor::with_join_exact_int_agg_legacy(
-                                    join_legacy,
+                    crate::storage::custom_tables::with_ct_compact_v2_store_blocked(
+                        v2_store_blocked,
+                        || {
+                            crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || {
+                                crate::query::lexer::with_backtick_quoted_ident_legacy(
+                                    backtick_legacy,
                                     || {
-                                        crate::query::executor::with_trajectory_prefilter_legacy(
-                                            traj_legacy,
-                                            || f(idx),
+                                        crate::query::executor::with_join_exact_int_agg_legacy(
+                                            join_legacy,
+                                            || {
+                                                crate::query::executor::with_trajectory_prefilter_legacy(
+                                                    traj_legacy,
+                                                    || f(idx),
+                                                )
+                                            },
                                         )
                                     },
                                 )
-                            },
-                        )
-                    })
+                            })
+                        },
+                    )
                 })
             })
         })
@@ -577,6 +599,13 @@ where
     } else {
         cpu_pool.run_scoped_limited(max_workers, num_tasks, task);
     }
+}
+
+/// Returns `true` when the current thread is already executing inside a [`ScopedWorkerPool`]
+/// worker task (where nested `run_scoped_*` calls short-circuit to sequential execution).
+#[inline]
+pub(crate) fn is_in_scoped_pool_worker() -> bool {
+    IN_SCOPED_POOL_WORKER.with(|c| c.get())
 }
 
 /// Run `f(task_idx) -> T` for `task_idx in 0..num_tasks` in parallel on the global persistent
