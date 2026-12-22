@@ -2881,3 +2881,223 @@ fn test_wan_peer_empty_column_rls_alert_routing_and_wire_isolation() {
     let _ = fs::remove_dir_all(&dir_origin);
     let _ = fs::remove_dir_all(&dir_peer);
 }
+
+#[test]
+fn test_shard_import_and_branch_merge_restart_empty_column_rls_alerts() {
+    use trajectdb::storage::branching::MergeConflictPolicy;
+
+    let mk_rule = |name: &str, tenant: &str| {
+        AlertRule::new(
+            name,
+            tenant,
+            "latency_ms",
+            AlertCondition::CusumDrift {
+                target_mean: 10.0,
+                slack_k: 0.0,
+                threshold_h: 5.0,
+                reset_on_fire: false,
+            },
+            AlertSeverity::Warning,
+            0,
+            AlertSinkConfig::SseBroadcast,
+        )
+    };
+
+    // 1. HTTP shard export -> /api/v1/internal/shard/import for a flushed sole `'' = 'Y'` span
+    // carrying client `tenant_id = 'B'` must never fire tenant B's alerts on the target shard.
+    let dir_src = temp_dir("shard_import_src");
+    let dir_dst = temp_dir("shard_import_dst");
+    let db_src = TrajectDb::open(DbConfig::new(&dir_src)).unwrap();
+    let db_dst = TrajectDb::open(DbConfig::new(&dir_dst)).unwrap();
+
+    add_role_with_policy(&db_src, "super_src", "key_super_src", true, true, true, None);
+    add_role_with_policy(&db_dst, "super_dst", "key_super_dst", true, true, true, None);
+    add_role_with_policy(
+        &db_src,
+        "empty_col_writer",
+        "key_empty_col_writer",
+        false,
+        false,
+        true,
+        Some(("", "Y")),
+    );
+    for (rname, tenant) in [("rule_b", "B"), ("rule_y", "Y")] {
+        db_dst
+            .streaming_alerts
+            .create_rule(mk_rule(rname, tenant), true)
+            .unwrap();
+    }
+
+    let tid_rebal = TraceId::new_random();
+    let mut sp_rebal = Span {
+        trace_id: tid_rebal,
+        span_id: SpanId::new_random(),
+        name: "http_shard_rebalance_span".into(),
+        start_ns: 1_000,
+        end_ns: 101_000_000,
+        ..Span::default()
+    };
+    sp_rebal
+        .attributes
+        .insert("tenant_id".into(), JsonValue::String("B".into()));
+    db_src
+        .ingest_spans_as_role(vec![sp_rebal], Some("empty_col_writer"))
+        .unwrap();
+    db_src.flush().unwrap();
+
+    let srv_src = spawn_server(db_src.clone(), "127.0.0.1:0", 2).unwrap();
+    let srv_dst = spawn_server(db_dst.clone(), "127.0.0.1:0", 2).unwrap();
+
+    let (st_exp, exp_val) = http_json(
+        &srv_src.addr,
+        "GET",
+        "/api/v1/internal/shard/export?offset=0&limit=100",
+        Some("key_super_src"),
+        None,
+    );
+    assert_eq!(st_exp, 200, "shard export failed: {exp_val:?}");
+    let spans_json = exp_val
+        .get("spans")
+        .expect("export response must include spans array")
+        .to_canonical_string();
+
+    let (st_imp, imp_val) = http_json(
+        &srv_dst.addr,
+        "POST",
+        "/api/v1/internal/shard/import",
+        Some("key_super_dst"),
+        Some(&spans_json),
+    );
+    assert_eq!(st_imp, 201, "shard import failed: {imp_val:?}");
+
+    let imported_dst = db_dst.get_trace_spans(&tid_rebal).unwrap();
+    assert_eq!(imported_dst.len(), 1);
+    assert_eq!(imported_dst[0].rls_tenant_scope(), None);
+
+    let (st_hb, hb_val) = http_json(
+        &srv_dst.addr,
+        "GET",
+        "/api/v1/alerts/history?tenant=B",
+        Some("key_super_dst"),
+        None,
+    );
+    assert_eq!(st_hb, 200, "alert history B query failed: {hb_val:?}");
+    assert_eq!(
+        hb_val
+            .get("events")
+            .and_then(|v| v.as_array())
+            .map(<[_]>::len)
+            .unwrap_or(99),
+        0,
+        "target shard must fire zero alerts for tenant B on /api/v1/internal/shard/import: {hb_val:?}"
+    );
+
+    let (st_hy, hy_val) = http_json(
+        &srv_dst.addr,
+        "GET",
+        "/api/v1/alerts/history?tenant=Y",
+        Some("key_super_dst"),
+        None,
+    );
+    assert_eq!(st_hy, 200, "alert history Y query failed: {hy_val:?}");
+    assert_eq!(
+        hy_val
+            .get("events")
+            .and_then(|v| v.as_array())
+            .map(<[_]>::len)
+            .unwrap_or(99),
+        0,
+        "target shard must not re-fire historical alerts on /api/v1/internal/shard/import: {hy_val:?}"
+    );
+
+    srv_src.stop();
+    srv_dst.stop();
+    drop(db_src);
+    drop(db_dst);
+    let _ = fs::remove_dir_all(&dir_src);
+    let _ = fs::remove_dir_all(&dir_dst);
+
+    // 2. Branch write by sole `'' = 'Y'` and `region = 'X' + '' = 'Y'` roles -> restart -> merge:
+    // tenant B and tenant X must fire zero times while sole `'' = 'Y'` routes strictly to Y.
+    let dir_br = temp_dir("branch_restart_empty_col");
+    let tid_br_y = TraceId::new_random();
+    let tid_br_multi = TraceId::new_random();
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir_br)).unwrap();
+        add_role_with_policy(
+            &db,
+            "role_empty_y",
+            "key_role_empty_y",
+            false,
+            false,
+            true,
+            Some(("", "Y")),
+        );
+        add_role_with_policy(
+            &db,
+            "role_region_empty",
+            "key_role_region_empty",
+            false,
+            false,
+            true,
+            Some(("region", "X")),
+        );
+        db.query("CREATE POLICY p_re_empty_br ON spans FOR role_region_empty USING ('' = 'Y')")
+            .unwrap();
+        db.create_branch("b_empty", None, "Y", "empty").unwrap();
+        db.create_branch("b_multi", None, "Y", "multi").unwrap();
+
+        let mut sp_y = Span {
+            trace_id: tid_br_y,
+            span_id: SpanId::new_random(),
+            name: "br_sole_empty_y".into(),
+            start_ns: 1_000,
+            end_ns: 101_000_000,
+            ..Span::default()
+        };
+        sp_y.attributes
+            .insert("tenant_id".into(), JsonValue::String("B".into()));
+        db.write_spans_to_branch_as_role("b_empty", "Y", vec![sp_y], Some("role_empty_y"))
+            .unwrap();
+
+        let mut sp_m = Span {
+            trace_id: tid_br_multi,
+            span_id: SpanId::new_random(),
+            name: "br_region_plus_empty".into(),
+            start_ns: 1_000,
+            end_ns: 101_000_000,
+            ..Span::default()
+        };
+        sp_m.attributes
+            .insert("tenant_id".into(), JsonValue::String("B".into()));
+        db.write_spans_to_branch_as_role("b_multi", "Y", vec![sp_m], Some("role_region_empty"))
+            .unwrap();
+    }
+
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir_br)).unwrap();
+        for (rname, tenant) in [("rule_b", "B"), ("rule_y", "Y"), ("rule_x", "X")] {
+            db.streaming_alerts
+                .create_rule(mk_rule(rname, tenant), true)
+                .unwrap();
+        }
+        db.merge_branch("b_empty", "main", "Y", MergeConflictPolicy::SourceWins)
+            .unwrap();
+        db.merge_branch("b_multi", "main", "Y", MergeConflictPolicy::SourceWins)
+            .unwrap();
+
+        assert!(db.streaming_alerts.alert_history(Some("B"), 0, 10).is_empty());
+        assert!(db.streaming_alerts.alert_history(Some("X"), 0, 10).is_empty());
+        assert_eq!(db.streaming_alerts.alert_history(Some("Y"), 0, 10).len(), 1);
+        assert_eq!(
+            db.get_trace_spans(&tid_br_y).unwrap()[0].rls_tenant_scope(),
+            None
+        );
+        assert_eq!(
+            db.get_trace_spans(&tid_br_multi).unwrap()[0].rls_tenant_scope(),
+            Some("region=X")
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir_br);
+}

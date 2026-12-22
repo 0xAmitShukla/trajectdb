@@ -1838,7 +1838,9 @@ struct IngestPrepFlags {
 }
 
 /// Restoring a materialized row is distinct from accepting a new span.
-/// In particular, a historical zero cost is data, not a request for pricing.
+/// In particular, a historical zero cost is data, not a request for pricing, and importing
+/// already-stored rows during shard rebalance backfill or snapshot install does not re-evaluate
+/// live continuous alerts.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SpanWriteSource {
     Append,
@@ -11479,7 +11481,7 @@ impl TrajectDb {
                     .fetch_add(out.len() as u64, Ordering::Relaxed);
                 db.data_generation.fetch_add(1, Ordering::Relaxed);
             }
-            if self.streaming_alerts.has_active_rules() {
+            if source != SpanWriteSource::StoredRow && self.streaming_alerts.has_active_rules() {
                 let alert_oidc_col = self.configured_oidc_tenant_col();
                 for sp in &prepared_spans {
                     if span_is_deleted(sp) {
@@ -11588,8 +11590,10 @@ impl TrajectDb {
         // Fast-path (~2 ns atomic check when empty!): capture full-payload streaming alert events
         // BEFORE Merkle offload clears inline text payloads so PII/secret and safety rules inspect
         // 100% of live span payloads, then evaluate non-blockingly AFTER durable commit!
-        let alert_events: Option<Vec<StreamingEvent>> = if self.streaming_alerts.has_active_rules()
-        {
+        // Stored-row imports (shard rebalance backfill and Multi-Raft snapshot install) restore
+        // already-ingested historical spans and do not re-evaluate live alerts.
+        let alert_events: Option<Vec<StreamingEvent>> =
+            if source != SpanWriteSource::StoredRow && self.streaming_alerts.has_active_rules() {
             let alert_oidc_col = self.configured_oidc_tenant_col();
             Some(
                 prepared_spans
@@ -28213,7 +28217,8 @@ impl TrajectDb {
                 let late_rollups =
                     rollup_guard.is_none() && self.has_rollup_views.load(Ordering::Acquire);
                 let has_mvs = self.mv_catalog.has_spans_mvs();
-                let alerts = self.streaming_alerts.has_active_rules();
+                let alerts = source != SpanWriteSource::StoredRow
+                    && self.streaming_alerts.has_active_rules();
                 let cdc_sinks = self.cdc_outbox_enabled();
                 // The synchronous writer only borrows the batch. Buffered ingest
                 // takes ownership, so keep a feed only when there are consumers.
@@ -51151,6 +51156,229 @@ mod tests {
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stored_row_import_and_branch_merge_preserve_empty_column_alert_isolation() {
+        use crate::query::streaming_alerts::{
+            AlertCondition, AlertRule, AlertSeverity, AlertSinkConfig,
+        };
+        use crate::storage::branching::MergeConflictPolicy;
+
+        let dir_src = std::env::temp_dir().join(format!(
+            "tdb_stored_import_src_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        let dir_dst = std::env::temp_dir().join(format!(
+            "tdb_stored_import_dst_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir_src);
+        let _ = fs::remove_dir_all(&dir_dst);
+
+        let mk_rule = |name: &str, tenant: &str| {
+            AlertRule::new(
+                name,
+                tenant,
+                "latency_ms",
+                AlertCondition::CusumDrift {
+                    target_mean: 10.0,
+                    slack_k: 0.0,
+                    threshold_h: 5.0,
+                    reset_on_fire: false,
+                },
+                AlertSeverity::Warning,
+                0,
+                AlertSinkConfig::SseBroadcast,
+            )
+        };
+
+        // 1. Stored-row import (shard rebalance backfill & Multi-Raft snapshot install):
+        // Flush a sole `'' = 'Y'` span with client `tenant_id = 'B'`, export hydrated rows from
+        // storage (where the transient override is no longer in memory), and import them into a
+        // target DB with active B and Y rules via `import_stored_spans`. Neither B nor Y fires.
+        let tid_rebal = TraceId::new_random();
+        {
+            let db_src = TrajectDb::open(DbConfig::new(&dir_src)).unwrap();
+            db_src
+                .create_role(RoleDef {
+                    role_name: "empty_col_writer".into(),
+                    is_superuser: false,
+                    can_write: true,
+                    can_admin: false,
+                    allowed_tables: HashSet::from(["*".into()]),
+                    api_key: None,
+                    created_ns: now_unix_nanos(),
+                })
+                .unwrap();
+            db_src
+                .query("CREATE POLICY p_ec_src ON spans FOR empty_col_writer USING ('' = 'Y')")
+                .unwrap();
+            let mut sp = Span {
+                trace_id: tid_rebal,
+                span_id: SpanId::new_random(),
+                name: "stored_row_empty_col".into(),
+                start_ns: 1_000,
+                end_ns: 101_000_000,
+                ..Span::default()
+            };
+            sp.attributes
+                .insert("tenant_id".into(), JsonValue::String("B".into()));
+            db_src
+                .ingest_spans_as_role(vec![sp], Some("empty_col_writer"))
+                .unwrap();
+            db_src.flush().unwrap();
+
+            let exported = db_src.export_hydrated_spans_page(0, 100).unwrap();
+            assert_eq!(exported.len(), 1);
+            assert_eq!(exported[0].rls_tenant_scope(), None);
+            assert_eq!(exported[0].rls_alert_tenant_override, None);
+
+            // Round-trip through internal replication JSON (matching shard export/snapshot chunks).
+            let wire: Vec<Span> = exported
+                .iter()
+                .map(|s| Span::from_internal_json(&s.to_internal_json()).unwrap())
+                .collect();
+
+            let db_dst = TrajectDb::open(DbConfig::new(&dir_dst)).unwrap();
+            for (rname, tenant) in [("rule_b", "B"), ("rule_y", "Y")] {
+                db_dst
+                    .streaming_alerts
+                    .create_rule(mk_rule(rname, tenant), true)
+                    .unwrap();
+            }
+            let imported = db_dst.import_stored_spans(wire).unwrap();
+            assert_eq!(imported.len(), 1);
+            let stored_dst = db_dst.get_trace_spans(&tid_rebal).unwrap();
+            assert_eq!(stored_dst.len(), 1);
+            assert_eq!(stored_dst[0].rls_tenant_scope(), None);
+            assert!(
+                db_dst
+                    .streaming_alerts
+                    .alert_history(Some("B"), 0, 10)
+                    .is_empty(),
+                "import_stored_spans must not fire alerts for tenant B"
+            );
+            assert!(
+                db_dst
+                    .streaming_alerts
+                    .alert_history(Some("Y"), 0, 10)
+                    .is_empty(),
+                "import_stored_spans must not re-fire historical alerts on target"
+            );
+        }
+
+        // 2. Branch overlay persistence across restart + merge_branch:
+        // Both sole `'' = 'Y'` (`Some(Some("Y"))`) and `region = 'X' + '' = 'Y'` (`Some(None)`)
+        // survive branch catalog serialization across a restart and preserve exact alert routing
+        // when merged into `main`.
+        let dir_br = std::env::temp_dir().join(format!(
+            "tdb_branch_restart_alert_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir_br);
+        let tid_br_empty = TraceId::new_random();
+        let tid_br_multi = TraceId::new_random();
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir_br)).unwrap();
+            for role in ["br_empty_y", "br_region_empty"] {
+                db.create_role(RoleDef {
+                    role_name: role.into(),
+                    is_superuser: false,
+                    can_write: true,
+                    can_admin: false,
+                    allowed_tables: HashSet::from(["*".into()]),
+                    api_key: None,
+                    created_ns: now_unix_nanos(),
+                })
+                .unwrap();
+            }
+            db.query("CREATE POLICY p_bey ON spans FOR br_empty_y USING ('' = 'Y')")
+                .unwrap();
+            db.query("CREATE POLICY p_bre_r ON spans FOR br_region_empty USING (region = 'X')")
+                .unwrap();
+            db.query("CREATE POLICY p_bre_e ON spans FOR br_region_empty USING ('' = 'Y')")
+                .unwrap();
+
+            db.create_branch("feat_empty", None, "Y", "empty col test")
+                .unwrap();
+            db.create_branch("feat_multi", None, "Y", "multi custom test")
+                .unwrap();
+
+            let mut sp1 = Span {
+                trace_id: tid_br_empty,
+                span_id: SpanId::new_random(),
+                name: "branch_empty_y".into(),
+                start_ns: 1_000,
+                end_ns: 101_000_000,
+                ..Span::default()
+            };
+            sp1.attributes
+                .insert("tenant_id".into(), JsonValue::String("B".into()));
+            db.write_spans_to_branch_as_role("feat_empty", "Y", vec![sp1], Some("br_empty_y"))
+                .unwrap();
+
+            let mut sp2 = Span {
+                trace_id: tid_br_multi,
+                span_id: SpanId::new_random(),
+                name: "branch_multi_custom".into(),
+                start_ns: 1_000,
+                end_ns: 101_000_000,
+                ..Span::default()
+            };
+            sp2.attributes
+                .insert("tenant_id".into(), JsonValue::String("B".into()));
+            db.write_spans_to_branch_as_role(
+                "feat_multi",
+                "Y",
+                vec![sp2],
+                Some("br_region_empty"),
+            )
+            .unwrap();
+        }
+
+        // Reopen database from disk so overlays reload via `span_from_catalog_json`.
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir_br)).unwrap();
+            for (rname, tenant) in [("rule_b", "B"), ("rule_y", "Y"), ("rule_x", "X")] {
+                db.streaming_alerts
+                    .create_rule(mk_rule(rname, tenant), true)
+                    .unwrap();
+            }
+            db.merge_branch("feat_empty", "main", "Y", MergeConflictPolicy::SourceWins)
+                .unwrap();
+            db.merge_branch("feat_multi", "main", "Y", MergeConflictPolicy::SourceWins)
+                .unwrap();
+
+            assert!(
+                db.streaming_alerts.alert_history(Some("B"), 0, 10).is_empty(),
+                "merged branch spans must never fire client tenant B after restart"
+            );
+            assert!(
+                db.streaming_alerts.alert_history(Some("X"), 0, 10).is_empty(),
+                "merged region='X' + ''='Y' branch span must skip tenant X alerts after restart"
+            );
+            assert_eq!(
+                db.streaming_alerts.alert_history(Some("Y"), 0, 10).len(),
+                1,
+                "merged sole ''='Y' branch span must route strictly to Y after restart"
+            );
+            assert_eq!(
+                db.get_trace_spans(&tid_br_empty).unwrap()[0].rls_tenant_scope(),
+                None
+            );
+            assert_eq!(
+                db.get_trace_spans(&tid_br_multi).unwrap()[0].rls_tenant_scope(),
+                Some("region=X")
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir_src);
+        let _ = fs::remove_dir_all(&dir_dst);
+        let _ = fs::remove_dir_all(&dir_br);
     }
 
     #[test]
