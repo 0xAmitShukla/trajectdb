@@ -47764,7 +47764,7 @@ impl CtsegMeta {
                 return None;
             }
             let ctb_path = ctseg_ctb_path(&self.path);
-            let Ok(file) = File::open(&ctb_path) else {
+            let Ok(mut file) = File::open(&ctb_path) else {
                 *guard = CtsegIntBloomState::Absent;
                 return None;
             };
@@ -47780,7 +47780,7 @@ impl CtsegMeta {
                 return None;
             }
             let mut hdr = [0u8; CTSEG_INT_BLOOM_HDR_BYTES];
-            if file.read_exact_at(&mut hdr, 0).is_err() {
+            if ct_file_read_exact_at(&mut file, &mut hdr, 0).is_err() {
                 *guard = CtsegIntBloomState::Absent;
                 return None;
             }
@@ -47799,9 +47799,12 @@ impl CtsegMeta {
             }
             let mut dir_bytes = vec![0u8; dir_len];
             if !dir_bytes.is_empty()
-                && file
-                    .read_exact_at(&mut dir_bytes, CTSEG_INT_BLOOM_HDR_BYTES as u64)
-                    .is_err()
+                && ct_file_read_exact_at(
+                    &mut file,
+                    &mut dir_bytes,
+                    CTSEG_INT_BLOOM_HDR_BYTES as u64,
+                )
+                .is_err()
             {
                 *guard = CtsegIntBloomState::Absent;
                 return None;
@@ -47842,7 +47845,9 @@ impl CtsegMeta {
                 let mut buf = vec![0u8; payload_len];
                 let parsed = File::open(path.as_path())
                     .ok()
-                    .and_then(|f| f.read_exact_at(&mut buf, u64::from(dir_ent.offset)).ok())
+                    .and_then(|mut f| {
+                        ct_file_read_exact_at(&mut f, &mut buf, u64::from(dir_ent.offset)).ok()
+                    })
                     .filter(|()| crc32c(&buf) == dir_ent.bloom_crc32c)
                     .and_then(|()| CtsegIntBloom::decode_blocks(&buf, dir_ent.num_blocks as usize))
                     .map(Arc::new);
@@ -47850,6 +47855,19 @@ impl CtsegMeta {
                 parsed
             }
         }
+    }
+}
+
+#[inline]
+fn ct_file_read_exact_at(file: &mut File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        file.read_exact_at(buf, offset)
+    }
+    #[cfg(not(unix))]
+    {
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(buf)
     }
 }
 
@@ -59650,6 +59668,7 @@ fn execute_prefetch_block_jobs(
 
     let workers = ct_worker_count().min(jobs.len()).max(1);
     let jobs_ref = jobs.as_slice();
+    #[cfg(unix)]
     let files_ref = local_files.as_slice();
     run_ct_tasks(jobs_ref.len(), workers, |jidx| {
         let job = &jobs_ref[jidx];
