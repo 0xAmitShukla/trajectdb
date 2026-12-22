@@ -90555,7 +90555,6 @@ fn read_dict_str_fdbp_v2_lens_and_tail_only(
         },
         tail,
     });
-    note_ct_sota_fast_path_hit();
     if let Some(cache) = cache_opt {
         cache.insert_v2_lens_tail(
             &schema.name,
@@ -101061,6 +101060,7 @@ fn execute_multi_seg_shape_a2_1int_inline(
         .map(|_| Mutex::new(FlatIntInlineMap::with_capacity(0, n_aggs)))
         .collect();
     let spilled_any = AtomicBool::new(false);
+    let cold_v2_len_used = AtomicBool::new(false);
     let pgm_skipped = AtomicU64::new(0);
     let fallback = AtomicBool::new(false);
     let next_seg = AtomicUsize::new(0);
@@ -101068,6 +101068,7 @@ fn execute_multi_seg_shape_a2_1int_inline(
 
     let spill_ref = spill_shards.as_slice();
     let spilled_ref = &spilled_any;
+    let cold_v2_len_used_ref = &cold_v2_len_used;
     let pgm_ref = &pgm_skipped;
     let fb_ref = &fallback;
     let next_ref = &next_seg;
@@ -101317,6 +101318,7 @@ fn execute_multi_seg_shape_a2_1int_inline(
                             && g_view.null_bitmap().is_none()
                         {
                             let d_view = lens_tail.tail.as_ids_view()?;
+                            cold_v2_len_used_ref.store(true, AtomicOrdering::Relaxed);
                             if let CtBlockView::Int64Bp128(g_bp) = g_view {
                                 let num_tiles = row_count.div_ceil(CT_TILE_ROWS);
                             let tile_workers = if per_seg_workers >= 2 && num_tiles >= 2 {
@@ -102874,6 +102876,9 @@ fn execute_multi_seg_shape_a2_1int_inline(
 
     if fallback.load(AtomicOrdering::Relaxed) {
         return Ok(None);
+    }
+    if cold_v2_len_used.load(AtomicOrdering::Relaxed) {
+        note_ct_sota_fast_path_hit();
     }
     let total_sk = pgm_skipped.load(AtomicOrdering::Relaxed);
 
