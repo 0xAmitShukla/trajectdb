@@ -6408,6 +6408,7 @@ fn verify_bucket_exact_dups(chunks: &[Vec<u32>], cands: &mut Vec<u32>) -> Option
 pub(super) struct PartitionedDupFilter {
     backend: DupFilterBackend,
     any_dup: bool,
+    _mem: CtAtomicMemGuard,
 }
 
 impl PartitionedDupFilter {
@@ -6418,6 +6419,7 @@ impl PartitionedDupFilter {
         total_fps: u64,
         workers: usize,
     ) -> Result<Self> {
+        ct_query_check()?;
         let avg_per_bucket = (total_fps / (DUP_BUCKETS as u64)).max(1);
         let bits_shift: u32 = if avg_per_bucket <= 16_384 {
             17
@@ -6444,6 +6446,18 @@ impl PartitionedDupFilter {
         let exact_total_ref = &exact_total;
         let w_cnt = workers.clamp(1, DUP_BUCKETS);
 
+        // Charge exact per-worker build scratch (`seen1` + `cands`) for the build phase, and track
+        // persistent `seen2`/exact bucket outputs in `out_mem` (kept alive on `Self`).
+        let mut build_scratch_mem = CtMemGuard::current();
+        let scratch_bytes = w_cnt.saturating_mul(
+            words_per_bucket
+                .saturating_mul(8)
+                .saturating_add(4096 * std::mem::size_of::<u32>()),
+        );
+        build_scratch_mem.reserve(scratch_bytes)?;
+        let out_mem = CtAtomicMemGuard::current();
+        let out_mem_ref = &out_mem;
+
         enum BucketOut {
             Exact(Vec<u32>),
             Bitset(Vec<u64>),
@@ -6454,9 +6468,15 @@ impl PartitionedDupFilter {
             let mut cands: Vec<u32> = Vec::with_capacity(4096);
             let mut out = Vec::with_capacity(DUP_BUCKETS.div_ceil(w_cnt) + 1);
             loop {
+                if out_mem_ref.is_failed() {
+                    break;
+                }
                 let b = next_ref.fetch_add(1, AtomicOrdering::Relaxed);
                 if b >= DUP_BUCKETS {
                     break;
+                }
+                if (b & 15) == 0 {
+                    ct_query_check()?;
                 }
                 let chunks = fp_parts.take_part(b);
                 if chunks.is_empty() {
@@ -6556,8 +6576,16 @@ impl PartitionedDupFilter {
                                 exact_ok_ref.store(false, AtomicOrdering::Relaxed);
                             }
                         }
+                        if !out_mem_ref
+                            .reserve_ok(exact_dups.capacity().saturating_mul(std::mem::size_of::<u32>()))
+                        {
+                            break;
+                        }
                         out.push((b, BucketOut::Exact(exact_dups)));
                         continue;
+                    }
+                    if !out_mem_ref.reserve_ok(seen2_words.saturating_mul(8)) {
+                        break;
                     }
                     let mut s2 = vec![0u64; seen2_words];
                     for &prev in &cands {
@@ -6579,6 +6607,9 @@ impl PartitionedDupFilter {
                     if bucket_dup {
                         any_ref.store(true, AtomicOrdering::Relaxed);
                     }
+                    if !out_mem_ref.reserve_ok(seen2_words.saturating_mul(8)) {
+                        break;
+                    }
                     out.push((
                         b,
                         BucketOut::Bitset(seen2_opt.unwrap_or_else(|| vec![0u64; seen2_words])),
@@ -6587,6 +6618,8 @@ impl PartitionedDupFilter {
             }
             Ok(out)
         })?;
+        drop(build_scratch_mem);
+        out_mem.check()?;
 
         let exact_n = exact_total.load(AtomicOrdering::Relaxed);
         let can_compact = exact_ok.load(AtomicOrdering::Relaxed) && exact_n <= COMPACT_DUP_MAX_TOTAL;
@@ -6599,7 +6632,10 @@ impl PartitionedDupFilter {
                 19 // 64 KiB
             };
             let bloom_mask = (1usize << bloom_shift) - 1;
-            let mut bloom = vec![0u64; 1usize << (bloom_shift - 6)];
+            let bloom_words = 1usize << (bloom_shift - 6);
+            let compact_mem = CtAtomicMemGuard::current();
+            compact_mem.reserve(bloom_words.saturating_mul(8))?;
+            let mut bloom = vec![0u64; bloom_words];
             let mut all_exact = true;
             for w in &per_worker {
                 for (b, bo) in w {
@@ -6624,12 +6660,15 @@ impl PartitionedDupFilter {
                 }
             }
             if all_exact {
+                drop(per_worker);
+                drop(out_mem);
                 return Ok(Self {
                     backend: DupFilterBackend::CompactL1Bloom {
                         bloom,
                         mask: bloom_mask,
                     },
                     any_dup: any_dup.load(AtomicOrdering::Relaxed),
+                    _mem: compact_mem,
                 });
             }
         }
@@ -6640,6 +6679,7 @@ impl PartitionedDupFilter {
                 seen2[b] = match bo {
                     BucketOut::Bitset(s2) => s2,
                     BucketOut::Exact(dups) => {
+                        out_mem.reserve(seen2_words.saturating_mul(8))?;
                         let mut s2 = vec![0u64; seen2_words];
                         for fp in dups {
                             let j1 = (fp as usize) & seen2_mask;
@@ -6659,6 +6699,7 @@ impl PartitionedDupFilter {
                 bit_mask: seen2_mask,
             },
             any_dup: any_dup.load(AtomicOrdering::Relaxed),
+            _mem: out_mem,
         })
     }
 
@@ -7243,6 +7284,12 @@ pub(super) fn execute_high_card_u128_topk_2pass_bloom(
     if ct_int_expr_legacy() {
         return Ok(None);
     }
+    let min_rows = CT_2PASS_DUP_MIN_ROWS_TEST_OVERRIDE
+        .with(std::cell::Cell::get)
+        .unwrap_or(2_000_000);
+    let skip_card_probe = CT_2PASS_DUP_MIN_ROWS_TEST_OVERRIDE
+        .with(std::cell::Cell::get)
+        .is_some();
     execute_high_card_u128_topk_2pass_bloom_with_config(
         active_segs,
         schema,
@@ -7255,8 +7302,8 @@ pub(super) fn execute_high_card_u128_topk_2pass_bloom(
         total_rows,
         top_k,
         having_hint,
-        2_000_000,
-        false,
+        min_rows,
+        skip_card_probe,
         key_ring,
         block_cache,
     )
@@ -8156,6 +8203,7 @@ fn execute_high_card_u128_topk_2pass_bloom_gated(
     // PASS 1B: Parallel ZERO-ATOMIC L2-cache-resident duplicate detection across
     // `p = 0..256` buckets; drops the 400 MiB `u32` fingerprint pool immediately!
     // =========================================================================
+    fp_parts.check()?;
     let dup_filter =
         PartitionedDupFilter::build_from_parts(&fp_parts, observed_fps, ct_worker_count())?;
     drop(fp_parts);
@@ -9290,6 +9338,7 @@ fn execute_high_card_u128_topk_2pass_bloom_gated(
     if fallback.load(AtomicOrdering::Relaxed) {
         return Ok(None);
     }
+    parts_ref.check()?;
 
     // =========================================================================
     // PASS 2B: Parallel exact aggregation over ~1% passing rows; retain ONLY
@@ -9302,6 +9351,9 @@ fn execute_high_card_u128_topk_2pass_bloom_gated(
     let p2_workers = ct_worker_count().min(num_parts).max(1);
     let next_p = AtomicUsize::new(0);
     let next_p_ref = &next_p;
+    let p2_mem = CtAtomicMemGuard::current();
+    p2_mem.reserve(p2_workers.saturating_mul(1024 * std::mem::size_of::<BloomPairSlot>()))?;
+    let p2_mem_ref = &p2_mem;
 
     let worker_topks: Vec<Vec<(PackedPairKey, [InlineNumAcc; 4])>> =
         run_ct_workers(p2_workers, |_| {
@@ -9371,8 +9423,12 @@ fn execute_high_card_u128_topk_2pass_bloom_gated(
     // `count >= 2` (or `HAVING` forbids `count == 1`), return top-K from `merged_ge2`; if
     // `order_by.len() == 1` (`ORDER BY COUNT(*) DESC LIMIT K`), fill remaining `K - merged_ge2.len()`
     // slots from guaranteed `count == 1` rows (`!dup_filter.may_be_dup`) in < 1 ms!
-    let _ = (k0_kind, k1_kind);
-    fill_count1_and_finalize(merged_ge2, &dup_filter)
+    let _ = (k0_kind, k1_kind, p2_mem_ref);
+    let res = fill_count1_and_finalize(merged_ge2, &dup_filter)?;
+    if res.is_some() {
+        note_ct_sota_fast_path_hit();
+    }
+    Ok(res)
 }
 
 // =============================================================================
@@ -11115,7 +11171,7 @@ mod tests {
     #[test]
     fn test_topk_exact_mixed_dict_and_non_dict_segments_q33_q20_q28_exact() {
         let dir = std::env::temp_dir().join(format!(
-            "trajectdb_cb3c_mixed_{}_{}",
+            "trajectdb_mixed_segs_{}_{}",
             std::process::id(),
             now_unix_nanos()
         ));

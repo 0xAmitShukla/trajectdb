@@ -6004,6 +6004,7 @@ struct FlatSlabPartInner<T> {
 pub(super) struct FlatSlabPartChunks<T> {
     parts: Vec<Mutex<FlatSlabPartInner<T>>>,
     slab_cap: usize,
+    mem: CtAtomicMemGuard,
 }
 
 #[allow(dead_code)]
@@ -6021,19 +6022,34 @@ impl<T: Copy> FlatSlabPartChunks<T> {
         Self {
             parts,
             slab_cap: slab_cap.max(64),
+            mem: CtAtomicMemGuard::current(),
         }
+    }
+
+    #[inline(always)]
+    pub(super) fn is_failed(&self) -> bool {
+        self.mem.is_failed()
+    }
+
+    #[inline]
+    pub(super) fn check(&self) -> Result<()> {
+        self.mem.check()
     }
 
     #[inline]
     pub(super) fn push_slice(&self, p: usize, slice: &[T]) {
-        if slice.is_empty() {
+        if slice.is_empty() || self.mem.is_failed() {
             return;
         }
         let mut g = self.parts[p].lock().unwrap();
         let cap = self.slab_cap;
+        let slab_bytes = cap.saturating_mul(std::mem::size_of::<T>());
         let mut rem = slice;
         while !rem.is_empty() {
             if g.active.is_empty() {
+                if !self.mem.reserve_ok(slab_bytes) {
+                    return;
+                }
                 g.active.reserve_exact(cap);
             }
             let avail = cap.saturating_sub(g.active.len());
@@ -6059,6 +6075,11 @@ impl<T: Copy> FlatSlabPartChunks<T> {
         if !g.active.is_empty() {
             out.push(std::mem::take(&mut g.active));
         }
+        let bytes: usize = out
+            .iter()
+            .map(|c| c.capacity().saturating_mul(std::mem::size_of::<T>()))
+            .sum();
+        self.mem.release(bytes);
         out
     }
 }
@@ -6577,6 +6598,16 @@ enum Lane0PartStore {
     Single(FlatSlabPartChunks<EmptyStrSingleRow>),
     CompactPair(FlatSlabPartChunks<EmptyStrPairRow>),
     WidePair(FlatSlabPartChunks<EmptyStrWidePairRow>),
+}
+
+impl Lane0PartStore {
+    fn check(&self) -> Result<()> {
+        match self {
+            Self::Single(c) => c.check(),
+            Self::CompactPair(c) => c.check(),
+            Self::WidePair(c) => c.check(),
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -8597,6 +8628,8 @@ fn try_execute_shape_d_k0_cms_prefilter(
     };
     let cms_mask = cms_w - 1;
     let workers = ct_worker_count().min(s_count).max(1);
+    // Reserve actual working-set bytes for all per-worker `c0` + `c1` `Vec<u16>` tables + merged.
+    cms_mem.reserve(workers.saturating_add(1).saturating_mul(cms_w).saturating_mul(4))?;
 
     let probe_a = 0usize;
     let probe_b = s_count / 2;
@@ -9101,6 +9134,7 @@ fn try_execute_shape_d_k0_cms_prefilter(
     }
     #[cfg(test)]
     Q18_K0_CMS_PREFILTER_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+    note_ct_sota_fast_path_hit();
     Ok(Some((rows, 0)))
 }
 
@@ -9678,6 +9712,7 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
                         )
                     })
                     .collect();
+                note_ct_sota_fast_path_hit();
                 return Ok(Some((rows, total_sk)));
             }
             let unordered_lim =
@@ -9704,11 +9739,14 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
                     break;
                 }
             }
+            note_ct_sota_fast_path_hit();
             return Ok(Some((rows, total_sk)));
         }
 
         {
             let radix = get_radix();
+            radix.l0.check()?;
+            radix.l1_chunks.mem.check()?;
             let l0_ref = &radix.l0;
             let l1_ref = &radix.l1_chunks;
             let workers = ct_worker_count()
@@ -12418,6 +12456,7 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
                 )
             })
             .collect();
+        note_ct_sota_fast_path_hit();
         return Ok(Some((rows, total_sk)));
     }
 
@@ -12680,9 +12719,11 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
     }
     if let Some(lim) = unordered_lim {
         rows.truncate(lim);
+        note_ct_sota_fast_path_hit();
         return Ok(Some((rows, total_sk)));
     }
     apply_final_rows_topk(&mut rows, top_k);
+    note_ct_sota_fast_path_hit();
     Ok(Some((rows, total_sk)))
 }
 
@@ -13177,7 +13218,7 @@ mod tests {
     fn shape_d_v2_temp_dir(tag: &str) -> PathBuf {
         let nanos = now_unix_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "trajectdb_cb3d_{tag}_{}_{nanos}",
+            "trajectdb_shape_d_{tag}_{}_{nanos}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);

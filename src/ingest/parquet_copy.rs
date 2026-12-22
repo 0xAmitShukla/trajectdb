@@ -1710,6 +1710,16 @@ pub(crate) fn copy_parquet_into_table_checked(
         return Ok(0);
     }
 
+    // Acquire the materialized-view source-write barrier BEFORE checking `has_custom_mvs`,
+    // matching `insert_custom_rows_idempotent_in` so a concurrent `CREATE MATERIALIZED VIEW ...
+    // POPULATE` cannot race a fast-path streaming COPY. Release it before entering the guarded
+    // row-insert pipeline (which acquires its own `source_write` per chunk).
+    let mv_cut = db
+        .mv_catalog()
+        .source_write(&crate::storage::materialized_views::MvSourceTable::Custom(
+            actual_table.as_str().into(),
+        ))?;
+
     // Whenever per-row security policies (RLS or non-superuser write scope), geo-residency,
     // materialized views, or stateless S3 publishing are active, stream bounded chunks through
     // the exact `INSERT` pipeline (`validate_custom_row_write_scope` + `insert_custom_rows_idempotent_in`).
@@ -1719,6 +1729,7 @@ pub(crate) fn copy_parquet_into_table_checked(
         || db.mv_catalog().has_custom_mvs(&actual_table)
         || db.has_stateless_s3();
     if require_row_pipeline {
+        drop(mv_cut);
         let mut total = 0usize;
         for task in &tasks {
             stream_task_to_segments(task, &plans, GUARDED_INSERT_BATCH_ROWS, |rc, cols| {
@@ -2348,12 +2359,58 @@ mod tests {
         std::fs::write(&seg1_path, &saved_seg1).unwrap();
 
         {
-            let db = TrajectDb::open(cfg).unwrap();
+            let db = TrajectDb::open(cfg.clone()).unwrap();
             let cnt = db.query("SELECT COUNT(*) FROM events_tr").unwrap();
             assert_eq!(
                 cnt.rows[0][0],
                 JsonValue::Int(0),
                 "superseded COPY segment MUST NOT resurrect after TRUNCATE"
+            );
+
+            // Also verify compaction (`OPTIMIZE TABLE ... FINAL`): COPY twice, snapshot WAL +
+            // pre-compaction segment files, compact, restore pre-compaction WAL + old files, and
+            // confirm reopen yields exact non-duplicated count (zero resurrection)!
+            db.query(&format!(
+                "COPY events_tr FROM '{}' FORMAT PARQUET",
+                pq_path.display()
+            ))
+            .unwrap();
+            db.query(&format!(
+                "COPY events_tr FROM '{}' FORMAT PARQUET",
+                pq_path.display()
+            ))
+            .unwrap();
+            let pre_cnt = db.query("SELECT COUNT(*) FROM events_tr").unwrap().rows[0][0].clone();
+            let pre_wal = std::fs::read(&wal_path).unwrap();
+            let tbl_dir = data_dir.join("custom_tables").join("events_tr");
+            let pre_segs: Vec<(std::path::PathBuf, Vec<u8>)> = std::fs::read_dir(&tbl_dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("ctseg"))
+                .map(|p| {
+                    let b = std::fs::read(&p).unwrap();
+                    (p, b)
+                })
+                .collect();
+            db.query("OPTIMIZE TABLE events_tr FINAL").unwrap();
+            drop(db);
+
+            // Simulate crash after compaction manifest publish before WAL reset / retired delete.
+            std::fs::write(&wal_path, &pre_wal).unwrap();
+            for (p, b) in &pre_segs {
+                std::fs::write(p, b).unwrap();
+            }
+
+            let db_after = TrajectDb::open(cfg).unwrap();
+            let post_cnt = db_after
+                .query("SELECT COUNT(*) FROM events_tr")
+                .unwrap()
+                .rows[0][0]
+                .clone();
+            assert_eq!(
+                post_cnt, pre_cnt,
+                "superseded COPY segments MUST NOT resurrect or duplicate rows after compaction"
             );
         }
         let _ = std::fs::remove_dir_all(&root);

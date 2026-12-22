@@ -597,10 +597,8 @@ fn hex32_otel_compression_ratio_vs_tiled_zstd() {
     );
     assert_eq!(base_outer, CTSEG_CODEC_RAW);
     assert!(
-        base_inner == COL_ENC_STRING_TILED_ZSTD
-            || base_inner == COL_ENC_STRING_TILED_ZDF3
-            || base_inner == 12,
-        "Baseline TraceId must encode as COL_ENC_STRING_TILED_ZSTD (8), ZDF3 (13), or DICT_STR_FDBP (12), got {base_inner}"
+        base_inner == COL_ENC_STRING_TILED_ZSTD || base_inner == COL_ENC_STRING_TILED_ZDF3,
+        "Baseline TraceId must encode as COL_ENC_STRING_TILED_ZSTD (8) or ZDF3 (13), got {base_inner}"
     );
 
     let ratio = base_bytes as f64 / hex_bytes as f64;

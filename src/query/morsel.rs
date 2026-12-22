@@ -487,6 +487,7 @@ where
     // caller, so they inherit the caller's dedicated replicated-apply compatibility flags (without
     // forwarding the full apply context) and any active query budget.
     let legacy = crate::storage::custom_tables::ct_int_expr_legacy();
+    let v2_store_blocked = crate::storage::custom_tables::ct_compact_v2_store_blocked();
     let traj_legacy = crate::query::executor::trajectory_prefilter_legacy();
     let apply_state = crate::cluster::apply_level::capture_worker_apply_level_state();
     let legacy_range = crate::cluster::apply_level::legacy_range_truncate_active();
@@ -498,17 +499,22 @@ where
         crate::cluster::apply_level::with_worker_apply_level_state(apply_state, || {
             crate::cluster::apply_level::with_worker_skip_eval_budget(skip_eval_budget, || {
                 crate::cluster::apply_level::with_worker_legacy_range_truncate(legacy_range, || {
-                    crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || {
-                        crate::query::lexer::with_backtick_quoted_ident_legacy(
-                            backtick_legacy,
-                            || {
-                                crate::query::executor::with_trajectory_prefilter_legacy(
-                                    traj_legacy,
-                                    || f(idx),
+                    crate::storage::custom_tables::with_ct_compact_v2_store_blocked(
+                        v2_store_blocked,
+                        || {
+                            crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || {
+                                crate::query::lexer::with_backtick_quoted_ident_legacy(
+                                    backtick_legacy,
+                                    || {
+                                        crate::query::executor::with_trajectory_prefilter_legacy(
+                                            traj_legacy,
+                                            || f(idx),
+                                        )
+                                    },
                                 )
-                            },
-                        )
-                    })
+                            })
+                        },
+                    )
                 })
             })
         })
@@ -526,6 +532,7 @@ where
 {
     // Same inheritance as `run_scoped`.
     let legacy = crate::storage::custom_tables::ct_int_expr_legacy();
+    let v2_store_blocked = crate::storage::custom_tables::ct_compact_v2_store_blocked();
     let traj_legacy = crate::query::executor::trajectory_prefilter_legacy();
     let apply_state = crate::cluster::apply_level::capture_worker_apply_level_state();
     let legacy_range = crate::cluster::apply_level::legacy_range_truncate_active();
@@ -537,17 +544,22 @@ where
         crate::cluster::apply_level::with_worker_apply_level_state(apply_state, || {
             crate::cluster::apply_level::with_worker_skip_eval_budget(skip_eval_budget, || {
                 crate::cluster::apply_level::with_worker_legacy_range_truncate(legacy_range, || {
-                    crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || {
-                        crate::query::lexer::with_backtick_quoted_ident_legacy(
-                            backtick_legacy,
-                            || {
-                                crate::query::executor::with_trajectory_prefilter_legacy(
-                                    traj_legacy,
-                                    || f(idx),
+                    crate::storage::custom_tables::with_ct_compact_v2_store_blocked(
+                        v2_store_blocked,
+                        || {
+                            crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || {
+                                crate::query::lexer::with_backtick_quoted_ident_legacy(
+                                    backtick_legacy,
+                                    || {
+                                        crate::query::executor::with_trajectory_prefilter_legacy(
+                                            traj_legacy,
+                                            || f(idx),
+                                        )
+                                    },
                                 )
-                            },
-                        )
-                    })
+                            })
+                        },
+                    )
                 })
             })
         })

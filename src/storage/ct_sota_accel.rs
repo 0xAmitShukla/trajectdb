@@ -1075,6 +1075,10 @@ fn try_execute_multi_seg_1int_count_distinct_int_upper_bound_inner(
     let fallback = AtomicBool::new(false);
     let next_seg = AtomicUsize::new(0);
     let (seg_workers, per_seg_workers) = multi_seg_worker_plan(active_segs);
+    let step1_mem = CtAtomicMemGuard::current();
+    let entry_bytes = 16usize.saturating_add(map_n_aggs.saturating_mul(std::mem::size_of::<InlineNumAcc>()));
+    step1_mem.reserve(seg_workers.saturating_mul(1024).saturating_mul(entry_bytes))?;
+    let step1_mem_ref = &step1_mem;
 
     struct Step1WorkerOut {
         map: FlatIntInlineMap,
@@ -1084,17 +1088,26 @@ fn try_execute_multi_seg_1int_count_distinct_int_upper_bound_inner(
 
     let step1_outs: Vec<Step1WorkerOut> = run_ct_workers(seg_workers, |_| {
         let mut w_map = FlatIntInlineMap::with_capacity(1024, map_n_aggs);
+        let mut charged_len = 1024usize;
         let mut w_has_null = false;
         let mut w_null_accs = vec![InlineNumAcc::ZERO; map_n_aggs];
         let mut local_sk = 0u64;
 
         loop {
-            if fallback.load(AtomicOrdering::Relaxed) {
+            if fallback.load(AtomicOrdering::Relaxed) || step1_mem_ref.is_failed() {
                 break;
             }
             let idx = next_seg.fetch_add(1, AtomicOrdering::Relaxed);
             if idx >= active_segs.len() {
                 break;
+            }
+            ct_query_check()?;
+            if w_map.len > charged_len {
+                let delta = w_map.len - charged_len;
+                if !step1_mem_ref.reserve_ok(delta.saturating_mul(entry_bytes)) {
+                    break;
+                }
+                charged_len = w_map.len;
             }
             let seg = active_segs[idx];
             let Some(prep) = prepare_segment_raw_for_multi_agg(
@@ -1387,6 +1400,7 @@ fn try_execute_multi_seg_1int_count_distinct_int_upper_bound_inner(
             null_accs: w_null_accs,
         })
     })?;
+    step1_mem.check()?;
 
     if fallback.load(AtomicOrdering::Relaxed) {
         return Ok(None);
@@ -4712,6 +4726,11 @@ fn try_execute_multi_seg_1int_1str_not_empty_topk_inner(
                 }
             }
             if ok && hdrs.len() == s_count {
+                let hdr_mem_bytes: usize = hdrs
+                    .iter()
+                    .map(|h| h.dict_len().saturating_mul(16))
+                    .sum();
+                mem.reserve(hdr_mem_bytes.min(64 * 1024 * 1024))?;
                 hdrs_opt = Some(hdrs);
             }
         }

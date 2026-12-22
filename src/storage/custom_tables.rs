@@ -13828,6 +13828,12 @@ pub struct CustomTableStore {
     /// file, an offline CLI command, a node-local publish) only merges and sorts segments, so it
     /// cannot remove rows the other replicas keep. See [`Self::set_multi_raft_member`].
     multi_raft_member: std::sync::atomic::AtomicBool,
+    /// `true` when any Multi-Raft shard attached to this store (or detected under `multi_raft/` on
+    /// open) is at apply level `< 2` or has `preserve_downgrade` enabled, blocking Compact V2
+    /// dictionary blocks and additive `CTS1` trailers across ALL write paths (including background
+    /// flush/publish/compaction/stateless-S3/backup).
+    compact_v2_level1_blocked: std::sync::atomic::AtomicBool,
+    compact_v2_level1_shards: RwLock<HashSet<u32>>,
     tables: ct_registry::Registry,
     /// `tables.write_count()` covered by the last object-store publish (`TRA-392`).
     published_writes: AtomicU64,
@@ -14609,6 +14615,8 @@ impl CustomTableStore {
     ) -> Result<Self> {
         let root_dir = data_dir.as_ref().join("custom_tables");
         fs::create_dir_all(&root_dir)?;
+        let initial_v2_blocked = detect_multi_raft_level1_blocked(data_dir.as_ref());
+        let _open_v2_guard = enter_ct_compact_v2_store_blocked(initial_v2_blocked);
 
         let has_master = key_ring.as_ref().is_some_and(|k| k.has_master_key());
         let catalog_path = root_dir.join("catalog.json");
@@ -14831,6 +14839,8 @@ impl CustomTableStore {
             retired_named_keys: RwLock::new(retired_named_keys),
             require_master_for_named_keys: std::sync::atomic::AtomicBool::new(false),
             multi_raft_member: std::sync::atomic::AtomicBool::new(false),
+            compact_v2_level1_blocked: std::sync::atomic::AtomicBool::new(initial_v2_blocked),
+            compact_v2_level1_shards: RwLock::new(HashSet::new()),
             catalog_log,
             tables: ct_registry::Registry::new(tables),
             published_writes: AtomicU64::new(0),
@@ -15455,6 +15465,8 @@ impl CustomTableStore {
             retired_named_keys: RwLock::new(HashSet::new()),
             require_master_for_named_keys: std::sync::atomic::AtomicBool::new(false),
             multi_raft_member: std::sync::atomic::AtomicBool::new(false),
+            compact_v2_level1_blocked: std::sync::atomic::AtomicBool::new(false),
+            compact_v2_level1_shards: RwLock::new(HashSet::new()),
             tables: ct_registry::Registry::new(tables),
             published_writes: AtomicU64::new(0),
             corrupt_unavailable_tables: RwLock::new(HashMap::new()),
@@ -17108,6 +17120,7 @@ impl CustomTableStore {
         sync_parent_dir: bool,
         parallel_cols: bool,
     ) -> Result<StagedSegment> {
+        let _v2_guard = self.enter_compact_v2_write_guard();
         if row_count == 0 {
             return Err(DbError::InvalidArgument(
                 "ingest_columnar_segment_no_wal requires row_count > 0".into(),
@@ -18156,6 +18169,7 @@ impl CustomTableStore {
     ///   `default_expr`, complex/temporal column types, or mixed-type coercion).
     /// - Returns `Err(DbError::InvalidArgument(_))` on malformed JSON or non-object lines.
     pub fn insert_json_each_row_columnar(&self, table: &str, body: &[u8]) -> Result<Option<usize>> {
+        let _v2_guard = self.enter_compact_v2_write_guard();
         let body_str = std::str::from_utf8(body).map_err(|e| {
             DbError::InvalidArgument(format!("JSONEachRow body is not valid UTF-8: {e}"))
         })?;
@@ -31572,6 +31586,7 @@ impl CustomTableStore {
         P: FnMut(&CustomRow) -> Result<bool>,
         F: Fn(&mut CustomRow) -> Result<()>,
     {
+        let _v2_guard = self.enter_compact_v2_write_guard();
         let lease = self.tables.lease(table, false)?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
@@ -32420,6 +32435,45 @@ impl CustomTableStore {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Record whether Multi-Raft shard `shard_id` blocks Compact V2 / `CTS1` segment emission
+    /// (true while the shard's active apply level `< 2` or `preserve_downgrade` is enabled).
+    pub fn set_shard_compact_v2_level1_blocked(&self, shard_id: u32, blocked: bool) {
+        if let Ok(mut shards) = self.compact_v2_level1_shards.write() {
+            if blocked {
+                shards.insert(shard_id);
+            } else {
+                shards.remove(&shard_id);
+            }
+            self.compact_v2_level1_blocked
+                .store(!shards.is_empty(), AtomicOrdering::Release);
+        }
+    }
+
+    /// Directly mark or clear store-level Compact V2 / `CTS1` blocking (used by tests and
+    /// standalone downgrade tools).
+    pub fn set_compact_v2_level1_blocked(&self, blocked: bool) {
+        if !blocked
+            && let Ok(mut shards) = self.compact_v2_level1_shards.write()
+        {
+            shards.clear();
+        }
+        self.compact_v2_level1_blocked
+            .store(blocked, AtomicOrdering::Release);
+    }
+
+    /// `true` when this store must emit canonical `v1.12.0`-compatible V1 segments without
+    /// Compact V2 dictionary blocks or additive `CTS1` directory trailers.
+    #[inline]
+    pub fn is_compact_v2_level1_blocked(&self) -> bool {
+        self.compact_v2_level1_blocked
+            .load(AtomicOrdering::Acquire)
+    }
+
+    #[inline]
+    fn enter_compact_v2_write_guard(&self) -> CtCompactV2StoreBlockedGuard {
+        enter_ct_compact_v2_store_blocked(self.is_compact_v2_level1_blocked())
+    }
+
     /// Compact `table` with explicit TTL and delete-row options.
     ///
     /// Inside a Multi-Raft apply, the compaction records the entry's step in the table manifest
@@ -32434,6 +32488,7 @@ impl CustomTableStore {
         table: &str,
         opts: CompactionOptions,
     ) -> Result<CustomTableCompactionReport> {
+        let _v2_guard = self.enter_compact_v2_write_guard();
         let opts = if self.is_multi_raft_member()
             && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
         {
@@ -34889,6 +34944,7 @@ impl CustomTableStore {
         &self,
         bytes: &[u8],
     ) -> Result<HashMap<String, String>> {
+        let _v2_guard = self.enter_compact_v2_write_guard();
         let text = std::str::from_utf8(bytes).map_err(|e| DbError::Corruption(e.to_string()))?;
         let parsed = json::parse(text)?;
         type ImportedTableState = (CustomTableSchema, u64, Vec<StoredRow>, Vec<(String, usize)>);
@@ -35240,6 +35296,7 @@ impl CustomTableStore {
         &self,
         bytes: &[u8],
     ) -> Result<Option<HashMap<String, String>>> {
+        let _v2_guard = self.enter_compact_v2_write_guard();
         let text = std::str::from_utf8(bytes).map_err(|e| DbError::Corruption(e.to_string()))?;
         let parsed = json::parse(text)?;
         let is_reset = parsed
@@ -35460,6 +35517,7 @@ impl CustomTableStore {
         state: &mut TableState,
         chunk_by_max: bool,
     ) -> Result<()> {
+        let _v2_guard = self.enter_compact_v2_write_guard();
         if state.memtable.is_empty() {
             return Ok(());
         }
@@ -35774,6 +35832,7 @@ impl CustomTableStore {
         mark_clean_deduped: bool,
         raft_step: Option<(u32, u64, u32)>,
     ) -> Result<()> {
+        let _v2_guard = self.enter_compact_v2_write_guard();
         let kr = self.key_ring_clone();
         let retired_keys = if crate::cluster::apply_level::apply_semantics_at_least(
             crate::cluster::apply_level::LEVEL_RETIRED_KEY_MAINTENANCE,
@@ -41618,7 +41677,11 @@ where
 
     // 1. Lex-sorted Dictionary + per-tile (min_rank, max_rank) zone maps + SIMD BP128 IDs (`COL_ENC_DICT_STR_FDBP = 12`).
     if n >= 16 {
-        const MAX_DICT_RAW_BYTES: usize = 128 * 1024 * 1024;
+        let max_dict_raw_bytes: usize = if profile == CompressionProfile::Fast {
+            4 * 1024 * 1024
+        } else {
+            128 * 1024 * 1024
+        };
         let max_dict = (n.saturating_mul(95) / 100).min(1_048_576);
         let mut dict_map: CtFastHashMap<&'a [u8], u32> =
             HashMap::with_capacity_and_hasher(64.min(max_dict), CtBuildHasher::default());
@@ -41637,7 +41700,7 @@ where
                     codes.push(code);
                 } else {
                     dict_bytes = dict_bytes.saturating_add(bytes.len());
-                    if dict.len() >= max_dict || dict_bytes > MAX_DICT_RAW_BYTES {
+                    if dict.len() >= max_dict || dict_bytes > max_dict_raw_bytes {
                         dict_ok = false;
                         break;
                     }
@@ -42049,41 +42112,48 @@ where
                     if let Ok(plain_probe) = zstd::bulk::compress(probe_tb, zstd_level)
                         && !plain_probe.is_empty()
                     {
-                        let mut best_est = plain_probe.len().saturating_mul(num_tiles);
-                        let primary_sz = (sample_bytes / 10).clamp(1024, 16 * 1024);
-                        let candidates = if primary_sz > 4 * 1024 {
-                            [primary_sz, 4 * 1024]
-                        } else {
-                            [primary_sz, 0]
-                        };
+                        let plain_est = plain_probe.len().saturating_mul(num_tiles);
+                        let mut best_est = plain_est;
                         let mut adopted_dict_probe: Option<Vec<u8>> = None;
-                        for &dict_sz in &candidates {
-                            if dict_sz == 0 {
-                                continue;
-                            }
-                            if let Ok(dict_raw) = zstd::dict::from_samples(&dict_samples, dict_sz)
-                                && !dict_raw.is_empty()
-                                && dict_raw.len() <= 128 * 1024
-                                && let Ok(dict_comp) =
-                                    zstd::bulk::compress(&dict_raw, zstd_level.max(6))
-                                && let Ok(cdict) =
-                                    zstd::dict::EncoderDictionary::try_copy(&dict_raw, zstd_level)
-                                && let Ok(mut dcomp) =
-                                    zstd::bulk::Compressor::with_prepared_dictionary(&cdict)
-                                && let Ok(dict_probe) = dcomp.compress(probe_tb)
-                            {
-                                let dict_est = dict_probe
-                                    .len()
-                                    .saturating_mul(num_tiles)
-                                    .saturating_add(dict_comp.len() + 8);
-                                if dict_est < best_est {
-                                    best_est = dict_est;
-                                    trained_dict_opt = Some((
-                                        dict_raw.len() as u32,
-                                        dict_comp,
-                                        Arc::new(cdict),
-                                    ));
-                                    adopted_dict_probe = Some(dict_probe);
+                        // Skip dictionary training on high-entropy/incompressible tiles where plain
+                        // Zstd achieves < 25% reduction (`plain_probe >= 75%` of raw bytes).
+                        if plain_probe.len().saturating_mul(100) < probe_tb.len().saturating_mul(75)
+                        {
+                            let primary_sz = (sample_bytes / 10).clamp(1024, 16 * 1024);
+                            let candidates = if primary_sz > 4 * 1024 {
+                                [primary_sz, 4 * 1024]
+                            } else {
+                                [primary_sz, 0]
+                            };
+                            for &dict_sz in &candidates {
+                                if dict_sz == 0 {
+                                    continue;
+                                }
+                                if let Ok(dict_raw) = zstd::dict::from_samples(&dict_samples, dict_sz)
+                                    && !dict_raw.is_empty()
+                                    && dict_raw.len() <= 128 * 1024
+                                    && let Ok(dict_comp) =
+                                        zstd::bulk::compress(&dict_raw, zstd_level.max(6))
+                                    && let Ok(cdict) = zstd::dict::EncoderDictionary::try_copy(
+                                        &dict_raw, zstd_level,
+                                    )
+                                    && let Ok(mut dcomp) =
+                                        zstd::bulk::Compressor::with_prepared_dictionary(&cdict)
+                                    && let Ok(dict_probe) = dcomp.compress(probe_tb)
+                                {
+                                    let dict_est = dict_probe
+                                        .len()
+                                        .saturating_mul(num_tiles)
+                                        .saturating_add(dict_comp.len() + 8);
+                                    if dict_est < best_est {
+                                        best_est = dict_est;
+                                        trained_dict_opt = Some((
+                                            dict_raw.len() as u32,
+                                            dict_comp,
+                                            Arc::new(cdict),
+                                        ));
+                                        adopted_dict_probe = Some(dict_probe);
+                                    }
                                 }
                             }
                         }
@@ -46610,11 +46680,14 @@ fn build_ctseg_col_tile_index(
             } else {
                 None
             };
-            let view = Bp128View::from_bytes(block.get(nb_end..)?).ok()?;
+            // Compact V2 appends a 4-byte `tail_crc32c` after the BP128 stream.
+            let bp_end = block.len().checked_sub(4)?;
+            let view = Bp128View::from_bytes(block.get(nb_end..bp_end)?).ok()?;
             if view.len() != rows {
                 return None;
             }
-            let (tiles, delta_firsts) = ctseg_bp128_tile_ranges(block, nb_end, &view, nt)?;
+            let (tiles, delta_firsts) =
+                ctseg_bp128_tile_ranges(&block[..bp_end], nb_end, &view, nt)?;
             let mut maps_ok = zm_kind == Some(ZoneMapKind::Str) && lex_sorted && dict_len > 0;
             let dict_flat: Option<(Vec<u8>, Vec<u32>)> = if maps_ok {
                 decode_v2_dict_sec_to_flat(
@@ -46689,9 +46762,7 @@ fn build_ctseg_col_tile_index(
                 tiles,
                 suffix: CtsegByteRange::of(
                     block,
-                    block
-                        .len()
-                        .checked_sub(crate::codec::bp128::BP128_STREAM_FOOTER_BYTES)?,
+                    bp_end.checked_sub(crate::codec::bp128::BP128_STREAM_FOOTER_BYTES)?,
                     block.len(),
                 )?,
                 delta_firsts,
@@ -46722,7 +46793,9 @@ fn build_ctseg_col_tile_index(
             } else {
                 None
             };
-            let view = Bp128View::from_bytes(block.get(nb_end..)?).ok()?;
+            // Compact V2 appends a 4-byte `tail_crc32c` after the BP128 stream.
+            let bp_end = block.len().checked_sub(4)?;
+            let view = Bp128View::from_bytes(block.get(nb_end..bp_end)?).ok()?;
             if view.len() != rows {
                 return None;
             }
@@ -50401,8 +50474,14 @@ fn write_ctseg_from_encoded_blocks_opt(
     };
     dir_placeholder.extend_from_slice(&tile_trailer);
     // Additive `CTS1` exact per-column integer stats trailer (plaintext & TDE — AEAD-sealed
-    // automatically inside the encrypted directory under Whole-DB TDE!).
-    let int_stats_trailer_raw = encode_ctseg_int_stats_trailer(&col_int_stats);
+    // automatically inside the encrypted directory under Whole-DB TDE!). Omitted whenever
+    // Compact V2 / additive trailer emission is blocked (level-1 Multi-Raft shards or
+    // `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE=1`) so `v1.12.0` sees canonical trailer-free directories.
+    let int_stats_trailer_raw = if ctseg_compact_v2_write_allowed() {
+        encode_ctseg_int_stats_trailer(&col_int_stats)
+    } else {
+        Vec::new()
+    };
     let int_stats_trailer: Vec<u8> = if !int_stats_trailer_raw.is_empty()
         && dir_placeholder.len().saturating_add(int_stats_trailer_raw.len()) <= MAX_CTSEG_DIR_BYTES
     {
@@ -68716,27 +68795,101 @@ pub fn ct_sota_fast_path_hits() -> u64 {
     CT_SOTA_FAST_PATH_HITS.with(|c| c.get())
 }
 
-/// `true` while this thread evaluates a statement applied from a replicated log, directly or as
-/// a pool worker for such a caller. Int64 `+`, `-` and `*` inside custom-table `SUM` and `AVG`
-/// fast paths then keep the earlier rule (exact 128-bit, no wrap at Int64), so an entry that an
-/// earlier release committed applies the same way on every replica and binary version.
-/// Returns `true` when `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` is enabled (`1` or `true`).
+thread_local! {
+    static CT_COMPACT_V2_STORE_BLOCKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct CtCompactV2StoreBlockedGuard {
+    prev: bool,
+}
+
+impl Drop for CtCompactV2StoreBlockedGuard {
+    fn drop(&mut self) {
+        CT_COMPACT_V2_STORE_BLOCKED.with(|c| c.set(self.prev));
+    }
+}
+
+#[inline]
+fn enter_ct_compact_v2_store_blocked(blocked: bool) -> CtCompactV2StoreBlockedGuard {
+    let prev = CT_COMPACT_V2_STORE_BLOCKED.with(|c| {
+        let old = c.get();
+        c.set(old || blocked);
+        old
+    });
+    CtCompactV2StoreBlockedGuard { prev }
+}
+
+/// Returns `true` when the active store/shard write scope blocks Compact V2 and `CTS1` output
+/// (e.g. a Multi-Raft shard at apply level `< 2` or with `preserve_downgrade` active).
+#[inline]
+pub(crate) fn ct_compact_v2_store_blocked() -> bool {
+    CT_COMPACT_V2_STORE_BLOCKED.with(std::cell::Cell::get)
+}
+
+/// Run `f` with `CT_COMPACT_V2_STORE_BLOCKED` set to `blocked`, restoring the previous value on
+/// return or unwind (used by worker-pool forwarding in `morsel.rs`).
+pub(crate) fn with_ct_compact_v2_store_blocked<R>(blocked: bool, f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            CT_COMPACT_V2_STORE_BLOCKED.with(|c| c.set(self.0));
+        }
+    }
+    let prev = CT_COMPACT_V2_STORE_BLOCKED.with(|c| c.replace(blocked));
+    let _g = Guard(prev);
+    f()
+}
+
+/// Detect whether `data_dir/multi_raft` holds any shard whose persisted `apply_level.state` is
+/// absent or `< 2`, so offline CLI commands and early startup flushes stay in canonical V1.
+fn detect_multi_raft_level1_blocked(data_dir: &Path) -> bool {
+    let mr_dir = data_dir.join("multi_raft");
+    let Ok(entries) = fs::read_dir(&mr_dir) else {
+        return false;
+    };
+    for ent in entries.flatten() {
+        let name = ent.file_name();
+        let name_s = name.to_string_lossy();
+        if !name_s.starts_with("shard_") {
+            continue;
+        }
+        let path = ent.path();
+        if !path.is_dir() {
+            continue;
+        }
+        match crate::cluster::apply_level::load_apply_level_state(&path.join("apply_level.state")) {
+            Ok(Some(level)) if level >= 2 => {}
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// Returns `true` when `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` is enabled (`1` or `true`, trimmed
+/// identically to `ShardRaftConfig`).
 #[inline]
 fn ct_preserve_downgrade_enabled() -> bool {
     std::env::var_os("TRAJECTDB_RAFT_PRESERVE_DOWNGRADE").is_some_and(|v| {
         let s = v.to_string_lossy();
-        s == "1" || s.eq_ignore_ascii_case("true")
+        let t = s.trim();
+        t == "1" || t.eq_ignore_ascii_case("true")
     })
 }
 
-/// Returns `true` when flushing new segments may emit Compact V2 dictionary encoding.
-/// Disabled inside replicated apply or when `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE=1` so rolling
-/// upgrades and in-place rollbacks to `v1.12.0` keep canonical V1 dictionary encoding.
+/// Returns `true` when flushing new segments may emit Compact V2 dictionary encoding and
+/// additive `CTS1` directory trailers. Disabled inside replicated apply, when any attached
+/// Multi-Raft shard is at apply level `< 2` / `preserve_downgrade`, or when
+/// `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE=1` is set so rolling upgrades and in-place rollbacks to
+/// `v1.12.0` keep canonical trailer-free V1 dictionary encoding across all write paths.
 #[inline]
 fn ctseg_compact_v2_write_allowed() -> bool {
-    !ct_int_expr_legacy() && !ct_preserve_downgrade_enabled()
+    !ct_int_expr_legacy() && !ct_preserve_downgrade_enabled() && !ct_compact_v2_store_blocked()
 }
 
+/// `true` while this thread evaluates a statement applied from a replicated log, directly or as
+/// a pool worker for such a caller. Int64 `+`, `-` and `*` inside custom-table `SUM` and `AVG`
+/// fast paths then keep the earlier rule (exact 128-bit, no wrap at Int64), so an entry that an
+/// earlier release committed applies the same way on every replica and binary version.
 pub(crate) fn ct_int_expr_legacy() -> bool {
     CT_INT_EXPR_LEGACY.with(std::cell::Cell::get)
         || crate::engine::in_replicated_apply()
@@ -68747,6 +68900,23 @@ pub(crate) fn ct_int_expr_legacy() -> bool {
 #[doc(hidden)]
 pub fn with_ct_int_expr_legacy_for_test<R>(legacy: bool, f: impl FnOnce() -> R) -> R {
     with_ct_int_expr_legacy(legacy, f)
+}
+
+thread_local! {
+    pub(super) static CT_2PASS_DUP_MIN_ROWS_TEST_OVERRIDE: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test-only hook to lower the 2-pass duplicate-filter row threshold on compact test datasets.
+pub fn with_ct_2pass_dup_min_rows_for_test<R>(min_rows: u64, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CT_2PASS_DUP_MIN_ROWS_TEST_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let _r = Restore(CT_2PASS_DUP_MIN_ROWS_TEST_OVERRIDE.with(|c| c.replace(Some(min_rows))));
+    f()
 }
 
 /// Run `f` with this thread's [`ct_int_expr_legacy`] worker flag set to `legacy`, restoring the
@@ -88515,6 +88685,9 @@ fn execute_multi_seg_ungrouped_count_distinct_int(
 
     let total: u64 = worker_totals.into_iter().sum();
     let total_sk = pgm_skipped.load(AtomicOrdering::Relaxed);
+    if !ct_int_expr_legacy() {
+        note_ct_sota_fast_path_hit();
+    }
     Ok(Some((
         vec![(Vec::new(), vec![JsonValue::Int(total as i64)])],
         total_sk,
@@ -89355,11 +89528,34 @@ fn read_dict_str_fdbp_header_only(
             let tri_sec = &body[v2.tri_start..v2.tri_start + v2.tri_sec_len];
             let counts_sec = &body[v2.counts_start..v2.counts_start + v2.counts_sec_len];
             let dict_sec = &body[v2.dict_start..v2.dict_start + v2.dict_sec_len];
+            let dict_sec_checksummed = if dict_len == 0 {
+                true
+            } else if v2.has_superblocks {
+                let (sb_lens, _) = parse_v2_sb_dir(dict_sec, dict_sec.len(), v2.dict_unpacked_len)?;
+                let mut sb_pos = DICT_FDBP_V2_SB_DIR_BYTES;
+                let mut all_sb_ok = true;
+                for &clen in &sb_lens {
+                    let end = sb_pos.checked_add(clen as usize).ok_or_else(|| {
+                        DbError::Corruption("FDBP V2 superblock offset overflow".into())
+                    })?;
+                    if end > dict_sec.len() {
+                        return Err(DbError::Corruption(
+                            "FDBP V2 superblock exceeds dict_sec".into(),
+                        ));
+                    }
+                    if clen > 0 && !fdbp_section_is_checksummed(&dict_sec[sb_pos..end]) {
+                        all_sb_ok = false;
+                        break;
+                    }
+                    sb_pos = end;
+                }
+                all_sb_ok
+            } else {
+                fdbp_section_is_checksummed(dict_sec)
+            };
             let all_sections_checksummed = (!has_trigram || fdbp_section_is_checksummed(tri_sec))
                 && (!has_counts || dict_len == 0 || fdbp_section_is_checksummed(counts_sec))
-                && (dict_len == 0
-                    || v2.has_superblocks
-                    || fdbp_section_is_checksummed(dict_sec));
+                && dict_sec_checksummed;
             if all_sections_checksummed {
                 let trigram_idx = if has_trigram {
                     let max_tri = 4 + DICT_FDBP_MAX_TRIGRAMS * 12;
@@ -92766,6 +92962,9 @@ fn execute_multi_seg_1int_count_distinct_int(
                     )
                 })
                 .collect();
+            if !ct_int_expr_legacy() {
+                note_ct_sota_fast_path_hit();
+            }
             return Ok(Some((rows, total_sk)));
         }
 
@@ -92782,6 +92981,9 @@ fn execute_multi_seg_1int_count_distinct_int(
             rows.push((vec![JsonValue::Null], vec![JsonValue::Int(nc as i64)]));
         }
         apply_final_rows_topk(&mut rows, top_k);
+        if !ct_int_expr_legacy() {
+            note_ct_sota_fast_path_hit();
+        }
         return Ok(Some((rows, total_sk)));
     }
 
@@ -92815,6 +93017,9 @@ fn execute_multi_seg_1int_count_distinct_int(
         rows.push((vec![JsonValue::Null], vals));
     }
     apply_final_rows_topk(&mut rows, top_k);
+    if !ct_int_expr_legacy() {
+        note_ct_sota_fast_path_hit();
+    }
     Ok(Some((rows, total_sk)))
 }
 
@@ -93963,6 +94168,15 @@ impl CompactI64Set {
         }
     }
 
+    #[inline(always)]
+    fn est_bytes(&self) -> usize {
+        match self {
+            Self::Empty | Self::One(_) => 0,
+            Self::Small(v) => v.capacity().saturating_mul(8),
+            Self::Set(s) => s.len().saturating_mul(16).max(64),
+        }
+    }
+
     fn merge_from(&mut self, src: Self) {
         match src {
             Self::Empty => {}
@@ -94249,6 +94463,7 @@ fn execute_multi_seg_1str_mixed_with_distinct(
     }
     let save_cids_ref = &phase2_save_cids;
     let shards_ref = shards.as_slice();
+    let mixed_mem_ref = &mixed_mem;
     let pgm_ref = &pgm_skipped;
     let fb_ref = &fallback;
     let next_ref = &next_seg;
@@ -94257,6 +94472,11 @@ fn execute_multi_seg_1str_mixed_with_distinct(
         let (ref mut lmap, ref mut lgroups) = *local;
         if lmap.is_empty() {
             return true;
+        }
+        if mixed_mem_ref.is_failed() {
+            lmap.clear();
+            lgroups.clear();
+            return false;
         }
         let mut by_shard: Vec<Vec<usize>> = (0..MULTI_SEG_SHARDS).map(|_| Vec::new()).collect();
         for (slot_idx, s) in lmap.slots.iter().enumerate() {
@@ -94271,6 +94491,7 @@ fn execute_multi_seg_1str_mixed_with_distinct(
                 continue;
             }
             let mut ok = true;
+            let mut shard_added_bytes = 0usize;
             {
                 let mut dst = shards_ref[p].lock().unwrap();
                 let (ref mut dmap, ref mut dgroups) = *dst;
@@ -94290,15 +94511,29 @@ fn execute_multi_seg_1str_mixed_with_distinct(
                         (Vec::new(), CompactI64Set::Empty),
                     );
                     if did == cur_groups {
+                        shard_added_bytes = shard_added_bytes.saturating_add(
+                            b.len()
+                                .saturating_add(64)
+                                .saturating_add(n_other.saturating_mul(32))
+                                .saturating_add(moved.1.est_bytes()),
+                        );
                         dgroups.push(moved);
                     } else {
                         let (ref mut dst_other, ref mut dst_dist) = dgroups[did];
+                        let before_b = dst_dist.est_bytes();
                         for (d, src_a) in dst_other.iter_mut().zip(moved.0) {
                             d.merge_from(src_a);
                         }
                         dst_dist.merge_from(moved.1);
+                        shard_added_bytes = shard_added_bytes
+                            .saturating_add(dst_dist.est_bytes().saturating_sub(before_b));
                     }
                 }
+            }
+            if shard_added_bytes > 0 && !mixed_mem_ref.reserve_ok(shard_added_bytes) {
+                lmap.clear();
+                lgroups.clear();
+                return false;
             }
             if !ok {
                 lmap.clear();
@@ -94697,6 +94932,7 @@ fn execute_multi_seg_1str_mixed_with_distinct(
         Ok(w_null)
     })?;
 
+    mixed_mem.check()?;
     if fallback.load(AtomicOrdering::Relaxed) {
         return Ok(None);
     }
@@ -94759,6 +94995,7 @@ fn execute_multi_seg_1str_mixed_with_distinct(
         out.push((vec![JsonValue::Null], finalize_vals(grp)));
     }
     apply_final_rows_topk(&mut out, top_k);
+    note_ct_sota_fast_path_hit();
     Ok(Some((out, total_sk)))
 }
 
@@ -103901,6 +104138,9 @@ fn execute_multi_seg_shape_e_1str_mixed(
         out.push((vec![JsonValue::Null], vals));
     }
     apply_final_rows_topk(&mut out, top_k);
+    if !ct_int_expr_legacy() {
+        note_ct_sota_fast_path_hit();
+    }
     Ok(Some((out, total_sk)))
 }
 
@@ -136323,7 +136563,7 @@ mod tests {
 
         // 2. End-to-end 3-segment exact parity for Q04, Q08, Q09, Q13 (both DictStrFdbp & TiledZstdStr)
         let dir = std::env::temp_dir().join(format!(
-            "trajectdb_cb3c_dist_{}_{}",
+            "trajectdb_dist_agg_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -136557,7 +136797,7 @@ mod tests {
     #[test]
     fn test_ungrouped_header_only_fdbp_dict_nulls_and_multi_seg_overlap() {
         let dir = std::env::temp_dir().join(format!(
-            "trajectdb_cb3c_q05_{}_{}",
+            "trajectdb_hdr_distinct_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -136671,7 +136911,7 @@ mod tests {
     #[test]
     fn test_fused_avg_byte_and_char_len_ascii_and_utf8_parity() {
         let dir = std::env::temp_dir().join(format!(
-            "trajectdb_cb3c_q27_{}_{}",
+            "trajectdb_avg_len_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -136936,7 +137176,7 @@ mod tests {
     #[test]
     fn test_regexp_replace_owned_radix_over_8k_domains_and_dict_memo_parity() {
         let dir = std::env::temp_dir().join(format!(
-            "trajectdb_cb3c_q28_{}_{}",
+            "trajectdb_re_radix_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -140908,7 +141148,7 @@ mod fdbp_storage_compact_tests {
 
     fn fdbp_tmp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "trajectdb_cb2_{tag}_{}_{}",
+            "trajectdb_fdbp_compact_{tag}_{}_{}",
             std::process::id(),
             now_unix_nanos()
         ));
@@ -141440,7 +141680,7 @@ mod fdbp_storage_compact_tests {
     #[test]
     fn test_q23_cold_sparse_tiled_str_multibatch_and_all_empty_tile() {
         let dir = std::env::temp_dir().join(format!(
-            "tdb_cb3_q23_cold_sparse_{}_{}",
+            "tdb_cold_sparse_tiled_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -141758,7 +141998,7 @@ mod fdbp_storage_compact_tests {
     #[test]
     fn test_dict_str_fdbp_header_arc_cache_zero_copy_and_rss_cap() {
         let dir = std::env::temp_dir().join(format!(
-            "tdb_cb3_fdbp_hdr_cache_{}_{}",
+            "tdb_fdbp_hdr_cache_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

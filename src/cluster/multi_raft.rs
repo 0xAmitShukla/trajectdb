@@ -6557,6 +6557,10 @@ impl ShardRaftGroup {
                 raft_node.last_log_index() == 0 && raft_node.snapshot_index == 0,
             )?,
         };
+        cfg.db.custom_tables().set_shard_compact_v2_level1_blocked(
+            cfg.shard_id,
+            cfg.preserve_downgrade || active_apply_level < 2,
+        );
 
         let fencing_guard = Arc::new(FencingGuard::open(Some(
             persist_dir.join("fencing_guard.json"),
@@ -8288,6 +8292,10 @@ impl ShardRaftGroup {
                 let ok = resp.success;
                 let persisted_owned = if ok {
                     rt.active_apply_level = rt.active_apply_level.max(snap_apply_level);
+                    self.db.custom_tables().set_shard_compact_v2_level1_blocked(
+                        self.shard_id,
+                        self.preserve_downgrade || rt.active_apply_level < 2,
+                    );
                     rt.persisted_applied_index =
                         rt.persisted_applied_index.max(req.last_included_index);
                     rt.applied_terms
@@ -8699,6 +8707,10 @@ impl ShardRaftGroup {
             let mut features_to_persist = None;
             if ok {
                 rt.active_apply_level = rt.active_apply_level.max(session.apply_level);
+                self.db.custom_tables().set_shard_compact_v2_level1_blocked(
+                    self.shard_id,
+                    self.preserve_downgrade || rt.active_apply_level < 2,
+                );
                 rt.persisted_applied_index =
                     rt.persisted_applied_index.max(req.last_included_index);
                 rt.applied_terms
@@ -9978,6 +9990,10 @@ impl ShardRaftGroup {
         if level > rt.active_apply_level {
             rt.active_apply_level = level;
         }
+        self.db.custom_tables().set_shard_compact_v2_level1_blocked(
+            self.shard_id,
+            self.preserve_downgrade || rt.active_apply_level < 2,
+        );
         Ok(())
     }
 

@@ -540,14 +540,18 @@ fn try_execute_multi_seg_ungrouped_count_distinct_dict_fast_inner(
         64
     };
     let mut mem = CtMemGuard::current();
-    mem.reserve(num_parts.saturating_mul(256))?;
+    let seg_workers = ct_worker_count().min(active_segs.len()).max(1);
+    let scatter_bytes = seg_workers
+        .saturating_mul(num_parts)
+        .saturating_mul(64)
+        .saturating_mul(std::mem::size_of::<DictRadixEntry>());
+    mem.reserve(scatter_bytes.max(num_parts.saturating_mul(256)))?;
     let part_chunks: RadixPartChunks<DictRadixEntry> = RadixPartChunks::new(num_parts);
     let seg_backings: Vec<OnceLock<DictSegBacking>> =
         (0..active_segs.len()).map(|_| OnceLock::new()).collect();
     let seen_empty = AtomicBool::new(false);
     let fallback = AtomicBool::new(false);
     let next_seg = AtomicUsize::new(0);
-    let seg_workers = ct_worker_count().min(active_segs.len()).max(1);
 
     let parts_ref = &part_chunks;
     let backings_ref = seg_backings.as_slice();
@@ -681,6 +685,7 @@ fn try_execute_multi_seg_ungrouped_count_distinct_dict_fast_inner(
     if fallback.load(AtomicOrdering::Relaxed) {
         return Ok(None);
     }
+    part_chunks.check()?;
 
     // Pass 2 (100% LOCK-FREE!): deduplicate 256 partitions in parallel using L2-resident
     // 16B/slot `FlatDictRefSet`, touching dict bytes ONLY on 64-bit hash + length match!
@@ -690,20 +695,35 @@ fn try_execute_multi_seg_ungrouped_count_distinct_dict_fast_inner(
     let p2_workers = ct_worker_count().min(num_parts).max(1);
     let next_p = AtomicUsize::new(0);
     let next_p_ref = &next_p;
+    let p2_mem = CtAtomicMemGuard::current();
+    p2_mem.reserve(p2_workers.saturating_mul(2048 * 16))?;
+    let p2_mem_ref = &p2_mem;
 
     let worker_totals: Vec<u64> = run_ct_workers(p2_workers, |_| {
         let mut set = FlatDictRefSet::with_capacity(2048);
+        let mut charged_cap = 2048usize;
         let mut local_total = 0u64;
         loop {
+            if p2_mem_ref.is_failed() {
+                break;
+            }
             let p = next_p_ref.fetch_add(1, AtomicOrdering::Relaxed);
             if p >= num_parts {
                 break;
             }
+            ct_query_check()?;
             let chunks = parts_ref.take_part(p);
             if chunks.is_empty() {
                 continue;
             }
             let part_items: usize = chunks.iter().map(Vec::len).sum();
+            let need_cap = part_items.saturating_mul(2).next_power_of_two();
+            if need_cap > charged_cap {
+                if !p2_mem_ref.reserve_ok((need_cap - charged_cap).saturating_mul(16)) {
+                    break;
+                }
+                charged_cap = need_cap;
+            }
             set.ensure_capacity_empty(part_items);
             for chunk in chunks {
                 for entry in chunk {
@@ -715,6 +735,7 @@ fn try_execute_multi_seg_ungrouped_count_distinct_dict_fast_inner(
         }
         Ok(local_total)
     })?;
+    p2_mem.check()?;
 
     #[cfg(test)]
     Q05_DICT_RADIX_FAST_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
@@ -1393,6 +1414,9 @@ pub(super) fn precompute_having_heavy_int_keys(
     let next_seg = AtomicUsize::new(0);
     let bail = AtomicBool::new(false);
     let workers = ct_worker_count().min(active_segs.len()).max(1);
+    let hv_atomic_mem = CtAtomicMemGuard::current();
+    hv_atomic_mem.reserve(workers.saturating_mul(2048 * 24 + 256 * 8))?;
+    let hv_mem_ref = &hv_atomic_mem;
     let next_ref = &next_seg;
     let bail_ref = &bail;
 
@@ -1407,16 +1431,25 @@ pub(super) fn precompute_having_heavy_int_keys(
         run_ct_workers(workers, |_| {
             let mut counts = FlatIntCountMap::with_capacity(2048);
             let mut seg_seen = FlatI64Set::with_capacity(256);
+            let mut charged_counts_len = 2048usize;
             let mut null_cnt = 0u64;
             let mut summaries: Vec<SegKeySummary> = Vec::new();
             let mut ubuf = [0u64; 128];
             loop {
-                if bail_ref.load(AtomicOrdering::Relaxed) {
+                if bail_ref.load(AtomicOrdering::Relaxed) || hv_mem_ref.is_failed() {
                     return Ok((counts, null_cnt, summaries));
                 }
                 let seg_idx = next_ref.fetch_add(1, AtomicOrdering::Relaxed);
                 if seg_idx >= active_segs.len() {
                     break;
+                }
+                ct_query_check()?;
+                if counts.len > charged_counts_len {
+                    let delta = counts.len - charged_counts_len;
+                    if !hv_mem_ref.reserve_ok(delta.saturating_mul(24)) {
+                        return Ok((counts, null_cnt, summaries));
+                    }
+                    charged_counts_len = counts.len;
                 }
                 let seg = active_segs[seg_idx];
                 let row_count = seg.row_count as usize;
@@ -2537,7 +2570,7 @@ mod ct_micro_sota_tests {
 
     fn micro_tmp_dir(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
-            "tdb_cb2_micro_sota_{tag}_{}_{}",
+            "tdb_micro_sota_{tag}_{}_{}",
             std::process::id(),
             now_unix_nanos()
         ));
@@ -3199,12 +3232,11 @@ mod ct_micro_sota_tests {
     }
 
     /// Parity test for (`Q17` smart `.ctb` selectivity-ranked candidate
-    /// picking): puts a ubiquitous key (`UserID = 0`) at row 0 of EVERY ONE of 12 segments!
-    /// Proves that smart `.ctb` candidate selection skips `UserID = 0` (without any hardcoded
-    /// special-casing), prunes `> 80%` of remaining segments (`>= 9/11`), and returns 100% exact
-    /// global `COUNT(*)` across all 12 segments!
+    /// picking): puts a ubiquitous key (`UserID = 0`) at row 0 of EVERY ONE of 12 segments
+    /// and verifies `.ctb`-independent deterministic candidate selection + exact global
+    /// `COUNT(*)` across all 12 segments.
     #[test]
-    fn q17_smart_ctb_candidate_selection_skips_ubiquitous_key_and_prunes_over_80pct() {
+    fn unordered_2phase_probe_deterministic_exact_across_12_segments() {
         let dir = micro_tmp_dir("q17_smart_ctb_select");
         let store = CustomTableStore::open(&dir).unwrap();
         let schema = CustomTableSchema::new(

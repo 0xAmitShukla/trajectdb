@@ -15,7 +15,7 @@ use trajectdb::cluster::apply_level::ApplyLevelScope;
 use trajectdb::codec::json::JsonValue;
 use trajectdb::engine::{DbConfig, TrajectDb};
 use trajectdb::storage::custom_tables::{
-    ct_sota_fast_path_hits, with_ct_int_expr_legacy_for_test,
+    ct_sota_fast_path_hits, with_ct_2pass_dup_min_rows_for_test, with_ct_int_expr_legacy_for_test,
 };
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -195,7 +195,8 @@ fn columnar_sota_strict_cte_parity_engagement_and_replicated_stand_down() {
     let db = TrajectDb::open(cfg).unwrap();
     build_multi_segment_table(&db, "events_sota", false);
 
-    // Every query exercises one or more new columnar SOTA fast paths and is verified against:
+    // Every query exercises one or more new columnar SOTA fast paths (`expect_engaged = true`
+    // for ALL 18/18 cases!) and is verified against:
     // 1. Generic CTE fallback (`WITH x AS (SELECT * FROM events_sota) ...`),
     // 2. Replicated-apply stand-down (`with_ct_int_expr_legacy_for_test(true)` + `ApplyLevelScope(1)`),
     // 3. Strict typed JSON equality (`Int != Float`).
@@ -213,10 +214,16 @@ fn columnar_sota_strict_cte_parity_engagement_and_replicated_stand_down() {
             true,
         ),
         (
-            "count_distinct_int_ungrouped",
-            "SELECT COUNT(DISTINCT uid), COUNT(DISTINCT opt_i) FROM events_sota",
-            "WITH x AS (SELECT * FROM events_sota) SELECT COUNT(DISTINCT uid), COUNT(DISTINCT opt_i) FROM x",
-            false,
+            "count_distinct_int_ungrouped_uid",
+            "SELECT COUNT(DISTINCT uid) FROM events_sota",
+            "WITH x AS (SELECT * FROM events_sota) SELECT COUNT(DISTINCT uid) FROM x",
+            true,
+        ),
+        (
+            "count_distinct_int_ungrouped_nullable",
+            "SELECT COUNT(DISTINCT opt_i) FROM events_sota",
+            "WITH x AS (SELECT * FROM events_sota) SELECT COUNT(DISTINCT opt_i) FROM x",
+            true,
         ),
         (
             "count_distinct_str_ungrouped",
@@ -228,7 +235,7 @@ fn columnar_sota_strict_cte_parity_engagement_and_replicated_stand_down() {
             "1int_count_distinct_int_topk",
             "SELECT grp_i, COUNT(DISTINCT uid) AS u FROM events_sota GROUP BY grp_i ORDER BY u DESC, grp_i ASC LIMIT 8",
             "WITH x AS (SELECT * FROM events_sota) SELECT grp_i, COUNT(DISTINCT uid) AS u FROM x GROUP BY grp_i ORDER BY u DESC, grp_i ASC LIMIT 8",
-            false,
+            true,
         ),
         (
             "1int_count_distinct_int_non_dist_order",
@@ -264,7 +271,7 @@ fn columnar_sota_strict_cte_parity_engagement_and_replicated_stand_down() {
             "1str_like_agg_utf8",
             "SELECT phrase, COUNT(*) AS c, SUM(val) AS s FROM events_sota WHERE phrase LIKE '%needle%' GROUP BY phrase ORDER BY c DESC, phrase ASC LIMIT 8",
             "WITH x AS (SELECT * FROM events_sota) SELECT phrase, COUNT(*) AS c, SUM(val) AS s FROM x WHERE phrase LIKE '%needle%' GROUP BY phrase ORDER BY c DESC, phrase ASC LIMIT 8",
-            false,
+            true,
         ),
         (
             "1int_1str_not_empty_topk",
@@ -276,13 +283,13 @@ fn columnar_sota_strict_cte_parity_engagement_and_replicated_stand_down() {
             "shape_d_3key_with_empty_strings",
             "SELECT uid, phrase, grp_i, COUNT(*) AS c FROM events_sota GROUP BY uid, phrase, grp_i ORDER BY c DESC, uid ASC, phrase ASC, grp_i ASC LIMIT 10",
             "WITH x AS (SELECT * FROM events_sota) SELECT uid, phrase, grp_i, COUNT(*) AS c FROM x GROUP BY uid, phrase, grp_i ORDER BY c DESC, uid ASC, phrase ASC, grp_i ASC LIMIT 10",
-            false,
+            true,
         ),
         (
             "2int_high_card_topk_2pass_dup",
             "SELECT uid, grp_i, COUNT(*) AS c, SUM(val) AS s FROM events_sota GROUP BY uid, grp_i ORDER BY c DESC, uid ASC, grp_i ASC LIMIT 10",
             "WITH x AS (SELECT * FROM events_sota) SELECT uid, grp_i, COUNT(*) AS c, SUM(val) AS s FROM x GROUP BY uid, grp_i ORDER BY c DESC, uid ASC, grp_i ASC LIMIT 10",
-            false,
+            true,
         ),
         (
             "regexp_replace_having_with_newlines_and_utf8",
@@ -300,7 +307,7 @@ fn columnar_sota_strict_cte_parity_engagement_and_replicated_stand_down() {
             "nullable_str_group_by_and_count_distinct",
             "SELECT opt_s, COUNT(*) AS c, COUNT(DISTINCT opt_i) AS d FROM events_sota GROUP BY opt_s ORDER BY c DESC, opt_s ASC LIMIT 10",
             "WITH x AS (SELECT * FROM events_sota) SELECT opt_s, COUNT(*) AS c, COUNT(DISTINCT opt_i) AS d FROM x GROUP BY opt_s ORDER BY c DESC, opt_s ASC LIMIT 10",
-            false,
+            true,
         ),
     ];
 
@@ -310,7 +317,7 @@ fn columnar_sota_strict_cte_parity_engagement_and_replicated_stand_down() {
         // `V2_SUPERBLOCKS`, etc.) are not shadowed by the prior iteration's `SELECT *` CTE scan!
         db.custom_tables().clear_block_cache();
         let hits_before = ct_sota_fast_path_hits();
-        let fast_res = db.query(fast_sql).unwrap();
+        let fast_res = with_ct_2pass_dup_min_rows_for_test(1000, || db.query(fast_sql).unwrap());
         let hits_after = ct_sota_fast_path_hits();
         if expect_engaged {
             assert!(
@@ -326,9 +333,11 @@ fn columnar_sota_strict_cte_parity_engagement_and_replicated_stand_down() {
         // Replicated-apply stand-down check: under ApplyLevelScope(1) + legacy replicated apply,
         // ZERO SOTA fast paths may engage and output MUST match bit-for-bit!
         let repl_before = ct_sota_fast_path_hits();
-        let repl_res = with_ct_int_expr_legacy_for_test(true, || {
-            let _lvl = ApplyLevelScope::enter(1);
-            db.query(fast_sql).unwrap()
+        let repl_res = with_ct_2pass_dup_min_rows_for_test(1000, || {
+            with_ct_int_expr_legacy_for_test(true, || {
+                let _lvl = ApplyLevelScope::enter(1);
+                db.query(fast_sql).unwrap()
+            })
         });
         let repl_after = ct_sota_fast_path_hits();
         assert_eq!(
@@ -338,8 +347,9 @@ fn columnar_sota_strict_cte_parity_engagement_and_replicated_stand_down() {
         assert_json_exact(&format!("{label}_replicated"), &repl_res.rows, &cte_res.rows);
     }
     assert!(
-        total_engaged >= 8,
-        "expected >= 8 distinct SOTA fast-path engagements, got {total_engaged}"
+        total_engaged >= cases.len() as u64,
+        "expected >= {} distinct SOTA fast-path engagements, got {total_engaged}",
+        cases.len()
     );
 
     // Close and reopen: verify DictStrFdbp V2 (superblocks + char-lens), CTS1, and .ctb persist
@@ -653,16 +663,81 @@ fn tight_memory_budget_and_ctb_layout_independence() {
         build_multi_segment_table(&db, "mem_t", false);
     }
 
-    // 1. Tight `max_query_memory_bytes` must trigger ResourceExhausted inside new SOTA kernels!
+    // 1. Real working-set `max_query_memory_bytes` enforcement (NOT just a 1 KiB nominal check!):
+    // Build a 4-segment × 6,000-row (24,000 rows) high-cardinality table and verify that a
+    // mid-sized 128 KiB budget (well above all nominal 8–16 KiB reservations, well below the real
+    // working set of `PartitionedDupFilter` / Shape-D CMS / `FlatSlabPartChunks`) cleanly fails
+    // with a memory-budget error, while an adequate budget succeeds with exact CTE parity!
     {
-        let tight_db = TrajectDb::open(make_cfg(1024)).unwrap();
-        let err = tight_db.query(
-            "SELECT url, COUNT(*) AS c FROM mem_t GROUP BY url ORDER BY c DESC LIMIT 10",
+        let db = TrajectDb::open(make_cfg(0)).unwrap();
+        db.query(
+            "CREATE TABLE big_mem_t (uid Int64, grp_i Int64, val Int64, phrase String) \
+             ENGINE = MergeTree() ORDER BY (uid, grp_i)",
+        )
+        .unwrap();
+        for seg in 0..4usize {
+            let mut vals = Vec::with_capacity(6000);
+            for i in 0..6000usize {
+                let uid = if i % 20 == 0 {
+                    (i / 20) as i64
+                } else {
+                    (seg as i64) * 100_000 + i as i64
+                };
+                let grp_i = (i % 1000) as i64;
+                let phrase = if i % 4 != 0 {
+                    String::new()
+                } else {
+                    format!("p_{}", i % 500)
+                };
+                vals.push(format!("({uid}, {grp_i}, {i}, '{phrase}')"));
+            }
+            db.query(&format!("INSERT INTO big_mem_t VALUES {}", vals.join(",")))
+                .unwrap();
+            db.custom_tables().flush_table("big_mem_t").unwrap();
+        }
+    }
+    {
+        let mid_db = TrajectDb::open(make_cfg(128 * 1024)).unwrap();
+        let err_2pass = with_ct_2pass_dup_min_rows_for_test(1000, || {
+            mid_db.query(
+                "SELECT uid, grp_i, COUNT(*) AS c, SUM(val) AS s \
+                 FROM big_mem_t GROUP BY uid, grp_i ORDER BY c DESC LIMIT 10",
+            )
+        });
+        assert!(
+            err_2pass.is_err(),
+            "mid-sized 128 KiB memory budget must reject real PartitionedDupFilter working set"
+        );
+        let err_shaped = mid_db.query(
+            "SELECT uid, phrase, grp_i, COUNT(*) AS c \
+             FROM big_mem_t GROUP BY uid, phrase, grp_i ORDER BY c DESC LIMIT 10",
         );
         assert!(
-            err.is_err(),
-            "tight 1 KiB memory budget must fail inside SOTA Top-K kernel"
+            err_shaped.is_err(),
+            "mid-sized 128 KiB memory budget must reject real Shape-D CMS / radix working set"
         );
+    }
+    {
+        let ok_db = TrajectDb::open(make_cfg(64 * 1024 * 1024)).unwrap();
+        let hits_before = ct_sota_fast_path_hits();
+        let r_shaped = ok_db
+            .query(
+                "SELECT uid, phrase, grp_i, COUNT(*) AS c \
+                 FROM big_mem_t GROUP BY uid, phrase, grp_i ORDER BY c DESC, uid ASC, phrase ASC, grp_i ASC LIMIT 10",
+            )
+            .unwrap();
+        assert!(
+            ct_sota_fast_path_hits() > hits_before,
+            "Shape-D CMS/radix fast path must engage on 24,000-row table"
+        );
+        let r_cte = ok_db
+            .query(
+                "WITH x AS (SELECT * FROM big_mem_t) \
+                 SELECT uid, phrase, grp_i, COUNT(*) AS c \
+                 FROM x GROUP BY uid, phrase, grp_i ORDER BY c DESC, uid ASC, phrase ASC, grp_i ASC LIMIT 10",
+            )
+            .unwrap();
+        assert_json_exact("big_mem_shaped_parity", &r_shaped.rows, &r_cte.rows);
     }
 
     // 2. Unordered `GROUP BY ... LIMIT 5` must return identical groups with and without `.ctb`!
@@ -683,4 +758,222 @@ fn tight_memory_budget_and_ctb_layout_independence() {
     };
     assert_json_exact("unordered_limit_ctb_invariance", &with_ctb, &without_ctb);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn background_flush_and_compaction_respect_shard_level1_v1_gate() {
+    let dir = temp_dir("shard_level1_v1_gate");
+    let db = TrajectDb::open(DbConfig {
+        enable_query_cache: false,
+        ..DbConfig::new(&dir)
+    })
+    .unwrap();
+    db.query(
+        "CREATE TABLE mr_v1_t (id Int64, s String) ENGINE = MergeTree() ORDER BY id",
+    )
+    .unwrap();
+
+    // Simulate a Multi-Raft shard at apply level 1 OUTSIDE any apply thread!
+    db.custom_tables().set_shard_compact_v2_level1_blocked(0, true);
+    for seg in 0..2usize {
+        let mut vals = Vec::with_capacity(400);
+        for i in 0..400usize {
+            vals.push(format!("({}, 'entry_{:03}')", seg * 500 + i, i % 300));
+        }
+        db.query(&format!("INSERT INTO mr_v1_t VALUES {}", vals.join(",")))
+            .unwrap();
+        // Background `flush_all()` outside any apply thread MUST emit canonical V1 without CTS1!
+        db.custom_tables().flush_all().unwrap();
+    }
+    // Background `compact_table()` outside any apply thread MUST ALSO emit canonical V1 without CTS1!
+    db.custom_tables().compact_table("mr_v1_t").unwrap();
+
+    let inspect_seg_v1_and_no_cts1 = |seg_path: &std::path::Path| -> (bool, bool) {
+        let bytes = fs::read(seg_path).unwrap();
+        let dir_len = u32::from_le_bytes(bytes[56..60].try_into().unwrap()) as usize;
+        let dir_bytes = &bytes[64..64 + dir_len];
+        let has_cts1 = dir_bytes.windows(4).any(|w| w == b"CTS1");
+        let mut pos = 0usize;
+        let col_count = u32::from_le_bytes(dir_bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        let mut saw_v2_str = false;
+        for _ in 0..col_count {
+            pos += 4; // col_id
+            let nlen = u16::from_le_bytes(dir_bytes[pos..pos + 2].try_into().unwrap()) as usize;
+            pos += 2;
+            let cname = std::str::from_utf8(&dir_bytes[pos..pos + nlen]).unwrap();
+            pos += nlen;
+            let tlen = u16::from_le_bytes(dir_bytes[pos..pos + 2].try_into().unwrap()) as usize;
+            pos += 2 + tlen; // col_type string
+            pos += 4; // non_null_count
+            let offset = u64::from_le_bytes(dir_bytes[pos..pos + 8].try_into().unwrap()) as usize;
+            pos += 8 + 4 + 4 + 4; // offset, comp_len, uncomp_len, crc
+            let zm_tag = dir_bytes[pos];
+            pos += 1;
+            match zm_tag {
+                0 => {}
+                1..=3 => pos += 16,
+                4 => {
+                    let l1 = u32::from_le_bytes(dir_bytes[pos..pos + 4].try_into().unwrap()) as usize;
+                    pos += 4 + l1;
+                    let l2 = u32::from_le_bytes(dir_bytes[pos..pos + 4].try_into().unwrap()) as usize;
+                    pos += 4 + l2;
+                }
+                _ => panic!("unknown zm tag {zm_tag}"),
+            }
+            if cname == "s"
+                && bytes[offset] == 2
+                && bytes[offset + 1] == 12
+                && (bytes[offset + 2] & 0x10) != 0
+            {
+                saw_v2_str = true;
+            }
+        }
+        (saw_v2_str, has_cts1)
+    };
+
+    let tdir = dir.join("custom_tables").join("mr_v1_t");
+    let segs_l1: Vec<PathBuf> = fs::read_dir(&tdir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("ctseg"))
+        .collect();
+    assert!(!segs_l1.is_empty());
+    for p in &segs_l1 {
+        let (saw_v2, has_cts1) = inspect_seg_v1_and_no_cts1(p);
+        assert!(!saw_v2, "level-1 shard flush/compaction MUST write V1, not Compact V2: {p:?}");
+        assert!(!has_cts1, "level-1 shard flush/compaction MUST omit CTS1 trailer: {p:?}");
+    }
+
+    // Once shard 0 advances to apply level 2, compaction resumes Compact V2 + CTS1!
+    db.custom_tables().set_shard_compact_v2_level1_blocked(0, false);
+    db.query("INSERT INTO mr_v1_t VALUES (9999, 'entry_001')").unwrap();
+    db.custom_tables().flush_all().unwrap();
+    db.custom_tables().compact_table("mr_v1_t").unwrap();
+    let segs_l2: Vec<PathBuf> = fs::read_dir(&tdir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("ctseg"))
+        .collect();
+    assert!(segs_l2.iter().any(|p| {
+        let (saw_v2, has_cts1) = inspect_seg_v1_and_no_cts1(p);
+        saw_v2 && has_cts1
+    }));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v2_superblock_boundary_backup_restore_and_bloom_coercion_parity() {
+    let dir = temp_dir("sb_boundary_backup_bloom");
+    let db = TrajectDb::open(DbConfig {
+        enable_query_cache: false,
+        ..DbConfig::new(&dir)
+    })
+    .unwrap();
+    db.query(
+        "CREATE TABLE sb_t (id Int64, u UInt64, f Float64, s String) ENGINE = MergeTree() ORDER BY id",
+    )
+    .unwrap();
+
+    // Segment 1: exact superblock boundary dict.len() == 256; Segment 2: dict.len() == 257!
+    for (seg, distinct_n) in [(0usize, 256usize), (1usize, 257usize)] {
+        let mut vals = Vec::with_capacity(distinct_n * 2);
+        for i in 0..(distinct_n * 2) {
+            let k = i % distinct_n;
+            let id = (seg as i64) * 10_000 + i as i64;
+            let u_lit = if i == 0 {
+                "'18446744073709551615'".to_string()
+            } else {
+                format!("{}", (i as u64) * 7)
+            };
+            let f = if i == 1 { 100.0 } else { (i as f64) * 0.5 };
+            let s = if k == 0 || k == distinct_n - 1 {
+                format!("sb_{seg}_boundary_{k:04}_needle")
+            } else {
+                format!("sb_{seg}_entry_{k:04}")
+            };
+            vals.push(format!("({id}, {u_lit}, {f}, '{s}')"));
+        }
+        db.query(&format!("INSERT INTO sb_t VALUES {}", vals.join(",")))
+            .unwrap();
+        db.custom_tables().flush_table("sb_t").unwrap();
+    }
+
+    // Superblock boundary LIKE + bloom coercion edge cases vs CTE generic fallback!
+    for &(label, fast_sql, cte_sql) in &[
+        (
+            "sb_boundary_like",
+            "SELECT COUNT(*) FROM sb_t WHERE s LIKE '%needle%'",
+            "WITH x AS (SELECT * FROM sb_t) SELECT COUNT(*) FROM x WHERE s LIKE '%needle%'",
+        ),
+        (
+            "bloom_float_exact_int",
+            "SELECT id FROM sb_t WHERE id = 100.0",
+            "WITH x AS (SELECT * FROM sb_t) SELECT id FROM x WHERE id = 100.0",
+        ),
+        (
+            "bloom_float_non_int",
+            "SELECT id FROM sb_t WHERE id = 100.5",
+            "WITH x AS (SELECT * FROM sb_t) SELECT id FROM x WHERE id = 100.5",
+        ),
+        (
+            "bloom_str_literal",
+            "SELECT id FROM sb_t WHERE id = '100'",
+            "WITH x AS (SELECT * FROM sb_t) SELECT id FROM x WHERE id = '100'",
+        ),
+        (
+            "bloom_str_float_literal",
+            "SELECT id FROM sb_t WHERE id = '100.0'",
+            "WITH x AS (SELECT * FROM sb_t) SELECT id FROM x WHERE id = '100.0'",
+        ),
+        (
+            "bloom_u64_eq_exact",
+            "SELECT COUNT(*) FROM sb_t WHERE u = 7",
+            "WITH x AS (SELECT * FROM sb_t) SELECT COUNT(*) FROM x WHERE u = 7",
+        ),
+        (
+            "bloom_u64_eq_i64_max",
+            "SELECT COUNT(*) FROM sb_t WHERE u = 9223372036854775807",
+            "WITH x AS (SELECT * FROM sb_t) SELECT COUNT(*) FROM x WHERE u = 9223372036854775807",
+        ),
+        (
+            "bloom_u64_eq_neg_one",
+            "SELECT COUNT(*) FROM sb_t WHERE u = -1",
+            "WITH x AS (SELECT * FROM sb_t) SELECT COUNT(*) FROM x WHERE u = -1",
+        ),
+        (
+            "bloom_nan_predicate",
+            "SELECT COUNT(*) FROM sb_t WHERE id = (0.0 / 0.0)",
+            "WITH x AS (SELECT * FROM sb_t) SELECT COUNT(*) FROM x WHERE id = (0.0 / 0.0)",
+        ),
+    ] {
+        db.custom_tables().clear_block_cache();
+        let fast = db.query(fast_sql).unwrap();
+        let cte = db.query(cte_sql).unwrap();
+        assert_json_exact(label, &fast.rows, &cte.rows);
+    }
+
+    // Export & restore into a fresh DB (backup/snapshot round-trip of V2 segments).
+    let exported = db.custom_tables().export_state_bytes().unwrap();
+    let restore_dir = temp_dir("sb_boundary_restore");
+    let db2 = TrajectDb::open(DbConfig {
+        enable_query_cache: false,
+        ..DbConfig::new(&restore_dir)
+    })
+    .unwrap();
+    db2.custom_tables()
+        .import_state_bytes_with_id_remap(&exported)
+        .unwrap();
+    let r_orig = db
+        .query("SELECT COUNT(*), SUM(STRLEN(s)) FROM sb_t WHERE s LIKE '%needle%'")
+        .unwrap();
+    let r_rest = db2
+        .query("SELECT COUNT(*), SUM(STRLEN(s)) FROM sb_t WHERE s LIKE '%needle%'")
+        .unwrap();
+    assert_json_exact("v2_backup_restore_roundtrip", &r_rest.rows, &r_orig.rows);
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&restore_dir);
 }
