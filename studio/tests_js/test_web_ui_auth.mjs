@@ -323,14 +323,26 @@ try {
   );
   await clickBtn("Inspect Tree + Cache");
   await page.waitFor(
-    "document.getElementById('traceView').textContent.includes('auth_ui_error_span') && document.getElementById('traceView').textContent.includes('Merkle-DAG Prompt-Cache')",
-    { what: "trace tree and cache output" },
+    "document.getElementById('traceView').textContent.includes('auth_ui_error_span')",
+    { what: "trace waterfall output" },
   );
   const treeReq = page.requests.find((r) => r.url.endsWith(`/api/v1/traces/${traceA}/tree`));
   const cacheReq = page.requests.find((r) => r.url.endsWith(`/api/v1/traces/${traceA}/cache`));
   assert.ok(treeReq && cacheReq, "inspectTrace must call both /tree and /cache");
   assert.equal(getHeader(treeReq, "x-api-key"), ADMIN_KEY);
   assert.equal(getHeader(cacheReq, "x-api-key"), ADMIN_KEY);
+  await page.eval(
+    `(() => {
+      const b = document.querySelector('#traceView [data-wf-mode="cache"]');
+      if (!b) throw new Error('missing Prompt Cache mode button');
+      b.click();
+      return true;
+    })()`,
+  );
+  await page.waitFor(
+    "document.getElementById('traceView').textContent.includes('Turns Analyzed') && document.getElementById('traceView').textContent.includes('Reuse Rate')",
+    { what: "prompt cache panel output" },
+  );
 
   page.clearRequests();
   await page.eval("document.getElementById('replayStepInput').value = '1'; true");

@@ -16092,11 +16092,12 @@ fn describe_statement_columns_detailed_with_params(
             };
             (select.projections, join_star)
         }
-        _ => match parse_select_with_null_only_params(trimmed) {
-            // Parameterized statements such as `SELECT $1::int4 + 1` do not lex directly,
-            // so parse them with `$n` replaced by `NULL` to recover typed projection ASTs
-            // (never substituting `1` here, so untyped `$n` does not look like an integer literal).
-            Some(select) => {
+        _ => {
+            if !param_oids.is_empty()
+                && count_sql_placeholders(trimmed).is_ok_and(|c| c > 0)
+                && let Ok(Statement::Select(select)) =
+                    crate::query::parser::parse_query(&rewrite_pg_params_for_ast(trimmed))
+            {
                 has_join = !select.joins.is_empty();
                 register_select_qual_cols(&select, &mut qual_col_oid_map);
                 let join_star = if expand_join_star {
@@ -16105,9 +16106,30 @@ fn describe_statement_columns_detailed_with_params(
                     None
                 };
                 (select.projections, join_star)
+            } else {
+                match parse_select_with_null_only_params(trimmed) {
+                    // Parameterized statements such as `SELECT $1::int4 + 1` do not lex directly,
+                    // so parse them with `$n` replaced by `NULL` to recover typed projection ASTs
+                    // (never substituting `1` here, so untyped `$n` does not look like an integer literal).
+                    Some(select) => {
+                        has_join = !select.joins.is_empty();
+                        register_select_qual_cols(&select, &mut qual_col_oid_map);
+                        let join_star = if expand_join_star {
+                            describe_join_star_columns(
+                                db,
+                                &select,
+                                &catalog_access,
+                                for_prepared_describe,
+                            )
+                        } else {
+                            None
+                        };
+                        (select.projections, join_star)
+                    }
+                    None => (Vec::new(), None),
+                }
             }
-            None => (Vec::new(), None),
-        },
+        }
     };
     let has_star = items.iter().any(|item| {
         let it = item.trim();

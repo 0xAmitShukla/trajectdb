@@ -401,6 +401,9 @@ pub(crate) fn format_clickhouse_composite_text(v: &JsonValue, col_type: Option<&
 /// RFC 4180 CSV field escaping for ClickHouse HTTP `CSV` / `CSVWithNames`, rendering `Array`
 /// and `Map` values in ClickHouse text syntax instead of JSON syntax.
 pub(crate) fn escape_clickhouse_csv_cell(v: &JsonValue, col_type: Option<&str>) -> String {
+    if let JsonValue::String(x) = v {
+        return format!("\"{}\"", x.replace('"', "\"\""));
+    }
     let s = match v {
         JsonValue::Null => String::new(),
         JsonValue::Bool(b) => {
@@ -413,7 +416,7 @@ pub(crate) fn escape_clickhouse_csv_cell(v: &JsonValue, col_type: Option<&str>) 
         JsonValue::Int(i) => date_text(v, col_type).unwrap_or_else(|| i.to_string()),
         JsonValue::UInt(u) => u.to_string(),
         JsonValue::Float(f) => crate::codec::json::format_f64_shortest(*f),
-        JsonValue::String(x) => x.clone(),
+        JsonValue::String(_) => unreachable!(),
         JsonValue::Array(_) | JsonValue::Object(_) => format_clickhouse_composite_text(v, col_type),
     };
     if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {

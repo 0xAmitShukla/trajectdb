@@ -6822,10 +6822,7 @@ impl MaterializedViewCatalog {
             }
         }
         if changed_def {
-            let rebuilt = Self::build_span_rewrite_defs_cache(&guard.views);
-            if let Ok(mut cache) = self.span_rewrite_defs_cache.write() {
-                *cache = Arc::new(rebuilt);
-            }
+            self.update_source_counts(&guard);
         }
     }
 

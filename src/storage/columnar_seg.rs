@@ -13944,12 +13944,14 @@ mod tests {
         legacy_no_tlvs.unindexed_attr_val_keys.clear();
         legacy_no_tlvs.payload_trigram_bloom = None;
         let full_enc = legacy_no_tlvs.encode();
-        // Keep only the fixed header up to the trailing tag 9 / tag 11 / tag 10 bytes.
-        // Tag 9 is `[9, 2, flag, 1]` (4B), tag 11 is `[11, 1, flag]` (3B), tag 10 is `[10, 1, flag]` (3B).
-        let fixed_end = full_enc.len() - 10;
+        // Keep only the fixed header up to the trailing tag 9 / tag 12 / tag 11 / tag 10 bytes.
+        // Tag 9 is `[9, 2, flag, 1]` (4B), tag 12 (`MAY_HAVE_DUP_SPAN_IDS_TAG`) is 3B,
+        // tag 11 (`PAYLOAD_EFFECTIVE_TEXT_TAG`) is 3B, tag 10 is `[10, 1, flag]` (3B).
+        let fixed_end = full_enc.len() - 13;
         assert_eq!(full_enc[fixed_end], 9);
-        assert_eq!(full_enc[fixed_end + 4], PAYLOAD_EFFECTIVE_TEXT_TAG);
-        assert_eq!(full_enc[fixed_end + 7], 10);
+        assert_eq!(full_enc[fixed_end + 4], MAY_HAVE_DUP_SPAN_IDS_TAG);
+        assert_eq!(full_enc[fixed_end + 7], PAYLOAD_EFFECTIVE_TEXT_TAG);
+        assert_eq!(full_enc[fixed_end + 10], 10);
         let decoded_legacy = SegmentZoneMap::decode(&full_enc[..fixed_end]).unwrap();
 
         // Decoded legacy zonemap must fail open on every absent optional metadata field.

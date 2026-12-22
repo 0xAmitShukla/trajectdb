@@ -388,7 +388,7 @@ fn test_custom_table_vectorized_median_stddev_corr_parity() {
 
     db.query(
         "CREATE TABLE h2o_x (\
-            id2 String, id4 Int64, id5 Int64, v1 Int64, v2 Int64, v3 Float64, flag Bool\
+            id2 String, id4 Int64, id5 Int64, v1 Nullable(Int64), v2 Nullable(Int64), v3 Nullable(Float64), flag Nullable(Bool)\
          ) ENGINE = MergeTree() ORDER BY tuple()",
     )
     .unwrap();
@@ -1031,7 +1031,7 @@ fn test_custom_table_vectorized_row_number_topk_parity() {
     let db = TrajectDb::open(cfg).unwrap();
 
     db.query(
-        "CREATE TABLE h2o_rn (id1 String, id4 Int64, id6 Int64, v1 Int64, v3 Float64, tag String) \
+        "CREATE TABLE h2o_rn (id1 String, id4 Int64, id6 Nullable(Int64), v1 Int64, v3 Nullable(Float64), tag String) \
          ENGINE = MergeTree() ORDER BY tuple()",
     )
     .unwrap();

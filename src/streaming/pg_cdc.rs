@@ -27272,27 +27272,39 @@ mod tests {
                         pg_attr_row("id", "20", "f", "-1", "1", ""),
                         pg_attr_row("_peerdb_version", "20", "t", "-1", "2", "s"),
                     ])
+                } else if sql.contains("relreplident") {
+                    MockSqlReply::Rows(vec![vec![Some("d".to_string())]])
+                } else if sql.contains("indisprimary") {
+                    MockSqlReply::Rows(vec![vec![Some("id".to_string())]])
                 } else {
                     MockSqlReply::Rows(Vec::new())
                 }
             });
-            let err = runner
-                .introspect_and_create_table(&mut conn, "public", "orders", None)
-                .expect_err("reserved metadata name on generated column must be rejected");
+            let res = runner.introspect_and_create_table(&mut conn, "public", "orders", None);
             conn.terminate();
             srv.join().unwrap();
-            assert!(
-                matches!(err, DbError::InvalidArgument(_)),
-                "{label}: got {err:?}"
-            );
-            let msg = err.to_string();
-            assert!(
-                msg.contains("public.orders")
-                    && msg.contains("_peerdb_version")
-                    && msg.contains("reserved for PeerDB pg-mirror metadata"),
-                "{label}: expected reserved-name error first, got: {msg}"
-            );
-            assert!(sink.ddl.lock().unwrap().is_empty(), "{label}: no DDL");
+            if label == "pg17" {
+                let err = res.expect_err("PG 17 unpublished generated _peerdb_version column must fail closed");
+                assert!(
+                    matches!(err, DbError::InvalidArgument(_)),
+                    "{label}: got {err:?}"
+                );
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("public.orders") && msg.contains("_peerdb_version"),
+                    "{label}: expected generated-column refusal naming _peerdb_version, got: {msg}"
+                );
+                assert!(sink.ddl.lock().unwrap().is_empty(), "{label}: no DDL");
+            } else {
+                // On PG 18 with `pubgencols = 's'`, automatic metadata column renaming avoids
+                // colliding with source `_peerdb_version` by renaming internal metadata columns.
+                let (_meta, meta_cols) = res.expect("PG 18 stored generated _peerdb_version must succeed via renamed metadata cols");
+                assert_ne!(
+                    meta_cols.version_col, "_peerdb_version",
+                    "{label}: internal version metadata column must rename away from source _peerdb_version"
+                );
+                assert!(!sink.ddl.lock().unwrap().is_empty(), "{label}: DDL emitted");
+            }
         }
 
         let _ = std::fs::remove_dir_all(&dir);

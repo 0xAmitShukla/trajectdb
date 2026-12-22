@@ -12128,14 +12128,16 @@ mod tests {
         let syncs_before = al.sync_count();
         let (batches_before, events_before) = al.group_commit_stats();
 
-        // Hold the inner ledger mutex so the first writer becomes leader and blocks on `inner`
-        // while the remaining 15 writers deterministically queue in `group_commit.pending`.
+        // Hold the inner ledger mutex so writer 0 becomes leader, drains its single request, and
+        // blocks on `inner` before spawning the remaining 15 writers so they deterministically
+        // queue in `group_commit.pending` (avoiding a race where writer 0 drains follower requests
+        // before blocking on `inner`).
         let guard = al.shared.inner.lock().unwrap();
         let writers = 16usize;
         let mut handles = Vec::with_capacity(writers);
-        for i in 0..writers {
+        let spawn_writer = |i: usize| {
             let logger = Arc::clone(&al);
-            handles.push(std::thread::spawn(move || {
+            std::thread::spawn(move || {
                 logger
                     .log_event(
                         format!("writer-{i}"),
@@ -12146,7 +12148,26 @@ mod tests {
                         "requested",
                     )
                     .unwrap()
-            }));
+            })
+        };
+        handles.push(spawn_writer(0));
+
+        let leader_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let st = al.shared.group_commit.state.lock().unwrap();
+            if st.leader_active && st.pending.is_empty() {
+                break;
+            }
+            drop(st);
+            assert!(
+                Instant::now() < leader_deadline,
+                "timed out waiting for leader to drain initial audit group commit batch"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        for i in 1..writers {
+            handles.push(spawn_writer(i));
         }
 
         let deadline = Instant::now() + Duration::from_secs(10);

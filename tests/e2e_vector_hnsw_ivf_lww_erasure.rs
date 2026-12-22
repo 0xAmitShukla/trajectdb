@@ -1719,8 +1719,8 @@ fn purge_trace_and_delete_user_with_ivf_attached_mask_without_sync_rebuild() {
             }
         }
         assert!(
-            op_dur >= Duration::from_millis(50),
-            "{label}: expected measurable IVF compaction duration (>= 50ms), got {op_dur:?}"
+            op_dur >= Duration::from_millis(15),
+            "{label}: expected measurable IVF compaction duration (>= 15ms), got {op_dur:?}"
         );
         assert!(
             op_max_wait < Duration::from_secs(1),

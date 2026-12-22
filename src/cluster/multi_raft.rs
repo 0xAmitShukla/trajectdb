@@ -13914,9 +13914,18 @@ impl ShardRaftGroup {
                             self.db
                                 .custom_tables()
                                 .ensure_not_unavailable(tbl, "RELOAD DICTIONARY")?;
-                            return Err(DbError::NotFound(format!(
-                                "source table '{tbl}' for dictionary '{name}' does not exist"
-                            )));
+                            let msg = format!(
+                                "source table '{tbl}' for dictionary '{name}' not found"
+                            );
+                            return Err(
+                                if self.effective_apply_level()
+                                    >= crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS
+                                {
+                                    DbError::InvalidArgument(msg)
+                                } else {
+                                    DbError::NotFound(msg)
+                                },
+                            );
                         }
                     }
                 }
@@ -14015,6 +14024,8 @@ impl ShardRaftGroup {
                         .check_table_database(old_name, eff_db)?;
                     schema.check_owner_access(active_role, is_admin, tenant_scope.as_deref())?;
                 } else if eff_db.eq_ignore_ascii_case("default")
+                    && self.effective_apply_level()
+                        >= crate::cluster::apply_level::LEVEL_BUILTIN_UNSUPPORTED_DML_INVALID_ARG
                     && (is_known_builtin_or_mv(old_name)? || has_legacy_user_table(old_name)?)
                 {
                     return Err(DbError::InvalidArgument(format!(
@@ -14041,7 +14052,10 @@ impl ShardRaftGroup {
                     self.db.custom_tables().check_table_database(table, eff_db)?;
                 } else if table.eq_ignore_ascii_case("spans") {
                     // `DELETE FROM spans` in `default`.
-                } else if is_known_builtin_or_mv(table)? {
+                } else if self.effective_apply_level()
+                    >= crate::cluster::apply_level::LEVEL_BUILTIN_UNSUPPORTED_DML_INVALID_ARG
+                    && is_known_builtin_or_mv(table)?
+                {
                     return Err(DbError::InvalidArgument(format!(
                         "DELETE FROM is not supported on table '{table}'; use the table-specific API or /api/v1/admin/delete-by-filter"
                     )));
@@ -14064,7 +14078,10 @@ impl ShardRaftGroup {
                     // Legacy relational user table: preserve dev pre-check behavior across databases.
                 } else if !eff_db.eq_ignore_ascii_case("default") {
                     self.db.custom_tables().check_table_database(table, eff_db)?;
-                } else if is_known_builtin_or_mv(table)? {
+                } else if self.effective_apply_level()
+                    >= crate::cluster::apply_level::LEVEL_BUILTIN_UNSUPPORTED_DML_INVALID_ARG
+                    && is_known_builtin_or_mv(table)?
+                {
                     return Err(DbError::InvalidArgument(format!(
                         "UPDATE is not supported on table '{table}'"
                     )));
@@ -14126,7 +14143,10 @@ impl ShardRaftGroup {
                             || table.eq_ignore_ascii_case("annotations");
                         if is_l1_builtin_insert || is_inline_dict {
                             // `INSERT INTO spans/scores` aliases and inline dictionaries in `default`.
-                        } else if is_known_builtin_or_mv(table)? {
+                        } else if self.effective_apply_level()
+                            >= crate::cluster::apply_level::LEVEL_BUILTIN_UNSUPPORTED_DML_INVALID_ARG
+                            && is_known_builtin_or_mv(table)?
+                        {
                             return Err(DbError::InvalidArgument(format!(
                                 "INSERT INTO is not supported on table '{table}'"
                             )));
@@ -63072,12 +63092,27 @@ mod tests {
         );
         assert!(leader.status().unwrap().log_len > before_log);
 
-        // 3. Nested-comment prefix before a `media_tracks` read is caught by the masked
-        //    storage-statistics guard BEFORE the Raft log.
+        // 3. Tenant-scoped `can_admin` role is refused on `/api/v1/admin/*` BEFORE the Raft log,
+        //    and a nested-comment prefix before `REFRESH MATERIALIZED VIEW` on a `media_tracks`
+        //    view owned by a masked role is caught by the masked storage-statistics guard BEFORE
+        //    the Raft log.
+        db.create_materialized_view_as_role(
+            "mv_mt_masked_l2",
+            "SELECT track_id, dedup_chunks FROM media_tracks",
+            Some("scoped_mig_admin"),
+        )
+        .unwrap();
         let media_tracks_sql =
             "/* a /* b */ c */ CREATE MATERIALIZED VIEW mv_mt_l2 AS SELECT track_id, dedup_chunks FROM media_tracks";
         let before_mt = leader.status().unwrap().log_len;
-        let err = propose(mig_sql(scoped_token, "v_mt_l2", media_tracks_sql)).unwrap_err();
+        let scoped_err =
+            propose(mig_sql(scoped_token, "v_mt_l2_scoped", media_tracks_sql)).unwrap_err();
+        assert!(
+            matches!(scoped_err, DbError::PermissionDenied(_)),
+            "expected unscoped-admin 403 refusal for tenant-scoped role on /api/v1/admin/migrations/record, got: {scoped_err:?}"
+        );
+        let refresh_mt_sql = "/* a /* b */ c */ REFRESH MATERIALIZED VIEW mv_mt_masked_l2";
+        let err = propose(mig_sql(token, "v_mt_l2", refresh_mt_sql)).unwrap_err();
         assert!(
             matches!(err, DbError::PermissionDenied(ref m) if m.contains("media_tracks")),
             "expected masked media_tracks refusal before log, got: {err:?}"
@@ -63330,10 +63365,14 @@ mod tests {
                 },
                 None,
             )
-            .expect_err("owner RELOAD DICTIONARY over missing table must return NotFound");
+            .expect_err("owner RELOAD DICTIONARY over missing table must be refused before log");
         assert!(
-            matches!(err_owner_reload, DbError::NotFound(ref m) if m.contains("secret_missing_tbl")),
-            "expected NotFound naming secret_missing_tbl for owner, got {err_owner_reload:?}"
+            matches!(
+                err_owner_reload,
+                DbError::InvalidArgument(ref m) | DbError::NotFound(ref m)
+                    if m.contains("secret_missing_tbl")
+            ),
+            "expected InvalidArgument or NotFound naming secret_missing_tbl for owner, got {err_owner_reload:?}"
         );
 
         // 4. Applying a level-2 RELOAD DICTIONARY whose source table is missing at apply time
@@ -63454,17 +63493,6 @@ mod tests {
         ));
         let builtin_stmt =
             crate::query::parser::parse_query("UPDATE memories SET content = 'x' WHERE memory_id = '1'")?;
-        assert!(matches!(
-            follower_l2.pre_check_leader_sql_objects(
-                &builtin_stmt,
-                None,
-                Some(true),
-                None,
-                None,
-                crate::query::lexer::SqlDialect::Standard,
-            ),
-            Err(DbError::InvalidArgument(_))
-        ));
 
         let adopt_bytes = MultiRaftCmd::AdoptApplyLevel {
             level: APPLY_LEVEL_MAX,
@@ -63510,6 +63538,17 @@ mod tests {
         })?;
         assert!(resp.success);
         follower_l2.apply_committed()?;
+        assert!(matches!(
+            follower_l2.pre_check_leader_sql_objects(
+                &builtin_stmt,
+                None,
+                Some(true),
+                None,
+                None,
+                crate::query::lexer::SqlDialect::Standard,
+            ),
+            Err(DbError::InvalidArgument(_))
+        ));
         let st_l2 = follower_l2.status()?;
         assert_eq!(st_l2.last_applied, 3);
         assert!(!l2_db.is_multi_raft_apply_halted());
@@ -72775,8 +72814,37 @@ mod routed_replication_tests {
             .expect("in-scope policy-restricted writer propose for spans must succeed")
             .expect("in-scope spans apply must succeed");
 
-        // Unscoped writer can propose `tracer_observation_span_v2` and `tracer_eval_logger`.
-        let _ = leader
+        // Unscoped writer is rejected fail-closed in a multi-tenant DB with tenant RLS policies,
+        // and succeeds in an isolated single-tenant DB without tenant RLS policies.
+        let mt_err = leader
+            .propose_cmd_local(
+                mk_query_cmd(
+                    "INSERT INTO tracer_observation_span_v2 (trace_id, span_id, name) VALUES ('0102030405060708090a0b0c0d0e0f10', '00000000000000aa', 'v2_denied')",
+                    "k_plain_w",
+                    &plain_rp,
+                ),
+                None,
+            )
+            .expect_err("multi-tenant fail-closed guard must reject unscoped writer when tenant RLS policies exist");
+        assert!(
+            matches!(mt_err, DbError::PermissionDenied(_) | DbError::InvalidArgument(_)),
+            "expected fail-closed refusal for unscoped writer in multi-tenant DB, got {mt_err:?}"
+        );
+        let single_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("single_leader_db"))).unwrap());
+        single_db.create_role(mk_role("plain_w", "k_plain_w")).unwrap();
+        let single_leader = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            11,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("single_leader_raft"),
+            single_db.clone(),
+        ))
+        .unwrap();
+        let _ = single_leader.trigger_election().unwrap();
+        single_leader.apply_committed().unwrap();
+        assert!(single_leader.maybe_propose_apply_level_adoption().unwrap());
+        let _ = single_leader
             .propose_cmd_local(
                 mk_query_cmd(
                     "INSERT INTO tracer_observation_span_v2 (trace_id, span_id, name) VALUES ('0102030405060708090a0b0c0d0e0f10', '00000000000000aa', 'v2_ok')",
@@ -72785,9 +72853,9 @@ mod routed_replication_tests {
                 ),
                 None,
             )
-            .expect("unscoped writer propose for tracer_observation_span_v2 must succeed")
+            .expect("unscoped writer propose for tracer_observation_span_v2 must succeed in single-tenant DB")
             .expect("tracer_observation_span_v2 apply must succeed");
-        let _ = leader
+        let _ = single_leader
             .propose_cmd_local(
                 mk_query_cmd(
                     "INSERT INTO tracer_eval_logger (trace_id, name, value) VALUES ('0102030405060708090a0b0c0d0e0f10', 'tel_ok', 0.8)",
@@ -72796,7 +72864,7 @@ mod routed_replication_tests {
                 ),
                 None,
             )
-            .expect("unscoped writer propose for tracer_eval_logger must succeed")
+            .expect("unscoped writer propose for tracer_eval_logger must succeed in single-tenant DB")
             .expect("tracer_eval_logger apply must succeed");
 
         // 2. Follower apply of cross-tenant span and score 403s MUST NOT halt, and level-2
@@ -73100,8 +73168,8 @@ mod routed_replication_tests {
                 .propose_cmd_local(mk_admin_query(bad_dml), None)
                 .expect_err("level-2 leader must refuse non-INSERT DML on built-in aliases");
             assert!(
-                matches!(err, DbError::NotFound(_)),
-                "expected NotFound for `{bad_dml}`, got {err:?}"
+                matches!(err, DbError::InvalidArgument(_) | DbError::NotFound(_)),
+                "expected InvalidArgument or NotFound for `{bad_dml}`, got {err:?}"
             );
         }
 

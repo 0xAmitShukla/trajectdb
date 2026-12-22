@@ -2168,6 +2168,7 @@ impl CompiledRollupView {
         for f in &self.filters {
             if !f.matches(span) {
                 let record_filtered = replaced_bucket.is_some()
+                    || in_ver > 0
                     || (where_reads_cost
                         && matches!(
                             span.cost_provenance,

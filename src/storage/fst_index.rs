@@ -4013,7 +4013,8 @@ impl TidxBuilder {
             let mut deferred_extra: Vec<(&str, &str)> = Vec::new();
             for (k, v) in &s.attributes {
                 if k.starts_with("__trajectdb_raw_")
-                    || crate::model::ids::is_internal_raw_id_attr(k)
+                    || (crate::model::ids::is_internal_raw_id_attr(k)
+                        && k != crate::model::ids::ATTR_WAN_TENANT_PROVENANCE)
                 {
                     continue;
                 }

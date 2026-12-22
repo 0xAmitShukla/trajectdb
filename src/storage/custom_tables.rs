@@ -12080,7 +12080,10 @@ fn validate_datetime64_value(col_name: &str, prec: u8, value: &JsonValue) -> Res
                 t.bytes().all(|b| b.is_ascii_digit())
             };
             if is_int_str {
-                if t.parse::<i64>().is_err() {
+                if t.parse::<i64>().is_err()
+                    && !(crate::cluster::apply_level::epoch_datetime_compare_active()
+                        && is_exact_overflow_unix_ns_str(t))
+                {
                     return Err(DbError::InvalidArgument(format!(
                         "column '{col_name}' DateTime64({prec}) value exceeds signed 64-bit range"
                     )));
@@ -91668,9 +91671,14 @@ pub(crate) fn validate_and_normalize_temporal_value_for_type_name_at(
             JsonValue::Float(f) if f.is_finite() => Ok(None),
             JsonValue::String(s) => {
                 // ClickHouse accepts signed integer Unix-epoch strings into DateTime / DateTime64,
-                // and signed decimal Unix-epoch strings (e.g. "1704067200.5") into DateTime64.
+                // signed decimal Unix-epoch strings (e.g. "1704067200.5") into DateTime64, and
+                // exact 19-digit unsigned nanosecond strings in `(i64::MAX, 10^19)` (years
+                // 2262-2286) emitted by `CAST(... AS DateTime*)` at apply level 2+.
                 let tr = s.trim();
-                if tr.parse::<i64>().is_ok() {
+                if tr.parse::<i64>().is_ok()
+                    || (crate::cluster::apply_level::epoch_datetime_compare_active()
+                        && is_exact_overflow_unix_ns_str(tr))
+                {
                     return Ok(None);
                 }
                 if low.starts_with("datetime64")

@@ -546,11 +546,11 @@ function jumpTrace(tid) {
   inspectTrace();
 }
 
+const TRACE_TREE_JSON_MAX_DEPTH = 64;
+const TRACE_TREE_INDENT_CAP = 32;
 const WF_DEFAULT_RENDER_LIMIT = 500;
 const WF_MAX_RENDER_LIMIT = 5000;
 const WF_MAX_ANOMALY_CHIPS = 50;
-const TRACE_TREE_JSON_MAX_DEPTH = 64;
-const TRACE_TREE_INDENT_CAP = 32;
 const TRACE_WATERFALL_PAGE_SIZE = WF_DEFAULT_RENDER_LIMIT;
 const TRACE_WATERFALL_MAX_ROWS = WF_MAX_RENDER_LIMIT;
 const TRACE_TEXT_MAX_LINES = 500;
@@ -1099,28 +1099,39 @@ function traceTreeText(tr) {
   ];
   const stack = [];
   for (let i = tr.roots.length - 1; i >= 0; i--) stack.push(tr.roots[i]);
+  const formatTreeLine = (n) => {
+    const depth = Number(n.depth) || 0;
+    let span;
+    try {
+      span = stringifyJsonLossless(n.span, 0);
+    } catch (_) {
+      span = '(span too deeply nested to show)';
+    }
+    return `${'  '.repeat(Math.min(depth, TRACE_TREE_INDENT_CAP))}${n.on_critical_path ? '*' : ' '}[depth ${depth}] ${span}`;
+  };
   let emitted = 0;
   let totalVisited = 0;
+  let lastOmitted = null;
+  const headLimit = Math.max(1, TRACE_TEXT_MAX_LINES - 1);
   while (stack.length) {
     const n = stack.pop();
     if (!n || typeof n !== 'object') continue;
     totalVisited++;
-    if (emitted < TRACE_TEXT_MAX_LINES) {
-      const depth = Number(n.depth) || 0;
-      let span;
-      try {
-        span = stringifyJsonLossless(n.span, 0);
-      } catch (_) {
-        span = '(span too deeply nested to show)';
-      }
-      lines.push(`${'  '.repeat(Math.min(depth, TRACE_TREE_INDENT_CAP))}${n.on_critical_path ? '*' : ' '}[depth ${depth}] ${span}`);
+    if (emitted < headLimit) {
+      lines.push(formatTreeLine(n));
       emitted++;
+    } else {
+      lastOmitted = n;
     }
     const children = Array.isArray(n.children) ? n.children : [];
     for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
   }
-  if (totalVisited > emitted) {
-    lines.push(`... (${totalVisited - emitted} additional spans omitted from text view)`);
+  if (lastOmitted) {
+    const omittedCount = totalVisited - emitted - 1;
+    if (omittedCount > 0) {
+      lines.push(`... (${omittedCount} additional spans omitted from text view)`);
+    }
+    lines.push(formatTreeLine(lastOmitted));
   }
   return lines.join('\n');
 }

@@ -2621,7 +2621,30 @@ impl Span {
             _ => CostProvenance::Legacy,
         };
         let alert_override = Self::parse_rls_alert_tenant_override_json(v);
+        // Preserve explicit `JsonValue::Null` entries stored in `v["attributes"]` (such as
+        // level-1 canonicalized non-finite float attributes in Multi-Raft snapshots), which
+        // `from_json_inner` strips for public untrusted partial-update ingress.
+        let preserved_null_attrs: Vec<String> = v
+            .get("attributes")
+            .and_then(|a| a.as_object())
+            .map(|obj| {
+                obj.iter()
+                    .filter(|(k, val)| {
+                        !is_hidden_span_attr(k)
+                            && !matches!(
+                                k.as_str(),
+                                "_version" | "_peerdb_version" | "is_deleted" | "_peerdb_is_deleted"
+                            )
+                            && matches!(val, JsonValue::Null)
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut sp = Self::from_json_inner(v, None, None, None, false)?;
+        for k in preserved_null_attrs {
+            sp.attributes.entry(k).or_insert(JsonValue::Null);
+        }
         if let Some(stamp) = rls_stamp {
             sp.stamp_rls_tenant_scope(&stamp);
         }

@@ -16626,7 +16626,7 @@ impl TrajectDb {
         {
             let kr = db.config.resolved_key_ring();
             let mut bin_off = 0usize;
-            let mut winners: HashMap<SpanLwwKey, (u64, bool)> = HashMap::new();
+            let mut winners: HashMap<SpanLwwKey, (u64, bool, bool)> = HashMap::new();
             for (req, &(req_count, _, _)) in reqs.iter().zip(per_req_meta.iter()) {
                 let slice = &encoded_bins[bin_off..bin_off + req_count];
                 bin_off += req_count;
@@ -16639,29 +16639,37 @@ impl TrajectDb {
                     {
                         let v = span_lww_version(&sp);
                         let del = span_is_deleted(&sp);
+                        let is_partial = !del && sp.has_incomplete_partial_mask();
                         winners
                             .entry(sp.lww_key())
                             .and_modify(|e| {
                                 if v > e.0 || (v == e.0 && del && !e.1) {
-                                    *e = (v, del);
+                                    *e = (v, del, is_partial);
+                                } else if v == e.0 && !del && !e.1 {
+                                    e.2 &= is_partial;
                                 }
                             })
-                            .or_insert((v, del));
+                            .or_insert((v, del, is_partial));
                     }
                 }
             }
             if !winners.is_empty() {
                 match db.lww_tombstones.lookup_many(winners.keys(), kr.as_ref()) {
                     Ok(found) => {
+                        // Keep the tombstone watermark intact when a newer plain-ingested span
+                        // carries an incomplete `PartialSpanMask`, so read-time LWW merging and
+                        // later partial updates still honour the delete barrier against older
+                        // uncompacted rows.
                         let clears: Vec<(&SpanLwwKey, u64)> = winners
                             .iter()
-                            .filter_map(|(k, &(v, del))| {
-                                (!del && found.get(k).is_some_and(|&tv| v > tv)).then_some((k, v))
+                            .filter_map(|(k, &(v, del, is_partial))| {
+                                (!del && !is_partial && found.get(k).is_some_and(|&tv| v > tv))
+                                    .then_some((k, v))
                             })
                             .collect();
                         let tombs: Vec<(&SpanLwwKey, u64)> = winners
                             .iter()
-                            .filter_map(|(k, &(v, del))| {
+                            .filter_map(|(k, &(v, del, _))| {
                                 (del && found.get(k).is_none_or(|&tv| v >= tv)).then_some((k, v))
                             })
                             .collect();
@@ -22141,9 +22149,24 @@ impl TrajectDb {
             && !caller_is_admin
             && existing.owner_role != caller_low
         {
-            return Err(DbError::InvalidArgument(format!(
-                "permission denied: materialized view '{name}' is owned by another role"
-            )));
+            let can_reclaim_unowned_legacy = existing.owner_role.is_none()
+                && match role {
+                    None => true,
+                    Some(rname) => {
+                        let db = self
+                            .inner
+                            .read()
+                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                        db.eval_lsm
+                            .get_role(rname)?
+                            .is_some_and(|r| r.is_superuser || r.can_admin)
+                    }
+                };
+            if !can_reclaim_unowned_legacy {
+                return Err(DbError::InvalidArgument(format!(
+                    "permission denied: materialized view '{name}' is owned by another role"
+                )));
+            }
         }
         let res = if is_ch {
             let (clean_sql, _) = crate::query::executor::strip_view_dialect_prefix(query_sql);
@@ -22172,10 +22195,22 @@ impl TrajectDb {
                 }
             };
             if caller_is_superuser { None } else { caller_low }
-        } else if caller_is_admin {
-            None
         } else {
-            caller_low
+            // Level-1 / v1.12.0 parity: any role with `is_superuser || can_admin` (even if RLS-bound)
+            // created snapshot MVs with `owner_role == None`.
+            let legacy_is_admin = match role {
+                None => true,
+                Some(rname) => {
+                    let db = self
+                        .inner
+                        .read()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    db.eval_lsm
+                        .get_role(rname)?
+                        .is_some_and(|r| r.is_superuser || r.can_admin)
+                }
+            };
+            if legacy_is_admin { None } else { caller_low }
         };
         let mv = MaterializedView {
             name: name.to_string(),
@@ -57388,7 +57423,6 @@ fn spans_logically_equal(
         || existing.forked_from_step != incoming.forked_from_step
         || existing.tags != incoming.tags
         || existing.events != incoming.events
-        || existing.attributes.len() != incoming.attributes.len()
         || !f32_opt_slice_bit_equal(existing.embedding.as_deref(), incoming.embedding.as_deref())
     {
         return Ok(false);
@@ -57500,17 +57534,23 @@ fn spans_logically_equal(
         }
     }
 
-    // Fast key check before any Merkle hydration.
-    if !existing
-        .attributes
-        .keys()
-        .eq(incoming.attributes.keys())
+    // Fast key check before any Merkle hydration (ignoring internal `ATTR_PARTIAL_MASK` merge
+    // metadata so an identical logical retry from JSON vs struct/internal encoding compares equal).
+    fn logical_attrs(
+        m: &BTreeMap<String, JsonValue>,
+    ) -> impl Iterator<Item = (&String, &JsonValue)> {
+        m.iter()
+            .filter(|(k, _)| k.as_str() != crate::model::ids::ATTR_PARTIAL_MASK)
+    }
+    if !logical_attrs(&existing.attributes)
+        .map(|(k, _)| k)
+        .eq(logical_attrs(&incoming.attributes).map(|(k, _)| k))
     {
         return Ok(false);
     }
 
     let attrs_equal = |l: &BTreeMap<String, JsonValue>, r: &BTreeMap<String, JsonValue>| {
-        l.iter().zip(r.iter()).all(|((kl, vl), (kr, vr))| {
+        logical_attrs(l).zip(logical_attrs(r)).all(|((kl, vl), (kr, vr))| {
             kl == kr
                 && if matches!(kl.as_str(), "is_deleted" | "_peerdb_is_deleted") {
                     crate::model::span::lww_deleted_from_fields(Some(vl), None)

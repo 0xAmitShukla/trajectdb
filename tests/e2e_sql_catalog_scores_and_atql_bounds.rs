@@ -2380,8 +2380,9 @@ fn dictionary_file_source_allowlist_flag_and_security_gates() {
     );
 
     // Stop server and reopen data_dir WITHOUT --dictionary-allowed-file-dirs:
-    // new FILE dictionary creation fails closed when the allowlist is unset, while
-    // reloading a pre-existing FILE dictionary preserves v1.12.0 reload compatibility.
+    // both new FILE dictionary creation and reloading a SQL-created FILE dictionary fail closed
+    // when the allowlist is unset, while reloading a pre-existing embedded/v1.12.0 FILE dictionary
+    // (without `require_file_allowlist`) preserves reload compatibility.
     drop(srv_guard);
     let reopened = TrajectDb::open(DbConfig::new(&data_dir)).unwrap();
     let create_without_flag = format!(
@@ -2395,9 +2396,34 @@ fn dictionary_file_source_allowlist_flag_and_security_gates() {
         matches!(create_err, DbError::PermissionDenied(_)),
         "expected PermissionDenied on unset allowlist CREATE, got {create_err:?}"
     );
-    reopened
+    let reload_sql_err = reopened
         .query("RELOAD DICTIONARY df")
-        .expect("reloading pre-existing FILE dictionary preserves v1.12.0 reload compatibility");
+        .expect_err("SQL-created FILE dictionary reload must fail closed when allowlist is removed");
+    assert!(
+        matches!(reload_sql_err, DbError::PermissionDenied(_)),
+        "expected PermissionDenied on unset allowlist RELOAD of SQL FILE dictionary, got {reload_sql_err:?}"
+    );
+    reopened
+        .dictionaries()
+        .create_dictionary(
+            trajectdb::storage::dictionaries::DictionaryDef::new(
+                "df_embedded_legacy",
+                trajectdb::storage::dictionaries::DictionaryLayout::Hashed,
+                vec!["k".into()],
+                vec![trajectdb::storage::dictionaries::DictionaryAttrDef::new(
+                    "v",
+                    trajectdb::storage::dictionaries::DictionaryAttrType::Float64,
+                    trajectdb::storage::dictionaries::DictValue::from_json(&JsonValue::Float(-1.0)),
+                )],
+                trajectdb::storage::dictionaries::DictionarySource::JsonFile(good_file.clone()),
+                0,
+            ),
+            false,
+        )
+        .unwrap();
+    reopened
+        .query("RELOAD DICTIONARY df_embedded_legacy")
+        .expect("reloading pre-existing embedded/v1.12.0 FILE dictionary preserves reload compatibility");
     drop(reopened);
 
     // Multi-Raft server startup must refuse --dictionary-allowed-file-dirs (standalone-only).
