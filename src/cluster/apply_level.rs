@@ -625,6 +625,12 @@ fn scoped_apply_level() -> Option<u32> {
     })
 }
 
+/// `true` while executing inside a Multi-Raft apply scope ([`ApplyLevelScope`] or an active Raft
+/// apply entry) or the replicated-apply entry point (`in_replicated_apply()`).
+pub(crate) fn is_in_replicated_apply_scope() -> bool {
+    scoped_apply_level().is_some() || crate::engine::in_replicated_apply()
+}
+
 /// Apply level of the Multi-Raft entry applied on this thread, or [`APPLY_LEVEL_MAX`] outside
 /// any entry.
 pub fn current_apply_level() -> u32 {

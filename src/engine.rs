@@ -1897,6 +1897,169 @@ impl SpanWriteSource {
     }
 }
 
+const OTLP_DEDUP_LOCK_SHARDS: usize = 64;
+
+#[inline]
+fn otlp_trace_lock_shard(trace_id: &TraceId) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in &trace_id.0 {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    (h as usize) % OTLP_DEDUP_LOCK_SHARDS
+}
+
+#[inline]
+fn otlp_dedup_eligible(sp: &Span) -> bool {
+    !sp.trace_id.is_zero() && !sp.span_id.is_zero() && sp.start_ns > 0 && !span_is_deleted(sp)
+}
+
+fn merkle_raw_blob_hash(data: &[u8]) -> Hash256 {
+    let mut h = Blake3Hasher::new();
+    h.update(&[0x00]);
+    h.update(data);
+    Hash256(h.finalize())
+}
+
+fn merkle_cdc_blob_hash(data: &[u8]) -> Hash256 {
+    let mut h = Blake3Hasher::new();
+    h.update(&[0x02]);
+    h.update(data);
+    Hash256(h.finalize())
+}
+
+/// Canonical content hash matching the exact deterministic transforms applied by local
+/// `ingest_spans_internal` (cost estimation, Merkle blob/DAG refs, and large-attribute CDC refs),
+/// so an identical OTLP retry matches both in-memory and flushed/restarted rows while any change
+/// to output, tokens, timestamps, or attributes produces a different hash.
+fn canonical_otlp_span_hash(sp: &Span, flags: IngestPrepFlags) -> Hash256 {
+    let mut norm = sp.clone();
+    if norm.end_ns < norm.start_ns {
+        norm.end_ns = norm.start_ns;
+    }
+    SpanWriteSource::Append.estimate_missing_cost(flags, &mut norm);
+    if !norm.input_messages.is_empty() {
+        norm.context_dag_head =
+            crate::storage::merkle_dag::DagNode::inline_head(&norm.input_messages);
+        norm.context_depth = norm.input_messages.len() as u32;
+        norm.input_messages.clear();
+    }
+    if !norm.output_text.is_empty() {
+        norm.output_blob_ref = Some(merkle_raw_blob_hash(norm.output_text.as_bytes()));
+        norm.output_text.clear();
+    }
+    if !norm.tool_args.is_empty() {
+        norm.tool_args_ref = Some(merkle_raw_blob_hash(norm.tool_args.as_bytes()));
+        norm.tool_args.clear();
+    }
+    if !norm.tool_result.is_empty() {
+        norm.tool_result_ref = Some(merkle_raw_blob_hash(norm.tool_result.as_bytes()));
+        norm.tool_result.clear();
+    }
+    for (ak, av) in norm.attributes.iter_mut() {
+        if crate::model::span::inline_identity_attr(ak) {
+            continue;
+        }
+        match av {
+            JsonValue::String(s)
+                if s.len() >= ATTR_INTERN_MIN_BYTES
+                    && !s.starts_with(ATTR_CDC_STR_PREFIX)
+                    && !s.starts_with(ATTR_CDC_JSON_PREFIX) =>
+            {
+                let h = merkle_cdc_blob_hash(s.as_bytes());
+                *av = JsonValue::String(format!("{ATTR_CDC_STR_PREFIX}{}", h.to_hex()));
+            }
+            JsonValue::Object(_) | JsonValue::Array(_) => {
+                let raw = av.to_canonical_string();
+                if raw.len() >= ATTR_INTERN_MIN_BYTES {
+                    let h = merkle_cdc_blob_hash(raw.as_bytes());
+                    *av = JsonValue::String(format!("{ATTR_CDC_JSON_PREFIX}{}", h.to_hex()));
+                }
+            }
+            _ => {}
+        }
+    }
+    Hash256(crate::crypto::blake3::hash(&norm.encode_bin()))
+}
+
+/// Bloom-gated probe of a single local columnar segment for the latest existing span matching
+/// any key in `unresolved_keys`.
+fn probe_segment_for_otlp_dedup(
+    seg: &ColumnarSegment,
+    unresolved_keys: &mut HashSet<SpanLwwKey>,
+    latest_existing: &mut HashMap<SpanLwwKey, Span>,
+    write_rls_policies: &[RlsPolicy],
+    writer_rls_scope: &str,
+) -> Result<()> {
+    use crate::storage::columnar_seg::ColMask;
+
+    let n = seg.zonemap.row_count as usize;
+    if n == 0 || seg.live_row_count() == 0 {
+        return Ok(());
+    }
+    let unresolved_pairs: HashSet<(TraceId, SpanId)> = unresolved_keys
+        .iter()
+        .map(|k| (k.trace_id, k.span_id))
+        .collect();
+    let any_bloom_hit = unresolved_pairs.iter().any(|(tid, sid)| {
+        seg.zonemap.may_match_trace(tid) && seg.zonemap.may_match_span(sid)
+    });
+    if !any_bloom_hit {
+        return Ok(());
+    }
+    let mut id_mask = ColMask::default();
+    id_mask.add(ColMask::TRACE_ID);
+    id_mask.add(ColMask::SPAN_ID);
+    let proj = seg.read_projected_columns(id_mask)?;
+    let (Some(tids), Some(sids)) = (proj.trace_ids.as_ref(), proj.span_ids.as_ref()) else {
+        return Ok(());
+    };
+    let limit = n.min(tids.len()).min(sids.len());
+    let mut matched_rows: Vec<u32> = Vec::new();
+    for i in 0..limit {
+        if seg.is_row_deleted(i) {
+            continue;
+        }
+        if unresolved_pairs.contains(&(tids[i], sids[i])) {
+            matched_rows.push(i as u32);
+        }
+    }
+    if matched_rows.is_empty() {
+        return Ok(());
+    }
+    let paired: Vec<(u32, Span)> = {
+        let spans_at = seg.read_spans_at_rows(&matched_rows)?;
+        if spans_at.len() == matched_rows.len() {
+            matched_rows.into_iter().zip(spans_at).collect()
+        } else {
+            let mut fallback = Vec::with_capacity(spans_at.len());
+            for r in matched_rows {
+                if let Some(sp) = seg.read_span_at(r as usize)? {
+                    fallback.push((r, sp));
+                }
+            }
+            fallback
+        }
+    };
+    let mut matched_in_seg: HashMap<SpanLwwKey, Span> = HashMap::new();
+    for (_, sp) in paired {
+        let Some(key) =
+            existing_span_lww_key_for_writer(&sp, write_rls_policies, writer_rls_scope)
+        else {
+            continue;
+        };
+        if unresolved_keys.contains(&key) {
+            // `paired` is ordered by ascending `row_idx`, so the last write wins.
+            matched_in_seg.insert(key, sp);
+        }
+    }
+    for (key, sp) in matched_in_seg {
+        unresolved_keys.remove(&key);
+        latest_existing.insert(key, sp);
+    }
+    Ok(())
+}
+
 static NEXT_DB_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
@@ -3133,6 +3296,7 @@ pub struct TrajectDb {
     /// Shared/exclusive flush barrier coordinating parallel off-`DbInner` memtable appends with
     /// exclusive flush/drain/purge operations.
     /// When nesting these locks, acquire them in this order:
+    /// `otlp_dedup_locks[ascending]` (never nested with `dedup_import_lock`) ->
     /// `dedup_import_lock` -> `tde_transition_lock` -> `s3_publish_lock` -> `mv_erasure_gate` ->
     /// the materialized-view source gate of the table written (`mv_catalog.source_write`, which
     /// a POPULATE cut takes exclusively) -> `merkle_generation` -> `memtable_flush_gate` ->
@@ -3181,6 +3345,7 @@ pub struct TrajectDb {
     idempotency: Arc<Mutex<IdempotencyStore>>,
     group_commit: Arc<GroupCommitQueue>,
     dedup_import_lock: Arc<Mutex<()>>,
+    otlp_dedup_locks: Arc<[Mutex<()>; OTLP_DEDUP_LOCK_SHARDS]>,
     rebalance_export_snaps: Arc<Mutex<ExportSnapshotMap>>,
     ingest_flags: IngestPrepFlags,
     oidc: Arc<OidcVerifier>,
@@ -6583,6 +6748,7 @@ impl TrajectDb {
             idempotency: Arc::new(Mutex::new(IdempotencyStore::new())),
             group_commit: Arc::new(GroupCommitQueue::new()),
             dedup_import_lock: Arc::new(Mutex::new(())),
+            otlp_dedup_locks: Arc::new(std::array::from_fn(|_| Mutex::new(()))),
             rebalance_export_snaps: Arc::new(Mutex::new(ExportSnapshotMap::new())),
             ingest_flags,
             oidc,
@@ -11209,7 +11375,22 @@ impl TrajectDb {
         spans: Vec<Span>,
         source: SpanWriteSource,
     ) -> Result<Vec<(TraceId, SpanId)>> {
+        self.ingest_spans_internal_with_pii(spans, source, None)
+    }
+
+    fn ingest_spans_internal_with_pii(
+        &self,
+        spans: Vec<Span>,
+        source: SpanWriteSource,
+        pre_redacted_pii: Option<u64>,
+    ) -> Result<Vec<(TraceId, SpanId)>> {
         let already_lww_reconciled = source != SpanWriteSource::Append;
+        // Callers that already ran geo-residency checks and PII redaction on the raw batch (the
+        // LWW path and OTLP identical-retry dedup) pass `Some(pii_count)` or a non-Append source
+        // so we neither re-redact nor double-count `pii_redactions_total`, while keeping
+        // `already_lww_reconciled = false` for OTLP appends so WAN replication and read-time LWW
+        // dedup activation still run.
+        let already_pii_redacted = already_lww_reconciled || pre_redacted_pii.is_some();
         self.ensure_writable()?;
         if spans.is_empty() {
             return Ok(Vec::new());
@@ -11219,9 +11400,9 @@ impl TrajectDb {
         self.refuse_span_write_without_master_key()?;
 
         // v1.11.0 Fail-Closed Cross-Region Geo-Residency Enforcement BEFORE any WAL/memtable write!
-        // When `already_lww_reconciled` is true, `ingest_spans_lww_inner` already enforced
-        // geo-residency on the raw spans before PII redaction.
-        if !already_lww_reconciled {
+        // When `already_pii_redacted` is true, the caller already enforced geo-residency on the
+        // raw spans before PII redaction.
+        if !already_pii_redacted {
             self.enforce_geo_residency_for_spans(&spans)?;
         }
 
@@ -11277,7 +11458,7 @@ impl TrajectDb {
                 sp.end_ns = sp.start_ns;
             }
 
-            if flags.enable_pii_redaction && !already_lww_reconciled {
+            if flags.enable_pii_redaction && !already_pii_redacted {
                 pii_cnt += redact_span_pii(&mut sp);
             }
 
@@ -11463,7 +11644,7 @@ impl TrajectDb {
         let mut out = Vec::with_capacity(n_spans);
         let mut prepared_spans = Vec::with_capacity(n_spans);
         let mut work_items = Vec::with_capacity(if is_stateless { 0 } else { n_spans });
-        let mut local_pii_redactions = 0u64;
+        let mut local_pii_redactions = pre_redacted_pii.unwrap_or(0);
 
         // Avoid nested OS thread-spawn oversubscription when multiple concurrent streaming writers
         // are already saturating CPU cores; fan out only for large uncontended single-writer batches.
@@ -12414,11 +12595,30 @@ impl TrajectDb {
             }
             Ok(())
         })();
+        // A disk-full or I/O failure while interning Merkle blobs, packs, or the DAG log happens
+        // before the WAL append, yet is the documented disk-full alert condition
+        // (`trajectdb_wal_errors_total`): count it before the batch fails.
+        let count_pre_wal_storage_err = |db: &DbInner, e: &DbError| {
+            if matches!(
+                e,
+                DbError::Io(_) | DbError::Storage(_) | DbError::StorageFull(_)
+            ) {
+                db.wal_errors_total.fetch_add(1, Ordering::Relaxed);
+            }
+        };
         if has_fallback_req {
             let end_res = db.merkle.end_solid_batch();
+            if let Err(e) = &prep_res {
+                count_pre_wal_storage_err(&db, e);
+            } else if let Err(e) = &end_res {
+                count_pre_wal_storage_err(&db, e);
+            }
             prep_res?;
             end_res?;
         } else {
+            if let Err(e) = &prep_res {
+                count_pre_wal_storage_err(&db, e);
+            }
             prep_res?;
         }
 
@@ -12429,8 +12629,11 @@ impl TrajectDb {
         let merkle_must_sync = db
             .wal
             .will_sync_on_batch(encoded_bins.len(), approx_wal_bytes);
-        if merkle_touched || merkle_must_sync {
-            db.merkle.flush_local_batch(merkle_must_sync)?;
+        if (merkle_touched || merkle_must_sync)
+            && let Err(e) = db.merkle.flush_local_batch(merkle_must_sync)
+        {
+            count_pre_wal_storage_err(&db, &e);
+            return Err(e);
         }
 
         // Single group-commit WAL write syscall + single fsync for ALL coalesced concurrent writers!
@@ -28646,6 +28849,277 @@ impl TrajectDb {
         Ok(live_ids)
     }
 
+    /// Role-scoped OTLP ingest that skips only identical retries (same tenant scope,
+    /// `(trace_id, span_id)`, and canonical span content hash) while still appending any changed
+    /// payload for the same `(trace_id, span_id)` (plain append; `_version`/`is_deleted`
+    /// attributes still enable read-time LWW dedup). Uses sharded per-trace locks so distinct
+    /// traces ingest concurrently through group commit. Direct calls probe local memtable and
+    /// local non-cold-remote segments only (zero remote object-store I/O). Replicated Multi-Raft
+    /// apply and stateless-S3 calls stay append-only so replicas never depend on node-local
+    /// compaction, cold/tape tiering, storage mode, or per-node redaction/auto-cost flags.
+    pub fn ingest_spans_otlp_idempotent_as_role(
+        &self,
+        mut spans: Vec<Span>,
+        role: Option<&str>,
+    ) -> Result<Vec<(TraceId, SpanId)>> {
+        self.validate_span_write_scope(&mut spans, role)?;
+        let write_policies = self.resolve_span_write_rls_policies(role)?;
+        self.ingest_spans_otlp_idempotent_inner(spans, &write_policies)
+    }
+
+    /// Superuser OTLP ingest with an explicit `lww_scope` that skips only identical retries
+    /// (same scope, `(trace_id, span_id)`, and canonical span content hash) while still
+    /// appending any changed payload for the same `(trace_id, span_id)`. Replicated Multi-Raft
+    /// apply and stateless-S3 calls stay append-only.
+    pub fn ingest_spans_otlp_idempotent_in_lww_scope(
+        &self,
+        mut spans: Vec<Span>,
+        lww_scope: &str,
+    ) -> Result<Vec<(TraceId, SpanId)>> {
+        let policies = parse_lww_scope(lww_scope)?;
+        stamp_span_lww_scope(&mut spans, &policies)?;
+        self.ingest_spans_otlp_idempotent_inner(spans, &policies)
+    }
+
+    fn ingest_spans_otlp_idempotent_inner(
+        &self,
+        mut spans: Vec<Span>,
+        write_rls_policies: &[RlsPolicy],
+    ) -> Result<Vec<(TraceId, SpanId)>> {
+        self.ensure_writable()?;
+        if spans.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.refuse_span_write_without_master_key()?;
+        self.enforce_geo_residency_for_spans(&spans)?;
+        for sp in &spans {
+            for av in sp.attributes.values() {
+                if attr_contains_forged_cdc_prefix(av) {
+                    return Err(DbError::InvalidArgument(
+                        "span attribute uses reserved internal FastCDC blob pointer prefix".into(),
+                    ));
+                }
+            }
+        }
+        // Replicated Multi-Raft apply always stays append-only (matching `POST /api/v1/spans/batch`
+        // and `MultiRaftCmd::IngestSpanBatch`) because local segment layout, cold/tape tiering,
+        // compaction merges, and per-node PII redaction / auto-cost settings are node-local.
+        // Direct stateless-S3 calls also stay append-only to avoid per-export object-store probes.
+        if crate::cluster::apply_level::is_in_replicated_apply_scope() || self.stateless_s3.is_some()
+        {
+            return self.ingest_spans_internal(spans, SpanWriteSource::Append);
+        }
+
+        let mut pii_counts: Vec<u64> = Vec::with_capacity(spans.len());
+        if self.ingest_flags.enable_pii_redaction {
+            for sp in &mut spans {
+                pii_counts.push(redact_span_pii(sp));
+            }
+        } else {
+            pii_counts.resize(spans.len(), 0);
+        }
+
+        let mut shard_idxs: Vec<usize> = spans
+            .iter()
+            .filter(|sp| otlp_dedup_eligible(sp))
+            .map(|sp| otlp_trace_lock_shard(&sp.trace_id))
+            .collect();
+        if shard_idxs.is_empty() {
+            let total_pii: u64 = pii_counts.into_iter().sum();
+            return self.ingest_spans_internal_with_pii(
+                spans,
+                SpanWriteSource::Append,
+                Some(total_pii),
+            );
+        }
+        shard_idxs.sort_unstable();
+        shard_idxs.dedup();
+        let mut _shard_guards = Vec::with_capacity(shard_idxs.len());
+        for sidx in shard_idxs {
+            _shard_guards.push(
+                self.otlp_dedup_locks[sidx]
+                    .lock()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?,
+            );
+        }
+
+        let writer_rls_scope = if write_rls_policies.is_empty() {
+            String::new()
+        } else {
+            let refs: Vec<&RlsPolicy> = write_rls_policies.iter().collect();
+            canonical_rls_scope_key(&refs)
+        };
+
+        struct OtlpCandidate {
+            sp: Span,
+            pii_cnt: u64,
+            dedup_key: Option<SpanLwwKey>,
+            check_existing: bool,
+            content_hash: Option<Hash256>,
+        }
+
+        // Collapse only consecutive identical `(SpanLwwKey, content_hash)` retries within the
+        // incoming batch; any changed payload for the same key is preserved in arrival order.
+        let mut candidates: Vec<OtlpCandidate> = Vec::with_capacity(spans.len());
+        let mut last_slot_by_key: HashMap<SpanLwwKey, usize> = HashMap::new();
+        let mut batch_id_pairs: HashSet<(TraceId, SpanId)> = HashSet::new();
+
+        for (sp, pii_cnt) in spans.into_iter().zip(pii_counts) {
+            if !otlp_dedup_eligible(&sp) {
+                candidates.push(OtlpCandidate {
+                    sp,
+                    pii_cnt,
+                    dedup_key: None,
+                    check_existing: false,
+                    content_hash: None,
+                });
+                continue;
+            }
+            let key = sp.lww_key();
+            if let Some(&prev_idx) = last_slot_by_key.get(&key) {
+                let prev_hash = match candidates[prev_idx].content_hash {
+                    Some(h) => h,
+                    None => {
+                        let h = canonical_otlp_span_hash(
+                            &candidates[prev_idx].sp,
+                            self.ingest_flags,
+                        );
+                        candidates[prev_idx].content_hash = Some(h);
+                        h
+                    }
+                };
+                let cur_hash = canonical_otlp_span_hash(&sp, self.ingest_flags);
+                if cur_hash == prev_hash {
+                    continue;
+                }
+                let slot = candidates.len();
+                candidates.push(OtlpCandidate {
+                    sp,
+                    pii_cnt,
+                    dedup_key: Some(key.clone()),
+                    check_existing: false,
+                    content_hash: Some(cur_hash),
+                });
+                last_slot_by_key.insert(key, slot);
+            } else {
+                batch_id_pairs.insert((sp.trace_id, sp.span_id));
+                let slot = candidates.len();
+                candidates.push(OtlpCandidate {
+                    sp,
+                    pii_cnt,
+                    dedup_key: Some(key.clone()),
+                    check_existing: true,
+                    content_hash: None,
+                });
+                last_slot_by_key.insert(key, slot);
+            }
+        }
+
+        let mut latest_existing: HashMap<SpanLwwKey, Span> = HashMap::new();
+        let mut unresolved_keys: HashSet<SpanLwwKey> = last_slot_by_key.keys().cloned().collect();
+
+        // Brief read-lock snapshot of striped memtable + local segment Arcs.
+        let segments_snap: Vec<Arc<ColumnarSegment>> = loop {
+            let needs_wait_flushing = {
+                let db = self
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                db.span_memtable
+                    .flushing_contains_any_id_pair(&batch_id_pairs)
+            };
+            if needs_wait_flushing {
+                self.wait_bg_flush_done()?;
+                continue;
+            }
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if db
+                .span_memtable
+                .flushing_contains_any_id_pair(&batch_id_pairs)
+            {
+                drop(db);
+                self.wait_bg_flush_done()?;
+                continue;
+            }
+            let matched_mem_spans =
+                db.span_memtable.active_matching_id_pairs(&batch_id_pairs);
+            for sp in &matched_mem_spans {
+                let Some(key) = existing_span_lww_key_for_writer(
+                    sp,
+                    write_rls_policies,
+                    &writer_rls_scope,
+                ) else {
+                    continue;
+                };
+                if last_slot_by_key.contains_key(&key) {
+                    latest_existing.insert(key.clone(), (**sp).clone());
+                    unresolved_keys.remove(&key);
+                }
+            }
+            let segs = if unresolved_keys.is_empty() {
+                Vec::new()
+            } else {
+                let mut candidate_segs: Vec<Arc<ColumnarSegment>> = db
+                    .columnar
+                    .segments
+                    .iter()
+                    .filter(|s| !s.is_cold_remote())
+                    .cloned()
+                    .collect();
+                candidate_segs.sort_unstable_by_key(|s| {
+                    std::cmp::Reverse((s.zonemap.max_lsn, s.zonemap.segment_id))
+                });
+                candidate_segs
+            };
+            break segs;
+        };
+
+        // Off-lock newest-first probe of local segments only (zero object-store I/O).
+        if !unresolved_keys.is_empty() && !segments_snap.is_empty() {
+            for seg in &segments_snap {
+                if unresolved_keys.is_empty() {
+                    break;
+                }
+                probe_segment_for_otlp_dedup(
+                    seg,
+                    &mut unresolved_keys,
+                    &mut latest_existing,
+                    write_rls_policies,
+                    &writer_rls_scope,
+                )?;
+            }
+        }
+
+        let mut to_insert: Vec<Span> = Vec::with_capacity(candidates.len());
+        let mut kept_pii = 0u64;
+        for c in candidates {
+            if c.check_existing
+                && let Some(ref key) = c.dedup_key
+                && let Some(existing_sp) = latest_existing.get(key)
+                && !span_is_deleted(existing_sp)
+            {
+                let incoming_hash = match c.content_hash {
+                    Some(h) => h,
+                    None => canonical_otlp_span_hash(&c.sp, self.ingest_flags),
+                };
+                let existing_hash = canonical_otlp_span_hash(existing_sp, self.ingest_flags);
+                if incoming_hash == existing_hash {
+                    continue;
+                }
+            }
+            kept_pii += c.pii_cnt;
+            to_insert.push(c.sp);
+        }
+
+        if to_insert.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ingest_spans_internal_with_pii(to_insert, SpanWriteSource::Append, Some(kept_pii))
+    }
+
     fn resolve_span_write_rls_policies(&self, role: Option<&str>) -> Result<Vec<RlsPolicy>> {
         let Some(role_name) = role else {
             return Ok(Vec::new());
@@ -29565,7 +30039,15 @@ impl TrajectDb {
                 // below also makes this call's Phase 5a frames durable, so fsync dirty local
                 // Merkle files first, whatever `WriteAheadLog::will_sync_on_batch` reports.
                 let logged = match db.merkle.flush_local_batch(true) {
-                    Err(e) => Err(e),
+                    Err(e) => {
+                        if matches!(
+                            e,
+                            DbError::Io(_) | DbError::Storage(_) | DbError::StorageFull(_)
+                        ) {
+                            db.wal_errors_total.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e)
+                    }
                     Ok(()) => db
                         .wal
                         .append_batch(WalRecordType::Span, &encoded_tombs)

@@ -4376,10 +4376,26 @@ fn handle_otlp_traces(
             }
             Err(e) => Err(e),
         }
-    } else {
+    } else if crate::cluster::apply_level::is_in_replicated_apply_scope() {
+        // Replicated Multi-Raft apply always stays append-only at every apply level (matching
+        // `POST /api/v1/spans/batch` and `MultiRaftCmd::IngestSpanBatch`), so replicas never
+        // diverge based on node-local compaction, cold/tape tiering, storage mode, or per-node
+        // PII redaction / auto-cost configuration.
         match lww_scope.as_deref() {
             Some(scope) => db.ingest_spans_in_lww_scope(spans, scope),
             None => db.ingest_spans(spans),
+        }
+    } else {
+        let effective_role = if principal.is_superuser {
+            None
+        } else {
+            principal.resolved_role.as_deref()
+        };
+        // Direct standalone OTLP exports skip consecutive identical retries matching the latest
+        // local stored row while still appending modified payloads for the same `(trace_id, span_id)`.
+        match lww_scope.as_deref() {
+            Some(scope) => db.ingest_spans_otlp_idempotent_in_lww_scope(spans, scope),
+            None => db.ingest_spans_otlp_idempotent_as_role(spans, effective_role),
         }
     };
     match write_res {
@@ -4437,6 +4453,7 @@ mod otlp_decoder_error_mapping_tests {
     use super::*;
     use crate::engine::DbConfig;
     use std::collections::HashMap;
+    use std::sync::Arc;
 
     fn request(body: String) -> HttpRequest {
         HttpRequest {
@@ -4518,6 +4535,396 @@ mod otlp_decoder_error_mapping_tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn otlp_identical_retry_dedup_applies_directly_and_replicated_apply_stays_append_only() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_otlp_apply_level_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let principal = principal();
+        let count = |db: &TrajectDb| -> i64 {
+            match db.query("SELECT count(*) FROM spans").unwrap().rows[0][0] {
+                JsonValue::Int(n) => n,
+                ref other => panic!("expected int row count, got {other:?}"),
+            }
+        };
+        let payload_v1 = request(
+            r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"00000000000000000000000000000011","spanId":"0000000000000011","name":"chat","startTimeUnixNano":"1770000000000000000","endTimeUnixNano":"1770000001000000000","attributes":[{"key":"output.value","value":{"stringValue":"first"}}]}]}]}]}"#
+                .into(),
+        );
+        let payload_v2 = request(
+            r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"00000000000000000000000000000011","spanId":"0000000000000011","name":"chat","startTimeUnixNano":"1770000000000000000","endTimeUnixNano":"1770000001000000000","attributes":[{"key":"output.value","value":{"stringValue":"corrected"}}]}]}]}]}"#
+                .into(),
+        );
+
+        // Outside Multi-Raft apply: identical retry is skipped, changed payload is appended.
+        assert_eq!(handle_otlp_traces(&db, &payload_v1, &principal).status, 200);
+        assert_eq!(handle_otlp_traces(&db, &payload_v1, &principal).status, 200);
+        assert_eq!(count(&db), 1);
+        assert_eq!(handle_otlp_traces(&db, &payload_v2, &principal).status, 200);
+        assert_eq!(count(&db), 2);
+        assert_eq!(handle_otlp_traces(&db, &payload_v2, &principal).status, 200);
+        assert_eq!(count(&db), 2);
+
+        // Inside Multi-Raft apply at BOTH level 1 and level 2, `POST /v1/traces` stays
+        // append-only so replicas never diverge due to node-local tiering, compaction, or config.
+        {
+            let _level = ApplyLevelScope::enter(1);
+            assert_eq!(handle_otlp_traces(&db, &payload_v2, &principal).status, 200);
+            assert_eq!(count(&db), 3);
+        }
+        {
+            let _level = ApplyLevelScope::enter(2);
+            assert_eq!(handle_otlp_traces(&db, &payload_v2, &principal).status, 200);
+            assert_eq!(count(&db), 4);
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn otlp_replicated_apply_agrees_across_hot_cold_detached_and_tape_replicas() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+        use crate::storage::tiering::RetentionPolicy;
+
+        let nonce = crate::model::ids::SpanId::new_random().to_hex();
+        let hot_dir = std::env::temp_dir().join(format!("trajectdb_otlp_hot_rep_{nonce}"));
+        let cold_dir = std::env::temp_dir().join(format!("trajectdb_otlp_cold_rep_{nonce}"));
+        let tape_dir = std::env::temp_dir().join(format!("trajectdb_otlp_tape_rep_{nonce}"));
+        let cold_store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+
+        let make_cfg = |dir: &std::path::Path, cold: Option<Arc<dyn ObjectStore>>| {
+            let mut c = DbConfig::new(dir);
+            c.auto_sketch_embeddings = false;
+            c.async_secondary_indexing = false;
+            c.enable_query_cache = false;
+            c.block_cache_bytes = 0;
+            c.cold_store = cold;
+            c
+        };
+
+        let hot_db = TrajectDb::open(make_cfg(&hot_dir, None)).unwrap();
+        let cold_db = TrajectDb::open(make_cfg(&cold_dir, Some(Arc::clone(&cold_store)))).unwrap();
+        let tape_db = TrajectDb::open(make_cfg(&tape_dir, None)).unwrap();
+        let principal = principal();
+
+        let count = |db: &TrajectDb| -> i64 {
+            match db.query("SELECT count(*) FROM spans").unwrap().rows[0][0] {
+                JsonValue::Int(n) => n,
+                ref other => panic!("expected int row count, got {other:?}"),
+            }
+        };
+        let payload_v1 = request(
+            r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"00000000000000000000000000000021","spanId":"0000000000000021","name":"chat","startTimeUnixNano":"1770000000000000000","endTimeUnixNano":"1770000001000000000","attributes":[{"key":"output.value","value":{"stringValue":"first"}}]}]}]}]}"#
+                .into(),
+        );
+
+        {
+            let _level = ApplyLevelScope::enter(2);
+            assert_eq!(handle_otlp_traces(&hot_db, &payload_v1, &principal).status, 200);
+            assert_eq!(handle_otlp_traces(&cold_db, &payload_v1, &principal).status, 200);
+            assert_eq!(handle_otlp_traces(&tape_db, &payload_v1, &principal).status, 200);
+        }
+        hot_db.flush().unwrap();
+        cold_db.flush().unwrap();
+        tape_db.flush().unwrap();
+
+        let cold_policy = RetentionPolicy {
+            policy_id: "otlp_cold_test".into(),
+            warm_after_secs: Some(30),
+            cold_after_secs: Some(60),
+            tape_after_secs: None,
+            expire_after_secs: None,
+            keep_eval_scores_forever: true,
+            created_ns: 1_770_000_000_000_000_000,
+            rules: Vec::new(),
+        };
+        let tape_policy = RetentionPolicy {
+            policy_id: "otlp_tape_test".into(),
+            warm_after_secs: Some(30),
+            cold_after_secs: Some(60),
+            tape_after_secs: Some(120),
+            expire_after_secs: None,
+            keep_eval_scores_forever: true,
+            created_ns: 1_770_000_000_000_000_000,
+            rules: Vec::new(),
+        };
+        hot_db.set_retention_policy(cold_policy.clone()).unwrap();
+        cold_db.set_retention_policy(cold_policy).unwrap();
+        tape_db.set_retention_policy(tape_policy).unwrap();
+        let future_ns = 1_770_000_000_000_000_000 + 7_200 * 1_000_000_000;
+        let _ = hot_db.apply_retention(None, None, Some(future_ns)).unwrap();
+        let cold_ret = cold_db.apply_retention(None, None, Some(future_ns)).unwrap();
+        assert_eq!(cold_ret.get("moved_cold").and_then(JsonValue::as_i64), Some(1));
+        let tape_ret = tape_db.apply_retention(None, None, Some(future_ns)).unwrap();
+        assert_eq!(tape_ret.get("moved_tape").and_then(JsonValue::as_i64), Some(1));
+
+        // Reopen cold_db WITHOUT cold_store so it has detached pending cold segments too.
+        drop(cold_db);
+        let detached_cold_db = TrajectDb::open(make_cfg(&cold_dir, None)).unwrap();
+        assert!(detached_cold_db.has_pending_cold_segments().unwrap());
+
+        // Replicated level-2 apply appends identically on hot, detached-cold, and tape replicas.
+        {
+            let _level = ApplyLevelScope::enter(2);
+            assert_eq!(handle_otlp_traces(&hot_db, &payload_v1, &principal).status, 200);
+            assert_eq!(
+                handle_otlp_traces(&detached_cold_db, &payload_v1, &principal).status,
+                200
+            );
+            assert_eq!(handle_otlp_traces(&tape_db, &payload_v1, &principal).status, 200);
+        }
+        assert_eq!(
+            detached_cold_db
+                .attach_cold_object_store(Arc::clone(&cold_store))
+                .unwrap(),
+            1
+        );
+        assert_eq!(count(&hot_db), 2);
+        assert_eq!(count(&detached_cold_db), 2);
+        // Tape replica archived the first segment to `.ttape` and appended the retry locally.
+        assert_eq!(count(&tape_db), 1);
+
+        drop(hot_db);
+        drop(detached_cold_db);
+        drop(tape_db);
+        let _ = std::fs::remove_dir_all(hot_dir);
+        let _ = std::fs::remove_dir_all(cold_dir);
+        let _ = std::fs::remove_dir_all(tape_dir);
+    }
+
+    #[test]
+    fn otlp_replicated_apply_agrees_across_divergent_compaction_and_mixed_pii_or_auto_cost() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+        use crate::storage::tiering::RetentionPolicy;
+
+        let nonce = crate::model::ids::SpanId::new_random().to_hex();
+        let r1_dir = std::env::temp_dir().join(format!("trajectdb_otlp_merge_r1_{nonce}"));
+        let r2_dir = std::env::temp_dir().join(format!("trajectdb_otlp_merge_r2_{nonce}"));
+        let pii_on_dir = std::env::temp_dir().join(format!("trajectdb_otlp_pii_on_{nonce}"));
+        let pii_off_dir = std::env::temp_dir().join(format!("trajectdb_otlp_pii_off_{nonce}"));
+        let cold_store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+
+        let mut r1_cfg = DbConfig::new(&r1_dir);
+        r1_cfg.auto_sketch_embeddings = false;
+        r1_cfg.async_secondary_indexing = false;
+        r1_cfg.enable_query_cache = false;
+        r1_cfg.cold_store = Some(Arc::clone(&cold_store));
+
+        let mut r2_cfg = DbConfig::new(&r2_dir);
+        r2_cfg.auto_sketch_embeddings = false;
+        r2_cfg.async_secondary_indexing = false;
+        r2_cfg.enable_query_cache = false;
+
+        let r1 = TrajectDb::open(r1_cfg).unwrap();
+        let r2 = TrajectDb::open(r2_cfg).unwrap();
+        let principal = principal();
+
+        let count_key = |db: &TrajectDb, tid: &str| -> i64 {
+            match db
+                .query(&format!("SELECT count(*) FROM spans WHERE trace_id = '{tid}'"))
+                .unwrap()
+                .rows[0][0]
+            {
+                JsonValue::Int(n) => n,
+                ref other => panic!("expected int row count, got {other:?}"),
+            }
+        };
+
+        // Scenario 1: divergent hot-merge layout (A with K=v1 + recent span, B with K=v2 old, C recent).
+        let seg_a = request(
+            r#"{"resourceSpans":[{"scopeSpans":[{"spans":[
+                {"traceId":"00000000000000000000000000000031","spanId":"0000000000000031","name":"k","startTimeUnixNano":"1770000000000000000","endTimeUnixNano":"1770000001000000000","attributes":[{"key":"output.value","value":{"stringValue":"v1"}}]},
+                {"traceId":"00000000000000000000000000000032","spanId":"0000000000000032","name":"keep-hot","startTimeUnixNano":"1770007200000000000","endTimeUnixNano":"1770007201000000000","attributes":[{"key":"output.value","value":{"stringValue":"recent"}}]}
+            ]}]}]}"#
+                .into(),
+        );
+        let seg_b = request(
+            r#"{"resourceSpans":[{"scopeSpans":[{"spans":[
+                {"traceId":"00000000000000000000000000000031","spanId":"0000000000000031","name":"k","startTimeUnixNano":"1770000000000000000","endTimeUnixNano":"1770000001000000000","attributes":[{"key":"output.value","value":{"stringValue":"v2"}}]}
+            ]}]}]}"#
+                .into(),
+        );
+        let seg_c = request(
+            r#"{"resourceSpans":[{"scopeSpans":[{"spans":[
+                {"traceId":"00000000000000000000000000000033","spanId":"0000000000000033","name":"c","startTimeUnixNano":"1770007200000000000","endTimeUnixNano":"1770007201000000000","attributes":[{"key":"output.value","value":{"stringValue":"c"}}]}
+            ]}]}]}"#
+                .into(),
+        );
+        let retry_v1 = request(
+            r#"{"resourceSpans":[{"scopeSpans":[{"spans":[
+                {"traceId":"00000000000000000000000000000031","spanId":"0000000000000031","name":"k","startTimeUnixNano":"1770000000000000000","endTimeUnixNano":"1770000001000000000","attributes":[{"key":"output.value","value":{"stringValue":"v1"}}]}
+            ]}]}]}"#
+                .into(),
+        );
+
+        {
+            let _level = ApplyLevelScope::enter(2);
+            for p in [&seg_a, &seg_b, &seg_c] {
+                assert_eq!(handle_otlp_traces(&r1, p, &principal).status, 200);
+                assert_eq!(handle_otlp_traces(&r2, p, &principal).status, 200);
+                r1.flush().unwrap();
+                r2.flush().unwrap();
+            }
+        }
+        let policy = RetentionPolicy {
+            policy_id: "merge_layout".into(),
+            warm_after_secs: Some(30),
+            cold_after_secs: Some(60),
+            tape_after_secs: None,
+            expire_after_secs: None,
+            keep_eval_scores_forever: true,
+            created_ns: 1_770_000_000_000_000_000,
+            rules: Vec::new(),
+        };
+        r1.set_retention_policy(policy.clone()).unwrap();
+        r2.set_retention_policy(policy).unwrap();
+        let now_ns = 1_770_007_210_000_000_000;
+        let _ = r1.apply_retention(None, None, Some(now_ns)).unwrap();
+        let _ = r2.apply_retention(None, None, Some(now_ns)).unwrap();
+        // Compact r1 (merges A+C, leaving B cold) and r2 (merges A+B+C).
+        let _ = r1.compact().unwrap();
+        let _ = r2.compact().unwrap();
+
+        let before_r1 = count_key(&r1, "00000000000000000000000000000031");
+        let before_r2 = count_key(&r2, "00000000000000000000000000000031");
+        {
+            let _level = ApplyLevelScope::enter(2);
+            assert_eq!(handle_otlp_traces(&r1, &retry_v1, &principal).status, 200);
+            assert_eq!(handle_otlp_traces(&r2, &retry_v1, &principal).status, 200);
+        }
+        assert_eq!(
+            count_key(&r1, "00000000000000000000000000000031") - before_r1,
+            1
+        );
+        assert_eq!(
+            count_key(&r2, "00000000000000000000000000000031") - before_r2,
+            1
+        );
+
+        // Scenario 2: mixed per-node `--pii-redact` and `auto_cost_estimation` config.
+        let mut pii_on_cfg = DbConfig::new(&pii_on_dir);
+        pii_on_cfg.enable_pii_redaction = true;
+        pii_on_cfg.auto_cost_estimation = true;
+        let mut pii_off_cfg = DbConfig::new(&pii_off_dir);
+        pii_off_cfg.enable_pii_redaction = false;
+        pii_off_cfg.auto_cost_estimation = false;
+        let pii_on = TrajectDb::open(pii_on_cfg).unwrap();
+        let pii_off = TrajectDb::open(pii_off_cfg).unwrap();
+
+        let email_a = request(
+            r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"00000000000000000000000000000034","spanId":"0000000000000034","name":"chat","startTimeUnixNano":"1770000000000000000","endTimeUnixNano":"1770000001000000000","attributes":[{"key":"output.value","value":{"stringValue":"contact a@x.com"}}]}]}]}]}"#
+                .into(),
+        );
+        let email_b = request(
+            r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"00000000000000000000000000000034","spanId":"0000000000000034","name":"chat","startTimeUnixNano":"1770000000000000000","endTimeUnixNano":"1770000001000000000","attributes":[{"key":"output.value","value":{"stringValue":"contact b@y.com"}}]}]}]}]}"#
+                .into(),
+        );
+        {
+            let _level = ApplyLevelScope::enter(2);
+            assert_eq!(handle_otlp_traces(&pii_on, &email_a, &principal).status, 200);
+            assert_eq!(handle_otlp_traces(&pii_off, &email_a, &principal).status, 200);
+            assert_eq!(handle_otlp_traces(&pii_on, &email_b, &principal).status, 200);
+            assert_eq!(handle_otlp_traces(&pii_off, &email_b, &principal).status, 200);
+        }
+        assert_eq!(
+            count_key(&pii_on, "00000000000000000000000000000034"),
+            2
+        );
+        assert_eq!(
+            count_key(&pii_off, "00000000000000000000000000000034"),
+            2
+        );
+
+        drop(r1);
+        drop(r2);
+        drop(pii_on);
+        drop(pii_off);
+        let _ = std::fs::remove_dir_all(r1_dir);
+        let _ = std::fs::remove_dir_all(r2_dir);
+        let _ = std::fs::remove_dir_all(pii_on_dir);
+        let _ = std::fs::remove_dir_all(pii_off_dir);
+    }
+
+    #[test]
+    fn otlp_replicated_apply_agrees_between_local_and_stateless_s3_replicas() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+        use crate::storage::stateless_ingest::StatelessS3Config;
+
+        let nonce = crate::model::ids::SpanId::new_random().to_hex();
+        let local_dir = std::env::temp_dir().join(format!("trajectdb_otlp_local_s3cmp_{nonce}"));
+        let s3_dir = std::env::temp_dir().join(format!("trajectdb_otlp_stateless_s3_{nonce}"));
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+
+        let mut local_cfg = DbConfig::new(&local_dir);
+        local_cfg.auto_sketch_embeddings = false;
+        local_cfg.async_secondary_indexing = false;
+        local_cfg.enable_query_cache = false;
+        let local_db = TrajectDb::open(local_cfg).unwrap();
+        let s3_db = TrajectDb::open_stateless_s3(
+            Arc::clone(&store),
+            StatelessS3Config::new("otlp-level2-dedup", s3_dir.as_path())
+                .with_manifest_poll_ttl_ms(0),
+            None,
+        )
+        .unwrap();
+        let principal = principal();
+
+        let count = |db: &TrajectDb| -> i64 {
+            match db.query("SELECT count(*) FROM spans").unwrap().rows[0][0] {
+                JsonValue::Int(n) => n,
+                ref other => panic!("expected int row count, got {other:?}"),
+            }
+        };
+        let payload_v1 = request(
+            r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"00000000000000000000000000000024","spanId":"0000000000000024","name":"chat","startTimeUnixNano":"1770000000000000000","endTimeUnixNano":"1770000001000000000","attributes":[{"key":"output.value","value":{"stringValue":"same-answer"}}]}]}]}]}"#
+                .into(),
+        );
+        let payload_v2 = request(
+            r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"00000000000000000000000000000024","spanId":"0000000000000024","name":"chat","startTimeUnixNano":"1770000000000000000","endTimeUnixNano":"1770000001000000000","attributes":[{"key":"output.value","value":{"stringValue":"updated-answer"}}]}]}]}]}"#
+                .into(),
+        );
+
+        let s3_physical_rows = |db: &TrajectDb| -> u64 {
+            let s3 = db.stateless_s3().unwrap();
+            let _ = s3.flush().unwrap();
+            s3.list_active_segments()
+                .unwrap()
+                .iter()
+                .map(|m| m.row_count)
+                .sum()
+        };
+        {
+            let _level = ApplyLevelScope::enter(2);
+            assert_eq!(handle_otlp_traces(&local_db, &payload_v1, &principal).status, 200);
+            assert_eq!(handle_otlp_traces(&s3_db, &payload_v1, &principal).status, 200);
+            assert_eq!(handle_otlp_traces(&local_db, &payload_v1, &principal).status, 200);
+            assert_eq!(handle_otlp_traces(&s3_db, &payload_v1, &principal).status, 200);
+        }
+        assert_eq!(count(&local_db), 2);
+        assert_eq!(s3_physical_rows(&s3_db), 2);
+
+        {
+            let _level = ApplyLevelScope::enter(1);
+            assert_eq!(handle_otlp_traces(&local_db, &payload_v2, &principal).status, 200);
+            assert_eq!(handle_otlp_traces(&s3_db, &payload_v2, &principal).status, 200);
+        }
+        assert_eq!(count(&local_db), 3);
+        assert_eq!(s3_physical_rows(&s3_db), 3);
+
+        drop(local_db);
+        drop(s3_db);
+        let _ = std::fs::remove_dir_all(local_dir);
+        let _ = std::fs::remove_dir_all(s3_dir);
     }
 }
 
