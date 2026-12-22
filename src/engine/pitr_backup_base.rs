@@ -135,13 +135,14 @@ impl TrajectDb {
     /// and pack/DAG prefix fingerprints), `src/lww_reclaim.erased` passes CRC validation, and
     /// either `backup/lww_reclaim.epoch` matches `src/lww_reclaim.epoch` (excluding every hash
     /// recorded in `src/lww_reclaim.erased`—the hashes physically reclaimed by GDPR sweeps in
-    /// this epoch and not subsequently re-created by new writes) or the backup predates this
-    /// release and neither side has ever run a GDPR repack (`chunks/repacked` absent on both, and
-    /// `backup/chunks/purge.pending` absent). Any GDPR erasure beyond the bounded exclusion
-    /// journal cap rotates `lww_reclaim.epoch` (and an in-place rollback replacement of `chunks/`
-    /// invalidates `lww_reclaim.seal`), so unreferenced GDPR-reclaimed payloads are never merged
-    /// back while content-shared or legitimately re-created payloads remain recoverable; a
-    /// routine LWW `VACUUM` of payloads outside the local retention roots (`wal/`,
+    /// this epoch and not subsequently re-created by durable chunk or DAG writes) or the backup
+    /// predates this release and neither side has ever run a GDPR repack (`chunks/repacked`
+    /// absent on both, and `backup/chunks/purge.pending` absent). Any GDPR erasure beyond the
+    /// bounded exclusion journal cap rotates `lww_reclaim.epoch` (and an in-place rollback
+    /// replacement of `chunks/` invalidates `lww_reclaim.seal`), so unreferenced GDPR-reclaimed
+    /// payloads are never merged back (dangling references without actual bytes never prune
+    /// `lww_reclaim.erased`) while content-shared or durably re-created payloads remain
+    /// recoverable; a routine LWW `VACUUM` of payloads outside the local retention roots (`wal/`,
     /// `wal_archive/`, `pitr_base/`, local `backups/`) can also make an assembled-source restore
     /// fail closed when the needed payload is absent from both the backup and the source. The
     /// staged copy is opened, the source's WAL records after the backup's LSN are replayed

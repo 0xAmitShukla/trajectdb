@@ -7657,7 +7657,11 @@ impl MerkleDagStore {
             self.compaction_log.sync_data()?;
             self.compaction_log_dirty = false;
         }
-        self.flush_pins()
+        self.flush_pins()?;
+        if sync {
+            self.commit_durable_erased_unmarks()?;
+        }
+        Ok(())
     }
 
     /// Fsync local packfile + `dag_nodes.log` ONLY (zero S3 network I/O; used in Phase 1 of
@@ -7939,7 +7943,6 @@ impl MerkleDagStore {
     }
 
     fn stage_chunk_for_solid(&mut self, hash: Hash256, raw: &[u8]) -> Result<u64> {
-        self.unmark_erased_journal_hash(&hash);
         let target_bytes = self.solid_block_target_bytes();
         let should_flush = {
             let mut idx = self
@@ -8184,7 +8187,7 @@ impl MerkleDagStore {
             (idx_w.chunks.len(), idx_w.nodes.len())
         };
         for &(h, _, _) in &pre.toc_entries {
-            self.unmark_erased_journal_hash(&h);
+            self.queue_erased_journal_unmark(&h);
         }
         self.stats.total_physical_bytes += entry_len;
         self.refresh_index_stats(ram_chunks, ram_nodes);
@@ -8250,7 +8253,7 @@ impl MerkleDagStore {
             idx_w.cache_insert(hash, raw.to_vec());
             (idx_w.chunks.len(), idx_w.nodes.len())
         };
-        self.unmark_erased_journal_hash(&hash);
+        self.queue_erased_journal_unmark(&hash);
         self.stats.total_physical_bytes += entry_len;
         self.refresh_index_stats(ram_chunks, ram_nodes);
         self.spill_if_needed()?;
@@ -8277,7 +8280,7 @@ impl MerkleDagStore {
         if self.remote_store.is_some() {
             self.pending_remote_dags.push((node.node_hash, rec));
         }
-        self.unmark_erased_journal_hash(&node.node_hash);
+        self.queue_erased_journal_unmark(&node.node_hash);
         self.stats.total_physical_bytes += 109;
         Ok(())
     }
@@ -8287,7 +8290,7 @@ impl Drop for MerkleDagStore {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
         self.solid_batch_depth = 0;
-        let _ = self.flush_batch(false);
+        let _ = self.flush_batch(!self.reclaim.pending_erased_unmarks.is_empty());
     }
 }
 

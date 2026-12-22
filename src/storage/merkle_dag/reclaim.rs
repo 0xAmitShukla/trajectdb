@@ -86,11 +86,14 @@ pub(super) struct ReclaimState {
     reclaim_rescued: HashSet<Hash256>,
     // Append-only journal of hashes physically reclaimed by GDPR sweeps (`dropped_purge`)
     // within the current `lww_reclaim.epoch`. Populated only at sweep publish time (never in
-    // `queue_purge`, while `chunks/purge.pending` blocks BASE merging) and pruned if a later
-    // write legitimately re-creates identical content, so content-shared and re-created hashes
-    // remain recoverable via `RESTORE PITR ... BASE` while unreferenced GDPR drops stay excluded.
+    // `queue_purge`, while `chunks/purge.pending` blocks BASE merging) and pruned ONLY after
+    // actual chunk or DAG bytes are durably written and synced to disk (never on a dangling
+    // reference or unsynced buffer), so content-shared and durably re-created hashes remain
+    // recoverable via `RESTORE PITR ... BASE` while unreferenced GDPR drops stay excluded.
     erased_journal: HashSet<Hash256>,
-    erased_journal_dirty: bool,
+    // Candidate hashes from `erased_journal` whose actual bytes were written to `active_pack`
+    // or `pending_dag_buf` and are awaiting `sync_data()` before pruning `lww_reclaim.erased`.
+    pub(super) pending_erased_unmarks: HashSet<Hash256>,
     // Pre-existing unreferenced ("orphan") independent uploads captured on first writable open
     // of an older store. Stored outside `chunks/` so routine LWW sweeps never delete them even
     // if a later span deduplicates against the same bytes, while explicit GDPR erasures stay
@@ -774,42 +777,59 @@ impl MerkleDagStore {
         let standalone_path = self.dir.join(STANDALONE);
         Self::append_pin_records_path(&standalone_path, &mut self.reclaim.new_pins)?;
         let reclaim_path = self.dir.with_file_name(RECLAIM_PENDING);
-        Self::append_pin_records_path(&reclaim_path, &mut self.reclaim.new_reclaim_pending)?;
-        if self.reclaim.erased_journal_dirty {
-            let erased_path = self.dir.with_file_name(LWW_ERASED);
-            if self.reclaim.erased_journal.is_empty() {
-                if erased_path.try_exists()? {
-                    fs::remove_file(&erased_path)?;
-                    if let Some(parent) = erased_path.parent().filter(|p| !p.as_os_str().is_empty())
-                    {
-                        crate::storage::kernel_io::sync_dir(parent)?;
-                    }
-                }
-            } else {
-                let bytes: Vec<u8> = self
-                    .reclaim
-                    .erased_journal
-                    .iter()
-                    .copied()
-                    .flat_map(hash_record)
-                    .collect();
-                atomic_write_bytes(&erased_path, &bytes)?;
+        Self::append_pin_records_path(&reclaim_path, &mut self.reclaim.new_reclaim_pending)
+    }
+
+    /// Queue a hash for pruning from `erased_journal` after actual chunk or DAG bytes have been
+    /// written to `active_pack` / `pending_dag_buf`. Never removes from `erased_journal` or
+    /// rewrites `lww_reclaim.erased` until `commit_durable_erased_unmarks` runs after `sync_data()`.
+    pub(super) fn queue_erased_journal_unmark(&mut self, hash: &Hash256) {
+        if self.reclaim.erased_journal.contains(hash) {
+            self.reclaim.pending_erased_unmarks.insert(*hash);
+        }
+    }
+
+    /// Commit queued `pending_erased_unmarks` into `lww_reclaim.erased` ONLY after the
+    /// underlying packfile and DAG log bytes have been durably synced (`sync_data()`), and only
+    /// for hashes physically verified present in the store (`contains_chunk` / `contains_node`).
+    pub(super) fn commit_durable_erased_unmarks(&mut self) -> Result<()> {
+        if self.reclaim.pending_erased_unmarks.is_empty() {
+            return Ok(());
+        }
+        let pending = std::mem::take(&mut self.reclaim.pending_erased_unmarks);
+        let mut changed = false;
+        for h in pending {
+            if (self.contains_chunk(&h)? || self.contains_node(&h)?)
+                && self.reclaim.erased_journal.remove(&h)
+            {
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(());
+        }
+        let erased_path = self.dir.with_file_name(LWW_ERASED);
+        if self.reclaim.erased_journal.is_empty() {
+            if erased_path.try_exists()? {
+                fs::remove_file(&erased_path)?;
                 if let Some(parent) = erased_path.parent().filter(|p| !p.as_os_str().is_empty()) {
                     crate::storage::kernel_io::sync_dir(parent)?;
                 }
             }
-            self.reclaim.erased_journal_dirty = false;
+        } else {
+            let bytes: Vec<u8> = self
+                .reclaim
+                .erased_journal
+                .iter()
+                .copied()
+                .flat_map(hash_record)
+                .collect();
+            atomic_write_bytes(&erased_path, &bytes)?;
+            if let Some(parent) = erased_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                crate::storage::kernel_io::sync_dir(parent)?;
+            }
         }
         Ok(())
-    }
-
-    /// Prune a hash from `erased_journal` when a later write legitimately re-creates or
-    /// re-references content-identical bytes/DAG nodes, scheduling an atomic rewrite of
-    /// `lww_reclaim.erased` on the next `flush_pins()`.
-    pub(super) fn unmark_erased_journal_hash(&mut self, hash: &Hash256) {
-        if self.reclaim.erased_journal.remove(hash) {
-            self.reclaim.erased_journal_dirty = true;
-        }
     }
 
     fn append_pin_records_path(path: &Path, buf: &mut Vec<u8>) -> Result<()> {
@@ -1051,7 +1071,9 @@ impl MerkleDagStore {
         cap: usize,
         after_epoch_seal: impl FnOnce() -> Result<()>,
     ) -> Result<Option<[u8; 16]>> {
-        self.flush_pins()?;
+        if !self.reclaim.pending_erased_unmarks.is_empty() {
+            self.sync_local_only()?;
+        }
         let mut newly = Vec::new();
         let mut seen = HashSet::new();
         for h in hashes {
@@ -1071,7 +1093,7 @@ impl MerkleDagStore {
             let next_epoch =
                 rotate_lww_epoch_and_clear_erased_with(&self.dir, after_epoch_seal)?;
             self.reclaim.erased_journal.clear();
-            self.reclaim.erased_journal_dirty = false;
+            self.reclaim.pending_erased_unmarks.clear();
             return Ok(Some(next_epoch));
         }
         let mut buf = Vec::with_capacity(newly.len() * 36);
@@ -1585,7 +1607,6 @@ impl MerkleDagStore {
 
     pub(crate) fn reference_payload(&mut self, hash: &Hash256) {
         self.reclaim.erased.remove(hash);
-        self.unmark_erased_journal_hash(hash);
         if let Some(watch) = &self.reclaim.reclaim_watch
             && watch.contains(hash)
         {
@@ -1769,7 +1790,7 @@ impl MerkleDagStore {
             } else {
                 rotate_lww_epoch_and_clear_erased(&self.dir)?;
                 self.reclaim.erased_journal.clear();
-                self.reclaim.erased_journal_dirty = false;
+                self.reclaim.pending_erased_unmarks.clear();
             }
         }
         Ok(())
