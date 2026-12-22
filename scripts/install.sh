@@ -29,8 +29,21 @@ for arg in "$@"; do
 done
 
 if [ "$VERSION" = "latest" ]; then
-  LATEST_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
-  VERSION="${LATEST_URL##*/}"
+  LATEST_ENDPOINT="https://github.com/${REPO}/releases/latest"
+  LATEST_PREFIX="https://github.com/${REPO}/releases/tag/"
+  if ! LATEST_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$LATEST_ENDPOINT")"; then
+    echo "ERROR: Failed to resolve latest release tag from ${LATEST_ENDPOINT}. Set TRAJECTDB_VERSION=vX.Y.Z explicitly." >&2
+    exit 1
+  fi
+  case "$LATEST_URL" in
+    "${LATEST_PREFIX}"*)
+      VERSION="${LATEST_URL#"$LATEST_PREFIX"}"
+      ;;
+    *)
+      echo "ERROR: Unexpected redirect URL '${LATEST_URL}' while resolving latest release tag (expected prefix '${LATEST_PREFIX}'). Set TRAJECTDB_VERSION=vX.Y.Z explicitly." >&2
+      exit 1
+      ;;
+  esac
   if [ -z "$VERSION" ] || [ "$VERSION" = "latest" ] || [ "$VERSION" = "releases" ]; then
     echo "ERROR: Could not resolve latest release tag for ${REPO} (got '${VERSION}'). Set TRAJECTDB_VERSION=vX.Y.Z explicitly." >&2
     exit 1
