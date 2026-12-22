@@ -1729,7 +1729,8 @@ pub(crate) fn copy_parquet_into_table_checked(
         || db.has_stateless_s3();
     if require_row_pipeline {
         drop(mv_cut);
-        // Pass 1: Pre-validate every task's strict types, UTF-8, RLS, and write-scope in bounded
+        // Pass 1: Pre-validate every task's strict types, UTF-8, RLS, write-scope, geo-residency,
+        // TDE/KMS write keys, and strict schema/container/vector coercion in bounded
         // `GUARDED_INSERT_BATCH_ROWS` chunks with ZERO writes so a late row-group error never
         // leaves a partial import committed.
         for task in &tasks {
@@ -1745,6 +1746,7 @@ pub(crate) fn copy_parquet_into_table_checked(
                     }
                 }
                 db.validate_custom_row_write_scope(&actual_table, &mut rows, active_role)?;
+                db.validate_custom_rows_for_insert_in(&actual_table, None, rows)?;
                 Ok(())
             })?;
         }
@@ -1787,7 +1789,7 @@ pub(crate) fn copy_parquet_into_table_checked(
     let mut all_staged: Vec<StagedSegment> = Vec::with_capacity(tasks.len());
     if workers <= 1 {
         for task in &tasks {
-            stream_task_to_segments(task, &plans, TARGET_SEGMENT_ROWS, |rc, cols| {
+            let res = stream_task_to_segments(task, &plans, TARGET_SEGMENT_ROWS, |rc, cols| {
                 if rc == 0 {
                     return Ok(());
                 }
@@ -1803,7 +1805,12 @@ pub(crate) fn copy_parquet_into_table_checked(
                 all_staged.push(staged);
                 total_rows.fetch_add(rc, Ordering::Relaxed);
                 Ok(())
-            })?;
+            });
+            if let Err(err) = res {
+                db.custom_tables()
+                    .abort_staged_segments(&actual_table, all_staged);
+                return Err(err);
+            }
         }
     } else {
         let next_idx = AtomicUsize::new(0);
@@ -1849,10 +1856,9 @@ pub(crate) fn copy_parquet_into_table_checked(
                                     )?;
                                 total_rows.fetch_add(rc, Ordering::Relaxed);
                                 let mut g = staged_mu.lock().unwrap_or_else(|e| e.into_inner());
-                                if abort.load(Ordering::Acquire) {
-                                    drop(staged);
-                                    return Ok(());
-                                }
+                                // Always push into `staged_mu` so even segments finished concurrently
+                                // with an abort have their `pending_staged_start_seqs` cleared cleanly
+                                // via `abort_staged_segments`.
                                 g.push(staged);
                                 Ok(())
                             },
@@ -1872,14 +1878,19 @@ pub(crate) fn copy_parquet_into_table_checked(
 
         let collected = staged_mu.into_inner().unwrap_or_else(|e| e.into_inner());
         if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
-            drop(collected);
+            db.custom_tables()
+                .abort_staged_segments(&actual_table, collected);
             return Err(err);
         }
         all_staged = collected;
     }
 
     if !all_staged.is_empty() {
-        db.ensure_writable()?;
+        if let Err(err) = db.ensure_writable() {
+            db.custom_tables()
+                .abort_staged_segments(&actual_table, all_staged);
+            return Err(err);
+        }
         db.custom_tables()
             .commit_staged_segments(&actual_table, all_staged)?;
     }
@@ -2455,42 +2466,43 @@ mod tests {
         let copy_dir = root.join("imports");
         std::fs::create_dir_all(&copy_dir).unwrap();
 
-        // Build a 2-file directory (exercising parallel multi-task COPY!) AND a 2-row-group
-        // single file where batch 1 is completely valid and batch 2 has `UInt64 > i64::MAX`.
-        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::UInt64, false)]));
-        let props = WriterProperties::builder()
-            .set_max_row_group_row_count(Some(4))
-            .build();
-        let multi_rg_path = copy_dir.join("two_rg.parquet");
-        {
-            let file = std::fs::File::create(&multi_rg_path).unwrap();
-            let mut w = ArrowWriter::try_new(file, schema.clone(), Some(props)).unwrap();
-            let b1 = RecordBatch::try_new(
-                schema.clone(),
-                vec![Arc::new(UInt64Array::from(vec![1u64, 2, 3, 4]))],
-            )
-            .unwrap();
-            let b2 = RecordBatch::try_new(
-                schema.clone(),
-                vec![Arc::new(UInt64Array::from(vec![5u64, u64::MAX]))],
-            )
-            .unwrap();
-            w.write(&b1).unwrap();
-            w.flush().unwrap();
-            w.write(&b2).unwrap();
+        let u64_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::UInt64, false)]));
+
+        // 1. Parallel bulk columnar directory with 20 valid Parquet files (> old batch cap 16)
+        // plus a failing final file `part_20.parquet` (`u64::MAX > i64::MAX`).
+        let bulk_20_dir = copy_dir.join("bulk_20_files");
+        std::fs::create_dir_all(&bulk_20_dir).unwrap();
+        for fidx in 0..20usize {
+            let file =
+                std::fs::File::create(bulk_20_dir.join(format!("part_{fidx:02}.parquet"))).unwrap();
+            let mut w = ArrowWriter::try_new(file, u64_schema.clone(), None).unwrap();
+            let base = (fidx as u64) * 100 + 1;
+            let vals: Vec<u64> = (0..16u64).map(|k| base + k).collect();
+            let b = RecordBatch::try_new(u64_schema.clone(), vec![Arc::new(UInt64Array::from(vals))])
+                .unwrap();
+            w.write(&b).unwrap();
             w.close().unwrap();
         }
-        let batch_dir = copy_dir.join("multi_file");
-        std::fs::create_dir_all(&batch_dir).unwrap();
-        for (fname, vals) in [
-            ("part_0.parquet", vec![10u64, 20, 30, 40]),
-            ("part_1.parquet", vec![50u64, u64::MAX]),
-        ] {
-            let file = std::fs::File::create(batch_dir.join(fname)).unwrap();
-            let mut w = ArrowWriter::try_new(file, schema.clone(), None).unwrap();
+        {
+            let file = std::fs::File::create(bulk_20_dir.join("part_20.parquet")).unwrap();
+            let mut w = ArrowWriter::try_new(file, u64_schema.clone(), None).unwrap();
             let b = RecordBatch::try_new(
-                schema.clone(),
-                vec![Arc::new(UInt64Array::from(vals))],
+                u64_schema.clone(),
+                vec![Arc::new(UInt64Array::from(vec![9_999u64, u64::MAX]))],
+            )
+            .unwrap();
+            w.write(&b).unwrap();
+            w.close().unwrap();
+        }
+
+        // Valid single file for verifying `flushed_through_seq` advances cleanly after an abort!
+        let valid_followup = copy_dir.join("valid_followup.parquet");
+        {
+            let file = std::fs::File::create(&valid_followup).unwrap();
+            let mut w = ArrowWriter::try_new(file, u64_schema.clone(), None).unwrap();
+            let b = RecordBatch::try_new(
+                u64_schema.clone(),
+                vec![Arc::new(UInt64Array::from(vec![101u64, 102, 103, 104]))],
             )
             .unwrap();
             w.write(&b).unwrap();
@@ -2503,63 +2515,294 @@ mod tests {
         db.query("CREATE TABLE atomic_t (id UInt64) ENGINE = MergeTree ORDER BY (id)")
             .unwrap();
 
-        // 1. Fast columnar single-file 2-row-group mid-stream error -> Err & 0 rows committed!
+        // Parallel bulk COPY across 20 valid + 1 failing file MUST return Err, commit 0 rows,
+        // clean up all `.staging` files, and clear `pending_staged_start_seqs`!
         assert!(
             db.query(&format!(
                 "COPY atomic_t FROM '{}' FORMAT PARQUET",
-                multi_rg_path.display()
+                bulk_20_dir.display()
             ))
             .is_err()
         );
         assert_eq!(
             db.query("SELECT COUNT(*) FROM atomic_t").unwrap().rows[0][0],
             JsonValue::Int(0),
-            "mid-stream error in row group 2 must commit 0 rows"
+            "parallel 20+1 file mid-stream error must commit 0 rows"
         );
-
-        // 2. Fast columnar multi-file parallel mid-stream error -> Err & 0 rows committed!
-        assert!(
-            db.query(&format!(
-                "COPY atomic_t FROM '{}' FORMAT PARQUET",
-                batch_dir.display()
-            ))
-            .is_err()
-        );
-        assert_eq!(
-            db.query("SELECT COUNT(*) FROM atomic_t").unwrap().rows[0][0],
-            JsonValue::Int(0),
-            "mid-stream error in parallel part_1 must commit 0 rows"
-        );
-
-        // 3. Guarded row-insert path (table with active materialized view) -> Err & 0 rows committed!
-        db.query(
-            "CREATE MATERIALIZED VIEW mv_atomic_t AS SELECT id FROM atomic_t",
-        )
-        .unwrap();
-        assert!(
-            db.query(&format!(
-                "COPY atomic_t FROM '{}' FORMAT PARQUET",
-                multi_rg_path.display()
-            ))
-            .is_err()
-        );
-        assert_eq!(
-            db.query("SELECT COUNT(*) FROM atomic_t").unwrap().rows[0][0],
-            JsonValue::Int(0),
-            "guarded row-insert mid-stream error in row group 2 must commit 0 rows"
-        );
-
-        // Zero orphan `.staging` files left behind after aborted COPY!
         let tbl_dir = data_dir.join("custom_tables").join("atomic_t");
         if tbl_dir.exists() {
             for ent in std::fs::read_dir(&tbl_dir).unwrap().flatten() {
+                let name = ent.file_name().to_string_lossy().into_owned();
                 assert!(
-                    !ent.file_name().to_string_lossy().ends_with(".staging"),
-                    "aborted COPY must clean up all staging files: {:?}",
-                    ent.path()
+                    !name.contains(".staging") && !name.contains(".ctseg.c"),
+                    "aborted COPY must clean up all staging artifacts: {name}"
                 );
             }
         }
+        // Follow-up valid COPY MUST advance durable `manifest.json` `flushed_through_seq`
+        // (proving `abort_staged_segments` cleared `pending_staged_start_seqs`!).
+        db.query(&format!(
+            "COPY atomic_t FROM '{}' FORMAT PARQUET",
+            valid_followup.display()
+        ))
+        .unwrap();
+        assert_eq!(
+            db.query("SELECT COUNT(*) FROM atomic_t").unwrap().rows[0][0],
+            JsonValue::Int(4)
+        );
+        let mf_raw = std::fs::read_to_string(tbl_dir.join("manifest.json")).unwrap();
+        let mf_json = crate::codec::json::parse(&mf_raw).unwrap();
+        let flushed_seq = mf_json
+            .as_object()
+            .and_then(|o| o.get("flushed_through_seq"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        assert!(
+            flushed_seq >= 4,
+            "flushed_through_seq must advance past aborted staged start_seq (got {flushed_seq})"
+        );
+
+        // 2. Bulk COPY `.ctidx` sidecar promotion + reopen verification!
+        let text_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("body", DataType::Utf8, false),
+        ]));
+        let text_pq = copy_dir.join("text_idx.parquet");
+        {
+            let file = std::fs::File::create(&text_pq).unwrap();
+            let mut w = ArrowWriter::try_new(file, text_schema.clone(), None).unwrap();
+            let b = RecordBatch::try_new(
+                text_schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(vec![1i64, 2, 3, 4])),
+                    Arc::new(StringArray::from(vec![
+                        "alpha bravo charlie",
+                        "delta needle echo",
+                        "foxtrot golf hotel",
+                        "india needle juliet",
+                    ])),
+                ],
+            )
+            .unwrap();
+            w.write(&b).unwrap();
+            w.close().unwrap();
+        }
+        db.query(
+            "CREATE TABLE ctidx_copy_t (id Int64, body String, INDEX idx_body body TYPE text(tokenizer = 'splitByNonAlpha', preprocessor = lower(body)) GRANULARITY 1) ENGINE = MergeTree ORDER BY (id)",
+        )
+        .unwrap();
+        db.query(&format!(
+            "COPY ctidx_copy_t FROM '{}' FORMAT PARQUET",
+            text_pq.display()
+        ))
+        .unwrap();
+        let ctidx_dir = data_dir.join("custom_tables").join("ctidx_copy_t");
+        let ctidx_files: Vec<String> = std::fs::read_dir(&ctidx_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            ctidx_files.iter().any(|n| n.ends_with(".ctidx") && !n.contains(".ctseg.")),
+            "bulk COPY must promote .ctidx sidecar to final seg_NNNNNN.c<col>.ctidx: {ctidx_files:?}"
+        );
+        assert!(
+            ctidx_files.iter().all(|n| !n.contains(".ctseg.c") && !n.contains(".staging")),
+            "bulk COPY must leave zero orphan staged .ctidx files: {ctidx_files:?}"
+        );
+        assert_eq!(
+            db.query("SELECT COUNT(*) FROM ctidx_copy_t WHERE hasToken(body, 'needle')")
+                .unwrap()
+                .rows[0][0],
+            JsonValue::Int(2)
+        );
+        drop(db);
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        assert_eq!(
+            db.query("SELECT COUNT(*) FROM ctidx_copy_t WHERE hasToken(body, 'needle')")
+                .unwrap()
+                .rows[0][0],
+            JsonValue::Int(2),
+            "promoted .ctidx sidecar must survive reopen"
+        );
+
+        // 3. Guarded row-insert path (active MV):
+        // (a) Single file with > 8,192 valid rows (crosses GUARDED_INSERT_BATCH_ROWS = 8,192 so
+        //     batch 1 triggers `on_chunk`) followed by a failing row in batch 2!
+        let large_guarded_pq = copy_dir.join("large_guarded_9k.parquet");
+        {
+            let props = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(4_500))
+                .build();
+            let file = std::fs::File::create(&large_guarded_pq).unwrap();
+            let mut w = ArrowWriter::try_new(file, u64_schema.clone(), Some(props)).unwrap();
+            let b1_vals: Vec<u64> = (1..=8_500u64).collect();
+            let b1 = RecordBatch::try_new(
+                u64_schema.clone(),
+                vec![Arc::new(UInt64Array::from(b1_vals))],
+            )
+            .unwrap();
+            let b2 = RecordBatch::try_new(
+                u64_schema.clone(),
+                vec![Arc::new(UInt64Array::from(vec![9_001u64, u64::MAX]))],
+            )
+            .unwrap();
+            w.write(&b1).unwrap();
+            w.flush().unwrap();
+            w.write(&b2).unwrap();
+            w.close().unwrap();
+        }
+        // (b) Multi-file directory where part_0 triggers `on_chunk` before part_1 fails.
+        let guarded_multi_dir = copy_dir.join("guarded_multi");
+        std::fs::create_dir_all(&guarded_multi_dir).unwrap();
+        for (fname, vals) in [
+            ("part_0.parquet", vec![10u64, 20, 30, 40]),
+            ("part_1.parquet", vec![50u64, u64::MAX]),
+        ] {
+            let file = std::fs::File::create(guarded_multi_dir.join(fname)).unwrap();
+            let mut w = ArrowWriter::try_new(file, u64_schema.clone(), None).unwrap();
+            let b = RecordBatch::try_new(
+                u64_schema.clone(),
+                vec![Arc::new(UInt64Array::from(vals))],
+            )
+            .unwrap();
+            w.write(&b).unwrap();
+            w.close().unwrap();
+        }
+        db.query("CREATE TABLE guarded_mv_t (id UInt64) ENGINE = MergeTree ORDER BY (id)")
+            .unwrap();
+        db.query("CREATE MATERIALIZED VIEW mv_guarded_t AS SELECT id FROM guarded_mv_t")
+            .unwrap();
+        assert!(
+            db.query(&format!(
+                "COPY guarded_mv_t FROM '{}' FORMAT PARQUET",
+                large_guarded_pq.display()
+            ))
+            .is_err()
+        );
+        assert_eq!(
+            db.query("SELECT COUNT(*) FROM guarded_mv_t").unwrap().rows[0][0],
+            JsonValue::Int(0),
+            "guarded >8,192-row single-file late failure must commit 0 rows"
+        );
+        assert!(
+            db.query(&format!(
+                "COPY guarded_mv_t FROM '{}' FORMAT PARQUET",
+                guarded_multi_dir.display()
+            ))
+            .is_err()
+        );
+        assert_eq!(
+            db.query("SELECT COUNT(*) FROM guarded_mv_t").unwrap().rows[0][0],
+            JsonValue::Int(0),
+            "guarded multi-file late failure must commit 0 rows"
+        );
+
+        // 4. Guarded row-insert strict container-text (`Array(Int64)`) late-batch failure!
+        let container_dir = copy_dir.join("guarded_container");
+        std::fs::create_dir_all(&container_dir).unwrap();
+        let arr_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("tags", DataType::Utf8, false),
+        ]));
+        for (fname, ids, tags) in [
+            ("part_0.parquet", vec![1i64, 2], vec!["[1, 2]", "[3, 4]"]),
+            ("part_1.parquet", vec![3i64], vec!["not_a_json_array"]),
+        ] {
+            let file = std::fs::File::create(container_dir.join(fname)).unwrap();
+            let mut w = ArrowWriter::try_new(file, arr_schema.clone(), None).unwrap();
+            let b = RecordBatch::try_new(
+                arr_schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(ids)),
+                    Arc::new(StringArray::from(tags)),
+                ],
+            )
+            .unwrap();
+            w.write(&b).unwrap();
+            w.close().unwrap();
+        }
+        db.query(
+            "CREATE TABLE guarded_arr_t (id Int64, tags Array(Int64)) ENGINE = MergeTree ORDER BY (id)",
+        )
+        .unwrap();
+        db.query("CREATE MATERIALIZED VIEW mv_guarded_arr AS SELECT id FROM guarded_arr_t")
+            .unwrap();
+        assert!(
+            db.query(&format!(
+                "COPY guarded_arr_t FROM '{}' FORMAT PARQUET",
+                container_dir.display()
+            ))
+            .is_err()
+        );
+        assert_eq!(
+            db.query("SELECT COUNT(*) FROM guarded_arr_t").unwrap().rows[0][0],
+            JsonValue::Int(0),
+            "guarded container-text late-batch error must commit 0 rows"
+        );
+        drop(db);
+
+        // 5. Guarded row-insert geo-residency late-batch failure!
+        let geo_data_dir = root.join("geo_data");
+        let geo_pq_dir = copy_dir.join("guarded_geo");
+        std::fs::create_dir_all(&geo_pq_dir).unwrap();
+        let geo_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("tenant_id", DataType::Utf8, false),
+        ]));
+        for (fname, ids, tenants) in [
+            ("part_0.parquet", vec![1i64, 2], vec!["us_tenant", "us_tenant"]),
+            ("part_1.parquet", vec![3i64], vec!["eu_tenant"]),
+        ] {
+            let file = std::fs::File::create(geo_pq_dir.join(fname)).unwrap();
+            let mut w = ArrowWriter::try_new(file, geo_schema.clone(), None).unwrap();
+            let b = RecordBatch::try_new(
+                geo_schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(ids)),
+                    Arc::new(StringArray::from(tenants)),
+                ],
+            )
+            .unwrap();
+            w.write(&b).unwrap();
+            w.close().unwrap();
+        }
+        let mut geo_cfg = DbConfig::new(&geo_data_dir);
+        geo_cfg.copy_allowed_dir = Some(copy_dir.clone());
+        geo_cfg.region_id = Some("us-east-1".to_string());
+        let geo_db = TrajectDb::open(geo_cfg).unwrap();
+        geo_db
+            .set_geo_residency_policy(
+                crate::cluster::geo_replication::GeoResidencyPolicy::strict_pinned(
+                    "eu_tenant",
+                    crate::cluster::geo_replication::RegionId::new("eu-west-1").unwrap(),
+                    vec![crate::cluster::geo_replication::RegionId::new("eu-west-1").unwrap()],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        geo_db
+            .query(
+                "CREATE TABLE geo_copy_t (id Int64, tenant_id String) ENGINE = MergeTree ORDER BY (id)",
+            )
+            .unwrap();
+        assert!(
+            geo_db
+                .query(&format!(
+                    "COPY geo_copy_t FROM '{}' FORMAT PARQUET",
+                    geo_pq_dir.display()
+                ))
+                .is_err()
+        );
+        assert_eq!(
+            geo_db
+                .query("SELECT COUNT(*) FROM geo_copy_t")
+                .unwrap()
+                .rows[0][0],
+            JsonValue::Int(0),
+            "geo-residency late-batch violation must commit 0 rows"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

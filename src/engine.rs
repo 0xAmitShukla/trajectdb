@@ -8927,6 +8927,33 @@ impl TrajectDb {
         self.insert_custom_rows_idempotent_in(table, None, rows, op_id)
     }
 
+    /// Run every non-mutating check enforced by [`Self::insert_custom_rows_idempotent_in`]
+    /// (writability, internal-attribute stripping, cross-region geo-residency, TDE/KMS write
+    /// keys, and strict schema/container/vector row coercion) without writing to WAL or memtable.
+    pub(crate) fn validate_custom_rows_for_insert_in(
+        &self,
+        table: &str,
+        database: Option<&str>,
+        mut rows: Vec<crate::storage::custom_tables::CustomRow>,
+    ) -> Result<()> {
+        self.ensure_writable()?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        for row in &mut rows {
+            row.retain(|k, _| !crate::model::ids::is_internal_raw_id_attr(k));
+        }
+        self.enforce_geo_residency_for_maps(&rows)?;
+        let actual = self
+            .mv_catalog
+            .has_mvs()
+            .then(|| self.custom_tables.resolve_table_name(table))
+            .flatten();
+        let resolved_table = actual.as_deref().unwrap_or(table);
+        self.custom_tables
+            .validate_rows_for_insert_in(resolved_table, database, rows)
+    }
+
     pub(crate) fn insert_custom_rows_idempotent_in(
         &self,
         table: &str,

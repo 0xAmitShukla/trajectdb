@@ -16710,6 +16710,36 @@ impl CustomTableStore {
         Ok((count, coerced))
     }
 
+    /// Pre-validate custom-table rows against TDE keyring lock, named KMS write keys, and
+    /// full schema coercion (`coerce_custom_rows_for_schema`) without mutating WAL or memtable.
+    pub(crate) fn validate_rows_for_insert_in(
+        &self,
+        table: &str,
+        database: Option<&str>,
+        rows: Vec<CustomRow>,
+    ) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let lease = self.tables.lease(table, false)?;
+        let state = lease.current()?;
+        if !state.schema.matches_database(database) {
+            return Err(DbError::NotFound(format!("custom table '{table}' not found")));
+        }
+        let kr = self.key_ring_clone();
+        if (state.tde_encrypted_memtable || state.segments.iter().any(|s| s.tde_encrypted))
+            && !kr.as_ref().is_some_and(|k| k.has_master_key())
+        {
+            return Err(DbError::PermissionDenied(format!(
+                "table '{}' is TDE-encrypted; cannot insert while database master KMS KeyRing is locked",
+                state.schema.name
+            )));
+        }
+        validate_schema_write_keys(&state.schema, kr.as_ref())?;
+        let _ = coerce_custom_rows_for_schema(&state.schema, rows)?;
+        Ok(())
+    }
+
     pub(crate) fn insert_rows_idempotent_returning_coerced_in(
         &self,
         table: &str,
@@ -16964,6 +16994,22 @@ impl CustomTableStore {
         )
     }
 
+    /// Abort uncommitted [`StagedSegment`]s, removing their `seg_id`s from
+    /// `TableState::pending_staged_start_seqs` (so `manifest.flushed_through_seq` is never
+    /// pinned by an aborted `COPY`) and deleting all `.staging` files on disk.
+    pub fn abort_staged_segments(&self, table: &str, staged: Vec<StagedSegment>) {
+        if !staged.is_empty()
+            && let Ok(lease) = self.tables.lease(table, false)
+            && let Ok(mut guard) = lease.edit(table)
+        {
+            let state = &mut *guard;
+            for s in &staged {
+                state.pending_staged_start_seqs.remove(&s.seg_id);
+            }
+        }
+        drop(staged);
+    }
+
     /// Durably group-commit a batch of [`StagedSegment`]s produced by
     /// [`Self::prepare_columnar_segment_staged`]:
     /// 1. Calls `sync_dir(&table_dir)` ONCE for the entire batch.
@@ -17005,6 +17051,9 @@ impl CustomTableStore {
         if state.schema.table_uuid != expected_uuid
             || state.schema.schema_version != expected_schema_ver
         {
+            for s in &staged {
+                state.pending_staged_start_seqs.remove(&s.seg_id);
+            }
             return Err(DbError::InvalidArgument(format!(
                 "schema version changed during staged bulk columnar ingest for '{}'",
                 state.schema.name
@@ -17033,24 +17082,54 @@ impl CustomTableStore {
         }
         active_seg_ids.sort_unstable();
 
-        let wal_written = append_wal_segment_commit_batch(
+        let wal_written = match append_wal_segment_commit_batch(
             &self.wal_path(&actual_table),
             &state.schema.name,
             &wal_commits,
             kr.as_ref(),
-        )?;
+        ) {
+            Ok(w) => w,
+            Err(e) => {
+                for s in &staged {
+                    state.pending_staged_start_seqs.remove(&s.seg_id);
+                }
+                return Err(e);
+            }
+        };
         state.wal_frames = state.wal_frames.saturating_add(1);
         state.wal_bytes = state.wal_bytes.saturating_add(wal_written);
 
         // Once the WAL batch commit frame is durable, mark all staged segments committed and
-        // atomically promote `seg_NNNNNN.ctseg.staging` (+ sidecars) to their final names.
+        // atomically promote `seg_NNNNNN.ctseg.staging` (+ `.pgm` / `.ctb` / `.ctidx` sidecars)
+        // to their final names. Release any open `.ctidx` handles before renaming (Windows-safe),
+        // then reopen local `.ctidx` readers against the promoted paths.
         for s in &mut staged {
             s.committed = true;
+            let had_ctidx = s
+                .meta
+                .as_mut()
+                .is_some_and(|meta| {
+                    let non_empty = !meta.text_indexes.is_empty();
+                    meta.text_indexes.clear();
+                    non_empty
+                });
             let final_path = promote_staged_segment_files(&table_dir, s.seg_id)?;
             s.seg_path = final_path.clone();
             if let Some(meta) = s.meta.as_mut() {
                 meta.path = final_path.clone();
-                meta.source = CtsegSource::Local(final_path);
+                meta.source = CtsegSource::Local(final_path.clone());
+                if had_ctidx {
+                    meta.text_indexes = open_ctseg_local_text_indexes(
+                        &final_path,
+                        meta.seg_id,
+                        meta.row_count,
+                        meta.min_write_seq,
+                        meta.tde_encrypted,
+                        &meta.cols_by_id,
+                        &state.schema,
+                        kr.as_ref(),
+                    )?;
+                }
             }
             state.pending_staged_start_seqs.remove(&s.seg_id);
         }
@@ -17109,6 +17188,7 @@ impl CustomTableStore {
         if state.schema.table_uuid != staged.table_uuid
             || state.schema.schema_version != staged.schema_version
         {
+            state.pending_staged_start_seqs.remove(&staged.seg_id);
             return Err(DbError::InvalidArgument(format!(
                 "schema version changed during bulk columnar ingest for '{}'",
                 state.schema.name
@@ -17131,22 +17211,45 @@ impl CustomTableStore {
                 end_seq: staged.end_seq,
                 clean_deduped: new_clean_deduped,
             };
-            let wal_written = append_wal_segment_commit(
+            let wal_written = match append_wal_segment_commit(
                 &self.wal_path(&staged.table_name),
                 &state.schema.name,
                 &wal_commit,
                 kr.as_ref(),
-            )?;
+            ) {
+                Ok(w) => w,
+                Err(e) => {
+                    state.pending_staged_start_seqs.remove(&staged.seg_id);
+                    return Err(e);
+                }
+            };
             state.wal_frames = state.wal_frames.saturating_add(1);
             state.wal_bytes = state.wal_bytes.saturating_add(wal_written);
             staged.committed = true;
         }
+        let had_ctidx = staged.meta.as_mut().is_some_and(|meta| {
+            let non_empty = !meta.text_indexes.is_empty();
+            meta.text_indexes.clear();
+            non_empty
+        });
         let final_path = promote_staged_segment_files(&staged.table_dir, staged.seg_id)?;
         let _ = crate::storage::kernel_io::sync_dir(&staged.table_dir);
         staged.seg_path = final_path.clone();
         if let Some(meta) = staged.meta.as_mut() {
             meta.path = final_path.clone();
-            meta.source = CtsegSource::Local(final_path);
+            meta.source = CtsegSource::Local(final_path.clone());
+            if had_ctidx {
+                meta.text_indexes = open_ctseg_local_text_indexes(
+                    &final_path,
+                    meta.seg_id,
+                    meta.row_count,
+                    meta.min_write_seq,
+                    meta.tde_encrypted,
+                    &meta.cols_by_id,
+                    &state.schema,
+                    kr.as_ref(),
+                )?;
+            }
         }
         state.pending_staged_start_seqs.remove(&staged.seg_id);
         let new_flushed_through_seq = if !state.memtable.is_empty() {
@@ -36286,14 +36389,55 @@ fn promote_staged_segment_files(table_dir: &Path, seg_id: u64) -> Result<PathBuf
     if path_exists_checked(&staging_ctb)? {
         fs::rename(&staging_ctb, ctseg_ctb_path(&final_path))?;
     }
+    // Promote `col_id == 0` text index sidecar (`seg_NNNNNN.ctseg.staging.ctidx` -> `seg_NNNNNN.ctidx`).
+    let staging_ctidx0 = crate::storage::ct_text_index::ctidx_path_for_segment(&staging_path);
+    if path_exists_checked(&staging_ctidx0)? {
+        fs::rename(
+            &staging_ctidx0,
+            crate::storage::ct_text_index::ctidx_path_for_segment(&final_path),
+        )?;
+    }
+    // Promote per-column text index sidecars (`seg_NNNNNN.ctseg.c<col_id>.ctidx` -> `seg_NNNNNN.c<col_id>.ctidx`).
+    let staging_ctidx_prefix = format!("seg_{seg_id:06}.ctseg.c");
+    if let Ok(rd) = fs::read_dir(table_dir) {
+        for entry in rd.flatten() {
+            let fname = entry.file_name();
+            if let Some(name) = fname.to_str()
+                && let Some(rest) = name.strip_prefix(&staging_ctidx_prefix)
+                && let Some(col_str) = rest.strip_suffix(".ctidx")
+                && !col_str.is_empty()
+                && col_str.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(col_id) = col_str.parse::<u32>()
+            {
+                let dst =
+                    crate::storage::ct_text_index::ctidx_path_for_segment_col(&final_path, col_id);
+                fs::rename(entry.path(), dst)?;
+            }
+        }
+    }
     Ok(final_path)
 }
 
 fn is_staged_segment_artifact(name: &str) -> bool {
-    name.starts_with("seg_")
-        && (name.ends_with(".ctseg.staging")
-            || name.ends_with(".ctseg.pgm")
-            || name.ends_with(".ctseg.ctb"))
+    if !name.starts_with("seg_") {
+        return false;
+    }
+    if name.ends_with(".ctseg.staging")
+        || name.ends_with(".ctseg.pgm")
+        || name.ends_with(".ctseg.ctb")
+        || name.ends_with(".ctseg.staging.ctidx")
+    {
+        return true;
+    }
+    if let Some(inner) = name.strip_prefix("seg_").and_then(|s| s.strip_suffix(".ctidx"))
+        && let Some((seg_str, col_str)) = inner.rsplit_once(".ctseg.c")
+    {
+        return !seg_str.is_empty()
+            && seg_str.bytes().all(|b| b.is_ascii_digit())
+            && !col_str.is_empty()
+            && col_str.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
 }
 
 fn ctseg_pgm_path(seg_path: &Path) -> PathBuf {

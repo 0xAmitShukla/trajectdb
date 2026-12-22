@@ -790,7 +790,9 @@ fn background_flush_and_compaction_respect_shard_level1_v1_gate() {
     // Background `compact_table()` outside any apply thread MUST ALSO emit canonical V1 without CTS1!
     db.custom_tables().compact_table("mr_v1_t").unwrap();
 
-    let inspect_seg_v1_and_no_cts1 = |seg_path: &std::path::Path| -> (bool, bool) {
+    // Inspect EVERY `COL_ENC_DICT_STR_FDBP` column (including `__jshred:*` promoted JSON
+    // sub-columns!) and return `(saw_v2_str, has_cts1, saw_fdbp_jshred)`.
+    let inspect_seg_v1_and_no_cts1 = |seg_path: &std::path::Path| -> (bool, bool, bool) {
         let bytes = fs::read(seg_path).unwrap();
         let dir_len = u32::from_le_bytes(bytes[56..60].try_into().unwrap()) as usize;
         let dir_bytes = &bytes[64..64 + dir_len];
@@ -799,6 +801,7 @@ fn background_flush_and_compaction_respect_shard_level1_v1_gate() {
         let col_count = u32::from_le_bytes(dir_bytes[pos..pos + 4].try_into().unwrap()) as usize;
         pos += 4;
         let mut saw_v2_str = false;
+        let mut saw_fdbp_jshred = false;
         for _ in 0..col_count {
             pos += 4; // col_id
             let nlen = u16::from_le_bytes(dir_bytes[pos..pos + 2].try_into().unwrap()) as usize;
@@ -823,15 +826,16 @@ fn background_flush_and_compaction_respect_shard_level1_v1_gate() {
                 }
                 _ => panic!("unknown zm tag {zm_tag}"),
             }
-            if (cname == "s" || cname.starts_with("payload."))
-                && bytes[offset] == 2
-                && bytes[offset + 1] == 12
-                && (bytes[offset + 2] & 0x10) != 0
-            {
-                saw_v2_str = true;
+            if bytes[offset] == 2 && bytes[offset + 1] == 12 {
+                if cname.starts_with("__jshred:") {
+                    saw_fdbp_jshred = true;
+                }
+                if (bytes[offset + 2] & 0x10) != 0 {
+                    saw_v2_str = true;
+                }
             }
         }
-        (saw_v2_str, has_cts1)
+        (saw_v2_str, has_cts1, saw_fdbp_jshred)
     };
 
     let tdir = dir.join("custom_tables").join("mr_v1_t");
@@ -843,16 +847,17 @@ fn background_flush_and_compaction_respect_shard_level1_v1_gate() {
         .collect();
     assert!(!segs_l1.is_empty());
     for p in &segs_l1 {
-        let (saw_v2, has_cts1) = inspect_seg_v1_and_no_cts1(p);
+        let (saw_v2, has_cts1, _) = inspect_seg_v1_and_no_cts1(p);
         assert!(!saw_v2, "level-1 shard flush/compaction MUST write V1, not Compact V2: {p:?}");
         assert!(!has_cts1, "level-1 shard flush/compaction MUST omit CTS1 trailer: {p:?}");
     }
 
-    // NDJSON shredded JSON ingest (`ingest_ndjson_json_column_no_wal`) while shard 0 is blocked
-    // at level 1 MUST ALSO emit canonical V1 string sub-columns and omit `CTS1` trailers!
+    // NDJSON shredded JSON ingest (`ingest_ndjson_json_column_no_wal`) with >= 1,024 rows
+    // (exercising parallel `run_scoped_map`) while shard 0 is blocked at level 1 MUST emit
+    // canonical V1 for promoted `__jshred:*` FDBP sub-columns!
     db.query("CREATE TABLE mr_json_t (payload JSON) ENGINE = MergeTree() ORDER BY tuple()")
         .unwrap();
-    let json_lines: Vec<String> = (0..400usize)
+    let json_lines: Vec<String> = (0..1_200usize)
         .map(|i| format!(r#"{{"tag":"val_{:03}","n":{i}}}"#, i % 64))
         .collect();
     let json_refs: Vec<&[u8]> = json_lines.iter().map(|s| s.as_bytes()).collect();
@@ -867,13 +872,19 @@ fn background_flush_and_compaction_respect_shard_level1_v1_gate() {
         .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("ctseg"))
         .collect();
     assert!(!jsegs_l1.is_empty());
+    let mut saw_jshred_fdbp_l1 = false;
     for p in &jsegs_l1 {
-        let (saw_v2, has_cts1) = inspect_seg_v1_and_no_cts1(p);
+        let (saw_v2, has_cts1, saw_fdbp_jshred) = inspect_seg_v1_and_no_cts1(p);
+        saw_jshred_fdbp_l1 |= saw_fdbp_jshred;
         assert!(!saw_v2, "level-1 shard NDJSON JSON ingest MUST write V1, not Compact V2: {p:?}");
         assert!(!has_cts1, "level-1 shard NDJSON JSON ingest MUST omit CTS1 trailer: {p:?}");
     }
+    assert!(
+        saw_jshred_fdbp_l1,
+        "NDJSON level-1 segment must actually contain a promoted __jshred:* FDBP sub-column"
+    );
 
-    // Once shard 0 advances to apply level 2, compaction resumes Compact V2 + CTS1!
+    // Once shard 0 advances to apply level 2, BOTH compaction AND NDJSON ingest emit Compact V2!
     db.custom_tables().set_shard_compact_v2_level1_blocked(0, false);
     db.query("INSERT INTO mr_v1_t VALUES (9999, 'entry_001')").unwrap();
     db.custom_tables().flush_all().unwrap();
@@ -885,7 +896,85 @@ fn background_flush_and_compaction_respect_shard_level1_v1_gate() {
         .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("ctseg"))
         .collect();
     assert!(segs_l2.iter().any(|p| {
-        let (saw_v2, has_cts1) = inspect_seg_v1_and_no_cts1(p);
+        let (saw_v2, has_cts1, _) = inspect_seg_v1_and_no_cts1(p);
+        saw_v2 && has_cts1
+    }));
+
+    // Positive control on `mr_json_t` at level 2: promoted `__jshred:*` sub-column now emits V2 (`0x10`)!
+    db.custom_tables()
+        .ingest_ndjson_json_column_no_wal("mr_json_t", "payload", &json_refs)
+        .unwrap();
+    let jsegs_l2: Vec<PathBuf> = fs::read_dir(&jdir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("ctseg"))
+        .collect();
+    assert!(
+        jsegs_l2.iter().any(|p| {
+            let (saw_v2, _, saw_fdbp_jshred) = inspect_seg_v1_and_no_cts1(p);
+            saw_fdbp_jshred && saw_v2
+        }),
+        "level-2 NDJSON ingest must emit Compact V2 (0x10) on promoted __jshred:* FDBP sub-columns"
+    );
+    drop(db);
+
+    // Multi-shard reopen seeding test (`detect_multi_raft_level1_shards`):
+    // Persist two shard dirs (`shard_0` and `shard_1`) with absent `apply_level.state` (= level 1).
+    // On reopen, advancing ONLY `shard_0` to level 2 MUST keep V1 because `shard_1` was seeded!
+    fs::create_dir_all(dir.join("multi_raft").join("shard_0")).unwrap();
+    fs::create_dir_all(dir.join("multi_raft").join("shard_1")).unwrap();
+    let db_reopen = TrajectDb::open(DbConfig {
+        enable_query_cache: false,
+        ..DbConfig::new(&dir)
+    })
+    .unwrap();
+    db_reopen
+        .query("CREATE TABLE mr_reopen_t (id Int64, s String) ENGINE = MergeTree() ORDER BY id")
+        .unwrap();
+    db_reopen
+        .custom_tables()
+        .set_shard_compact_v2_level1_blocked(0, false);
+    let mut rvals = Vec::with_capacity(400);
+    for i in 0..400usize {
+        rvals.push(format!("({i}, 'reopen_{:03}')", i % 200));
+    }
+    db_reopen
+        .query(&format!("INSERT INTO mr_reopen_t VALUES {}", rvals.join(",")))
+        .unwrap();
+    db_reopen.custom_tables().flush_all().unwrap();
+    let rdir = dir.join("custom_tables").join("mr_reopen_t");
+    let rsegs_partial: Vec<PathBuf> = fs::read_dir(&rdir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("ctseg"))
+        .collect();
+    assert!(!rsegs_partial.is_empty());
+    for p in &rsegs_partial {
+        let (saw_v2, has_cts1, _) = inspect_seg_v1_and_no_cts1(p);
+        assert!(
+            !saw_v2 && !has_cts1,
+            "seeded shard_1 at level 1 must keep writes on V1 even after shard_0 reaches level 2: {p:?}"
+        );
+    }
+    // Once shard_1 also reaches level 2, compaction resumes Compact V2 + CTS1!
+    db_reopen
+        .custom_tables()
+        .set_shard_compact_v2_level1_blocked(1, false);
+    db_reopen
+        .query("INSERT INTO mr_reopen_t VALUES (9999, 'reopen_001')")
+        .unwrap();
+    db_reopen.custom_tables().flush_all().unwrap();
+    db_reopen.custom_tables().compact_table("mr_reopen_t").unwrap();
+    let rsegs_l2: Vec<PathBuf> = fs::read_dir(&rdir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("ctseg"))
+        .collect();
+    assert!(rsegs_l2.iter().any(|p| {
+        let (saw_v2, has_cts1, _) = inspect_seg_v1_and_no_cts1(p);
         saw_v2 && has_cts1
     }));
     let _ = fs::remove_dir_all(&dir);
@@ -899,17 +988,29 @@ fn v2_superblock_boundary_backup_restore_and_bloom_coercion_parity() {
         ..DbConfig::new(&dir)
     })
     .unwrap();
+    // `entity_id` is non-`ORDER BY`, non-monotonic, high-cardinality, wide-span (> u32::MAX)
+    // so every segment genuinely builds a `.ctb` split-block Bloom sidecar alongside V2 + CTS1.
     db.query(
-        "CREATE TABLE sb_t (id Int64, u UInt64, f Float64, s String) ENGINE = MergeTree() ORDER BY id",
+        "CREATE TABLE sb_t (id Int64, entity_id Int64, u UInt64, f Float64, s String) ENGINE = MergeTree() ORDER BY id",
     )
     .unwrap();
 
+    let target_entity_id: i64 = 12_345_678_901_234i64;
     // Segment 1: exact superblock boundary dict.len() == 256; Segment 2: dict.len() == 257!
     for (seg, distinct_n) in [(0usize, 256usize), (1usize, 257usize)] {
         let mut vals = Vec::with_capacity(distinct_n * 2);
         for i in 0..(distinct_n * 2) {
             let k = i % distinct_n;
             let id = (seg as i64) * 10_000 + i as i64;
+            let entity_id = if seg == 0 && i == 100 {
+                target_entity_id
+            } else {
+                // Deterministic pseudo-random non-monotonic 64-bit value with span >> u32::MAX.
+                let mixed = ((i as u64).wrapping_mul(6364136223846793005).wrapping_add(
+                    (seg as u64).wrapping_mul(1442695040888963407).wrapping_add(1),
+                ) >> 12) as i64;
+                if i % 2 == 0 { mixed } else { -mixed }
+            };
             let u_lit = if i == 0 {
                 "'18446744073709551615'".to_string()
             } else {
@@ -921,39 +1022,131 @@ fn v2_superblock_boundary_backup_restore_and_bloom_coercion_parity() {
             } else {
                 format!("sb_{seg}_entry_{k:04}")
             };
-            vals.push(format!("({id}, {u_lit}, {f}, '{s}')"));
+            vals.push(format!("({id}, {entity_id}, {u_lit}, {f}, '{s}')"));
         }
         db.query(&format!("INSERT INTO sb_t VALUES {}", vals.join(",")))
             .unwrap();
         db.custom_tables().flush_table("sb_t").unwrap();
     }
 
-    // Superblock boundary LIKE + bloom coercion edge cases vs CTE generic fallback!
-    for &(label, fast_sql, cte_sql) in &[
+    let count_ext = |table_dir: &std::path::Path, ext: &str| -> usize {
+        fs::read_dir(table_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some(ext))
+            .count()
+    };
+    let inspect_has_v2_and_cts1 = |table_dir: &std::path::Path| -> (bool, bool) {
+        let mut saw_v2 = false;
+        let mut saw_cts1 = false;
+        for ent in fs::read_dir(table_dir).unwrap().flatten() {
+            let p = ent.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("ctseg") {
+                continue;
+            }
+            let bytes = fs::read(&p).unwrap();
+            let dir_len = u32::from_le_bytes(bytes[56..60].try_into().unwrap()) as usize;
+            let dir_bytes = &bytes[64..64 + dir_len];
+            if dir_bytes.windows(4).any(|w| w == b"CTS1") {
+                saw_cts1 = true;
+            }
+            let mut pos = 0usize;
+            let col_count =
+                u32::from_le_bytes(dir_bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            for _ in 0..col_count {
+                pos += 4;
+                let nlen =
+                    u16::from_le_bytes(dir_bytes[pos..pos + 2].try_into().unwrap()) as usize;
+                pos += 2 + nlen;
+                let tlen =
+                    u16::from_le_bytes(dir_bytes[pos..pos + 2].try_into().unwrap()) as usize;
+                pos += 2 + tlen + 4;
+                let offset =
+                    u64::from_le_bytes(dir_bytes[pos..pos + 8].try_into().unwrap()) as usize;
+                pos += 8 + 4 + 4 + 4;
+                let zm_tag = dir_bytes[pos];
+                pos += 1;
+                match zm_tag {
+                    0 => {}
+                    1..=3 => pos += 16,
+                    4 => {
+                        let l1 = u32::from_le_bytes(dir_bytes[pos..pos + 4].try_into().unwrap())
+                            as usize;
+                        pos += 4 + l1;
+                        let l2 = u32::from_le_bytes(dir_bytes[pos..pos + 4].try_into().unwrap())
+                            as usize;
+                        pos += 4 + l2;
+                    }
+                    _ => panic!("unknown zm tag {zm_tag}"),
+                }
+                if bytes[offset] == 2 && bytes[offset + 1] == 12 && (bytes[offset + 2] & 0x10) != 0
+                {
+                    saw_v2 = true;
+                }
+            }
+        }
+        (saw_v2, saw_cts1)
+    };
+
+    // Verify `.ctb`, Compact V2 (`0x10`), and `CTS1` actually exist on disk on `db`!
+    let orig_tdir = dir.join("custom_tables").join("sb_t");
+    assert_eq!(
+        count_ext(&orig_tdir, "ctb"),
+        2,
+        "both sb_t segments must emit local .ctb split-block Bloom sidecars for entity_id"
+    );
+    assert_eq!(
+        inspect_has_v2_and_cts1(&orig_tdir),
+        (true, true),
+        "sb_t segments must carry Compact V2 (0x10) and CTS1 directory trailers"
+    );
+
+    // Superblock boundary LIKE + `.ctb` entity_id bloom coercion edge cases vs CTE generic fallback!
+    let q_ent_exact_f = format!("SELECT id, entity_id FROM sb_t WHERE entity_id = {target_entity_id}.0");
+    let q_ent_exact_f_cte = format!(
+        "WITH x AS (SELECT * FROM sb_t) SELECT id, entity_id FROM x WHERE entity_id = {target_entity_id}.0"
+    );
+    let q_ent_half_f = format!("SELECT id FROM sb_t WHERE entity_id = {target_entity_id}.5");
+    let q_ent_half_f_cte =
+        format!("WITH x AS (SELECT * FROM sb_t) SELECT id FROM x WHERE entity_id = {target_entity_id}.5");
+    let q_ent_str = format!("SELECT id FROM sb_t WHERE entity_id = '{target_entity_id}'");
+    let q_ent_str_cte =
+        format!("WITH x AS (SELECT * FROM sb_t) SELECT id FROM x WHERE entity_id = '{target_entity_id}'");
+    let q_ent_str_f = format!("SELECT id FROM sb_t WHERE entity_id = '{target_entity_id}.0'");
+    let q_ent_str_f_cte =
+        format!("WITH x AS (SELECT * FROM sb_t) SELECT id FROM x WHERE entity_id = '{target_entity_id}.0'");
+
+    for (label, fast_sql, cte_sql) in [
         (
             "sb_boundary_like",
             "SELECT COUNT(*) FROM sb_t WHERE s LIKE '%needle%'",
             "WITH x AS (SELECT * FROM sb_t) SELECT COUNT(*) FROM x WHERE s LIKE '%needle%'",
         ),
         (
-            "bloom_float_exact_int",
-            "SELECT id FROM sb_t WHERE id = 100.0",
-            "WITH x AS (SELECT * FROM sb_t) SELECT id FROM x WHERE id = 100.0",
+            "bloom_ctb_entity_float_exact",
+            q_ent_exact_f.as_str(),
+            q_ent_exact_f_cte.as_str(),
         ),
         (
-            "bloom_float_non_int",
-            "SELECT id FROM sb_t WHERE id = 100.5",
-            "WITH x AS (SELECT * FROM sb_t) SELECT id FROM x WHERE id = 100.5",
+            "bloom_ctb_entity_float_non_int",
+            q_ent_half_f.as_str(),
+            q_ent_half_f_cte.as_str(),
         ),
         (
-            "bloom_str_literal",
-            "SELECT id FROM sb_t WHERE id = '100'",
-            "WITH x AS (SELECT * FROM sb_t) SELECT id FROM x WHERE id = '100'",
+            "bloom_ctb_entity_str_literal",
+            q_ent_str.as_str(),
+            q_ent_str_cte.as_str(),
         ),
         (
-            "bloom_str_float_literal",
-            "SELECT id FROM sb_t WHERE id = '100.0'",
-            "WITH x AS (SELECT * FROM sb_t) SELECT id FROM x WHERE id = '100.0'",
+            "bloom_ctb_entity_str_float_literal",
+            q_ent_str_f.as_str(),
+            q_ent_str_f_cte.as_str(),
+        ),
+        (
+            "bloom_ctb_entity_nan",
+            "SELECT COUNT(*) FROM sb_t WHERE entity_id = (0.0 / 0.0)",
+            "WITH x AS (SELECT * FROM sb_t) SELECT COUNT(*) FROM x WHERE entity_id = (0.0 / 0.0)",
         ),
         (
             "bloom_u64_eq_exact",
@@ -969,11 +1162,6 @@ fn v2_superblock_boundary_backup_restore_and_bloom_coercion_parity() {
             "bloom_u64_eq_neg_one",
             "SELECT COUNT(*) FROM sb_t WHERE u = -1",
             "WITH x AS (SELECT * FROM sb_t) SELECT COUNT(*) FROM x WHERE u = -1",
-        ),
-        (
-            "bloom_nan_predicate",
-            "SELECT COUNT(*) FROM sb_t WHERE id = (0.0 / 0.0)",
-            "WITH x AS (SELECT * FROM sb_t) SELECT COUNT(*) FROM x WHERE id = (0.0 / 0.0)",
         ),
     ] {
         db.custom_tables().clear_block_cache();
@@ -993,22 +1181,33 @@ fn v2_superblock_boundary_backup_restore_and_bloom_coercion_parity() {
     db2.custom_tables()
         .import_state_bytes_with_id_remap(&exported)
         .unwrap();
+    let restore_tdir = restore_dir.join("custom_tables").join("sb_t");
+    assert!(
+        count_ext(&restore_tdir, "ctb") >= 1,
+        "backup/restore must preserve/rebuild local .ctb sidecars on restored segments"
+    );
     let q_verify_like = "SELECT COUNT(*), SUM(STRLEN(s)) FROM sb_t WHERE s LIKE '%needle%'";
-    let q_verify_agg = "SELECT COUNT(*), SUM(id), MIN(id), MAX(id) FROM sb_t";
-    let q_verify_pt = "SELECT id, s FROM sb_t WHERE id = 100";
+    let q_verify_agg = "SELECT COUNT(*), SUM(id), MIN(entity_id), MAX(entity_id) FROM sb_t";
+    let q_verify_pt = format!("SELECT id, entity_id, s FROM sb_t WHERE entity_id = {target_entity_id}");
     let r_orig_like = db.query(q_verify_like).unwrap();
     let r_orig_agg = db.query(q_verify_agg).unwrap();
-    let r_orig_pt = db.query(q_verify_pt).unwrap();
+    let r_orig_pt = db.query(&q_verify_pt).unwrap();
+    assert_eq!(r_orig_pt.rows.len(), 1);
     assert_json_exact(
         "v2_backup_restore_roundtrip",
         &db2.query(q_verify_like).unwrap().rows,
         &r_orig_like.rows,
     );
+    assert_json_exact(
+        "v2_backup_restore_ctb_point",
+        &db2.query(&q_verify_pt).unwrap().rows,
+        &r_orig_pt.rows,
+    );
 
     // 2. Chunked snapshot-install round-trip (`stream_snapshot_chunks` -> `import_snapshot_chunk_bytes`).
     let mut chunks: Vec<String> = Vec::new();
     db.custom_tables()
-        .stream_snapshot_chunks(64 * 1024, |c| {
+        .stream_snapshot_chunks(256 * 1024, |c| {
             chunks.push(c);
             Ok(())
         })
@@ -1026,6 +1225,16 @@ fn v2_superblock_boundary_backup_restore_and_bloom_coercion_parity() {
             .import_snapshot_chunk_bytes(chunk.as_bytes())
             .unwrap();
     }
+    let snap_tdir = snap_dir.join("custom_tables").join("sb_t");
+    assert!(
+        count_ext(&snap_tdir, "ctb") >= 1,
+        "chunked snapshot install must materialize local .ctb sidecars"
+    );
+    assert_eq!(
+        inspect_has_v2_and_cts1(&snap_tdir),
+        (true, true),
+        "chunked snapshot install must preserve Compact V2 (0x10) and CTS1"
+    );
     assert_json_exact(
         "v2_snapshot_install_like",
         &db_snap.query(q_verify_like).unwrap().rows,
@@ -1038,13 +1247,14 @@ fn v2_superblock_boundary_backup_restore_and_bloom_coercion_parity() {
     );
     assert_json_exact(
         "v2_snapshot_install_ctb_point",
-        &db_snap.query(q_verify_pt).unwrap().rows,
+        &db_snap.query(&q_verify_pt).unwrap().rows,
         &r_orig_pt.rows,
     );
 
     // 3. Object-store publish + `CustomTableStore::mount_from_object_store` + stateless read-only
-    // `TrajectDb` replica reading published Compact V2 + `CTS1` + `.ctb` segments directly from
-    // `InMemoryObjectStore`!
+    // `TrajectDb` replica reading published Compact V2 + `CTS1` segments directly from
+    // `InMemoryObjectStore` (`.ctb` is a local-only optional sidecar and is not uploaded to S3;
+    // remote replicas evaluate point filters cleanly against the remote V2 + CTS1 segments).
     let obj_store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
     let ct_prefix = "v2_ct_publish_test";
     let mkey = db
@@ -1081,6 +1291,61 @@ fn v2_superblock_boundary_backup_restore_and_bloom_coercion_parity() {
     r_cfg.object_store_prefix = s3_prefix.to_string();
     let s3_reader = TrajectDb::open(r_cfg).unwrap();
     assert!(s3_reader.is_read_only());
+    // Confirm the published objects on `obj_store` carry Compact V2 + `CTS1` (and no `.ctb`).
+    let published_keys = obj_store.list(s3_prefix).unwrap();
+    let remote_ctsegs: Vec<&String> = published_keys
+        .iter()
+        .filter(|k| k.ends_with(".ctseg"))
+        .collect();
+    assert!(!remote_ctsegs.is_empty());
+    assert!(
+        published_keys.iter().all(|k| !k.ends_with(".ctb")),
+        ".ctb is a local-only sidecar and must not be uploaded to object storage"
+    );
+    let mut saw_remote_v2 = false;
+    let mut saw_remote_cts1 = false;
+    for k in remote_ctsegs {
+        let bytes = obj_store.get(k).unwrap();
+        let dir_len = u32::from_le_bytes(bytes[56..60].try_into().unwrap()) as usize;
+        let dir_bytes = &bytes[64..64 + dir_len];
+        if dir_bytes.windows(4).any(|w| w == b"CTS1") {
+            saw_remote_cts1 = true;
+        }
+        let mut pos = 0usize;
+        let col_count = u32::from_le_bytes(dir_bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        for _ in 0..col_count {
+            pos += 4;
+            let nlen = u16::from_le_bytes(dir_bytes[pos..pos + 2].try_into().unwrap()) as usize;
+            pos += 2 + nlen;
+            let tlen = u16::from_le_bytes(dir_bytes[pos..pos + 2].try_into().unwrap()) as usize;
+            pos += 2 + tlen + 4;
+            let offset = u64::from_le_bytes(dir_bytes[pos..pos + 8].try_into().unwrap()) as usize;
+            pos += 8 + 4 + 4 + 4;
+            let zm_tag = dir_bytes[pos];
+            pos += 1;
+            match zm_tag {
+                0 => {}
+                1..=3 => pos += 16,
+                4 => {
+                    let l1 =
+                        u32::from_le_bytes(dir_bytes[pos..pos + 4].try_into().unwrap()) as usize;
+                    pos += 4 + l1;
+                    let l2 =
+                        u32::from_le_bytes(dir_bytes[pos..pos + 4].try_into().unwrap()) as usize;
+                    pos += 4 + l2;
+                }
+                _ => panic!("unknown zm tag {zm_tag}"),
+            }
+            if bytes[offset] == 2 && bytes[offset + 1] == 12 && (bytes[offset + 2] & 0x10) != 0 {
+                saw_remote_v2 = true;
+            }
+        }
+    }
+    assert!(
+        saw_remote_v2 && saw_remote_cts1,
+        "published S3 segments must carry Compact V2 (0x10) and CTS1"
+    );
     assert_json_exact(
         "v2_stateless_s3_like",
         &s3_reader.query(q_verify_like).unwrap().rows,
@@ -1092,8 +1357,8 @@ fn v2_superblock_boundary_backup_restore_and_bloom_coercion_parity() {
         &r_orig_agg.rows,
     );
     assert_json_exact(
-        "v2_stateless_s3_ctb_point",
-        &s3_reader.query(q_verify_pt).unwrap().rows,
+        "v2_stateless_s3_entity_point",
+        &s3_reader.query(&q_verify_pt).unwrap().rows,
         &r_orig_pt.rows,
     );
 
