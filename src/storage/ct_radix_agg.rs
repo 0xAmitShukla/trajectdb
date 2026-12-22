@@ -9395,7 +9395,17 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
                     flat_work_rows = flat_work_rows.saturating_add(rows_in_t);
                 }
             }
+            let prefer_direct_bp128_fdbp = dense_unfiltered
+                && unique_empty_code.is_some()
+                && fast_int_dict_spec.is_some_and(|((iv0, ext0, _), i1, sv)| {
+                    i1.is_none()
+                        && !ext0
+                        && matches!(&views[iv0], CtBlockView::Int64Bp128(p) if p.null_bm.is_none())
+                        && matches!(&views[sv], CtBlockView::DictStrFdbp(d) if d.null_bm.is_none())
+                });
             let v0_fits_i32 = n_ints == 1
+                && l1_filters_ref.is_none()
+                && !prefer_direct_bp128_fdbp
                 && fast_int_dict_spec.is_some()
                 && seg_group_int_fits_i32(seg, schema, &group_keys[int_idxs[0]], col_idx_by_low);
             let not_empty_dict_only = sels_ref.is_none()
@@ -10847,7 +10857,17 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
                 let dict_hashes_ref = dict_hashes.as_slice();
                 let seg_l1_filter: Option<&SegLane1Filter> =
                     l1_filters_ref.map(|fs| &fs[idx]);
+                let prefer_direct_bp128_fdbp = dense_unfiltered
+                    && unique_empty_code.is_some()
+                    && fast_int_dict_spec.is_some_and(|((iv0, ext0, _), i1, sv)| {
+                        i1.is_none()
+                            && !ext0
+                            && matches!(&views[iv0], CtBlockView::Int64Bp128(p) if p.null_bm.is_none())
+                            && matches!(&views[sv], CtBlockView::DictStrFdbp(d) if d.null_bm.is_none())
+                    });
                 let v0_fits_i32 = n_ints == 1
+                    && l1_filters_ref.is_none()
+                    && !prefer_direct_bp128_fdbp
                     && fast_int_dict_spec.is_some()
                     && seg_group_int_fits_i32(seg, schema, &group_keys[int_idxs[0]], col_idx_by_low);
                 let not_empty_dict_only = sels_ref.is_none()
@@ -13611,8 +13631,13 @@ mod tests {
         );
     }
 
+    static SHAPE_D_TEST_COUNTER_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn test_shape_d_v2_q16_radix_v2_exhaustive_parity_vs_bruteforce() {
+        let _counter_guard = SHAPE_D_TEST_COUNTER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = shape_d_v2_temp_dir("q16_v2_parity");
         let store = CustomTableStore::open(&dir).unwrap();
 
@@ -13925,6 +13950,9 @@ mod tests {
 
     #[test]
     fn test_shape_d_v2_q18_radix_v2_exhaustive_parity_vs_bruteforce() {
+        let _counter_guard = SHAPE_D_TEST_COUNTER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = shape_d_v2_temp_dir("q18_v2_parity");
         let store = CustomTableStore::open(&dir).unwrap();
 
