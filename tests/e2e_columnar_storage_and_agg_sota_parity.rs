@@ -15,8 +15,10 @@ use trajectdb::cluster::apply_level::ApplyLevelScope;
 use trajectdb::codec::json::JsonValue;
 use trajectdb::engine::{DbConfig, TrajectDb};
 use trajectdb::storage::custom_tables::{
-    ct_sota_fast_path_hits, with_ct_2pass_dup_min_rows_for_test, with_ct_int_expr_legacy_for_test,
+    CustomTableStore, ct_sota_fast_path_hits, with_ct_2pass_dup_min_rows_for_test,
+    with_ct_int_expr_legacy_for_test,
 };
+use trajectdb::storage::object_store::{InMemoryObjectStore, ObjectStore};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -821,7 +823,7 @@ fn background_flush_and_compaction_respect_shard_level1_v1_gate() {
                 }
                 _ => panic!("unknown zm tag {zm_tag}"),
             }
-            if cname == "s"
+            if (cname == "s" || cname.starts_with("payload."))
                 && bytes[offset] == 2
                 && bytes[offset + 1] == 12
                 && (bytes[offset + 2] & 0x10) != 0
@@ -844,6 +846,31 @@ fn background_flush_and_compaction_respect_shard_level1_v1_gate() {
         let (saw_v2, has_cts1) = inspect_seg_v1_and_no_cts1(p);
         assert!(!saw_v2, "level-1 shard flush/compaction MUST write V1, not Compact V2: {p:?}");
         assert!(!has_cts1, "level-1 shard flush/compaction MUST omit CTS1 trailer: {p:?}");
+    }
+
+    // NDJSON shredded JSON ingest (`ingest_ndjson_json_column_no_wal`) while shard 0 is blocked
+    // at level 1 MUST ALSO emit canonical V1 string sub-columns and omit `CTS1` trailers!
+    db.query("CREATE TABLE mr_json_t (payload JSON) ENGINE = MergeTree() ORDER BY tuple()")
+        .unwrap();
+    let json_lines: Vec<String> = (0..400usize)
+        .map(|i| format!(r#"{{"tag":"val_{:03}","n":{i}}}"#, i % 64))
+        .collect();
+    let json_refs: Vec<&[u8]> = json_lines.iter().map(|s| s.as_bytes()).collect();
+    db.custom_tables()
+        .ingest_ndjson_json_column_no_wal("mr_json_t", "payload", &json_refs)
+        .unwrap();
+    let jdir = dir.join("custom_tables").join("mr_json_t");
+    let jsegs_l1: Vec<PathBuf> = fs::read_dir(&jdir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("ctseg"))
+        .collect();
+    assert!(!jsegs_l1.is_empty());
+    for p in &jsegs_l1 {
+        let (saw_v2, has_cts1) = inspect_seg_v1_and_no_cts1(p);
+        assert!(!saw_v2, "level-1 shard NDJSON JSON ingest MUST write V1, not Compact V2: {p:?}");
+        assert!(!has_cts1, "level-1 shard NDJSON JSON ingest MUST omit CTS1 trailer: {p:?}");
     }
 
     // Once shard 0 advances to apply level 2, compaction resumes Compact V2 + CTS1!
@@ -955,7 +982,7 @@ fn v2_superblock_boundary_backup_restore_and_bloom_coercion_parity() {
         assert_json_exact(label, &fast.rows, &cte.rows);
     }
 
-    // Export & restore into a fresh DB (backup/snapshot round-trip of V2 segments).
+    // 1. Export & restore into a fresh DB (backup round-trip of V2/CTS1/.ctb segments).
     let exported = db.custom_tables().export_state_bytes().unwrap();
     let restore_dir = temp_dir("sb_boundary_restore");
     let db2 = TrajectDb::open(DbConfig {
@@ -966,14 +993,113 @@ fn v2_superblock_boundary_backup_restore_and_bloom_coercion_parity() {
     db2.custom_tables()
         .import_state_bytes_with_id_remap(&exported)
         .unwrap();
-    let r_orig = db
-        .query("SELECT COUNT(*), SUM(STRLEN(s)) FROM sb_t WHERE s LIKE '%needle%'")
+    let q_verify_like = "SELECT COUNT(*), SUM(STRLEN(s)) FROM sb_t WHERE s LIKE '%needle%'";
+    let q_verify_agg = "SELECT COUNT(*), SUM(id), MIN(id), MAX(id) FROM sb_t";
+    let q_verify_pt = "SELECT id, s FROM sb_t WHERE id = 100";
+    let r_orig_like = db.query(q_verify_like).unwrap();
+    let r_orig_agg = db.query(q_verify_agg).unwrap();
+    let r_orig_pt = db.query(q_verify_pt).unwrap();
+    assert_json_exact(
+        "v2_backup_restore_roundtrip",
+        &db2.query(q_verify_like).unwrap().rows,
+        &r_orig_like.rows,
+    );
+
+    // 2. Chunked snapshot-install round-trip (`stream_snapshot_chunks` -> `import_snapshot_chunk_bytes`).
+    let mut chunks: Vec<String> = Vec::new();
+    db.custom_tables()
+        .stream_snapshot_chunks(64 * 1024, |c| {
+            chunks.push(c);
+            Ok(())
+        })
         .unwrap();
-    let r_rest = db2
-        .query("SELECT COUNT(*), SUM(STRLEN(s)) FROM sb_t WHERE s LIKE '%needle%'")
+    assert!(!chunks.is_empty());
+    let snap_dir = temp_dir("sb_boundary_snapshot_install");
+    let db_snap = TrajectDb::open(DbConfig {
+        enable_query_cache: false,
+        ..DbConfig::new(&snap_dir)
+    })
+    .unwrap();
+    for chunk in &chunks {
+        db_snap
+            .custom_tables()
+            .import_snapshot_chunk_bytes(chunk.as_bytes())
+            .unwrap();
+    }
+    assert_json_exact(
+        "v2_snapshot_install_like",
+        &db_snap.query(q_verify_like).unwrap().rows,
+        &r_orig_like.rows,
+    );
+    assert_json_exact(
+        "v2_snapshot_install_cts1_agg",
+        &db_snap.query(q_verify_agg).unwrap().rows,
+        &r_orig_agg.rows,
+    );
+    assert_json_exact(
+        "v2_snapshot_install_ctb_point",
+        &db_snap.query(q_verify_pt).unwrap().rows,
+        &r_orig_pt.rows,
+    );
+
+    // 3. Object-store publish + `CustomTableStore::mount_from_object_store` + stateless read-only
+    // `TrajectDb` replica reading published Compact V2 + `CTS1` + `.ctb` segments directly from
+    // `InMemoryObjectStore`!
+    let obj_store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let ct_prefix = "v2_ct_publish_test";
+    let mkey = db
+        .custom_tables()
+        .publish_to_object_store(obj_store.as_ref(), ct_prefix, 1)
         .unwrap();
-    assert_json_exact("v2_backup_restore_roundtrip", &r_rest.rows, &r_orig.rows);
+    let mounted = CustomTableStore::mount_from_object_store(
+        Arc::clone(&obj_store),
+        ct_prefix,
+        Some(&mkey),
+    )
+    .unwrap();
+    let remote_rows = mounted.scan_rows("sb_t", false).unwrap();
+    assert_eq!(remote_rows.len(), (256 + 257) * 2);
+
+    let s3_writer_dir = temp_dir("sb_v2_stateless_writer");
+    let s3_reader_dir = temp_dir("sb_v2_stateless_reader");
+    let s3_prefix = "v2_stateless_s3_cluster";
+    let mut w_cfg = DbConfig::new(&s3_writer_dir);
+    w_cfg.enable_query_cache = false;
+    w_cfg.cold_store = Some(Arc::clone(&obj_store));
+    w_cfg.object_store_primary = true;
+    w_cfg.object_store_prefix = s3_prefix.to_string();
+    let s3_writer = TrajectDb::open(w_cfg).unwrap();
+    s3_writer
+        .custom_tables()
+        .import_state_bytes_with_id_remap(&exported)
+        .unwrap();
+    s3_writer.flush().unwrap();
+
+    let mut r_cfg = DbConfig::new(&s3_reader_dir).with_read_only(true);
+    r_cfg.enable_query_cache = false;
+    r_cfg.cold_store = Some(Arc::clone(&obj_store));
+    r_cfg.object_store_prefix = s3_prefix.to_string();
+    let s3_reader = TrajectDb::open(r_cfg).unwrap();
+    assert!(s3_reader.is_read_only());
+    assert_json_exact(
+        "v2_stateless_s3_like",
+        &s3_reader.query(q_verify_like).unwrap().rows,
+        &r_orig_like.rows,
+    );
+    assert_json_exact(
+        "v2_stateless_s3_cts1_agg",
+        &s3_reader.query(q_verify_agg).unwrap().rows,
+        &r_orig_agg.rows,
+    );
+    assert_json_exact(
+        "v2_stateless_s3_ctb_point",
+        &s3_reader.query(q_verify_pt).unwrap().rows,
+        &r_orig_pt.rows,
+    );
 
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&restore_dir);
+    let _ = fs::remove_dir_all(&snap_dir);
+    let _ = fs::remove_dir_all(&s3_writer_dir);
+    let _ = fs::remove_dir_all(&s3_reader_dir);
 }

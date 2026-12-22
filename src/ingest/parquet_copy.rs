@@ -5,12 +5,12 @@
 //! worker threads, and commits every `.ctseg` segment through the WAL-backed
 //! `CustomTableStore::ingest_columnar_segment` path.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::Mutex;
 
 use arrow_array::{
     Array, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array,
@@ -37,7 +37,6 @@ const PARQUET_READ_BATCH_ROWS: usize = 65_536;
 const SPLIT_THRESHOLD_ROWS: usize = 2_000_000;
 const TARGET_SEGMENT_ROWS: usize = 1_000_000;
 const MAX_SEGMENT_ARENA_BYTES: usize = 256 * 1024 * 1024;
-const GROUP_COMMIT_BATCH_SIZE: usize = 16;
 const GUARDED_INSERT_BATCH_ROWS: usize = 8_192;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1730,6 +1729,26 @@ pub(crate) fn copy_parquet_into_table_checked(
         || db.has_stateless_s3();
     if require_row_pipeline {
         drop(mv_cut);
+        // Pass 1: Pre-validate every task's strict types, UTF-8, RLS, and write-scope in bounded
+        // `GUARDED_INSERT_BATCH_ROWS` chunks with ZERO writes so a late row-group error never
+        // leaves a partial import committed.
+        for task in &tasks {
+            stream_task_to_segments(task, &plans, GUARDED_INSERT_BATCH_ROWS, |rc, cols| {
+                let mut rows = bulk_columns_to_custom_rows(rc, cols);
+                if !rls_policies.is_empty() {
+                    for row in &rows {
+                        if !crate::query::executor::row_satisfies_rls(row, rls_policies) {
+                            return Err(DbError::PermissionDenied(format!(
+                                "new row violates row-level security policy for table '{actual_table}'"
+                            )));
+                        }
+                    }
+                }
+                db.validate_custom_row_write_scope(&actual_table, &mut rows, active_role)?;
+                Ok(())
+            })?;
+        }
+        // Pass 2: All chunks validated cleanly; insert in bounded batches.
         let mut total = 0usize;
         for task in &tasks {
             stream_task_to_segments(task, &plans, GUARDED_INSERT_BATCH_ROWS, |rc, cols| {
@@ -1760,8 +1779,13 @@ pub(crate) fn copy_parquet_into_table_checked(
 
     let _cache_bypass = db.custom_tables().enter_bulk_load_cache_bypass();
     let total_rows = AtomicUsize::new(0);
+    // Stage all `.ctseg.staging` files to disk first (keeping per-worker RAM bounded at
+    // `<= MAX_SEGMENT_ARENA_BYTES`), then commit ALL staged segments atomically in a SINGLE
+    // `commit_staged_segments` WAL batch ONLY AFTER every Parquet row group succeeds cleanly.
+    // On any mid-COPY error, dropping `staged_all` cleans up every `.staging` file and leaves
+    // zero partial rows or segments visible.
+    let mut all_staged: Vec<StagedSegment> = Vec::with_capacity(tasks.len());
     if workers <= 1 {
-        let mut pending: Vec<StagedSegment> = Vec::with_capacity(GROUP_COMMIT_BATCH_SIZE);
         for task in &tasks {
             stream_task_to_segments(task, &plans, TARGET_SEGMENT_ROWS, |rc, cols| {
                 if rc == 0 {
@@ -1776,116 +1800,22 @@ pub(crate) fn copy_parquet_into_table_checked(
                         cols,
                         true,
                     )?;
-                pending.push(staged);
+                all_staged.push(staged);
                 total_rows.fetch_add(rc, Ordering::Relaxed);
-                if pending.len() >= GROUP_COMMIT_BATCH_SIZE {
-                    db.ensure_writable()?;
-                    let batch = std::mem::take(&mut pending);
-                    db.custom_tables()
-                        .commit_staged_segments(&actual_table, batch)?;
-                }
                 Ok(())
             })?;
         }
-        if !pending.is_empty() {
-            db.ensure_writable()?;
-            db.custom_tables()
-                .commit_staged_segments(&actual_table, pending)?;
-        }
     } else {
-        struct CommitQueue {
-            ready: VecDeque<StagedSegment>,
-            producers_done: bool,
-            aborted: bool,
-        }
-        struct WorkerExitGuard<'a> {
-            remaining: &'a AtomicUsize,
-            queue: &'a Mutex<CommitQueue>,
-            cv: &'a Condvar,
-        }
-        impl Drop for WorkerExitGuard<'_> {
-            fn drop(&mut self) {
-                if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-                    q.producers_done = true;
-                    self.cv.notify_all();
-                }
-            }
-        }
-
         let next_idx = AtomicUsize::new(0);
         let abort = AtomicBool::new(false);
         let first_err: Mutex<Option<DbError>> = Mutex::new(None);
-        let remaining_workers = AtomicUsize::new(workers);
-        let commit_queue = Mutex::new(CommitQueue {
-            ready: VecDeque::with_capacity(GROUP_COMMIT_BATCH_SIZE * 2),
-            producers_done: false,
-            aborted: false,
-        });
-        let commit_cv = Condvar::new();
+        let staged_mu: Mutex<Vec<StagedSegment>> = Mutex::new(Vec::with_capacity(tasks.len()));
         let tail_parallel_threshold = workers / 2;
 
         std::thread::scope(|scope| {
-            // Dedicated async WAL group-committer thread: overlaps `sync_dir` +
-            // `WAL_OP_COMMIT_SEGMENT_BATCH` fsync + `manifest.json` writes with worker
-            // Parquet decode & `.ctseg` encoding so CPU cores never stall on commit I/O!
-            scope.spawn(|| {
-                loop {
-                    let batch: Vec<StagedSegment> = {
-                        let mut q = commit_queue.lock().unwrap_or_else(|e| e.into_inner());
-                        while !q.aborted
-                            && !q.producers_done
-                            && q.ready.len() < GROUP_COMMIT_BATCH_SIZE
-                        {
-                            q = commit_cv.wait(q).unwrap_or_else(|e| e.into_inner());
-                        }
-                        if q.aborted {
-                            q.ready.clear();
-                            break;
-                        }
-                        if q.ready.is_empty() && q.producers_done {
-                            break;
-                        }
-                        let take_n = if q.producers_done {
-                            q.ready.len()
-                        } else {
-                            q.ready.len().min(GROUP_COMMIT_BATCH_SIZE)
-                        };
-                        q.ready.drain(..take_n).collect()
-                    };
-                    if batch.is_empty() {
-                        continue;
-                    }
-                    if let Err(err) = db
-                        .ensure_writable()
-                        .and_then(|_| {
-                            db.custom_tables()
-                                .commit_staged_segments(&actual_table, batch)
-                                .map(|_| ())
-                        })
-                    {
-                        abort.store(true, Ordering::Release);
-                        let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
-                        if g.is_none() {
-                            *g = Some(err);
-                        }
-                        let mut q = commit_queue.lock().unwrap_or_else(|e| e.into_inner());
-                        q.aborted = true;
-                        q.ready.clear();
-                        commit_cv.notify_all();
-                        break;
-                    }
-                }
-            });
-
             for _ in 0..workers {
                 scope.spawn(|| {
                     let _worker_cache_bypass = db.custom_tables().enter_bulk_load_cache_bypass();
-                    let _exit_guard = WorkerExitGuard {
-                        remaining: &remaining_workers,
-                        queue: &commit_queue,
-                        cv: &commit_cv,
-                    };
                     loop {
                         if abort.load(Ordering::Acquire) {
                             break;
@@ -1908,6 +1838,7 @@ pub(crate) fn copy_parquet_into_table_checked(
                                 if rc == 0 || abort.load(Ordering::Acquire) {
                                     return Ok(());
                                 }
+                                db.ensure_writable()?;
                                 let staged = db
                                     .custom_tables()
                                     .prepare_columnar_segment_staged_with_parallelism(
@@ -1917,16 +1848,12 @@ pub(crate) fn copy_parquet_into_table_checked(
                                         use_parallel_cols,
                                     )?;
                                 total_rows.fetch_add(rc, Ordering::Relaxed);
-                                let mut q =
-                                    commit_queue.lock().unwrap_or_else(|e| e.into_inner());
-                                if q.aborted {
+                                let mut g = staged_mu.lock().unwrap_or_else(|e| e.into_inner());
+                                if abort.load(Ordering::Acquire) {
                                     drop(staged);
                                     return Ok(());
                                 }
-                                q.ready.push_back(staged);
-                                if q.ready.len() >= GROUP_COMMIT_BATCH_SIZE {
-                                    commit_cv.notify_one();
-                                }
+                                g.push(staged);
                                 Ok(())
                             },
                         );
@@ -1936,10 +1863,6 @@ pub(crate) fn copy_parquet_into_table_checked(
                             if g.is_none() {
                                 *g = Some(err);
                             }
-                            let mut q = commit_queue.lock().unwrap_or_else(|e| e.into_inner());
-                            q.aborted = true;
-                            q.ready.clear();
-                            commit_cv.notify_all();
                             break;
                         }
                     }
@@ -1947,20 +1870,18 @@ pub(crate) fn copy_parquet_into_table_checked(
             }
         });
 
-        let remaining = commit_queue
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner())
-            .ready;
+        let collected = staged_mu.into_inner().unwrap_or_else(|e| e.into_inner());
         if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
-            drop(remaining);
-            db.bump_data_generation();
+            drop(collected);
             return Err(err);
         }
-        if !remaining.is_empty() {
-            db.ensure_writable()?;
-            db.custom_tables()
-                .commit_staged_segments(&actual_table, remaining.into_iter().collect())?;
-        }
+        all_staged = collected;
+    }
+
+    if !all_staged.is_empty() {
+        db.ensure_writable()?;
+        db.custom_tables()
+            .commit_staged_segments(&actual_table, all_staged)?;
     }
 
     db.bump_data_generation();
@@ -2521,6 +2442,124 @@ mod tests {
             "read-only database must refuse COPY PARQUET"
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_parquet_mid_stream_error_leaves_zero_partial_rows() {
+        use arrow_array::UInt64Array;
+        use parquet::file::properties::WriterProperties;
+
+        let root = unique_temp_dir("mid_stream_atomic");
+        let data_dir = root.join("data");
+        let copy_dir = root.join("imports");
+        std::fs::create_dir_all(&copy_dir).unwrap();
+
+        // Build a 2-file directory (exercising parallel multi-task COPY!) AND a 2-row-group
+        // single file where batch 1 is completely valid and batch 2 has `UInt64 > i64::MAX`.
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::UInt64, false)]));
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(4))
+            .build();
+        let multi_rg_path = copy_dir.join("two_rg.parquet");
+        {
+            let file = std::fs::File::create(&multi_rg_path).unwrap();
+            let mut w = ArrowWriter::try_new(file, schema.clone(), Some(props)).unwrap();
+            let b1 = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(UInt64Array::from(vec![1u64, 2, 3, 4]))],
+            )
+            .unwrap();
+            let b2 = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(UInt64Array::from(vec![5u64, u64::MAX]))],
+            )
+            .unwrap();
+            w.write(&b1).unwrap();
+            w.flush().unwrap();
+            w.write(&b2).unwrap();
+            w.close().unwrap();
+        }
+        let batch_dir = copy_dir.join("multi_file");
+        std::fs::create_dir_all(&batch_dir).unwrap();
+        for (fname, vals) in [
+            ("part_0.parquet", vec![10u64, 20, 30, 40]),
+            ("part_1.parquet", vec![50u64, u64::MAX]),
+        ] {
+            let file = std::fs::File::create(batch_dir.join(fname)).unwrap();
+            let mut w = ArrowWriter::try_new(file, schema.clone(), None).unwrap();
+            let b = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(UInt64Array::from(vals))],
+            )
+            .unwrap();
+            w.write(&b).unwrap();
+            w.close().unwrap();
+        }
+
+        let mut cfg = DbConfig::new(&data_dir);
+        cfg.copy_allowed_dir = Some(copy_dir.clone());
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        db.query("CREATE TABLE atomic_t (id UInt64) ENGINE = MergeTree ORDER BY (id)")
+            .unwrap();
+
+        // 1. Fast columnar single-file 2-row-group mid-stream error -> Err & 0 rows committed!
+        assert!(
+            db.query(&format!(
+                "COPY atomic_t FROM '{}' FORMAT PARQUET",
+                multi_rg_path.display()
+            ))
+            .is_err()
+        );
+        assert_eq!(
+            db.query("SELECT COUNT(*) FROM atomic_t").unwrap().rows[0][0],
+            JsonValue::Int(0),
+            "mid-stream error in row group 2 must commit 0 rows"
+        );
+
+        // 2. Fast columnar multi-file parallel mid-stream error -> Err & 0 rows committed!
+        assert!(
+            db.query(&format!(
+                "COPY atomic_t FROM '{}' FORMAT PARQUET",
+                batch_dir.display()
+            ))
+            .is_err()
+        );
+        assert_eq!(
+            db.query("SELECT COUNT(*) FROM atomic_t").unwrap().rows[0][0],
+            JsonValue::Int(0),
+            "mid-stream error in parallel part_1 must commit 0 rows"
+        );
+
+        // 3. Guarded row-insert path (table with active materialized view) -> Err & 0 rows committed!
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_atomic_t AS SELECT id FROM atomic_t",
+        )
+        .unwrap();
+        assert!(
+            db.query(&format!(
+                "COPY atomic_t FROM '{}' FORMAT PARQUET",
+                multi_rg_path.display()
+            ))
+            .is_err()
+        );
+        assert_eq!(
+            db.query("SELECT COUNT(*) FROM atomic_t").unwrap().rows[0][0],
+            JsonValue::Int(0),
+            "guarded row-insert mid-stream error in row group 2 must commit 0 rows"
+        );
+
+        // Zero orphan `.staging` files left behind after aborted COPY!
+        let tbl_dir = data_dir.join("custom_tables").join("atomic_t");
+        if tbl_dir.exists() {
+            for ent in std::fs::read_dir(&tbl_dir).unwrap().flatten() {
+                assert!(
+                    !ent.file_name().to_string_lossy().ends_with(".staging"),
+                    "aborted COPY must clean up all staging files: {:?}",
+                    ent.path()
+                );
+            }
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -14647,7 +14647,8 @@ impl CustomTableStore {
     ) -> Result<Self> {
         let root_dir = data_dir.as_ref().join("custom_tables");
         fs::create_dir_all(&root_dir)?;
-        let initial_v2_blocked = detect_multi_raft_level1_blocked(data_dir.as_ref());
+        let initial_v2_shards = detect_multi_raft_level1_shards(data_dir.as_ref());
+        let initial_v2_blocked = !initial_v2_shards.is_empty();
         let _open_v2_guard = enter_ct_compact_v2_store_blocked(initial_v2_blocked);
 
         let has_master = key_ring.as_ref().is_some_and(|k| k.has_master_key());
@@ -14872,7 +14873,7 @@ impl CustomTableStore {
             require_master_for_named_keys: std::sync::atomic::AtomicBool::new(false),
             multi_raft_member: std::sync::atomic::AtomicBool::new(false),
             compact_v2_level1_blocked: std::sync::atomic::AtomicBool::new(initial_v2_blocked),
-            compact_v2_level1_shards: RwLock::new(HashSet::new()),
+            compact_v2_level1_shards: RwLock::new(initial_v2_shards),
             catalog_log,
             tables: ct_registry::Registry::new(tables),
             published_writes: AtomicU64::new(0),
@@ -68929,29 +68930,36 @@ pub(crate) fn with_ct_compact_v2_store_blocked<R>(blocked: bool, f: impl FnOnce(
     f()
 }
 
-/// Detect whether `data_dir/multi_raft` holds any shard whose persisted `apply_level.state` is
-/// absent or `< 2`, so offline CLI commands and early startup flushes stay in canonical V1.
-fn detect_multi_raft_level1_blocked(data_dir: &Path) -> bool {
+/// Detect all Multi-Raft shard IDs under `data_dir/multi_raft` whose persisted `apply_level.state`
+/// is absent or `< 2`, seeding `compact_v2_level1_shards` on open so offline CLI commands and
+/// early startup flushes stay in canonical V1 even when multiple shards register out of order.
+fn detect_multi_raft_level1_shards(data_dir: &Path) -> HashSet<u32> {
+    let mut blocked = HashSet::new();
     let mr_dir = data_dir.join("multi_raft");
     let Ok(entries) = fs::read_dir(&mr_dir) else {
-        return false;
+        return blocked;
     };
     for ent in entries.flatten() {
         let name = ent.file_name();
         let name_s = name.to_string_lossy();
-        if !name_s.starts_with("shard_") {
+        let Some(id_str) = name_s.strip_prefix("shard_") else {
             continue;
-        }
+        };
+        let Ok(shard_id) = id_str.parse::<u32>() else {
+            continue;
+        };
         let path = ent.path();
         if !path.is_dir() {
             continue;
         }
         match crate::cluster::apply_level::load_apply_level_state(&path.join("apply_level.state")) {
             Ok(Some(level)) if level >= 2 => {}
-            _ => return true,
+            _ => {
+                blocked.insert(shard_id);
+            }
         }
     }
-    false
+    blocked
 }
 
 /// Returns `true` when `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` is enabled (`1` or `true`, trimmed

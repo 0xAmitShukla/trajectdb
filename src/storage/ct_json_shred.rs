@@ -2004,6 +2004,7 @@ impl CustomTableStore {
         col_name: &str,
         lines: &[&[u8]],
     ) -> Result<u64> {
+        let _v2_guard = self.enter_compact_v2_write_guard();
         let row_count = lines.len();
         if row_count == 0 {
             return Err(DbError::InvalidArgument(
