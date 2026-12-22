@@ -6227,6 +6227,15 @@ fn is_idempotent_ddl_replay_applied_stmt(
                     _ => false,
                 })
         }
+        Statement::ShredEncryptionKey { name, .. }
+            if crate::cluster::apply_level::apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_REPLICATED_KMS_SHRED,
+            ) =>
+        {
+            matches!(err, DbError::NotFound(_))
+                && crate::crypto::aead::validate_named_key_name(&name)
+                    .is_ok_and(|clean| db.is_named_key_retired(&clean))
+        }
         _ => false,
     }
 }
@@ -6950,6 +6959,17 @@ impl ShardRaftGroup {
             .lock()
             .map(|rt| rt.active_apply_level)
             .unwrap_or(0)
+    }
+
+    /// Snapshot of the apply level this leader will stamp on a newly proposed entry (its recorded
+    /// `active_apply_level` or an unapplied `adopt_apply_level` entry in its log). Pre-checks
+    /// compare this snapshot against `rt.effective_apply_level()` under the runtime lock before
+    /// appending and refuse retryably if it changed in between.
+    fn effective_apply_level_snapshot(&self) -> u32 {
+        self.runtime
+            .lock()
+            .map(|rt| rt.effective_apply_level())
+            .unwrap_or(crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED)
     }
 
     /// Highest apply level this replica applies and advertises: the build's `APPLY_LEVEL_MAX`,
@@ -9620,6 +9640,9 @@ impl ShardRaftGroup {
                             "unknown caller_role '{role_name}' rejected for IngestScoreBatch"
                         )));
                     }
+                    // Follow the entry's stamped apply level (`ApplyLevelScope`), not this
+                    // shard's recorded runtime level, so a level-1 entry replays identically
+                    // on a level-2 replica.
                     self.db
                         .validate_score_write_scope(&mut scores, Some(role_name))?;
                 }
@@ -11680,11 +11703,20 @@ impl ShardRaftGroup {
         // every replica fail it at apply, and that failure halts apply instead of being recorded.
         let mut writes_spans = false;
         let mut http_idemp_key: Option<String> = None;
+        // Apply level assumed by a level-sensitive pre-check (score RLS strictness or KMS SHRED).
+        // Checked under the runtime lock against `rt.effective_apply_level()` before appending so
+        // an adoption or truncation between pre-check and stamp fails retryably instead of
+        // mis-stamping the entry.
+        let mut pre_check_apply_level: Option<u32> = None;
         match &mut cmd {
             MultiRaftCmd::ExecuteDdl {
                 sql, caller_role, ..
             } => {
                 let stmt = crate::query::parser::parse_query(sql)?;
+                let kms_level = self.effective_apply_level_snapshot();
+                if pre_check_replicated_kms_stmt(&stmt, kms_level)? {
+                    pre_check_apply_level = Some(kms_level);
+                }
                 compaction_stmt = crate::query::executor::compaction_statement_cleanup(&stmt);
                 erasure = is_erasure_statement(&stmt);
                 // Fail closed at leader propose time on unknown `caller_role` so replicas never
@@ -11836,8 +11868,17 @@ impl ShardRaftGroup {
                             "unknown caller_role '{role_name}' rejected for Multi-Raft IngestScoreBatch"
                         )));
                     }
-                    self.db
-                        .validate_score_write_scope(&mut scores, Some(role_name))?;
+                    // Pre-check using a snapshot of the shard's effective apply level and verify
+                    // under the runtime lock below that `rt.effective_apply_level()` has not
+                    // moved before stamping the entry.
+                    let score_level = self.effective_apply_level_snapshot();
+                    self.db.validate_score_write_scope_with_trace_mode(
+                        &mut scores,
+                        Some(role_name),
+                        score_level
+                            >= crate::cluster::apply_level::LEVEL_STRICT_SCORE_TRACE_RLS,
+                    )?;
+                    pre_check_apply_level = Some(score_level);
                 }
             }
             MultiRaftCmd::InsertCustomRows {
@@ -12048,6 +12089,10 @@ impl ShardRaftGroup {
                     .filter(|_| !verified.is_admin)
                     .map(str::to_ascii_lowercase);
                 pre_check_http_write_dml_correlation(&self.db, &auth_req, dml_role.as_deref())?;
+                let kms_level = self.effective_apply_level_snapshot();
+                if pre_check_http_write_kms_ddl(&auth_req, kms_level)? {
+                    pre_check_apply_level = Some(kms_level);
+                }
                 // A replayed SQL request runs on every replica; refuse volatile functions here
                 // exactly as the `ExecuteDdl` arm does (TRA-290).
                 if method.eq_ignore_ascii_case("POST")
@@ -12423,6 +12468,14 @@ impl ShardRaftGroup {
             // stamped compaction op. Also mark the owner the leader resolved, after its capability
             // check passed above. An owned entry keeps the strict value stamp like any other entry.
             let stamp_level = rt.effective_apply_level();
+            if let Some(checked_level) = pre_check_apply_level
+                && checked_level != stamp_level
+            {
+                return Err(DbError::ResourceExhausted(format!(
+                    "shard {} apply level changed from {checked_level} to {stamp_level} during proposal; retry write",
+                    self.shard_id
+                )));
+            }
             let cmd_bytes = stamped.to_log_bytes_issued(
                 stamp_level,
                 issuer,
@@ -18371,6 +18424,98 @@ fn replicated_migration_body_statements(req: &HttpRequest) -> Vec<crate::query::
         .iter()
         .filter_map(|s| crate::query::parser::parse_query(s).ok())
         .collect()
+}
+
+/// Refuse encryption-key DDL before it enters the Multi-Raft log: `CREATE`/`ROTATE ENCRYPTION KEY`
+/// are never replicated (their key material is non-deterministic or secret), and `SHRED ENCRYPTION
+/// KEY` requires the shard's effective apply level to be at least `LEVEL_REPLICATED_KMS_SHRED`.
+/// Returns `Ok(true)` when the statement was a level-gated `SHRED ENCRYPTION KEY`.
+fn pre_check_replicated_kms_stmt(
+    stmt: &crate::query::ast::Statement,
+    apply_level: u32,
+) -> Result<bool> {
+    use crate::query::ast::Statement;
+    match stmt {
+        Statement::CreateEncryptionKey { .. } | Statement::RotateEncryptionKey { .. } => {
+            Err(DbError::InvalidArgument(
+                "CREATE/ROTATE ENCRYPTION KEY cannot be replicated through the Multi-Raft log: issue it directly on each shard or use external key management".into(),
+            ))
+        }
+        Statement::ShredEncryptionKey { .. }
+            if apply_level < crate::cluster::apply_level::LEVEL_REPLICATED_KMS_SHRED =>
+        {
+            Err(DbError::InvalidArgument(format!(
+                "SHRED ENCRYPTION KEY requires Multi-Raft apply level {} (current level {apply_level}): issue it directly on each shard or upgrade the cluster",
+                crate::cluster::apply_level::LEVEL_REPLICATED_KMS_SHRED
+            )))
+        }
+        Statement::ShredEncryptionKey { .. } => Ok(true),
+        _ => Ok(false),
+    }
+}
+
+/// Refuse encryption-key DDL on any SQL-executing replicated HTTP write (`/api/v1/query`, ClickHouse
+/// `POST /` including query-param + body and compressed payloads, and admin migration record /
+/// rollback payloads) before the command enters the Multi-Raft log.
+/// Returns `Ok(true)` when any checked statement was a level-gated `SHRED ENCRYPTION KEY`.
+fn pre_check_http_write_kms_ddl(req: &HttpRequest, apply_level: u32) -> Result<bool> {
+    use crate::query::lexer::SqlDialect;
+    if !req.method.eq_ignore_ascii_case("POST") {
+        return Ok(false);
+    }
+    let check_sql = |sql: &str, dialect: SqlDialect| -> Result<bool> {
+        if !sql
+            .as_bytes()
+            .windows(10)
+            .any(|w| w.eq_ignore_ascii_case(b"encryption"))
+        {
+            return Ok(false);
+        }
+        if let Ok(stmt) = crate::query::parser::parse_query_with_dialect(sql, dialect) {
+            return pre_check_replicated_kms_stmt(&stmt, apply_level);
+        }
+        let mut checked_shred = false;
+        for piece in crate::storage::migrations::split_sql_statements(sql) {
+            if let Ok(stmt) = crate::query::parser::parse_query_with_dialect(&piece, dialect) {
+                checked_shred |= pre_check_replicated_kms_stmt(&stmt, apply_level)?;
+            }
+        }
+        Ok(checked_shred)
+    };
+    let mut checked_shred = false;
+    match req.path.as_str() {
+        "/api/v1/query" => {
+            if let Some((sql, dialect)) = replicated_query_body_sql(req) {
+                checked_shred |= check_sql(&sql, dialect)?;
+            }
+        }
+        "/" => {
+            if let Some(handler_sql) = crate::server::routes::clickhouse_http_handler_sql(req) {
+                checked_shred |= check_sql(&handler_sql, SqlDialect::ClickHouse)?;
+            }
+        }
+        "/api/v1/admin/migrations/record" | "/api/v1/admin/migrations/rollback" => {
+            if let Some(v) = std::str::from_utf8(&req.body)
+                .ok()
+                .and_then(|s| json::parse(s).ok())
+            {
+                for field in ["statements", "down", "inverse_sqls"] {
+                    if let Some(arr) = v.get(field).and_then(|x| x.as_array()) {
+                        for item in arr {
+                            if let Some(s) = item.as_str() {
+                                checked_shred |= check_sql(s, SqlDialect::Standard)?;
+                            }
+                        }
+                    }
+                }
+                if let Some(sql) = v.get("sql").and_then(|x| x.as_str()) {
+                    checked_shred |= check_sql(sql, SqlDialect::Standard)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(checked_shred)
 }
 
 /// `true` when a replayed `POST /api/v1/query` body is SQL that every replica would evaluate
@@ -45922,6 +46067,1028 @@ mod routed_replication_tests {
         drop(groups);
         drop(dbs);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kms_ddl_refused_before_log_at_level1_and_shred_replay_idempotent_at_level2() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, SupportedApplyLevelScope, LEVEL_REPLICATED_KMS_SHRED,
+        };
+        use crate::crypto::aead::{derive_key_from_secret, KeyRing};
+
+        let dir = temp_dir("kms_ddl_level_gate");
+        let mut cfg = DbConfig::new(dir.join("db"));
+        cfg.api_keys = vec!["sk_kms_gate_adm".into()];
+        cfg.key_ring = Some(KeyRing::new(1, derive_key_from_secret("kms-gate-master")));
+        let db = Arc::new(TrajectDb::open(cfg).unwrap());
+        let group = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("raft"),
+            db.clone(),
+        ))
+        .unwrap();
+        let _ = group.trigger_election().unwrap();
+
+        let log_len_before = group.status().unwrap().log_len;
+        let secret_marker = "secret_marker_must_not_enter_log_999";
+        for sql in [
+            format!("CREATE ENCRYPTION KEY pii FROM SECRET '{secret_marker}'"),
+            format!("ROTATE ENCRYPTION KEY pii FROM SECRET '{secret_marker}'"),
+            "SHRED ENCRYPTION KEY pii".to_string(),
+        ] {
+            let err = group
+                .propose_cmd_local(MultiRaftCmd::execute_ddl(0, sql.clone(), None), None)
+                .expect_err("KMS DDL must be refused before log at apply level 1");
+            assert!(
+                matches!(err, DbError::InvalidArgument(_)),
+                "{sql}: expected InvalidArgument, got {err:?}"
+            );
+            let qbody = format!(r#"{{"query":"{}"}}"#, sql.replace('"', "\\\""));
+            let mut http_headers = BTreeMap::new();
+            http_headers.insert("authorization".into(), "Bearer sk_kms_gate_adm".into());
+            let http_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                body_b64: crate::codec::base64::base64_encode(qbody.as_bytes()),
+                headers: http_headers,
+                auth_token: Some("sk_kms_gate_adm".into()),
+                principal: None,
+            };
+            let err_http = group
+                .propose_cmd_local(http_cmd, None)
+                .expect_err("HTTP KMS DDL must be refused before log at apply level 1");
+            assert!(
+                matches!(err_http, DbError::InvalidArgument(_)),
+                "HTTP {sql}: expected InvalidArgument, got {err_http:?}"
+            );
+            let mut ch_headers = BTreeMap::new();
+            ch_headers.insert("authorization".into(), "Bearer sk_kms_gate_adm".into());
+            let ch_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/".into(),
+                query: String::new(),
+                body_b64: crate::codec::base64::base64_encode(sql.as_bytes()),
+                headers: ch_headers,
+                auth_token: Some("sk_kms_gate_adm".into()),
+                principal: None,
+            };
+            let err_ch = group
+                .propose_cmd_local(ch_cmd, None)
+                .expect_err("CH HTTP KMS DDL must be refused before log at apply level 1");
+            assert!(
+                matches!(err_ch, DbError::InvalidArgument(_)),
+                "CH {sql}: expected InvalidArgument, got {err_ch:?}"
+            );
+        }
+        assert_eq!(
+            group.status().unwrap().log_len,
+            log_len_before,
+            "refused KMS DDL must not append anything to the Raft log"
+        );
+
+        // Verify replay idempotency helper for SHRED ENCRYPTION KEY: false at level 1, true at
+        // level 2 once the key is durably retired, and false for a key that was never retired.
+        db.query("CREATE ENCRYPTION KEY pii_replay").unwrap();
+        assert!(db.shred_named_encryption_key("pii_replay").unwrap());
+        let not_found = DbError::NotFound("encryption key 'pii_replay' not found".into());
+        with_raft_apply_entry_for_test(0, 1, || {
+            let _l1 = ApplyLevelScope::enter(1);
+            assert!(
+                !is_idempotent_ddl_replay_applied(&db, "SHRED ENCRYPTION KEY pii_replay", &not_found),
+                "level-1 apply must not treat SHRED NotFound as idempotent replay"
+            );
+        });
+        let _sup2 = SupportedApplyLevelScope::enter(Some(LEVEL_REPLICATED_KMS_SHRED));
+        with_raft_apply_entry_for_test(0, 2, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_REPLICATED_KMS_SHRED);
+            assert!(
+                is_idempotent_ddl_replay_applied(&db, "SHRED ENCRYPTION KEY pii_replay", &not_found),
+                "level-2 apply must treat SHRED NotFound for a retired key as idempotent replay"
+            );
+            let never_err = DbError::NotFound("encryption key 'never_created' not found".into());
+            assert!(
+                !is_idempotent_ddl_replay_applied(&db, "SHRED ENCRYPTION KEY never_created", &never_err),
+                "level-2 apply must not treat SHRED NotFound for an un-retired key as idempotent"
+            );
+        });
+
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn score_rls_unknown_trace_allowed_at_level1_and_rejected_at_level2() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, SupportedApplyLevelScope, LEVEL_STRICT_SCORE_TRACE_RLS,
+        };
+        use crate::model::eval::{EvalScore, ScoreSource};
+
+        let dir = temp_dir("score_rls_level_gate");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        for q in [
+            "CREATE ROLE ta WRITE API_KEY 'sk_ta_mr_gate'",
+            "GRANT ALL ON spans TO ta",
+            "GRANT ALL ON scores TO ta",
+            "CREATE POLICY p_ta_spans ON spans FOR ta USING (project_id = 'ta')",
+        ] {
+            db.query(q).unwrap();
+        }
+        let group = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("raft"),
+            db.clone(),
+        ))
+        .unwrap();
+        let _ = group.trigger_election().unwrap();
+
+        let unseen_tid = TraceId::new_random();
+        let sc = EvalScore {
+            score_id: "lvl1_unseen_ok".into(),
+            trace_id: unseen_tid,
+            span_id: None,
+            name: "quality".into(),
+            value_num: Some(0.9),
+            value_bool: None,
+            value_cat: None,
+            source: ScoreSource::Heuristic,
+            evaluator_version: "v1".into(),
+            rationale: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            created_ns: 1_780_000_000_000_000_000,
+            version_ns: 1,
+        };
+        let cmd = MultiRaftCmd::from_scores_scoped(0, std::slice::from_ref(&sc), Some("ta".into()), None);
+        let (idx, term, _) = group
+            .propose_cmd_local(cmd, None)
+            .expect("level-1 propose must accept unknown trace as dev does")
+            .expect("leader accepted");
+        group
+            .wait_for_commit(idx, term, 1, Duration::from_secs(5))
+            .expect("level-1 IngestScoreBatch commits and applies without error");
+        let cnt = db
+            .query(&format!(
+                "SELECT score_id FROM scores WHERE trace_id = '{}'",
+                unseen_tid.to_hex()
+            ))
+            .unwrap();
+        assert_eq!(cnt.rows.len(), 1, "score must be persisted at apply level 1");
+
+        // At apply level 2, the same unknown trace is rejected with PermissionDenied.
+        let _sup2 = SupportedApplyLevelScope::enter(Some(LEVEL_STRICT_SCORE_TRACE_RLS));
+        with_raft_apply_entry_for_test(0, 99, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_STRICT_SCORE_TRACE_RLS);
+            let mut scores = vec![sc];
+            let err = db
+                .validate_score_write_scope(&mut scores, Some("ta"))
+                .expect_err("level-2 apply must reject unknown trace under span RLS");
+            assert!(matches!(err, DbError::PermissionDenied(_)), "got {err:?}");
+        });
+
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn optimize_and_flush_after_shred_keep_dev_errors_at_level1() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        use crate::crypto::aead::{derive_key_from_secret, KeyRing};
+
+        let dir = temp_dir("shred_maint_level1");
+        let mut cfg = DbConfig::new(dir.join("db"));
+        cfg.key_ring = Some(KeyRing::new(1, derive_key_from_secret("maint-gate-master")));
+        let db = Arc::new(TrajectDb::open(cfg).unwrap());
+        db.query("CREATE ENCRYPTION KEY pii_l1").unwrap();
+        db.query(
+            "CREATE TABLE enc_l1 (id UInt64, ssn String ENCRYPTED WITH KEY pii_l1, note String) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query("INSERT INTO enc_l1 VALUES (1, '111-11-1111', 'n1')")
+            .unwrap();
+
+        with_raft_apply_entry_for_test(0, 10, || {
+            let _l1 = ApplyLevelScope::enter(1);
+            assert!(db.shred_named_encryption_key("pii_l1").unwrap());
+            let flush_err = db
+                .custom_tables()
+                .flush_table("enc_l1")
+                .expect_err("level-1 flush after shred must fail as dev does");
+            assert!(
+                matches!(flush_err, DbError::Corruption(_)),
+                "expected Corruption, got {flush_err:?}"
+            );
+            let opt_err = db
+                .query("OPTIMIZE TABLE enc_l1 FINAL")
+                .expect_err("level-1 OPTIMIZE after shred must fail as dev does");
+            assert!(
+                matches!(opt_err, DbError::Corruption(_) | DbError::PermissionDenied(_)),
+                "expected Corruption or PermissionDenied, got {opt_err:?}"
+            );
+        });
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kms_propose_gate_uses_active_apply_level_not_build_max_and_checks_split_ch_http() {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE, LEVEL_REPLICATED_KMS_SHRED,
+        };
+        use crate::crypto::aead::{derive_key_from_secret, KeyRing};
+
+        // Shard recorded at apply level 1 running on a build whose max override is 2:
+        // SHRED must STILL be refused before entering the log because the leader stamps
+        // entries with its active level (1), not its build max (2).
+        let dir = temp_dir("kms_active_level_vs_max");
+        let mut cfg = DbConfig::new(dir.join("db_l1"));
+        cfg.api_keys = vec!["sk_kms_lvl_adm".into()];
+        cfg.key_ring = Some(KeyRing::new(1, derive_key_from_secret("kms-lvl-master")));
+        let db = Arc::new(TrajectDb::open(cfg).unwrap());
+        db.query("CREATE ENCRYPTION KEY pii_gate").unwrap();
+
+        let raft_dir = dir.join("raft_l1");
+        let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+        fs::create_dir_all(&persist_dir).unwrap();
+        fs::write(
+            persist_dir.join(APPLY_LEVEL_STATE_FILE),
+            encode_apply_level_state(1),
+        )
+        .unwrap();
+        let mut rcfg = ShardRaftConfig::new(0, 1, "127.0.0.1:0", HashMap::new(), raft_dir, db.clone());
+        rcfg.apply_level_max_override = Some(LEVEL_REPLICATED_KMS_SHRED);
+        let group = ShardRaftGroup::open(rcfg).unwrap();
+        assert_eq!(group.apply_level(), 1);
+        assert_eq!(group.apply_level_max(), LEVEL_REPLICATED_KMS_SHRED);
+        let _ = group.trigger_election().unwrap();
+
+        let log_len_before = group.status().unwrap().log_len;
+
+        // Direct ExecuteDdl SHRED must be refused when active level == 1 even with max == 2.
+        let err = group
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(0, "SHRED ENCRYPTION KEY pii_gate".into(), None),
+                None,
+            )
+            .expect_err("SHRED must be refused when shard active apply level is 1");
+        assert!(matches!(err, DbError::InvalidArgument(_)), "got {err:?}");
+
+        // HTTP /api/v1/query SHRED must be refused when active level == 1.
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("authorization".into(), "Bearer sk_kms_lvl_adm".into());
+        let err_q = group
+            .propose_cmd_local(
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: String::new(),
+                    body_b64: crate::codec::base64::base64_encode(
+                        br#"{"query":"SHRED ENCRYPTION KEY pii_gate"}"#,
+                    ),
+                    headers: hdrs.clone(),
+                    auth_token: Some("sk_kms_lvl_adm".into()),
+                    principal: None,
+                },
+                None,
+            )
+            .expect_err("HTTP /api/v1/query SHRED must be refused at active level 1");
+        assert!(matches!(err_q, DbError::InvalidArgument(_)), "got {err_q:?}");
+
+        // ClickHouse POST / split across query param + body must catch both SHRED and CREATE SECRET.
+        for (qp, body, label) in [
+            ("query=SHRED", "ENCRYPTION KEY pii_gate", "split CH SHRED"),
+            (
+                "query=CREATE",
+                "ENCRYPTION KEY pii_split FROM SECRET 'split_secret_never_logged'",
+                "split CH CREATE SECRET",
+            ),
+        ] {
+            let err_ch = group
+                .propose_cmd_local(
+                    MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 0,
+                        method: "POST".into(),
+                        path: "/".into(),
+                        query: qp.into(),
+                        body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                        headers: hdrs.clone(),
+                        auth_token: Some("sk_kms_lvl_adm".into()),
+                        principal: None,
+                    },
+                    None,
+                )
+                .expect_err(&format!("{label} must be refused before log"));
+            assert!(
+                matches!(err_ch, DbError::InvalidArgument(_)),
+                "{label}: expected InvalidArgument, got {err_ch:?}"
+            );
+        }
+
+        // Admin migration record carrying KMS DDL must also be refused before log.
+        let mig_body = r#"{"version":"v_kms_1","statements":["CREATE ENCRYPTION KEY pii_mig FROM SECRET 'mig_secret_never_logged'"]}"#;
+        let err_mig = group
+            .propose_cmd_local(
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/api/v1/admin/migrations/record".into(),
+                    query: String::new(),
+                    body_b64: crate::codec::base64::base64_encode(mig_body.as_bytes()),
+                    headers: hdrs.clone(),
+                    auth_token: Some("sk_kms_lvl_adm".into()),
+                    principal: None,
+                },
+                None,
+            )
+            .expect_err("migration carrying CREATE ENCRYPTION KEY must be refused before log");
+        assert!(matches!(err_mig, DbError::InvalidArgument(_)), "got {err_mig:?}");
+
+        assert_eq!(
+            group.status().unwrap().log_len,
+            log_len_before,
+            "refused KMS DDL must not append anything to the Raft log"
+        );
+        drop(group);
+
+        // Now open a shard whose recorded active apply level IS 2 (with max override 2):
+        // SHRED ENCRYPTION KEY is accepted, stamped with level 2, applied, and replay-idempotent.
+        let raft_dir2 = dir.join("raft_l2");
+        let persist_dir2 = raft_dir2.join("multi_raft").join("shard_0");
+        fs::create_dir_all(&persist_dir2).unwrap();
+        fs::write(
+            persist_dir2.join(APPLY_LEVEL_STATE_FILE),
+            encode_apply_level_state(LEVEL_REPLICATED_KMS_SHRED),
+        )
+        .unwrap();
+        let mut rcfg2 = ShardRaftConfig::new(0, 1, "127.0.0.1:0", HashMap::new(), raft_dir2, db.clone());
+        rcfg2.apply_level_max_override = Some(LEVEL_REPLICATED_KMS_SHRED);
+        let group2 = ShardRaftGroup::open(rcfg2).unwrap();
+        assert_eq!(group2.apply_level(), LEVEL_REPLICATED_KMS_SHRED);
+        let _ = group2.trigger_election().unwrap();
+
+        let (idx, term, _) = group2
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(0, "SHRED ENCRYPTION KEY pii_gate".into(), None),
+                None,
+            )
+            .expect("SHRED must be accepted when shard active apply level is 2")
+            .expect("leader accepted");
+        group2
+            .wait_for_commit(idx, term, 1, Duration::from_secs(5))
+            .expect("level-2 SHRED commits and applies cleanly");
+        assert!(db.is_named_key_retired("pii_gate"));
+
+        // Replaying the same level-2 SHRED entry is idempotent and does not fail.
+        let replay_entry = RaftLogEntry {
+            index: idx + 1,
+            term,
+            command: MultiRaftCmd::execute_ddl(term, "SHRED ENCRYPTION KEY pii_gate".into(), None)
+                .to_log_bytes(LEVEL_REPLICATED_KMS_SHRED),
+        };
+        let replay_out = group2
+            .apply_single_entry(&replay_entry, false)
+            .expect("level-2 SHRED replay must succeed idempotently");
+        assert!(
+            replay_out.apply_error.is_none(),
+            "level-2 SHRED replay must not record an error: {:?}",
+            replay_out.apply_error
+        );
+
+        // CREATE/ROTATE remain unconditionally refused even at active level 2.
+        let err_create = group2
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "CREATE ENCRYPTION KEY pii_l2_deny FROM SECRET 'still_denied'".into(),
+                    None,
+                ),
+                None,
+            )
+            .expect_err("CREATE ENCRYPTION KEY must remain refused at level 2");
+        assert!(matches!(err_create, DbError::InvalidArgument(_)), "got {err_create:?}");
+
+        drop(group2);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ingest_score_batch_apply_follows_entry_stamped_level_not_shard_runtime_level() {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE, LEVEL_STRICT_SCORE_TRACE_RLS,
+        };
+        use crate::model::eval::{EvalScore, ScoreSource};
+
+        let dir = temp_dir("score_batch_stamped_level");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        for q in [
+            "CREATE ROLE ta WRITE API_KEY 'sk_ta_stamped'",
+            "GRANT ALL ON spans TO ta",
+            "GRANT ALL ON scores TO ta",
+            "CREATE POLICY p_ta_spans ON spans FOR ta USING (project_id = 'ta')",
+        ] {
+            db.query(q).unwrap();
+        }
+
+        // Open a replica whose recorded runtime apply level is already 2.
+        let raft_dir = dir.join("raft");
+        let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+        fs::create_dir_all(&persist_dir).unwrap();
+        fs::write(
+            persist_dir.join(APPLY_LEVEL_STATE_FILE),
+            encode_apply_level_state(LEVEL_STRICT_SCORE_TRACE_RLS),
+        )
+        .unwrap();
+        let mut rcfg = ShardRaftConfig::new(0, 1, "127.0.0.1:0", HashMap::new(), raft_dir, db.clone());
+        rcfg.apply_level_max_override = Some(LEVEL_STRICT_SCORE_TRACE_RLS);
+        let group = ShardRaftGroup::open(rcfg).unwrap();
+        assert_eq!(group.apply_level(), LEVEL_STRICT_SCORE_TRACE_RLS);
+
+        // A level-1-stamped IngestScoreBatch entry targeting an unknown trace MUST succeed on
+        // this level-2 replica, following envelope.apply_level (1) rather than self.apply_level() (2).
+        let tid_l1 = TraceId::new_random();
+        let sc_l1 = EvalScore {
+            score_id: "stamped_l1_on_l2_replica".into(),
+            trace_id: tid_l1,
+            span_id: None,
+            name: "quality".into(),
+            value_num: Some(0.95),
+            value_bool: None,
+            value_cat: None,
+            source: ScoreSource::Heuristic,
+            evaluator_version: "v1".into(),
+            rationale: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            created_ns: 1_780_000_000_000_000_000,
+            version_ns: 1,
+        };
+        let cmd_l1 = MultiRaftCmd::from_scores_scoped(1, &[sc_l1], Some("ta".into()), None);
+        let entry_l1 = RaftLogEntry {
+            index: 10,
+            term: 1,
+            command: cmd_l1.to_log_bytes(1),
+        };
+        let out_l1 = group
+            .apply_single_entry(&entry_l1, false)
+            .expect("level-1 entry must apply without halting");
+        assert!(
+            out_l1.apply_error.is_none(),
+            "level-1 stamped score entry must not be rejected on a level-2 replica: {:?}",
+            out_l1.apply_error
+        );
+        assert_eq!(out_l1.applied_count, 1);
+        let persisted_l1 = db
+            .query(&format!(
+                "SELECT score_id FROM scores WHERE trace_id = '{}'",
+                tid_l1.to_hex()
+            ))
+            .unwrap();
+        assert_eq!(
+            persisted_l1.rows.len(),
+            1,
+            "level-1 stamped score must be persisted on a level-2 replica"
+        );
+
+        // A level-2-stamped IngestScoreBatch entry targeting an unknown trace MUST be rejected
+        // under active span RLS and not persisted.
+        let tid_l2 = TraceId::new_random();
+        let sc_l2 = EvalScore {
+            score_id: "stamped_l2_on_l2_replica".into(),
+            trace_id: tid_l2,
+            span_id: None,
+            name: "quality".into(),
+            value_num: Some(0.5),
+            value_bool: None,
+            value_cat: None,
+            source: ScoreSource::Heuristic,
+            evaluator_version: "v1".into(),
+            rationale: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            created_ns: 1_780_000_000_000_000_000,
+            version_ns: 1,
+        };
+        let cmd_l2 = MultiRaftCmd::from_scores_scoped(1, &[sc_l2], Some("ta".into()), None);
+        let entry_l2 = RaftLogEntry {
+            index: 11,
+            term: 1,
+            command: cmd_l2.to_log_bytes(LEVEL_STRICT_SCORE_TRACE_RLS),
+        };
+        let out_l2 = group
+            .apply_single_entry(&entry_l2, false)
+            .expect("level-2 unknown-trace refusal is recorded deterministically");
+        assert!(
+            matches!(out_l2.apply_error, Some(AppliedEntryError::PermissionDenied(_))),
+            "level-2 stamped unknown-trace score must record PermissionDenied, got {:?}",
+            out_l2.apply_error
+        );
+        assert_eq!(out_l2.applied_count, 0);
+        let persisted_l2 = db
+            .query(&format!(
+                "SELECT score_id FROM scores WHERE trace_id = '{}'",
+                tid_l2.to_hex()
+            ))
+            .unwrap();
+        assert_eq!(
+            persisted_l2.rows.len(),
+            0,
+            "level-2 stamped unknown-trace score must not be persisted"
+        );
+
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn level2_score_rls_pending_cold_halts_follower_and_converges_after_attach() -> Result<()> {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE, LEVEL_STRICT_SCORE_TRACE_RLS,
+        };
+        use crate::model::eval::{EvalScore, ScoreSource};
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+
+        let dir = temp_dir("score_rls_pending_cold_halt");
+        let cold: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let old_ns = 1_700_000_000_000_000_000u64;
+        let cold_tid = TraceId::new_random();
+        let cold_sid = SpanId::new_random();
+
+        // Populate both replicas with the same tenant-A span tiered into cold object storage,
+        // plus tenant-A role and span RLS policy.
+        for sub in ["leader_db", "follower_db"] {
+            let mut cfg = DbConfig::new(dir.join(sub));
+            cfg.cold_store = Some(cold.clone());
+            let db = TrajectDb::open(cfg)?;
+            for q in [
+                "CREATE ROLE ta WRITE API_KEY 'sk_ta_cold'",
+                "GRANT ALL ON spans TO ta",
+                "GRANT ALL ON scores TO ta",
+                "CREATE POLICY p_ta_spans ON spans FOR ta USING (project_id = 'ta')",
+            ] {
+                db.query(q)?;
+            }
+            let mut attrs = BTreeMap::new();
+            attrs.insert("project_id".into(), JsonValue::String("ta".into()));
+            db.ingest_span(Span {
+                trace_id: cold_tid,
+                span_id: cold_sid,
+                user_id: "u-cold-score".into(),
+                name: "cold_span".into(),
+                start_ns: old_ns,
+                end_ns: old_ns + 1000,
+                attributes: attrs,
+                ..Span::default()
+            })?;
+            db.flush()?;
+            db.set_retention_policy(crate::storage::tiering::RetentionPolicy {
+                policy_id: "cold_score_rls".into(),
+                warm_after_secs: Some(60),
+                cold_after_secs: Some(3600),
+                tape_after_secs: None,
+                expire_after_secs: None,
+                keep_eval_scores_forever: true,
+                rules: Vec::new(),
+                created_ns: old_ns,
+            })?;
+            let moved = db.apply_retention(None, None, Some(old_ns + 7200 * 1_000_000_000))?;
+            assert_eq!(moved.get("moved_cold").and_then(|v| v.as_i64()), Some(1));
+        }
+
+        // Leader opens WITH cold store attached so it sees the cold trace.
+        let mut leader_cfg = DbConfig::new(dir.join("leader_db"));
+        leader_cfg.cold_store = Some(cold.clone());
+        let leader_db = Arc::new(TrajectDb::open(leader_cfg)?);
+        assert!(!leader_db.has_pending_cold_segments()?);
+
+        // Follower reopens WITHOUT cold store so cold segments are pending.
+        let follower_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("follower_db")))?);
+        assert!(follower_db.has_pending_cold_segments()?);
+
+        let leader_raft_dir = dir.join("leader_raft");
+        let leader_persist = leader_raft_dir.join("multi_raft").join("shard_0");
+        fs::create_dir_all(&leader_persist)?;
+        fs::write(
+            leader_persist.join(APPLY_LEVEL_STATE_FILE),
+            encode_apply_level_state(LEVEL_STRICT_SCORE_TRACE_RLS),
+        )?;
+        let mut lcfg = ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            leader_raft_dir,
+            leader_db.clone(),
+        );
+        lcfg.apply_level_max_override = Some(LEVEL_STRICT_SCORE_TRACE_RLS);
+        let leader = ShardRaftGroup::open(lcfg)?;
+        let _ = leader.trigger_election()?;
+
+        let follower_raft_dir = dir.join("follower_raft");
+        let follower_persist = follower_raft_dir.join("multi_raft").join("shard_0");
+        fs::create_dir_all(&follower_persist)?;
+        fs::write(
+            follower_persist.join(APPLY_LEVEL_STATE_FILE),
+            encode_apply_level_state(LEVEL_STRICT_SCORE_TRACE_RLS),
+        )?;
+        let mut fcfg = ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:0",
+            HashMap::from([(1, "127.0.0.1:1".into())]),
+            follower_raft_dir,
+            follower_db.clone(),
+        );
+        fcfg.apply_level_max_override = Some(LEVEL_STRICT_SCORE_TRACE_RLS);
+        let follower = ShardRaftGroup::open(fcfg)?;
+
+        let score = EvalScore {
+            score_id: "sc_cold_rls_converge".into(),
+            trace_id: cold_tid,
+            span_id: Some(cold_sid),
+            name: "accuracy".into(),
+            value_num: Some(0.99),
+            value_bool: None,
+            value_cat: None,
+            source: ScoreSource::Heuristic,
+            evaluator_version: "v1".into(),
+            rationale: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            created_ns: old_ns + 10_000,
+            version_ns: 1,
+        };
+        let cmd = MultiRaftCmd::from_scores_scoped(1, &[score], Some("ta".into()), None);
+
+        // Leader proposes and applies the level-2 score write cleanly.
+        let (idx, term, _) = leader
+            .propose_cmd_local(cmd.clone(), None)?
+            .expect("leader accepted score batch");
+        leader.wait_for_commit(idx, term, 1, Duration::from_secs(5))?;
+        let leader_count = leader_db
+            .query(&format!(
+                "SELECT count() FROM scores WHERE trace_id = '{}'",
+                cold_tid.to_hex()
+            ))?
+            .rows[0][0]
+            .as_i64();
+        assert_eq!(leader_count, Some(1), "leader must store the cold-trace score");
+
+        // Replicate the exact level-2 entry to the follower whose cold segments are pending.
+        let ae = AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: cmd.to_log_bytes(LEVEL_STRICT_SCORE_TRACE_RLS),
+            }],
+            leader_commit: 1,
+        };
+        let (resp, should_apply) = follower.handle_append_entries_deferred(&ae)?;
+        assert!(resp.success && should_apply);
+        for attempt in 0..2 {
+            let err = follower
+                .apply_committed()
+                .expect_err("follower with pending cold segments must halt instead of diverging");
+            assert!(
+                matches!(err, DbError::Storage(_)),
+                "attempt {attempt}: expected Storage halt, got {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                !msg.contains(&cold_tid.to_hex()) && !msg.contains(&cold_sid.to_hex()),
+                "sanitized halt error must not leak trace/span IDs: {msg}"
+            );
+            assert_eq!(
+                follower.last_applied_index(),
+                0,
+                "attempt {attempt}: applied_index must not advance past halted entry"
+            );
+            assert!(follower_db.is_multi_raft_apply_halted());
+        }
+
+        // Attach the cold object store on the follower and replay committed entries: it converges.
+        follower_db.attach_cold_object_store(cold.clone())?;
+        follower.apply_committed()?;
+        assert_eq!(follower.last_applied_index(), 1);
+        assert!(!follower_db.is_multi_raft_apply_halted());
+        let follower_count = follower_db
+            .query(&format!(
+                "SELECT count() FROM scores WHERE trace_id = '{}'",
+                cold_tid.to_hex()
+            ))?
+            .rows[0][0]
+            .as_i64();
+        assert_eq!(
+            follower_count,
+            Some(1),
+            "follower must converge with leader after cold store is attached"
+        );
+
+        // Stateless S3 remote reads must also be treated as uncertain on a miss under strict mode,
+        // returning Storage rather than a deterministic cross-tenant PermissionDenied.
+        let s3_store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let s3_cfg = crate::storage::stateless_ingest::StatelessS3Config::default();
+        let mut s3_db = TrajectDb::open(DbConfig::new(dir.join("stateless_score_db")))?;
+        for q in [
+            "CREATE ROLE ta WRITE API_KEY 'sk_ta_s3'",
+            "GRANT ALL ON spans TO ta",
+            "GRANT ALL ON scores TO ta",
+            "CREATE POLICY p_ta_s3 ON spans FOR ta USING (project_id = 'ta')",
+        ] {
+            s3_db.query(q)?;
+        }
+        s3_db.attach_stateless_s3(Arc::new(
+            crate::storage::stateless_ingest::StatelessS3ServerEngine::new(s3_store, s3_cfg, None)?,
+        ));
+        let mut s3_scores = vec![EvalScore {
+            score_id: "sc_s3_miss".into(),
+            trace_id: TraceId::new_random(),
+            span_id: None,
+            name: "accuracy".into(),
+            value_num: Some(0.5),
+            value_bool: None,
+            value_cat: None,
+            source: ScoreSource::Heuristic,
+            evaluator_version: "v1".into(),
+            rationale: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            created_ns: old_ns + 20_000,
+            version_ns: 1,
+        }];
+        let s3_err = s3_db
+            .validate_score_write_scope_with_trace_mode(&mut s3_scores, Some("ta"), true)
+            .expect_err("stateless_s3 miss under strict mode must return Storage");
+        assert!(
+            matches!(s3_err, DbError::Storage(_)),
+            "expected Storage for uncertain stateless_s3 miss, got {s3_err:?}"
+        );
+
+        drop(s3_db);
+        drop(follower);
+        drop(leader);
+        drop(follower_db);
+        drop(leader_db);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn level1_shred_without_restart_then_level2_ttl_optimize_final_converges() -> Result<()> {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE, LEVEL_RETIRED_KEY_MAINTENANCE,
+        };
+        use crate::crypto::aead::{derive_key_from_secret, KeyRing};
+
+        let dir = temp_dir("l1_shred_then_l2_ttl_optimize");
+        let master = derive_key_from_secret("l1-shred-l2-opt-master");
+
+        let open_db = |sub: &str| -> Result<Arc<TrajectDb>> {
+            let mut cfg = DbConfig::new(dir.join(sub));
+            cfg.key_ring = Some(KeyRing::new(1, master));
+            Ok(Arc::new(TrajectDb::open(cfg)?))
+        };
+        let open_group = |sub: &str, node_id: u64, level: u32, db: Arc<TrajectDb>| -> Result<Arc<ShardRaftGroup>> {
+            let raft_dir = dir.join(sub);
+            let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+            fs::create_dir_all(&persist_dir)?;
+            fs::write(
+                persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(level),
+            )?;
+            let mut rcfg = ShardRaftConfig::new(0, node_id, "127.0.0.1:0", HashMap::new(), raft_dir, db);
+            rcfg.apply_level_max_override = Some(LEVEL_RETIRED_KEY_MAINTENANCE);
+            ShardRaftGroup::open(rcfg)
+        };
+
+        // Initialize two identical replicas with a named-key encrypted column and a TTL on a
+        // plain timestamp column (one expired row, one live row).
+        let db_no_restart = open_db("n1_db")?;
+        let db_restarted_init = open_db("n2_db")?;
+        for db in [&db_no_restart, &db_restarted_init] {
+            db.query("CREATE ENCRYPTION KEY pii_roll FROM SECRET 'shared-rolling-key'")?;
+            db.query(
+                "CREATE TABLE events_ttl (id Int64, ts DateTime64(3), secret String ENCRYPTED WITH KEY pii_roll) ENGINE = MergeTree ORDER BY id TTL ts + INTERVAL 1 SECOND",
+            )?;
+            db.query(
+                "INSERT INTO events_ttl (id, ts, secret) VALUES (1, '2020-01-01 00:00:00.000', 'expired_secret'), (2, '2099-01-01 00:00:00.000', 'live_secret')",
+            )?;
+            db.custom_tables().flush_table("events_ttl")?;
+        }
+
+        // Apply a level-1 SHRED ENCRYPTION KEY on both replicas (simulating an old-build leader
+        // replicating SHRED at level 1 during a rolling upgrade).
+        let shred_entry_l1 = RaftLogEntry {
+            index: 1,
+            term: 1,
+            command: MultiRaftCmd::execute_ddl(1, "SHRED ENCRYPTION KEY pii_roll".into(), None)
+                .to_log_bytes(1),
+        };
+        let g1 = open_group("n1_raft", 1, 1, db_no_restart.clone())?;
+        let g2_init = open_group("n2_raft_init", 2, 1, db_restarted_init.clone())?;
+        let out_s1 = g1.apply_single_entry(&shred_entry_l1, false)?;
+        let out_s2 = g2_init.apply_single_entry(&shred_entry_l1, false)?;
+        assert!(out_s1.apply_error.is_none(), "n1 l1 shred: {:?}", out_s1.apply_error);
+        assert!(out_s2.apply_error.is_none(), "n2 l1 shred: {:?}", out_s2.apply_error);
+        assert!(db_no_restart.is_named_key_retired("pii_roll"));
+        assert!(db_restarted_init.is_named_key_retired("pii_roll"));
+
+        // Level-1 parity check: before adopting level 2, a level-1 OPTIMIZE TABLE FINAL must
+        // behave identically on both replicas (failing without projecting retired columns).
+        let opt_entry_l1 = RaftLogEntry {
+            index: 2,
+            term: 1,
+            command: MultiRaftCmd::execute_ddl(1, "OPTIMIZE TABLE events_ttl FINAL".into(), None)
+                .to_log_bytes(1),
+        };
+        let l1_opt_n1 = g1.apply_single_entry(&opt_entry_l1, true)?;
+        let l1_opt_n2 = g2_init.apply_single_entry(&opt_entry_l1, true)?;
+        assert!(
+            matches!(l1_opt_n1.apply_error, Some(AppliedEntryError::PermissionDenied(_))),
+            "n1 level-1 optimize must match dev and fail with PermissionDenied, got {:?}",
+            l1_opt_n1.apply_error
+        );
+        assert!(
+            matches!(l1_opt_n2.apply_error, Some(AppliedEntryError::PermissionDenied(_))),
+            "n2 level-1 optimize must match dev and fail with PermissionDenied, got {:?}",
+            l1_opt_n2.apply_error
+        );
+
+        // Replica N2 restarts (loading initial_retired_named_keys from durable ledger); Replica N1
+        // stays open without restarting.
+        drop(g2_init);
+        drop(db_restarted_init);
+        let db_restarted = open_db("n2_db")?;
+        let g2 = open_group("n2_raft_l2", 2, LEVEL_RETIRED_KEY_MAINTENANCE, db_restarted.clone())?;
+
+        // Now a level-2 OPTIMIZE TABLE events_ttl FINAL runs on BOTH replicas.
+        let opt_entry_l2 = RaftLogEntry {
+            index: 3,
+            term: 1,
+            command: MultiRaftCmd::execute_ddl(1, "OPTIMIZE TABLE events_ttl FINAL".into(), None)
+                .to_log_bytes(LEVEL_RETIRED_KEY_MAINTENANCE),
+        };
+        let out_n1 = g1.apply_single_entry(&opt_entry_l2, true)?;
+        let out_n2 = g2.apply_single_entry(&opt_entry_l2, true)?;
+        assert!(
+            out_n1.apply_error.is_none(),
+            "non-restarted replica must succeed on level-2 TTL OPTIMIZE FINAL: {:?}",
+            out_n1.apply_error
+        );
+        assert!(
+            out_n2.apply_error.is_none(),
+            "restarted replica must succeed on level-2 TTL OPTIMIZE FINAL: {:?}",
+            out_n2.apply_error
+        );
+
+        let rows_n1 = db_no_restart.query("SELECT id FROM events_ttl ORDER BY id")?.rows;
+        let rows_n2 = db_restarted.query("SELECT id FROM events_ttl ORDER BY id")?.rows;
+        assert_eq!(rows_n1, vec![vec![JsonValue::Int(2)]]);
+        assert_eq!(rows_n1, rows_n2, "restarted and non-restarted replicas must agree");
+
+        drop(g1);
+        drop(g2);
+        drop(db_no_restart);
+        drop(db_restarted);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn propose_precheck_tracks_effective_apply_level_during_adoption() -> Result<()> {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE, LEVEL_REPLICATED_KMS_SHRED,
+            LEVEL_STRICT_SCORE_TRACE_RLS,
+        };
+        use crate::crypto::aead::{derive_key_from_secret, KeyRing};
+        use crate::model::eval::{EvalScore, ScoreSource};
+
+        let dir = temp_dir("propose_effective_level_adoption");
+        let mut cfg = DbConfig::new(dir.join("db"));
+        cfg.key_ring = Some(KeyRing::new(1, derive_key_from_secret("adopt-precheck-master")));
+        let db = Arc::new(TrajectDb::open(cfg)?);
+        for q in [
+            "CREATE ENCRYPTION KEY pii_adopt",
+            "CREATE ROLE ta WRITE API_KEY 'sk_ta_adopt'",
+            "GRANT ALL ON spans TO ta",
+            "GRANT ALL ON scores TO ta",
+            "CREATE POLICY p_ta_adopt ON spans FOR ta USING (project_id = 'ta')",
+        ] {
+            db.query(q)?;
+        }
+
+        // Open a 2-node shard recorded at active level 1 with max override 2, elect node 1 as
+        // leader, and append an unapplied `AdoptApplyLevel { level: 2 }` entry so
+        // `active_apply_level == 1` while `effective_apply_level() == 2`.
+        let raft_dir = dir.join("raft");
+        let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+        fs::create_dir_all(&persist_dir)?;
+        fs::write(
+            persist_dir.join(APPLY_LEVEL_STATE_FILE),
+            encode_apply_level_state(1),
+        )?;
+        let mut rcfg = ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::from([(2, "127.0.0.1:1".into())]),
+            raft_dir,
+            db.clone(),
+        );
+        rcfg.apply_level_max_override = Some(LEVEL_REPLICATED_KMS_SHRED);
+        let group = ShardRaftGroup::open(rcfg)?;
+        {
+            let mut rt = group.runtime.lock().unwrap();
+            rt.node.role = RaftRole::Leader;
+            rt.node.current_term = 2;
+            let adopt_bytes = MultiRaftCmd::AdoptApplyLevel {
+                level: LEVEL_REPLICATED_KMS_SHRED,
+            }
+            .to_log_bytes(LEVEL_REPLICATED_KMS_SHRED);
+            let adopt_idx = rt.node.propose(adopt_bytes)?;
+            rt.apply_level_proposed = Some((LEVEL_REPLICATED_KMS_SHRED, adopt_idx, 2));
+            assert_eq!(rt.active_apply_level, 1);
+            assert_eq!(rt.effective_apply_level(), LEVEL_REPLICATED_KMS_SHRED);
+        }
+
+        // During adoption (active == 1, effective == 2):
+        // 1. Score write targeting an unknown trace under active span RLS MUST be refused by the
+        //    strict pre-check instead of slipping past a lenient pre-check into a level-2 entry.
+        let bad_score = EvalScore {
+            score_id: "sc_adopt_unknown".into(),
+            trace_id: TraceId::new_random(),
+            span_id: None,
+            name: "quality".into(),
+            value_num: Some(0.5),
+            value_bool: None,
+            value_cat: None,
+            source: ScoreSource::Heuristic,
+            evaluator_version: "v1".into(),
+            rationale: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            created_ns: 1_780_000_000_000_000_000,
+            version_ns: 1,
+        };
+        let score_err = group
+            .propose_cmd_local(
+                MultiRaftCmd::from_scores_scoped(2, &[bad_score], Some("ta".into()), None),
+                None,
+            )
+            .expect_err("unknown-trace score must fail strict pre-check during level-2 adoption");
+        assert!(
+            matches!(score_err, DbError::PermissionDenied(_)),
+            "expected PermissionDenied from strict pre-check, got {score_err:?}"
+        );
+        assert_eq!(LEVEL_STRICT_SCORE_TRACE_RLS, LEVEL_REPLICATED_KMS_SHRED);
+
+        // 2. SHRED ENCRYPTION KEY MUST be accepted during level-2 adoption (not refused with
+        //    non-retryable InvalidArgument) and stamped at level 2.
+        let (idx, term, _) = group
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(2, "SHRED ENCRYPTION KEY pii_adopt".into(), None),
+                None,
+            )?
+            .expect("leader accepted SHRED during level-2 adoption");
+        assert_eq!(term, 2);
+        let rt = group.runtime.lock().unwrap();
+        let entry = rt
+            .node
+            .log
+            .iter()
+            .find(|e| e.index == idx)
+            .expect("SHRED log entry present");
+        let parsed = parse_json_bytes(&entry.command)?;
+        assert_eq!(
+            parsed
+                .get(crate::cluster::apply_level::APPLY_LEVEL_LOG_KEY)
+                .and_then(|v| v.as_u64()),
+            Some(u64::from(LEVEL_REPLICATED_KMS_SHRED)),
+            "SHRED proposed during adoption must be stamped at level 2"
+        );
+
+        drop(rt);
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]
