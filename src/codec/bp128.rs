@@ -1745,10 +1745,13 @@ impl Bp128CachedMeta {
         })
     }
 
-    /// Approximate heap footprint in bytes (for cache accounting).
+    /// Approximate heap footprint in bytes (for cache accounting, including Vec capacity).
     #[inline]
     pub fn heap_bytes(&self) -> usize {
-        self.blocks.len().saturating_mul(std::mem::size_of::<Bp128BlockMeta>())
+        self.blocks
+            .capacity()
+            .max(self.blocks.len())
+            .saturating_mul(std::mem::size_of::<Bp128BlockMeta>())
     }
 
     #[inline]

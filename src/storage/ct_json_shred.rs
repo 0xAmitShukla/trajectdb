@@ -2414,6 +2414,8 @@ impl CustomTableStore {
             entries,
             blocks,
             None,
+            Vec::new(),
+            Vec::new(),
             kr.as_ref(),
         )?;
 

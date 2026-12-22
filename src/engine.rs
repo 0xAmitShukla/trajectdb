@@ -4731,9 +4731,7 @@ impl TrajectDb {
                     key_ring.clone(),
                 )?;
                 ct.set_retired_named_keys(initial_retired_named_keys);
-                if config.block_cache_bytes == 0 {
-                    ct.set_block_cache_capacity_bytes(0);
-                }
+                ct.set_block_cache_capacity_bytes(config.block_cache_bytes);
                 Arc::new(ct)
             } else {
                 let ct = CustomTableStore::open_with_keyring_profile_and_retired_keys(
@@ -4743,9 +4741,7 @@ impl TrajectDb {
                     &wal_replay_retired_named_keys,
                     initial_retired_named_keys,
                 )?;
-                if config.block_cache_bytes == 0 {
-                    ct.set_block_cache_capacity_bytes(0);
-                }
+                ct.set_block_cache_capacity_bytes(config.block_cache_bytes);
                 Arc::new(ct)
             }
         } else {
@@ -4756,9 +4752,7 @@ impl TrajectDb {
                 &wal_replay_retired_named_keys,
                 initial_retired_named_keys,
             )?;
-            if config.block_cache_bytes == 0 {
-                ct.set_block_cache_capacity_bytes(0);
-            }
+            ct.set_block_cache_capacity_bytes(config.block_cache_bytes);
             // A local table or segment written before a restart may never have reached the
             // object store, so the timed publisher must publish once more (`TRA-392`).
             if !read_only && config.object_store_primary && effective_cold_store.is_some() {
@@ -4766,6 +4760,10 @@ impl TrajectDb {
             }
             Arc::new(ct)
         };
+        crate::storage::custom_tables::configure_ct_heavy_scan_memory_budget(
+            config.max_query_memory_bytes,
+            config.block_cache_bytes,
+        );
         // Record in the catalog any flush that only a table directory shows (a crash between a
         // flush's manifest and its catalog record, or a flush by an earlier release). Only the
         // holder of the data directory lock writes; read-only openers share the directory.
