@@ -416,9 +416,11 @@ const DICT_FDBP_CANONICAL_VALID_FLAGS: u8 = DICT_FDBP_FLAG_HAS_NULLS
     | DICT_FDBP_FLAG_DICT_BYTES_LEN
     | DICT_FDBP_FLAG_HAS_COUNTS
     | DICT_FDBP_FLAG_HAS_TRIGRAM;
-const DICT_FDBP_V2_HDR_BYTES: usize = 25;
+const DICT_FDBP_V2_HDR_BYTES: usize = 29;
 const DICT_FDBP_V2_NUM_SUPERBLOCKS: usize = 16;
-const DICT_FDBP_V2_SB_DIR_BYTES: usize = 1 + DICT_FDBP_V2_NUM_SUPERBLOCKS * 8;
+const DICT_FDBP_V2_SB_DIR_BYTES: usize = 1 + DICT_FDBP_V2_NUM_SUPERBLOCKS * 8 + 4;
+const DICT_FDBP_MAX_DICT_ENTRIES: usize = 1_048_576;
+const FDBP_TRIGRAM_HDR_ALL_ASCII_BIT: u32 = 1u32 << 31;
 const DICT_FDBP_V2_LENS_MIN_DICT: usize = 256;
 const DICT_FDBP_TRIGRAM_MIN_DICT: usize = 256;
 const DICT_FDBP_MAX_TRIGRAMS: usize = 131_072;
@@ -620,17 +622,33 @@ impl FdbpV2Header {
         let tri_sec_len = u32::from_le_bytes(body_prefix[13..17].try_into().unwrap()) as usize;
         let counts_sec_len = u32::from_le_bytes(body_prefix[17..21].try_into().unwrap()) as usize;
         let dict_sec_len = u32::from_le_bytes(body_prefix[21..25].try_into().unwrap()) as usize;
-        let (sec_start, lens_sec_len) = if has_char_lens {
+        let (sec_start, lens_sec_len, hdr_crc_off) = if has_char_lens {
             if body_prefix.len() < DICT_FDBP_V2_HDR_BYTES + 4 {
                 return Err(DbError::Corruption(
                     "truncated FDBP V2 lens_sec_len header".into(),
                 ));
             }
             let l = u32::from_le_bytes(body_prefix[25..29].try_into().unwrap()) as usize;
-            (DICT_FDBP_V2_HDR_BYTES + 4, l)
+            (DICT_FDBP_V2_HDR_BYTES + 4, l, 29usize)
         } else {
-            (DICT_FDBP_V2_HDR_BYTES, 0usize)
+            (DICT_FDBP_V2_HDR_BYTES, 0usize, 25usize)
         };
+        let stored_hdr_crc =
+            u32::from_le_bytes(body_prefix[hdr_crc_off..hdr_crc_off + 4].try_into().unwrap());
+        if crc32c(&body_prefix[..hdr_crc_off]) != stored_hdr_crc {
+            return Err(DbError::Corruption("FDBP V2 header CRC32C mismatch".into()));
+        }
+        if dict_len > DICT_FDBP_MAX_DICT_ENTRIES
+            || dict_unpacked_len > MAX_CTSEG_BLOCK_UNCOMPRESSED_BYTES
+            || dict_len
+                .checked_mul(4)
+                .is_none_or(|min_unpacked| min_unpacked > dict_unpacked_len)
+            || (dict_len == 0 && dict_unpacked_len != 0)
+        {
+            return Err(DbError::Corruption(format!(
+                "FDBP V2 dict_len {dict_len} / unpacked {dict_unpacked_len} out of bounds"
+            )));
+        }
         let lens_start = sec_start;
         let tri_start = lens_start
             .checked_add(lens_sec_len)
@@ -673,10 +691,23 @@ impl FdbpV2Header {
     }
 }
 
+#[inline]
+fn bytes_safe_for_ci_ascii_trigram(bytes: &[u8]) -> bool {
+    if bytes.is_ascii() {
+        return true;
+    }
+    let Ok(s) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    !s.chars()
+        .any(|c| !c.is_ascii() && c.to_lowercase().any(|lc| lc.is_ascii()))
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct FdbpTrigramIndex {
     keys: Vec<u32>,
     masks: Vec<u64>,
+    all_ascii: bool,
 }
 
 impl FdbpTrigramIndex {
@@ -692,8 +723,10 @@ impl FdbpTrigramIndex {
             return Self {
                 keys: Vec::new(),
                 masks: Vec::new(),
+                all_ascii: true,
             };
         }
+        let all_ascii = dict.iter().all(|b| bytes_safe_for_ci_ascii_trigram(b));
         let chunk_size = dict.len().div_ceil(64).max(1);
         let mut tri_map: CtFastHashMap<u32, u64> = HashMap::with_hasher(CtBuildHasher::default());
         for (idx, &bytes) in dict.iter().enumerate() {
@@ -714,7 +747,11 @@ impl FdbpTrigramIndex {
             keys.push(k);
             masks.push(m);
         }
-        Self { keys, masks }
+        Self {
+            keys,
+            masks,
+            all_ascii,
+        }
     }
 
     #[inline]
@@ -726,7 +763,7 @@ impl FdbpTrigramIndex {
         // `to_ascii_lowercase()`, so return conservative `u64::MAX` for zero false negatives.
         // For case-sensitive queries, exact bytes must match verbatim and `to_ascii_lowercase()`
         // is deterministic per byte (leaving >= 0x80 bytes unchanged).
-        if case_insensitive && !needle.is_ascii() {
+        if case_insensitive && (!needle.is_ascii() || !self.all_ascii) {
             return u64::MAX;
         }
         let mut mask = u64::MAX;
@@ -751,7 +788,9 @@ impl FdbpTrigramIndex {
         if bytes.len() < 4 {
             return Err(DbError::Corruption("truncated FDBP trigram count".into()));
         }
-        let num_tri = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+        let raw_hdr = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        let all_ascii = (raw_hdr & FDBP_TRIGRAM_HDR_ALL_ASCII_BIT) != 0;
+        let num_tri = (raw_hdr & !FDBP_TRIGRAM_HDR_ALL_ASCII_BIT) as usize;
         if num_tri > DICT_FDBP_MAX_TRIGRAMS {
             return Err(DbError::Corruption(format!(
                 "FDBP trigram count {num_tri} exceeds cap {DICT_FDBP_MAX_TRIGRAMS}"
@@ -779,7 +818,14 @@ impl FdbpTrigramIndex {
             masks.push(u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap()));
             pos += 8;
         }
-        Ok((Self { keys, masks }, total))
+        Ok((
+            Self {
+                keys,
+                masks,
+                all_ascii,
+            },
+            total,
+        ))
     }
 }
 
@@ -806,7 +852,8 @@ fn skip_fdbp_canonical_extras(
             .checked_add(4)
             .filter(|&e| e <= body.len())
             .ok_or_else(|| DbError::Corruption("truncated FDBP trigram header".into()))?;
-        let num_tri = u32::from_le_bytes(body[pos..len_end].try_into().unwrap()) as usize;
+        let num_tri = (u32::from_le_bytes(body[pos..len_end].try_into().unwrap())
+            & !FDBP_TRIGRAM_HDR_ALL_ASCII_BIT) as usize;
         if num_tri > DICT_FDBP_MAX_TRIGRAMS {
             return Err(DbError::Corruption(format!(
                 "FDBP trigram count {num_tri} exceeds cap {DICT_FDBP_MAX_TRIGRAMS}"
@@ -824,19 +871,26 @@ fn skip_fdbp_canonical_extras(
 }
 
 fn compress_fdbp_section(raw: &[u8], zlevel: i32, allow_zstd: bool) -> Vec<u8> {
+    let checksum = crc32c(raw);
     if allow_zstd && raw.len() >= 128 && let Ok(z) = zstd::bulk::compress(raw, zlevel)
-        && z.len().saturating_add(5) < raw.len().saturating_add(1)
+        && z.len().saturating_add(9) < raw.len().saturating_add(5)
     {
-        let mut out = Vec::with_capacity(5 + z.len());
-        out.push(1u8);
+        let mut out = Vec::with_capacity(9 + z.len());
+        out.push(3u8);
         out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
         out.extend_from_slice(&z);
+        out.extend_from_slice(&checksum.to_le_bytes());
         return out;
     }
-    let mut out = Vec::with_capacity(1 + raw.len());
-    out.push(0u8);
+    let mut out = Vec::with_capacity(5 + raw.len());
+    out.push(2u8);
     out.extend_from_slice(raw);
+    out.extend_from_slice(&checksum.to_le_bytes());
     out
+}
+
+fn fdbp_section_is_checksummed(sec: &[u8]) -> bool {
+    matches!(sec.first().copied(), Some(2 | 3))
 }
 
 fn decompress_fdbp_section(sec: &[u8], max_raw_bytes: usize) -> Result<Vec<u8>> {
@@ -867,6 +921,43 @@ fn decompress_fdbp_section(sec: &[u8], max_raw_bytes: usize) -> Result<Vec<u8>> 
                     "FDBP V2 zstd section len {} != expected {raw_len}",
                     out.len()
                 )));
+            }
+            Ok(out)
+        }
+        2 => {
+            if sec.len() < 5 {
+                return Err(DbError::Corruption("truncated FDBP V2 checksummed raw section".into()));
+            }
+            let payload = &sec[1..sec.len() - 4];
+            if payload.len() > max_raw_bytes {
+                return Err(DbError::Corruption("FDBP V2 raw section exceeds cap".into()));
+            }
+            let stored = u32::from_le_bytes(sec[sec.len() - 4..].try_into().unwrap());
+            if crc32c(payload) != stored {
+                return Err(DbError::Corruption("FDBP V2 raw section CRC32C mismatch".into()));
+            }
+            Ok(payload.to_vec())
+        }
+        3 => {
+            if sec.len() < 9 {
+                return Err(DbError::Corruption("truncated FDBP V2 checksummed zstd section".into()));
+            }
+            let raw_len = u32::from_le_bytes(sec[1..5].try_into().unwrap()) as usize;
+            if raw_len > max_raw_bytes {
+                return Err(DbError::Corruption(format!(
+                    "FDBP V2 zstd section raw_len {raw_len} exceeds cap {max_raw_bytes}"
+                )));
+            }
+            let stored = u32::from_le_bytes(sec[sec.len() - 4..].try_into().unwrap());
+            let out = zstd_decompress_bounded(&sec[5..sec.len() - 4], raw_len)?;
+            if out.len() != raw_len {
+                return Err(DbError::Corruption(format!(
+                    "FDBP V2 zstd section len {} != expected {raw_len}",
+                    out.len()
+                )));
+            }
+            if crc32c(&out) != stored {
+                return Err(DbError::Corruption("FDBP V2 zstd section CRC32C mismatch".into()));
             }
             Ok(out)
         }
@@ -965,9 +1056,15 @@ fn decode_front_coded_dict_to_flat(
     dict_len: usize,
     expected_packed_bytes: usize,
 ) -> Result<(Vec<u8>, Vec<u32>)> {
-    if expected_packed_bytes > MAX_CTSEG_BLOCK_UNCOMPRESSED_BYTES {
+    if dict_len > DICT_FDBP_MAX_DICT_ENTRIES
+        || expected_packed_bytes > MAX_CTSEG_BLOCK_UNCOMPRESSED_BYTES
+        || dict_len
+            .checked_mul(4)
+            .is_none_or(|min_u| min_u > expected_packed_bytes)
+        || dict_len.saturating_mul(2) > fc.len()
+    {
         return Err(DbError::Corruption(
-            "FDBP front-coded dict unpacked size exceeds cap".into(),
+            "FDBP front-coded dict length/size exceeds bounds".into(),
         ));
     }
     let data_cap = expected_packed_bytes.saturating_sub(dict_len.saturating_mul(4));
@@ -1022,6 +1119,12 @@ fn decode_front_coded_dict_to_flat(
 }
 
 fn decode_fdbp_varint_counts(raw: &[u8], dict_len: usize) -> Result<Vec<u32>> {
+    if dict_len > DICT_FDBP_MAX_DICT_ENTRIES || dict_len > raw.len() {
+        return Err(DbError::Corruption(format!(
+            "FDBP V2 counts dict_len {dict_len} exceeds raw bytes {}",
+            raw.len()
+        )));
+    }
     let mut counts = Vec::with_capacity(dict_len);
     let mut pos = 0usize;
     for _ in 0..dict_len {
@@ -1188,6 +1291,8 @@ fn encode_v2_dict_superblocks(dict: &[&[u8]], dict_zlevel: i32, allow_zstd: bool
     for &ul in &raw_unpacked_lens {
         out.extend_from_slice(&ul.to_le_bytes());
     }
+    let dir_crc = crc32c(&out[..1 + DICT_FDBP_V2_NUM_SUPERBLOCKS * 8]);
+    out.extend_from_slice(&dir_crc.to_le_bytes());
     for p in payloads {
         out.extend_from_slice(&p);
     }
@@ -1207,6 +1312,14 @@ fn parse_v2_sb_dir(
             "unsupported FDBP V2 superblock count {}",
             dir[0]
         )));
+    }
+    let dir_body_len = 1 + DICT_FDBP_V2_NUM_SUPERBLOCKS * 8;
+    let stored_dir_crc =
+        u32::from_le_bytes(dir[dir_body_len..dir_body_len + 4].try_into().unwrap());
+    if crc32c(&dir[..dir_body_len]) != stored_dir_crc {
+        return Err(DbError::Corruption(
+            "FDBP V2 superblock directory CRC32C mismatch".into(),
+        ));
     }
     let mut comp_lens = [0u32; DICT_FDBP_V2_NUM_SUPERBLOCKS];
     let mut raw_unpacked_lens = [0u32; DICT_FDBP_V2_NUM_SUPERBLOCKS];
@@ -1303,6 +1416,15 @@ fn decode_v2_dict_sec_to_flat(
             "FDBP V2 superblock dict unpacked size exceeds cap".into(),
         ));
     }
+    if dict_len > DICT_FDBP_MAX_DICT_ENTRIES
+        || dict_len
+            .checked_mul(4)
+            .is_none_or(|min_u| min_u > dict_unpacked_len)
+    {
+        return Err(DbError::Corruption(
+            "FDBP V2 superblock dict_len exceeds bounds".into(),
+        ));
+    }
     let (comp_lens, raw_unpacked_lens) =
         parse_v2_sb_dir(dict_sec, dict_sec.len(), dict_unpacked_len)?;
     let data_cap = dict_unpacked_len.saturating_sub(dict_len.saturating_mul(4));
@@ -1359,10 +1481,13 @@ fn decode_v2_lens_section(
     has_byte_len: bool,
     has_char_len: bool,
 ) -> Result<(Vec<u32>, Option<Vec<u32>>)> {
+    if dict_len > DICT_FDBP_MAX_DICT_ENTRIES {
+        return Err(DbError::Corruption("FDBP V2 lens dict_len exceeds cap".into()));
+    }
     let max_raw = 1usize.saturating_add(dict_len.saturating_mul(10).max(32));
     let raw = decompress_fdbp_section(sec, max_raw)?;
-    if raw.is_empty() {
-        return Err(DbError::Corruption("empty FDBP V2 lens section".into()));
+    if raw.is_empty() || dict_len > raw.len().saturating_sub(1) {
+        return Err(DbError::Corruption("invalid FDBP V2 lens section length".into()));
     }
     let all_ascii = match raw[0] {
         0 => false,
@@ -1435,9 +1560,13 @@ fn build_fdbp_trigram_section(dict: &[&[u8]], allow_zstd: bool) -> Option<Vec<u8
     let chunk_size = dict.len().div_ceil(64).max(1);
     let mut tri_map: CtFastHashMap<u32, u64> =
         HashMap::with_capacity_and_hasher(4096, CtBuildHasher::default());
+    let mut all_ascii = true;
     let mut prev_in_chunk: &[u8] = &[];
     let mut cur_chunk = usize::MAX;
     for (idx, &bytes) in dict.iter().enumerate() {
+        if all_ascii && !bytes_safe_for_ci_ascii_trigram(bytes) {
+            all_ascii = false;
+        }
         let c = (idx / chunk_size).min(63);
         let bit = 1u64 << c;
         let start_pos = if c == cur_chunk {
@@ -1477,7 +1606,13 @@ fn build_fdbp_trigram_section(dict: &[&[u8]], allow_zstd: bool) -> Option<Vec<u8
     let mut entries: Vec<(u32, u64)> = tri_map.into_iter().collect();
     entries.sort_unstable_by_key(|&(k, _)| k);
     let mut raw = Vec::with_capacity(4 + entries.len() * 12);
-    raw.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    let hdr_word = (entries.len() as u32)
+        | if all_ascii {
+            FDBP_TRIGRAM_HDR_ALL_ASCII_BIT
+        } else {
+            0
+        };
+    raw.extend_from_slice(&hdr_word.to_le_bytes());
     for &(k, _) in &entries {
         raw.extend_from_slice(&k.to_le_bytes());
     }
@@ -1605,7 +1740,17 @@ fn inflate_inner_zstd_ct_block(raw: &[u8], row_count: usize) -> Result<Vec<u8>> 
             Vec::new()
         };
 
-        // 4. Tail: [num_tiles: u32][tile_minmax: num_tiles*8][null_bm?][bp_stream]
+        // 4. Tail: [num_tiles: u32][tile_minmax: num_tiles*8][null_bm?][bp_stream][tail_crc32c: u32]
+        if body.len() < hdr_end.saturating_add(8) {
+            return Err(DbError::Corruption("truncated FDBP V2 tail".into()));
+        }
+        let body_no_tail_crc = &body[..body.len() - 4];
+        let stored_tail_crc =
+            u32::from_le_bytes(body[body.len() - 4..].try_into().unwrap());
+        if crc32c(&body_no_tail_crc[hdr_end..]) != stored_tail_crc {
+            return Err(DbError::Corruption("FDBP V2 tail CRC32C mismatch".into()));
+        }
+        let body = body_no_tail_crc;
         let mut tpos = hdr_end;
         let nt_end = tpos
             .checked_add(4)
@@ -13233,6 +13378,9 @@ struct TableState {
     next_seg_id: u64,
     next_seq: u64,
     flushed_through_seq: u64,
+    /// Uncommitted staged bulk segments (`seg_id -> start_seq`), preventing `flushed_through_seq`
+    /// from advancing past an earlier-reserved segment that finishes out of order.
+    pending_staged_start_seqs: BTreeMap<u64, u64>,
     /// Whether the table's catalog record is known to hold a flushed sequence above 1, the
     /// signal that holds the table unavailable when its directory is missing at open
     /// (`missing_table_dir_reason`). `false` only costs one more catalog record at the next
@@ -13309,6 +13457,7 @@ impl TableState {
             next_seg_id: next_seg_id.max(1),
             next_seq: next_seq.max(1),
             flushed_through_seq: flushed_through_seq.max(1),
+            pending_staged_start_seqs: BTreeMap::new(),
             catalog_records_flush: false,
             clean_deduped: effective_clean,
             applied_raft_indices: BTreeMap::new(),
@@ -16786,11 +16935,6 @@ impl CustomTableStore {
             state.clean_deduped && state.memtable.is_empty()
         };
         let max_end_seq = staged.iter().map(|s| s.end_seq).max().unwrap_or(0);
-        let new_flushed_through_seq = if state.memtable.is_empty() {
-            state.flushed_through_seq.max(max_end_seq)
-        } else {
-            state.flushed_through_seq
-        };
         let mut active_seg_ids: Vec<u64> = state.segments.iter().map(|s| s.seg_id).collect();
         let mut wal_commits: Vec<WalSegmentCommit> = Vec::with_capacity(staged.len());
         let mut committed_ids: Vec<u64> = Vec::with_capacity(staged.len());
@@ -16816,11 +16960,27 @@ impl CustomTableStore {
         state.wal_frames = state.wal_frames.saturating_add(1);
         state.wal_bytes = state.wal_bytes.saturating_add(wal_written);
 
-        // Once the WAL batch commit frame is durable, mark all staged segments committed so
-        // `Drop` will never delete segments that crash recovery will replay from the WAL.
+        // Once the WAL batch commit frame is durable, mark all staged segments committed and
+        // atomically promote `seg_NNNNNN.ctseg.staging` (+ sidecars) to their final names.
         for s in &mut staged {
             s.committed = true;
+            let final_path = promote_staged_segment_files(&table_dir, s.seg_id)?;
+            s.seg_path = final_path.clone();
+            if let Some(meta) = s.meta.as_mut() {
+                meta.path = final_path.clone();
+                meta.source = CtsegSource::Local(final_path);
+            }
+            state.pending_staged_start_seqs.remove(&s.seg_id);
         }
+        let _ = crate::storage::kernel_io::sync_dir(&table_dir);
+
+        let new_flushed_through_seq = if !state.memtable.is_empty() {
+            state.flushed_through_seq
+        } else if let Some(&min_pending_start) = state.pending_staged_start_seqs.values().min() {
+            state.flushed_through_seq.max(min_pending_start)
+        } else {
+            state.flushed_through_seq.max(max_end_seq)
+        };
 
         let new_manifest = TableManifest {
             active_seg_ids,
@@ -16878,11 +17038,6 @@ impl CustomTableStore {
             // MergeTree segment is strictly sorted by `schema.order_by`: preserve `clean_deduped`!
             state.clean_deduped && state.memtable.is_empty()
         };
-        let new_flushed_through_seq = if state.memtable.is_empty() {
-            state.flushed_through_seq.max(staged.end_seq)
-        } else {
-            state.flushed_through_seq
-        };
         let mut active_seg_ids: Vec<u64> = state.segments.iter().map(|s| s.seg_id).collect();
         active_seg_ids.push(staged.seg_id);
         active_seg_ids.sort_unstable();
@@ -16904,6 +17059,21 @@ impl CustomTableStore {
             state.wal_bytes = state.wal_bytes.saturating_add(wal_written);
             staged.committed = true;
         }
+        let final_path = promote_staged_segment_files(&staged.table_dir, staged.seg_id)?;
+        let _ = crate::storage::kernel_io::sync_dir(&staged.table_dir);
+        staged.seg_path = final_path.clone();
+        if let Some(meta) = staged.meta.as_mut() {
+            meta.path = final_path.clone();
+            meta.source = CtsegSource::Local(final_path);
+        }
+        state.pending_staged_start_seqs.remove(&staged.seg_id);
+        let new_flushed_through_seq = if !state.memtable.is_empty() {
+            state.flushed_through_seq
+        } else if let Some(&min_pending_start) = state.pending_staged_start_seqs.values().min() {
+            state.flushed_through_seq.max(min_pending_start)
+        } else {
+            state.flushed_through_seq.max(staged.end_seq)
+        };
         let new_manifest = TableManifest {
             active_seg_ids,
             next_seg_id: state.next_seg_id,
@@ -17024,6 +17194,7 @@ impl CustomTableStore {
             let start_seq = state.next_seq;
             let end_seq = start_seq.saturating_add(row_count as u64);
             state.next_seq = end_seq;
+            state.pending_staged_start_seqs.insert(seg_id, start_seq);
             let table_dir = self.table_dir(&actual_table);
             (
                 actual_table,
@@ -17938,7 +18109,7 @@ impl CustomTableStore {
         }
         let chosen_pgm = select_best_pgm_index(&pgm_candidates, built_pgms);
 
-        let seg_path = ctseg_path_in(&table_dir, seg_id);
+        let seg_path = ctseg_staging_path_in(&table_dir, seg_id);
         let meta = write_ctseg_from_encoded_blocks_opt(
             &seg_path,
             &schema,
@@ -21049,6 +21220,7 @@ impl CustomTableStore {
         let global_bp128_done = total_cand_segs >= 2
             && sorted_tail_pin_col_idx.is_none()
             && !pred_plan.is_empty()
+            && !ct_int_expr_legacy()
             && !pred_plan.has_extra()
             && (1..=1024).contains(&limit)
             && is_declared_int_or_datetime(&ord_def.col_type)
@@ -23033,7 +23205,7 @@ impl CustomTableStore {
             || aggs
                 .iter()
                 .any(|a| matches!(a, CustomFastAgg::CountDistinctCol(_)));
-        // Tighter memory reservation for bounded-memory CB2-B engines so concurrent zero-row-scan
+        // Tighter memory reservation for bounded-memory dictionary-header engines so concurrent zero-row-scan
         // dict-counts (`64 MiB`) and 2-pass `PartitionedDupFilter` (`256 MiB`) queries don't over-reserve
         // multi-GiB scratch budgets while still participating in `CtHeavyScanGate`!
         let est_mem_override = if having.is_none()
@@ -23433,6 +23605,43 @@ impl CustomTableStore {
                             };
                             let ci = col_idx_by_low[&c.to_ascii_lowercase()];
                             let cid = eff_schema.columns[ci].col_id;
+                            let mut wrap_safe = true;
+                            for seg in &state.segments {
+                                if seg.row_count == 0 {
+                                    continue;
+                                }
+                                let Some(ce) = seg.cols_by_id.get(&cid) else {
+                                    wrap_safe = false;
+                                    break;
+                                };
+                                if ce.non_null_count == 0 {
+                                    continue;
+                                }
+                                let Some((mn, mx)) = ce.zone_map.as_ref().and_then(|zm| match *zm {
+                                    ZoneMapRange::Int { min, max } => Some((min, max)),
+                                    ZoneMapRange::UInt { min, max } => {
+                                        i64::try_from(min).ok().zip(i64::try_from(max).ok())
+                                    }
+                                    _ => None,
+                                }) else {
+                                    wrap_safe = false;
+                                    break;
+                                };
+                                let ok = if sign < 0 {
+                                    mn.checked_neg().and_then(|v| v.checked_add(k)).is_some()
+                                        && mx.checked_neg().and_then(|v| v.checked_add(k)).is_some()
+                                } else {
+                                    mn.checked_add(k).is_some() && mx.checked_add(k).is_some()
+                                };
+                                if !ok {
+                                    wrap_safe = false;
+                                    break;
+                                }
+                            }
+                            if !wrap_safe {
+                                meta_ok = false;
+                                break;
+                            }
                             let Some((sum_i128, nn)) = get_cts1_col_total(cid) else {
                                 meta_ok = false;
                                 break;
@@ -23467,6 +23676,43 @@ impl CustomTableStore {
                             };
                             let ci = col_idx_by_low[&c.to_ascii_lowercase()];
                             let cid = eff_schema.columns[ci].col_id;
+                            let mut wrap_safe = true;
+                            for seg in &state.segments {
+                                if seg.row_count == 0 {
+                                    continue;
+                                }
+                                let Some(ce) = seg.cols_by_id.get(&cid) else {
+                                    wrap_safe = false;
+                                    break;
+                                };
+                                if ce.non_null_count == 0 {
+                                    continue;
+                                }
+                                let Some((mn, mx)) = ce.zone_map.as_ref().and_then(|zm| match *zm {
+                                    ZoneMapRange::Int { min, max } => Some((min, max)),
+                                    ZoneMapRange::UInt { min, max } => {
+                                        i64::try_from(min).ok().zip(i64::try_from(max).ok())
+                                    }
+                                    _ => None,
+                                }) else {
+                                    wrap_safe = false;
+                                    break;
+                                };
+                                let ok = if sign < 0 {
+                                    mn.checked_neg().and_then(|v| v.checked_add(k)).is_some()
+                                        && mx.checked_neg().and_then(|v| v.checked_add(k)).is_some()
+                                } else {
+                                    mn.checked_add(k).is_some() && mx.checked_add(k).is_some()
+                                };
+                                if !ok {
+                                    wrap_safe = false;
+                                    break;
+                                }
+                            }
+                            if !wrap_safe {
+                                meta_ok = false;
+                                break;
+                            }
                             let Some((sum_i128, nn)) = get_cts1_col_total(cid) else {
                                 meta_ok = false;
                                 break;
@@ -23949,7 +24195,7 @@ impl CustomTableStore {
         let has_ctidx_pred =
             !preds.is_empty() && active_segs.iter().any(|s| !s.text_indexes.is_empty());
 
-        // CB2-B Zero-Row-Scan Pre-Prefetch Fast Paths (run BEFORE `maybe_prefetch_segment_columns_for_scan`
+        // Zero-Row-Scan Pre-Prefetch Fast Paths (run BEFORE `maybe_prefetch_segment_columns_for_scan`
         // so cold queries with `dict_entry_counts()` skip prefetching/reading BP128 row codes!):
         // 1. Engine 2 (`Q20`): Single-column `LIKE` / `NOT LIKE` / `<> ''` ungrouped `COUNT(*)`.
         if having.is_none()
@@ -24023,7 +24269,7 @@ impl CustomTableStore {
             note_ct_sota_fast_path_hit();
             return Ok(Some(rows));
         }
-        // 3. CB2-E Pre-Prefetch Zero-Row-Scan `Q05`: Unfiltered `COUNT(DISTINCT str_col)` via
+        // 3. Pre-Prefetch Zero-Row-Scan `Q05`: Unfiltered `COUNT(DISTINCT str_col)` via
         //    header-only Compact V2 front-coded dictionary partial pread + 256-way parallel radix!
         if having.is_none()
             && state.memtable.is_empty()
@@ -24061,7 +24307,7 @@ impl CustomTableStore {
             note_ct_sota_fast_path_hit();
             return Ok(Some(rows));
         }
-        // 4. CB2-C Pre-Prefetch Zero-BP128 Step-1 `Q13`: `1-Str GROUP BY + COUNT(DISTINCT int)
+        // 4. Pre-Prefetch Zero-BP128 Step-1 `Q13`: `1-Str GROUP BY + COUNT(DISTINCT int)
         //    ORDER BY COUNT(DISTINCT) DESC LIMIT K` using header-only `dict_counts` in Step 1!
         if having.is_none()
             && state.memtable.is_empty()
@@ -24540,12 +24786,14 @@ impl CustomTableStore {
                                 .filter(|&(ai, _)| ai != dist_agg_idx)
                                 .map(|(_, a)| a.clone())
                                 .collect();
-                            if let Some(other_mixed_kinds) = classify_multi_seg_mixed_aggs_ext(
-                                &other_specs,
-                                eff_schema,
-                                &col_idx_by_low,
-                            ) && let Some((rows, pgm_sk)) =
-                                execute_multi_seg_1str_mixed_with_distinct(
+                            if !ct_int_expr_legacy()
+                                && let Some(other_mixed_kinds) = classify_multi_seg_mixed_aggs_ext(
+                                    &other_specs,
+                                    eff_schema,
+                                    &col_idx_by_low,
+                                )
+                                && let Some((rows, pgm_sk)) =
+                                    execute_multi_seg_1str_mixed_with_distinct(
                                     &active_segs,
                                     eff_schema,
                                     &pred_plan,
@@ -24610,8 +24858,9 @@ impl CustomTableStore {
                 }
             }
 
-            // 1. Multi-Segment 2-Phase Unordered Early Probe (`Q17` + general `LIMIT <= 128` multi-key/multi-agg!)
-            if let Some(tk) = top_k
+            // 1. Multi-Segment 2-Phase Unordered Early Probe (general `LIMIT <= 128` multi-key/multi-agg)
+            if !ct_int_expr_legacy()
+                && let Some(tk) = top_k
                 && tk.order_by.is_empty()
                 && tk.limit >= 1
                 && tk.limit <= 128
@@ -24632,12 +24881,13 @@ impl CustomTableStore {
                     Some(self.block_cache.as_ref()),
                 )?
             {
+                note_ct_sota_fast_path_hit();
                 record_stats(pgm_sk);
                 return Ok(Some(rows));
             }
             if let Some(tk) = top_k
                 && tk.order_by.is_empty()
-                && tk.limit > 128
+                && tk.limit >= 1
                 && tk.limit <= 65_536
                 && aggs.len() == 1
                 && matches!(aggs[0], CustomFastAgg::CountStar)
@@ -25919,7 +26169,7 @@ impl CustomTableStore {
         let has_ctidx_pred =
             !preds.is_empty() && active_segs.iter().any(|s| !s.text_indexes.is_empty());
 
-        // CB2-B Engine 3 Pre-Prefetch Zero-Row-Scan Fast Path (`Q28` & general `REGEXP_REPLACE`):
+        // Pre-Prefetch Zero-Row-Scan Fast Path (`Q28` & general `REGEXP_REPLACE`):
         // Evaluates regex ONCE per unique dictionary entry using `dict_entry_counts()` (ZERO BP128
         // prefetch/I/O) and merges with exact Pigeonhole / Fagin's TA threshold pruning!
         if !has_ctidx_pred
@@ -32116,6 +32366,7 @@ impl CustomTableStore {
         state.tde_encrypted_memtable = false;
         state.shredded_memtable_col_ids.clear();
         state.segments.clear();
+        state.pending_staged_start_seqs.clear();
         state.flushed_through_seq = state.next_seq;
         state.clean_deduped = true;
         state.wal_frames = 0;
@@ -33828,6 +34079,7 @@ impl CustomTableStore {
         }
 
         state.segments = vec![new_meta];
+        state.pending_staged_start_seqs.clear();
         state.next_seg_id = next_seg_id;
         state.next_seq = next_write_seq;
         state.flushed_through_seq = next_write_seq;
@@ -35386,6 +35638,7 @@ impl CustomTableStore {
         }
 
         state.segments.extend(new_metas);
+        state.pending_staged_start_seqs.clear();
         state.next_seg_id = next_seg_id;
         state.flushed_through_seq = state.next_seq;
         state.clean_deduped = flush_clean;
@@ -35649,6 +35902,7 @@ impl CustomTableStore {
             state.record_raft_step(shard_id, raft_index, step);
         }
         state.segments = new_segments;
+        state.pending_staged_start_seqs.clear();
         state.next_seg_id = next_seg_id;
         self.block_cache.invalidate_table(table);
         state.memtable.clear();
@@ -35863,6 +36117,34 @@ fn normalize_mutated_row(
 
 fn ctseg_path_in(table_dir: &Path, seg_id: u64) -> PathBuf {
     table_dir.join(format!("seg_{seg_id:06}.ctseg"))
+}
+
+fn ctseg_staging_path_in(table_dir: &Path, seg_id: u64) -> PathBuf {
+    table_dir.join(format!("seg_{seg_id:06}.ctseg.staging"))
+}
+
+fn promote_staged_segment_files(table_dir: &Path, seg_id: u64) -> Result<PathBuf> {
+    let staging_path = ctseg_staging_path_in(table_dir, seg_id);
+    let final_path = ctseg_path_in(table_dir, seg_id);
+    if path_exists_checked(&staging_path)? {
+        fs::rename(&staging_path, &final_path)?;
+    }
+    let staging_pgm = ctseg_pgm_path(&staging_path);
+    if path_exists_checked(&staging_pgm)? {
+        fs::rename(&staging_pgm, ctseg_pgm_path(&final_path))?;
+    }
+    let staging_ctb = ctseg_ctb_path(&staging_path);
+    if path_exists_checked(&staging_ctb)? {
+        fs::rename(&staging_ctb, ctseg_ctb_path(&final_path))?;
+    }
+    Ok(final_path)
+}
+
+fn is_staged_segment_artifact(name: &str) -> bool {
+    name.starts_with("seg_")
+        && (name.ends_with(".ctseg.staging")
+            || name.ends_with(".ctseg.pgm")
+            || name.ends_with(".ctseg.ctb"))
 }
 
 fn ctseg_pgm_path(seg_path: &Path) -> PathBuf {
@@ -37529,10 +37811,22 @@ fn load_table_segments_with_wal(
         let mut active_seg_ids = m.active_seg_ids;
         let mut active_set: HashSet<u64> = active_seg_ids.iter().copied().collect();
         let mut recovered_from_wal = false;
+        let manifest_flushed_seq = m.flushed_through_seq;
         for c in wal_committed_segs {
-            if !active_set.contains(&c.seg_id)
-                && path_exists_checked(&ctseg_path_in(table_dir, c.seg_id))?
-            {
+            // Only recover WAL-committed segments strictly newer than `manifest.flushed_through_seq`
+            // so superseded segments retired by TRUNCATE, compaction, flush, or UPDATE/DELETE
+            // rewrites are NEVER resurrected after a crash.
+            if c.end_seq <= manifest_flushed_seq || active_set.contains(&c.seg_id) {
+                continue;
+            }
+            let final_p = ctseg_path_in(table_dir, c.seg_id);
+            let staging_p = ctseg_staging_path_in(table_dir, c.seg_id);
+            let has_staging = path_exists_checked(&staging_p)?;
+            let has_final = path_exists_checked(&final_p)?;
+            if has_staging || has_final {
+                if has_staging {
+                    let _ = promote_staged_segment_files(table_dir, c.seg_id)?;
+                }
                 active_set.insert(c.seg_id);
                 active_seg_ids.push(c.seg_id);
                 max_seg_id = max_seg_id.max(c.seg_id);
@@ -37542,6 +37836,7 @@ fn load_table_segments_with_wal(
             }
         }
         if recovered_from_wal {
+            let _ = crate::storage::kernel_io::sync_dir(table_dir);
             active_seg_ids.sort_unstable();
         }
         let seg_paths: Vec<(u64, PathBuf)> = active_seg_ids
@@ -37590,6 +37885,10 @@ fn load_table_segments_with_wal(
                     }
                     continue;
                 }
+                if is_staged_segment_artifact(s) {
+                    let _ = remove_file_if_exists(&entry.path());
+                    continue;
+                }
                 if let Some(id) = parse_seg_id_from_filename(s)
                     .or_else(|| parse_pgm_seg_id_from_filename(s))
                     .or_else(|| parse_ctb_seg_id_from_filename(s))
@@ -37601,8 +37900,35 @@ fn load_table_segments_with_wal(
             }
         }
     } else {
-        let mut found: Vec<(u64, PathBuf)> = Vec::new();
+        // Fresh table (no manifest yet): promote ONLY WAL-committed staged segments, then sweep
+        // any uncommitted `*.ctseg.staging` artifacts so a crash before the WAL commit frame
+        // leaves zero visible rows.
+        let mut promoted_any = false;
+        let mut wal_clean = true;
+        for c in wal_committed_segs {
+            let staging_p = ctseg_staging_path_in(table_dir, c.seg_id);
+            if path_exists_checked(&staging_p)? {
+                let _ = promote_staged_segment_files(table_dir, c.seg_id)?;
+                promoted_any = true;
+            }
+            wal_clean = wal_clean && c.clean_deduped;
+            flushed_seq = flushed_seq.max(c.end_seq);
+            max_seg_id = max_seg_id.max(c.seg_id);
+        }
+        if promoted_any {
+            let _ = crate::storage::kernel_io::sync_dir(table_dir);
+        }
         for entry in &dir_entries {
+            if let Some(s) = entry.file_name().to_str()
+                && is_staged_segment_artifact(s)
+            {
+                let _ = remove_file_if_exists(&entry.path());
+            }
+        }
+        let fresh_entries: Vec<fs::DirEntry> = fs::read_dir(table_dir)?
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let mut found: Vec<(u64, PathBuf)> = Vec::new();
+        for entry in &fresh_entries {
             let fname = entry.file_name();
             if let Some(s) = fname.to_str() {
                 if s.contains(".corrupt.") {
@@ -37631,6 +37957,19 @@ fn load_table_segments_with_wal(
             flushed_seq = flushed_seq.max(meta.next_write_seq);
         }
         segments.extend(metas);
+        if promoted_any {
+            clean_deduped = wal_clean;
+            let recovered_manifest = TableManifest {
+                active_seg_ids: found.iter().map(|(id, _)| *id).collect(),
+                next_seg_id: max_seg_id.saturating_add(1).max(1),
+                flushed_through_seq: flushed_seq,
+                clean_deduped,
+                applied_raft_indices: applied_raft_indices.clone(),
+                applied_raft_steps: applied_raft_steps.clone(),
+                applied_op_ids: applied_op_ids.clone(),
+            };
+            write_table_manifest(table_dir, table_name, &recovered_manifest, key_ring)?;
+        }
     }
 
     Ok((
@@ -41288,10 +41627,12 @@ where
         let mut codes: Vec<u32> = Vec::with_capacity(n);
         let mut has_nulls = false;
         let mut null_bm: Vec<u8> = Vec::new();
+        let mut non_null_count: usize = 0;
         let mut dict_ok = true;
 
         for i in 0..n {
             if let Some(bytes) = get(i) {
+                non_null_count += 1;
                 if let Some(&code) = dict_map.get(bytes) {
                     codes.push(code);
                 } else {
@@ -41331,6 +41672,9 @@ where
             }
         }
 
+        if dict_ok && non_null_count >= 256 && dict.len() >= (non_null_count.saturating_mul(95) / 100) {
+            dict_ok = false;
+        }
         if dict_ok && !dict.is_empty() {
             // Lexicographically sort the dictionary so code == lex_rank for O(1) per-tile range pruning!
             // Sort contiguous `(first_16_bytes_be, old_code)` prefix keys to avoid pointer-chasing
@@ -41455,10 +41799,35 @@ where
                 };
 
             let null_len = if has_nulls { bitmap_len } else { 0 };
+            if !ctseg_compact_v2_write_allowed() {
+                let v1_body_len =
+                    5 + dict_unpacked_len + 4 + num_tiles * 8 + null_len + bp_stream.len();
+                if v1_body_len < MAX_CTSEG_BLOCK_UNCOMPRESSED_BYTES {
+                    let mut buf = Vec::with_capacity(1 + v1_body_len);
+                    buf.push(COL_ENC_DICT_STR_FDBP);
+                    buf.push(u8::from(has_nulls) | DICT_FDBP_FLAG_LEX_SORTED);
+                    buf.extend_from_slice(&(dict.len() as u32).to_le_bytes());
+                    for &b in &dict {
+                        buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                        buf.extend_from_slice(b);
+                    }
+                    buf.extend_from_slice(&(num_tiles as u32).to_le_bytes());
+                    for &(mn, mx) in &tile_minmax {
+                        buf.extend_from_slice(&mn.to_le_bytes());
+                        buf.extend_from_slice(&mx.to_le_bytes());
+                    }
+                    if has_nulls {
+                        buf.extend_from_slice(&null_bm);
+                    }
+                    buf.extend_from_slice(&bp_stream);
+                    return buf;
+                }
+            }
             let v2_hdr_bytes = DICT_FDBP_V2_HDR_BYTES + if use_char_lens { 4 } else { 0 };
             let hdr_only_end =
                 v2_hdr_bytes + lens_sec.len() + tri_sec.len() + counts_sec.len() + dict_sec.len();
-            let total_body_len = hdr_only_end + 4 + num_tiles * 8 + null_len + bp_payload.len();
+            let total_body_len =
+                hdr_only_end + 4 + num_tiles * 8 + null_len + bp_payload.len() + 4;
             let total_inflated_est = 10
                 + dict_unpacked_len
                 + dict.len() * 4
@@ -41468,7 +41837,8 @@ where
                 + null_len
                 + bp_stream.len();
 
-            if u32::try_from(dict_unpacked_len).is_ok()
+            if ctseg_compact_v2_write_allowed()
+                && u32::try_from(dict_unpacked_len).is_ok()
                 && u32::try_from(hdr_only_end).is_ok()
                 && total_body_len < MAX_CTSEG_BLOCK_UNCOMPRESSED_BYTES
                 && total_inflated_est <= MAX_CTSEG_BLOCK_UNCOMPRESSED_BYTES
@@ -41500,11 +41870,16 @@ where
                 buf.extend_from_slice(&(dict_sec.len() as u32).to_le_bytes());
                 if use_char_lens {
                     buf.extend_from_slice(&(lens_sec.len() as u32).to_le_bytes());
+                }
+                let hdr_crc = crc32c(&buf[1..]);
+                buf.extend_from_slice(&hdr_crc.to_le_bytes());
+                if use_char_lens {
                     buf.extend_from_slice(&lens_sec);
                 }
                 buf.extend_from_slice(tri_sec);
                 buf.extend_from_slice(&counts_sec);
                 buf.extend_from_slice(&dict_sec);
+                let tail_start_buf = buf.len();
                 buf.extend_from_slice(&(num_tiles as u32).to_le_bytes());
                 for &(mn, mx) in &tile_minmax {
                     buf.extend_from_slice(&mn.to_le_bytes());
@@ -41514,6 +41889,8 @@ where
                     buf.extend_from_slice(&null_bm);
                 }
                 buf.extend_from_slice(&bp_payload);
+                let tail_crc = crc32c(&buf[tail_start_buf..]);
+                buf.extend_from_slice(&tail_crc.to_le_bytes());
                 return buf;
             }
         }
@@ -41672,30 +42049,42 @@ where
                     if let Ok(plain_probe) = zstd::bulk::compress(probe_tb, zstd_level)
                         && !plain_probe.is_empty()
                     {
-                        let plain_est = plain_probe.len().saturating_mul(num_tiles);
-                        let dict_sz = (sample_bytes / 8).clamp(1024, 32 * 1024);
+                        let mut best_est = plain_probe.len().saturating_mul(num_tiles);
+                        let primary_sz = (sample_bytes / 10).clamp(1024, 16 * 1024);
+                        let candidates = if primary_sz > 4 * 1024 {
+                            [primary_sz, 4 * 1024]
+                        } else {
+                            [primary_sz, 0]
+                        };
                         let mut adopted_dict_probe: Option<Vec<u8>> = None;
-                        if let Ok(dict_raw) = zstd::dict::from_samples(&dict_samples, dict_sz)
-                            && !dict_raw.is_empty()
-                            && dict_raw.len() <= 128 * 1024
-                            && let Ok(dict_comp) = zstd::bulk::compress(&dict_raw, 3)
-                            && let Ok(cdict) =
-                                zstd::dict::EncoderDictionary::try_copy(&dict_raw, zstd_level)
-                            && let Ok(mut dcomp) =
-                                zstd::bulk::Compressor::with_prepared_dictionary(&cdict)
-                            && let Ok(dict_probe) = dcomp.compress(probe_tb)
-                        {
-                            let dict_est = dict_probe
-                                .len()
-                                .saturating_mul(num_tiles)
-                                .saturating_add(dict_comp.len() + 8);
-                            if dict_est.saturating_mul(100) <= plain_est.saturating_mul(92) {
-                                trained_dict_opt = Some((
-                                    dict_raw.len() as u32,
-                                    dict_comp,
-                                    Arc::new(cdict),
-                                ));
-                                adopted_dict_probe = Some(dict_probe);
+                        for &dict_sz in &candidates {
+                            if dict_sz == 0 {
+                                continue;
+                            }
+                            if let Ok(dict_raw) = zstd::dict::from_samples(&dict_samples, dict_sz)
+                                && !dict_raw.is_empty()
+                                && dict_raw.len() <= 128 * 1024
+                                && let Ok(dict_comp) =
+                                    zstd::bulk::compress(&dict_raw, zstd_level.max(6))
+                                && let Ok(cdict) =
+                                    zstd::dict::EncoderDictionary::try_copy(&dict_raw, zstd_level)
+                                && let Ok(mut dcomp) =
+                                    zstd::bulk::Compressor::with_prepared_dictionary(&cdict)
+                                && let Ok(dict_probe) = dcomp.compress(probe_tb)
+                            {
+                                let dict_est = dict_probe
+                                    .len()
+                                    .saturating_mul(num_tiles)
+                                    .saturating_add(dict_comp.len() + 8);
+                                if dict_est < best_est {
+                                    best_est = dict_est;
+                                    trained_dict_opt = Some((
+                                        dict_raw.len() as u32,
+                                        dict_comp,
+                                        Arc::new(cdict),
+                                    ));
+                                    adopted_dict_probe = Some(dict_probe);
+                                }
                             }
                         }
                         precompressed_probe = Some((
@@ -43117,7 +43506,7 @@ impl<'a> ParsedDictStrFdbp<'a> {
         ))
     }
 
-    /// Per-dictionary-entry exact row counts (shared CB2-A/CB2-B API contract).
+    /// Per-dictionary-entry exact row counts (FDBP header API contract).
     /// Returns `Some(&[u32])` when populated (enabling zero-row-scan Top-K / LIKE / REGEX),
     /// or `None` on legacy segments without stored counts.
     #[inline]
@@ -43125,7 +43514,7 @@ impl<'a> ParsedDictStrFdbp<'a> {
         self.dict_counts.as_deref().map(Vec::as_slice)
     }
 
-    /// 64-bit bitmask of dictionary chunks that may contain `needle` (shared CB2-A/CB2-B API
+    /// 64-bit bitmask of dictionary chunks that may contain `needle` (FDBP header API
     /// contract). Conservative fallback returns `u64::MAX` when trigram index is absent or
     /// non-applicable (e.g. `< 3` bytes or Unicode case-insensitive folding).
     #[inline]
@@ -43239,7 +43628,7 @@ impl<'a> ParsedDictStrFdbp<'a> {
     }
 
     /// Test helper populating `dict_counts` and optional real 64-chunk `FdbpTrigramIndex` so
-    /// CB2-B unit tests exercise BOTH the zero-row-scan fast path AND fallback paths.
+    /// Dictionary-header unit tests exercise BOTH the zero-row-scan fast path AND fallback paths.
     #[cfg(test)]
     pub(super) fn with_test_counts_and_trigrams(
         mut self,
@@ -49400,10 +49789,22 @@ mod ctseg_tile_index_tests {
             let aad = format!("ctseg:dir:tz_tde:{seg_id}");
             let plain = dir_kr.decrypt(aad.as_bytes(), sealed).unwrap();
             let used = decode_ctseg_directory_entries(&plain).unwrap().1;
-            assert!(
-                parse_ctseg_directory_trailers(&plain[used..]).0.is_none(),
-                "TDE directories carry no CTX1 tile-index trailer"
-            );
+            let (ctx1_opt, cts1_opt) = parse_ctseg_directory_trailers(&plain[used..]);
+            assert!(ctx1_opt.is_none(), "TDE directories carry no CTX1 tile-index trailer");
+            if used < plain.len() {
+                let cts1_slice = cts1_opt.expect(
+                    "TDE directory trailing bytes must be strictly a valid CTS1 stats trailer",
+                );
+                assert_eq!(
+                    cts1_slice,
+                    &plain[used..],
+                    "TDE directory trailing bytes must be strictly a valid CTS1 stats trailer"
+                );
+                assert!(
+                    decode_ctseg_int_stats_trailer(cts1_slice).is_some(),
+                    "TDE directory CTS1 trailer must decode with valid CRC32C"
+                );
+            }
         }
         // With the master key the typed scan reads TDE segments; there is no tile index, so no
         // tile is skipped. The row reader agrees.
@@ -62466,8 +62867,11 @@ fn filter_raw_block_into_surviving(
         }
         COL_ENC_DICT_STR_FDBP => {
             let parsed = ParsedDictStrFdbp::parse(body, row_count)?;
-            let (bits_opt, bounds_opt, contig_opt, empty) =
-                dict_fdbp_match_bitset(&parsed, ops, all_is_not_null);
+            let (bits_opt, bounds_opt, contig_opt, empty) = if ct_int_expr_legacy() {
+                dict_str_match_bitset(&parsed.dict, ops, all_is_not_null)
+            } else {
+                dict_fdbp_match_bitset(&parsed, ops, all_is_not_null)
+            };
             let mut next = Vec::with_capacity(if !empty { cap_hint } else { 0 });
             if empty {
                 *surviving = Some(next);
@@ -63745,7 +64149,13 @@ fn bind_dict_pred_group(
     bool,
 ) {
     match view {
-        CtBlockView::DictStrFdbp(d) => dict_fdbp_match_bitset(d, ops, all_is_not_null),
+        CtBlockView::DictStrFdbp(d) => {
+            if ct_int_expr_legacy() {
+                dict_str_match_bitset(&d.dict, ops, all_is_not_null)
+            } else {
+                dict_fdbp_match_bitset(d, ops, all_is_not_null)
+            }
+        }
         CtBlockView::DictStr(d) => dict_str_match_bitset(&d.dict, ops, all_is_not_null),
         _ => (None, None, None, false),
     }
@@ -68296,7 +68706,7 @@ thread_local! {
 /// Record that a columnar SOTA fast path engaged on the current thread (used by parity tests to
 /// verify non-vacuous fast-path execution and replicated-apply stand-down).
 #[inline]
-pub(super) fn note_ct_sota_fast_path_hit() {
+pub(crate) fn note_ct_sota_fast_path_hit() {
     CT_SOTA_FAST_PATH_HITS.with(|c| c.set(c.get().saturating_add(1)));
 }
 
@@ -68310,6 +68720,23 @@ pub fn ct_sota_fast_path_hits() -> u64 {
 /// a pool worker for such a caller. Int64 `+`, `-` and `*` inside custom-table `SUM` and `AVG`
 /// fast paths then keep the earlier rule (exact 128-bit, no wrap at Int64), so an entry that an
 /// earlier release committed applies the same way on every replica and binary version.
+/// Returns `true` when `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` is enabled (`1` or `true`).
+#[inline]
+fn ct_preserve_downgrade_enabled() -> bool {
+    std::env::var_os("TRAJECTDB_RAFT_PRESERVE_DOWNGRADE").is_some_and(|v| {
+        let s = v.to_string_lossy();
+        s == "1" || s.eq_ignore_ascii_case("true")
+    })
+}
+
+/// Returns `true` when flushing new segments may emit Compact V2 dictionary encoding.
+/// Disabled inside replicated apply or when `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE=1` so rolling
+/// upgrades and in-place rollbacks to `v1.12.0` keep canonical V1 dictionary encoding.
+#[inline]
+fn ctseg_compact_v2_write_allowed() -> bool {
+    !ct_int_expr_legacy() && !ct_preserve_downgrade_enabled()
+}
+
 pub(crate) fn ct_int_expr_legacy() -> bool {
     CT_INT_EXPR_LEGACY.with(std::cell::Cell::get)
         || crate::engine::in_replicated_apply()
@@ -75879,7 +76306,7 @@ fn execute_segment_vectorized_agg(
     // Fast path A: Filtered ungrouped COUNT(*) -> direct contiguous SIMD LIKE/NOT LIKE counter
     // (zero bitmask allocation!) OR pure parallel bitmask popcount with PGM + trigram tile skip!
     if count_star_only {
-        // CB2-B Engine 2 per-segment hook: zero-row-scan `COUNT(*)` over `DictStrFdbp`
+        // Per-segment hook: zero-row-scan `COUNT(*)` over `DictStrFdbp`
         // `dict_entry_counts()` + `trigram_candidate_chunk_mask()` (handles single-segment and
         // mixed-encoding tables!).
         if pgm_row_window.is_none()
@@ -86925,9 +87352,17 @@ fn try_multi_seg_unordered_limit_2phase_probe(
     key_ring: Option<&KeyRing>,
     block_cache: Option<&CtBlockCache>,
 ) -> Result<Option<(Vec<(Vec<JsonValue>, Vec<JsonValue>)>, u64)>> {
-    if k_lim == 0 || k_lim > 128 || group_col_indices.is_empty() || pred_plan.has_extra() {
+    if ct_int_expr_legacy()
+        || k_lim == 0
+        || k_lim > 128
+        || group_col_indices.is_empty()
+        || pred_plan.has_extra()
+    {
         return Ok(None);
     }
+    ct_query_check()?;
+    let mut probe_mem = CtMemGuard::current();
+    probe_mem.reserve(k_lim.saturating_mul(256))?;
     // Validate every aggregate is a standard mergeable column/star aggregate.
     let mut agg_col_indices: Vec<Option<usize>> = Vec::with_capacity(aggs.len());
     for agg in aggs {
@@ -86980,35 +87415,22 @@ fn try_multi_seg_unordered_limit_2phase_probe(
     // Phase 1: Discover up to `candidate_pool` distinct full group keys (staying within the same
     // segment + `EXTRA_CAND_ROW_BUDGET` once `k_lim` keys are reached!) and accumulate exact prefix
     // aggs. When `.ctb`-eligible integer group columns exist across `>= 2` segments, collecting a
-    // small candidate pool (`(k_lim * 8).clamp(32, 256)`) lets `.ctb` selectivity ranking pick the
-    // `k_lim` keys with the smallest cross-segment union instead of accidentally picking a
-    // ubiquitous key present in every segment!
-    let has_bloom_eligible_int_group_col = !aggs.is_empty()
-        && active_segs.len() >= 2
-        && group_col_indices.iter().any(|&ci| {
-            let cdef = &schema.columns[ci];
-            is_int_bloom_col_type(&cdef.col_type)
-                && !cdef.col_type.is_temporal()
-                && cdef.encryption.is_none()
-        });
-    let candidate_pool: usize = if has_bloom_eligible_int_group_col {
-        k_lim.saturating_mul(8).clamp(32, 256)
-    } else {
-        k_lim
-    };
-    const EXTRA_CAND_ROW_BUDGET: usize = 4096;
+    // Deterministically collect the first `k_lim` distinct keys so the returned group set never
+    // depends on whether `.ctb` bloom sidecar files are present; `.ctb` bloom filters are used
+    // solely for exact Phase-2 segment pruning.
+    let candidate_pool: usize = k_lim;
 
     let mut discovered_keys: Vec<Vec<CtCanonicalKey>> = Vec::with_capacity(candidate_pool);
     let mut key_to_slot: CtFastHashMap<Vec<CtCanonicalKey>, usize> =
         HashMap::with_capacity_and_hasher(candidate_pool, CtBuildHasher::default());
     let mut prefix_accs: Vec<Vec<CtGlobalAcc>> = Vec::with_capacity(candidate_pool);
     let mut reached_limit = false;
-    let mut rows_after_k_lim = 0usize;
     let mut stop_seg_idx = active_segs.len();
     let mut stop_row_exclusive = 0usize;
     let mut p1_pgm_skipped = 0u64;
 
     'phase1: for (seg_idx, &seg) in active_segs.iter().enumerate() {
+        ct_query_check()?;
         let Some(prep) = prepare_segment_raw_for_multi_agg(
             seg,
             schema,
@@ -87159,15 +87581,6 @@ fn try_multi_seg_unordered_limit_2phase_probe(
                     discovered_keys.push(gkey);
                     prefix_accs.push(accs);
                     if discovered_keys.len() == candidate_pool {
-                        reached_limit = true;
-                        stop_seg_idx = seg_idx;
-                        stop_row_exclusive = row + 1;
-                        break 'phase1;
-                    }
-                }
-                if discovered_keys.len() >= k_lim {
-                    rows_after_k_lim += 1;
-                    if rows_after_k_lim >= EXTRA_CAND_ROW_BUDGET {
                         reached_limit = true;
                         stop_seg_idx = seg_idx;
                         stop_row_exclusive = row + 1;
@@ -88912,6 +89325,12 @@ fn read_dict_str_fdbp_header_only(
             && (probe[2] & DICT_FDBP_FLAG_COMPACT_V2) != 0
         {
             let v2 = FdbpV2Header::parse_prefix(&probe[2..], comp_len.saturating_sub(2))?;
+            if v2.dict_len > row_count {
+                return Err(DbError::Corruption(format!(
+                    "FDBP V2 dict_len {} exceeds segment row_count {row_count}",
+                    v2.dict_len
+                )));
+            }
             let has_nulls = v2.has_nulls;
             let lex_sorted = v2.lex_sorted;
             let has_counts = v2.has_counts;
@@ -88933,63 +89352,66 @@ fn read_dict_str_fdbp_header_only(
                 probe.extend_from_slice(&tail);
             }
             let body = &probe[2..total_needed];
-
-            let trigram_idx = if has_trigram {
-                let max_tri = 4 + DICT_FDBP_MAX_TRIGRAMS * 12;
-                let tri_raw = decompress_fdbp_section(
-                    &body[v2.tri_start..v2.tri_start + v2.tri_sec_len],
-                    max_tri,
-                )?;
-                let (idx, _) = FdbpTrigramIndex::parse_raw(&tri_raw)?;
-                Some(Arc::new(idx))
-            } else {
-                None
-            };
-            let dict_counts = if has_counts {
-                if dict_len == 0 {
-                    Some(Arc::new(Vec::new()))
+            let tri_sec = &body[v2.tri_start..v2.tri_start + v2.tri_sec_len];
+            let counts_sec = &body[v2.counts_start..v2.counts_start + v2.counts_sec_len];
+            let dict_sec = &body[v2.dict_start..v2.dict_start + v2.dict_sec_len];
+            let all_sections_checksummed = (!has_trigram || fdbp_section_is_checksummed(tri_sec))
+                && (!has_counts || dict_len == 0 || fdbp_section_is_checksummed(counts_sec))
+                && (dict_len == 0
+                    || v2.has_superblocks
+                    || fdbp_section_is_checksummed(dict_sec));
+            if all_sections_checksummed {
+                let trigram_idx = if has_trigram {
+                    let max_tri = 4 + DICT_FDBP_MAX_TRIGRAMS * 12;
+                    let tri_raw = decompress_fdbp_section(tri_sec, max_tri)?;
+                    let (idx, _) = FdbpTrigramIndex::parse_raw(&tri_raw)?;
+                    Some(Arc::new(idx))
                 } else {
-                    let max_varint = dict_len.saturating_mul(5).max(16);
-                    let varint_buf = decompress_fdbp_section(
-                        &body[v2.counts_start..v2.counts_start + v2.counts_sec_len],
-                        max_varint,
-                    )?;
-                    let mut counts = decode_fdbp_varint_counts(&varint_buf, dict_len)?;
-                    if counts.capacity() > counts.len() + (counts.len() >> 2) {
-                        counts.shrink_to_fit();
+                    None
+                };
+                let dict_counts = if has_counts {
+                    if dict_len == 0 {
+                        Some(Arc::new(Vec::new()))
+                    } else {
+                        let max_varint = dict_len.saturating_mul(5).max(16);
+                        let varint_buf = decompress_fdbp_section(counts_sec, max_varint)?;
+                        let mut counts = decode_fdbp_varint_counts(&varint_buf, dict_len)?;
+                        if counts.capacity() > counts.len() + (counts.len() >> 2) {
+                            counts.shrink_to_fit();
+                        }
+                        Some(Arc::new(counts))
                     }
-                    Some(Arc::new(counts))
+                } else {
+                    None
+                };
+                let (dict_data, dict_offsets) = decode_v2_dict_sec_to_flat(
+                    dict_sec,
+                    dict_len,
+                    v2.dict_unpacked_len,
+                    v2.has_superblocks,
+                )?;
+                let mut hdr = DictStrFdbpHeader {
+                    lex_sorted,
+                    has_nulls,
+                    dict_data,
+                    dict_offsets,
+                    dict_counts,
+                    trigram_idx,
+                    newline_codes: std::sync::OnceLock::new(),
+                };
+                hdr.shrink_excess();
+                let arc = Arc::new(hdr);
+                if let Some(cache) = cache_opt {
+                    cache.insert_dict_header(
+                        &schema.name,
+                        seg.seg_id,
+                        col_id,
+                        row_count,
+                        Arc::clone(&arc),
+                    );
                 }
-            } else {
-                None
-            };
-            let (dict_data, dict_offsets) = decode_v2_dict_sec_to_flat(
-                &body[v2.dict_start..v2.dict_start + v2.dict_sec_len],
-                dict_len,
-                v2.dict_unpacked_len,
-                v2.has_superblocks,
-            )?;
-            let mut hdr = DictStrFdbpHeader {
-                lex_sorted,
-                has_nulls,
-                dict_data,
-                dict_offsets,
-                dict_counts,
-                trigram_idx,
-                newline_codes: std::sync::OnceLock::new(),
-            };
-            hdr.shrink_excess();
-            let arc = Arc::new(hdr);
-            if let Some(cache) = cache_opt {
-                cache.insert_dict_header(
-                    &schema.name,
-                    seg.seg_id,
-                    col_id,
-                    row_count,
-                    Arc::clone(&arc),
-                );
+                return Ok(Some(arc));
             }
-            return Ok(Some(arc));
         }
     }
 
@@ -89060,7 +89482,8 @@ fn try_scan_fdbp_v2_like_superblocks_only<F>(
 where
     F: FnMut(usize, &[u8], u32),
 {
-    if seg.row_count == 0
+    if ct_int_expr_legacy()
+        || seg.row_count == 0
         || seg.tde_encrypted
         || seg.format_version == CTSEG_VERSION_V1
         || matches!(cl.kind, CompiledLikeKind::MatchAll)
@@ -89114,11 +89537,17 @@ where
         return Ok(None);
     }
     let v2 = FdbpV2Header::parse_prefix(&probe[2..], comp_len.saturating_sub(2))?;
+    if v2.dict_len > row_count {
+        return Err(DbError::Corruption(format!(
+            "FDBP V2 dict_len {} exceeds segment row_count {row_count}",
+            v2.dict_len
+        )));
+    }
     if v2.dict_len == 0 || v2.dict_sec_len < DICT_FDBP_V2_SB_DIR_BYTES {
         return Ok(None);
     }
 
-    // Read contiguous `[tri_sec][counts_sec][sb_dir(129B)]` in at most ONE `pread`!
+    // Read contiguous `[tri_sec][counts_sec][sb_dir(133B)]` in at most ONE `pread`!
     let meta_rel_start = 2 + v2.tri_start;
     let meta_rel_end = 2 + v2.dict_start + DICT_FDBP_V2_SB_DIR_BYTES;
     let meta = read_col_subrange(&mut rdr, col_entry.offset, &probe, meta_rel_start, meta_rel_end)?;
@@ -89128,6 +89557,11 @@ where
     let dir_rel = v2.dict_start - v2.tri_start;
     let dir_slice = &meta[dir_rel..dir_rel + DICT_FDBP_V2_SB_DIR_BYTES];
 
+    if !fdbp_section_is_checksummed(tri_slice)
+        || (need_counts && !fdbp_section_is_checksummed(counts_slice))
+    {
+        return Ok(None);
+    }
     let max_tri = 4 + DICT_FDBP_MAX_TRIGRAMS * 12;
     let tri_raw = decompress_fdbp_section(tri_slice, max_tri)?;
     let (tri_idx, _) = FdbpTrigramIndex::parse_raw(&tri_raw)?;
@@ -89191,8 +89625,12 @@ where
                 continue;
             }
             let rel = sb_file_offs[s] - byte_start;
+            let sb_sec = &run_bytes[rel..rel + clen];
+            if !fdbp_section_is_checksummed(sb_sec) {
+                return Ok(None);
+            }
             let fc = decompress_fdbp_section(
-                &run_bytes[rel..rel + clen],
+                sb_sec,
                 MAX_CTSEG_BLOCK_UNCOMPRESSED_BYTES,
             )?;
             let mut sb_data = Vec::with_capacity(ulen.saturating_sub(sb_range.len() * 4));
@@ -89286,7 +89724,7 @@ fn try_check_fdbp_v2_like_trigram_empty(
     key_ring: Option<&KeyRing>,
     block_cache: Option<&CtBlockCache>,
 ) -> Result<bool> {
-    if cl.negated
+    if ct_int_expr_legacy() || cl.negated
         || seg.row_count == 0
         || seg.tde_encrypted
         || seg.format_version == CTSEG_VERSION_V1
@@ -89323,6 +89761,12 @@ fn try_check_fdbp_v2_like_trigram_empty(
         return Ok(false);
     }
     let v2 = FdbpV2Header::parse_prefix(&probe[2..], comp_len.saturating_sub(2))?;
+    if v2.dict_len > seg.row_count as usize {
+        return Err(DbError::Corruption(format!(
+            "FDBP V2 dict_len {} exceeds segment row_count {}",
+            v2.dict_len, seg.row_count
+        )));
+    }
     if v2.dict_len == 0 {
         return Ok(true);
     }
@@ -89333,6 +89777,9 @@ fn try_check_fdbp_v2_like_trigram_empty(
         2 + v2.tri_start,
         2 + v2.tri_start + v2.tri_sec_len,
     )?;
+    if !fdbp_section_is_checksummed(&tri_slice) {
+        return Ok(false);
+    }
     let max_tri = 4 + DICT_FDBP_MAX_TRIGRAMS * 12;
     let tri_raw = decompress_fdbp_section(&tri_slice, max_tri)?;
     let (tri_idx, _) = FdbpTrigramIndex::parse_raw(&tri_raw)?;
@@ -89362,9 +89809,15 @@ impl FdbpV2TailOwned {
             .checked_add(v2.hdr_end)
             .filter(|&s| s <= comp_len)
             .ok_or_else(|| DbError::Corruption("FDBP V2 tail offset out of range".into()))?;
-        let tail = rdr.read_range_exact(col_off + tail_start as u64, comp_len - tail_start)?;
-        if tail.len() < 4 {
-            return Err(DbError::Corruption("truncated FDBP V2 num_tiles".into()));
+        let tail_raw = rdr.read_range_exact(col_off + tail_start as u64, comp_len - tail_start)?;
+        if tail_raw.len() < 8 {
+            return Err(DbError::Corruption("truncated FDBP V2 tail".into()));
+        }
+        let stored_tail_crc =
+            u32::from_le_bytes(tail_raw[tail_raw.len() - 4..].try_into().unwrap());
+        let tail = &tail_raw[..tail_raw.len() - 4];
+        if crc32c(tail) != stored_tail_crc {
+            return Err(DbError::Corruption("FDBP V2 tail CRC32C mismatch".into()));
         }
         let num_tiles = u32::from_le_bytes(tail[0..4].try_into().unwrap()) as usize;
         let tm_bytes = num_tiles
@@ -89561,7 +90014,11 @@ fn read_dict_str_fdbp_v2_lens_and_tail_only(
     key_ring: Option<&KeyRing>,
     block_cache: Option<&CtBlockCache>,
 ) -> Result<Option<Arc<FdbpV2LensAndTailOwned>>> {
-    if seg.row_count == 0 || seg.tde_encrypted || seg.format_version == CTSEG_VERSION_V1 {
+    if ct_int_expr_legacy()
+        || seg.row_count == 0
+        || seg.tde_encrypted
+        || seg.format_version == CTSEG_VERSION_V1
+    {
         return Ok(None);
     }
     if schema
@@ -89613,6 +90070,12 @@ fn read_dict_str_fdbp_v2_lens_and_tail_only(
         return Ok(None);
     }
     let v2 = FdbpV2Header::parse_prefix(&probe[2..], comp_len.saturating_sub(2))?;
+    if v2.dict_len > seg.row_count as usize {
+        return Err(DbError::Corruption(format!(
+            "FDBP V2 dict_len {} exceeds segment row_count {}",
+            v2.dict_len, seg.row_count
+        )));
+    }
     if v2.lens_sec_len == 0 {
         return Ok(None);
     }
@@ -89623,6 +90086,9 @@ fn read_dict_str_fdbp_v2_lens_and_tail_only(
         2 + v2.lens_start,
         2 + v2.lens_start + v2.lens_sec_len,
     )?;
+    if !fdbp_section_is_checksummed(&lens_slice) {
+        return Ok(None);
+    }
     let (dict_lens, dict_char_lens) =
         decode_v2_lens_section(&lens_slice, v2.dict_len, has_byte_len, has_char_len)?;
     let empty_code = if skip_empty && !dict_lens.is_empty() && dict_lens[0] == 0 {
@@ -89652,6 +90118,7 @@ fn read_dict_str_fdbp_v2_lens_and_tail_only(
         },
         tail,
     });
+    note_ct_sota_fast_path_hit();
     if let Some(cache) = cache_opt {
         cache.insert_v2_lens_tail(
             &schema.name,
@@ -93743,6 +94210,12 @@ fn execute_multi_seg_1str_mixed_with_distinct(
     key_ring: Option<&KeyRing>,
     block_cache: Option<&CtBlockCache>,
 ) -> Result<Option<(Vec<(Vec<JsonValue>, Vec<JsonValue>)>, u64)>> {
+    if ct_int_expr_legacy() {
+        return Ok(None);
+    }
+    ct_query_check()?;
+    let mixed_mem = CtAtomicMemGuard::current();
+    mixed_mem.reserve(MULTI_SEG_SHARDS * 4096)?;
     let n_other = final_other_kinds.len();
     type MixedDistGroup = (Vec<MixedExtAcc>, CompactI64Set);
     type MixedDistShard = (FlatArenaStrMap<usize>, Vec<MixedDistGroup>);
@@ -96475,8 +96948,11 @@ fn execute_multi_seg_shape_b_1str(
     key_ring: Option<&KeyRing>,
     block_cache: Option<&CtBlockCache>,
 ) -> Result<Option<(Vec<(Vec<JsonValue>, Vec<JsonValue>)>, u64)>> {
+    if ct_int_expr_legacy() {
+        return Ok(None);
+    }
     let total_rows = total_active_rows(active_segs);
-    // CB2-B Engine 1: Exact Top-K Threshold Merge for `GROUP BY <str> ORDER BY COUNT(*) DESC LIMIT K`
+    // Exact Top-K Threshold Merge for `GROUP BY <str> ORDER BY COUNT(*) DESC LIMIT K`
     // over `DictStrFdbp` segments (uses `dict_entry_counts()` when available, or fast local
     // `Vec<u32>` code counting fallback before Fagin's TA merge!).
     if expr_key.is_none()
@@ -97931,7 +98407,7 @@ fn classify_multi_seg_mixed_aggs(
     Some(out)
 }
 
-/// Radix Engine 5 (Wave-2 1-Int Single-Sum/Avg Radix — `TPC-H Q18` Slayer!):
+/// Radix Engine 5 (1-Int Single-Sum/Avg Radix — `TPC-H Q18` Slayer!):
 /// Lock-free 2-pass radix hash aggregation for `GROUP BY int_col` with a single
 /// `SUM(Float64|Int64)` or `AVG(Float64|Int64)` and optional pushed-down `CtAggHaving` + `CtAggTopK`.
 /// - Pass 1: 128-row bulk unpack of key & value blocks + 1-entry run-length pre-aggregation
@@ -100047,12 +100523,15 @@ fn execute_multi_seg_shape_a2_1int_inline(
     key_ring: Option<&KeyRing>,
     block_cache: Option<&CtBlockCache>,
 ) -> Result<Option<(Vec<(Vec<JsonValue>, Vec<JsonValue>)>, u64)>> {
+    if ct_int_expr_legacy() {
+        return Ok(None);
+    }
     const LOCAL_SPILL_LIMIT: usize = 131_072;
     let n_aggs = final_inline_kinds.len();
     if n_aggs == 0 {
         return Ok(None);
     }
-    // Wave-2 1-Int Single-Sum/Avg Lock-Free Radix Engine (`TPC-H Q18`: `GROUP BY l_orderkey HAVING SUM(l_quantity) > 300`)!
+    // 1-Int Single-Sum/Avg Lock-Free Radix Engine (`TPC-H Q18`: `GROUP BY l_orderkey HAVING SUM(l_quantity) > 300`)!
     if n_aggs == 1
         && matches!(
             final_inline_kinds[0],
@@ -106198,7 +106677,7 @@ fn execute_multi_seg_shape_c_2int_inline(
     block_cache: Option<&CtBlockCache>,
 ) -> Result<Option<(Vec<(Vec<JsonValue>, Vec<JsonValue>)>, u64)>> {
     let total_rows = total_active_rows(active_segs);
-    // CB2-B Engine 4: General-purpose 2-Pass Exact Duplicate-Bloom Filter for ultra-high-card
+    // Duplicate-filter engine: General-purpose 2-Pass Exact Duplicate-Bloom Filter for ultra-high-card
     // 2-int `GROUP BY (k1, k2) [COUNT(*), SUM, AVG] ORDER BY COUNT(*) DESC LIMIT K` (`Q32`/`Q31`).
     if let Some(res) = ct_topk_exact::execute_high_card_u128_topk_2pass_bloom(
         active_segs,
@@ -122585,6 +123064,73 @@ fn verify_ctseg_raw_checksums(
 /// and offline `trajectdb scrub` NEVER report healthy over a tampered custom table!
 ///
 /// Returns `true` when `cancel` was observed between tables or segments.
+/// Verify integrity of a `.ctb` split-block bloom sidecar (plaintext CRC32C or Whole-DB TDE AEAD).
+fn verify_ctseg_ctb_integrity(
+    ctb_path: &Path,
+    table_name: &str,
+    seg_id: u64,
+    key_ring: Option<&KeyRing>,
+) -> Result<()> {
+    let raw = fs::read(ctb_path)?;
+    if raw.len() > CTSEG_INT_BLOOM_MAX_FILE_BYTES {
+        return Err(DbError::Corruption(format!(
+            ".ctb sidecar size {} exceeds cap {CTSEG_INT_BLOOM_MAX_FILE_BYTES}",
+            raw.len()
+        )));
+    }
+    let plain_owned: Vec<u8>;
+    let plain: &[u8] = if let Some(kr) = key_ring.filter(|k| k.has_master_key()) {
+        let aad = format!("ctseg:ctb:{table_name}:{seg_id}");
+        plain_owned = kr.decrypt(aad.as_bytes(), &raw)?;
+        &plain_owned
+    } else {
+        &raw
+    };
+    if plain.len() < CTSEG_INT_BLOOM_HDR_BYTES {
+        return Err(DbError::Corruption("truncated .ctb header".into()));
+    }
+    if &plain[0..4] != CTSEG_INT_BLOOM_MAGIC {
+        return Err(DbError::Corruption("invalid .ctb magic".into()));
+    }
+    let version = u16::from_le_bytes(plain[4..6].try_into().unwrap());
+    if version != CTSEG_INT_BLOOM_VERSION {
+        return Err(DbError::Corruption(format!("unsupported .ctb version {version}")));
+    }
+    let col_count = u16::from_le_bytes(plain[6..8].try_into().unwrap()) as usize;
+    let stored_seg_id = u64::from_le_bytes(plain[8..16].try_into().unwrap());
+    if stored_seg_id != seg_id {
+        return Err(DbError::Corruption(format!(
+            ".ctb seg_id {stored_seg_id} != expected {seg_id}"
+        )));
+    }
+    let dir_len = col_count
+        .checked_mul(CTSEG_INT_BLOOM_DIR_ENTRY_BYTES)
+        .ok_or_else(|| DbError::Corruption(".ctb directory size overflow".into()))?;
+    let dir_end = CTSEG_INT_BLOOM_HDR_BYTES
+        .checked_add(dir_len)
+        .filter(|&e| e <= plain.len())
+        .ok_or_else(|| DbError::Corruption("truncated .ctb directory".into()))?;
+    for i in 0..col_count {
+        let off = CTSEG_INT_BLOOM_HDR_BYTES + i * CTSEG_INT_BLOOM_DIR_ENTRY_BYTES;
+        let payload_off = u32::from_le_bytes(plain[off + 4..off + 8].try_into().unwrap()) as usize;
+        let num_blocks = u32::from_le_bytes(plain[off + 8..off + 12].try_into().unwrap()) as usize;
+        let bloom_crc = u32::from_le_bytes(plain[off + 16..off + 20].try_into().unwrap());
+        let payload_len = num_blocks
+            .checked_mul(32)
+            .ok_or_else(|| DbError::Corruption(".ctb payload len overflow".into()))?;
+        let payload_end = payload_off
+            .checked_add(payload_len)
+            .filter(|&e| payload_off >= dir_end && e <= plain.len())
+            .ok_or_else(|| DbError::Corruption(".ctb payload range out of bounds".into()))?;
+        if crc32c(&plain[payload_off..payload_end]) != bloom_crc {
+            return Err(DbError::Corruption(format!(
+                ".ctb column entry {i} CRC32C mismatch"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn scrub_custom_tables_dir(
     data_dir: &Path,
     key_ring: Option<&KeyRing>,
@@ -122756,6 +123302,16 @@ pub(crate) fn scrub_custom_tables_dir(
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("segment.ctseg");
+                corruptions_found.push(format!("custom_tables/{table_name}/{part}: {err}"));
+            }
+            let ctb_path = ctseg_ctb_path(&seg_path);
+            if ctb_path.exists()
+                && let Err(err) = verify_ctseg_ctb_integrity(&ctb_path, &table_name, seg_id, key_ring)
+            {
+                let part = ctb_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("segment.ctb");
                 corruptions_found.push(format!("custom_tables/{table_name}/{part}: {err}"));
             }
         }
@@ -127794,7 +128350,7 @@ mod tests {
         bm[idx >> 3] |= 1u8 << (idx & 7);
     }
 
-    /// Wave 2 Radix Engine 1: 512/1024-Way Compact Inline-Slot Pair Radix (Tier 1 24B/40B) +
+    /// Compact Inline-Slot Pair Radix Engine: 512/1024-Way Compact Inline-Slot Pair Radix (Tier 1 24B/40B) +
     /// Tier 2 Wide `i64` Pair Radix (`Q30`, `Q31`, `Q32`, `Q40`, `Q41`) — 4-seg vs 1-seg parity
     /// with NULL keys, NULL agg values, `i64::MIN`/`i64::MAX`, `i32::MIN`/`i32::MAX`, `i128` sums,
     /// deterministic tie-breaking Top-K, and `top_k = None`.
@@ -128020,7 +128576,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Wave 2 Radix Engine 2: Disjoint Empty-String Fast Lane + 512/1024-Way Radix for
+    /// Disjoint Empty-String Fast-Lane Radix Engine: Disjoint Empty-String Fast Lane + 512/1024-Way Radix for
     /// `(1..=2 Ints, 1 Str) + CountStar` (`Q16`, `Q18`, `Q14`) — 4-seg vs 1-seg parity across
     /// `DictStrFdbp`, `TiledZstdStr`, `ExtractMinute`, wide `i64` k1, reversed `(Str, Int)` order,
     /// `i64::MIN`, NULLs, empty strings, Top-K tie-breaking, and `top_k = None`.
@@ -128243,7 +128799,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Wave 2 Radix Engine 3: Zero-Copy 256/512-Way Pointer Radix for `1-Str + CountStar`
+    /// Zero-Copy Pointer Radix Engine: Zero-Copy 256/512-Way Pointer Radix for `1-Str + CountStar`
     /// (`Q33`, `Q34`, `Q12`, `TiledZstdStr`, `DictStrFdbp`, AND mixed-encoding segments!) +
     /// Lock-Free 256/512-Way Radix for `1-Int + CountStar` (`Q15`, `Q35`).
     #[test]
@@ -128430,7 +128986,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Wave 2 Radix Engine 4: 256-Way Lock-Free L2-Resident Radix `COUNT(DISTINCT)` covering
+    /// Lock-Free L2-Resident Radix COUNT(DISTINCT) Engine: 256-Way Lock-Free L2-Resident Radix `COUNT(DISTINCT)` covering
     /// `Q04` (ungrouped int), `Q05` (ungrouped str dict & tiled), `Q08`/`Q09` (1-int grouped solo &
     /// multi-agg), `Q10`/`Q13` (1-str grouped dict & tiled), and `Q11` (2-key `(Int, Str)` AND
     /// `(Str, Int)` `COUNT(DISTINCT)`) — including all-NULL-uid zero-count groups, NULL keys,
@@ -133332,11 +133888,11 @@ mod tests {
     }
 
     #[test]
-    fn test_cb5_prefetch_segment_columns_parallel_cold_read_with_and_without_cache() {
-        let dir = temp_test_dir("cb5_prefetch_parallel_cache");
+    fn test_prefetch_prefetch_segment_columns_parallel_cold_read_with_and_without_cache() {
+        let dir = temp_test_dir("prefetch_parallel_cache");
         let store = CustomTableStore::open(&dir).unwrap();
         let schema = CustomTableSchema::new(
-            "t_cb5_cold",
+            "t_prefetch_cold",
             vec![
                 CustomColDef::new("id", CustomColType::Int64),
                 CustomColDef::new("score", CustomColType::Float64),
@@ -133363,7 +133919,7 @@ mod tests {
                 scores.push((g as f64) * 0.25 + 1.5);
                 cats.push(format!("cat_{}", i % 16));
                 urls.push(format!(
-                    "https://shop.example.org/products/seg{seg_idx}/item_{i:06x}?ref=cb5&v={}",
+                    "https://shop.example.org/products/seg{seg_idx}/item_{i:06x}?ref=pf&v={}",
                     i % 97
                 ));
                 if i % 5 == 0 {
@@ -133375,7 +133931,7 @@ mod tests {
             }
             store
                 .ingest_columnar_segment_no_wal(
-                    "t_cb5_cold",
+                    "t_prefetch_cold",
                     rows_per_seg,
                     vec![
                         (
@@ -133419,7 +133975,7 @@ mod tests {
         }
 
         let tables = store.tables.read().unwrap();
-        let st = tables.get("t_cb5_cold").unwrap();
+        let st = tables.get("t_prefetch_cold").unwrap();
         let segs: Vec<&CtsegMeta> = st.segments.iter().collect();
         assert_eq!(segs.len(), 4);
         let all_cids: Vec<u32> = st.schema.columns.iter().map(|c| c.col_id).collect();
@@ -133509,16 +134065,16 @@ mod tests {
     }
 
     #[test]
-    fn test_cb5_prefetch_segment_columns_parallel_tde_and_named_key() {
+    fn test_prefetch_prefetch_segment_columns_parallel_tde_and_named_key() {
         use crate::crypto::aead::derive_key_from_secret;
 
-        let dir = temp_test_dir("cb5_prefetch_tde");
-        let kr = KeyRing::new(1, derive_key_from_secret("cb5-tde-master-secret"));
-        kr.register_named_key("pii", derive_key_from_secret("cb5-tde-named-pii"))
+        let dir = temp_test_dir("prefetch_tde");
+        let kr = KeyRing::new(1, derive_key_from_secret("prefetch-tde-master-secret"));
+        kr.register_named_key("pii", derive_key_from_secret("prefetch-tde-named-pii"))
             .unwrap();
         let store = CustomTableStore::open_with_keyring(&dir, Some(kr.clone())).unwrap();
         let schema = CustomTableSchema::new(
-            "t_cb5_tde",
+            "t_prefetch_tde",
             vec![
                 CustomColDef::new("id", CustomColType::Int64),
                 CustomColDef::new("pub_url", CustomColType::String),
@@ -133541,7 +134097,7 @@ mod tests {
                 .collect();
             store
                 .ingest_columnar_segment_no_wal(
-                    "t_cb5_tde",
+                    "t_prefetch_tde",
                     n,
                     vec![
                         (
@@ -133571,7 +134127,7 @@ mod tests {
         }
 
         let tables = store.tables.read().unwrap();
-        let st = tables.get("t_cb5_tde").unwrap();
+        let st = tables.get("t_prefetch_tde").unwrap();
         let segs: Vec<&CtsegMeta> = st.segments.iter().collect();
         let id_cid = st.schema.columns[0].col_id;
         let pub_cid = st.schema.columns[1].col_id;
@@ -133627,11 +134183,11 @@ mod tests {
     }
 
     #[test]
-    fn test_cb5_prefetch_tiled_str_tiles_parallel_and_budget() {
-        let dir = temp_test_dir("cb5_prefetch_tiled_str");
+    fn test_prefetch_prefetch_tiled_str_tiles_parallel_and_budget() {
+        let dir = temp_test_dir("prefetch_tiled_str");
         let store = CustomTableStore::open(&dir).unwrap();
         let schema = CustomTableSchema::new(
-            "t_cb5_tiles",
+            "t_prefetch_tiles",
             vec![
                 CustomColDef::new("id", CustomColType::Int64),
                 CustomColDef::new("url", CustomColType::String),
@@ -133667,7 +134223,7 @@ mod tests {
             }
             store
                 .ingest_columnar_segment_no_wal(
-                    "t_cb5_tiles",
+                    "t_prefetch_tiles",
                     rows_per_seg,
                     vec![
                         (
@@ -133700,7 +134256,7 @@ mod tests {
         {
             let expected_tiles = 3 * 2 * rows_per_seg.div_ceil(CT_TILED_STR_DEFAULT_ROWS);
             let tables = store.tables.read().unwrap();
-            let st = tables.get("t_cb5_tiles").unwrap();
+            let st = tables.get("t_prefetch_tiles").unwrap();
             let segs: Vec<&CtsegMeta> = st.segments.iter().collect();
             let cids = [st.schema.columns[1].col_id, st.schema.columns[2].col_id];
             let cache = CtBlockCache::new(64 * 1024 * 1024);
@@ -133770,7 +134326,7 @@ mod tests {
         store.clear_block_cache();
         let cold = store
             .aggregate_columnar_fast_multi_topk(
-                "t_cb5_tiles",
+                "t_prefetch_tiles",
                 false,
                 &preds,
                 &[],
@@ -133781,7 +134337,7 @@ mod tests {
             .unwrap();
         let hot = store
             .aggregate_columnar_fast_multi_topk(
-                "t_cb5_tiles",
+                "t_prefetch_tiles",
                 false,
                 &preds,
                 &[],
@@ -133798,7 +134354,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cb5_zdf3_streamlined_dict_probe_zstd1_roundtrip_and_ratio() {
+    fn test_prefetch_zdf3_streamlined_dict_probe_zstd1_roundtrip_and_ratio() {
         // 4 tiles (131,072 rows) of realistic URL, Title, and JSON-like strings under Balanced.
         let n = CT_TILE_ROWS * 4;
         let domains = [
@@ -133932,7 +134488,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cb3a_negated_not_like_simd_and_sparse_bypass_parity() {
+    fn test_fdbp_negated_not_like_simd_and_sparse_bypass_parity() {
         let build_tile = |rows: &[Option<&[u8]>], tile_start: usize| -> (Vec<u8>, Option<Vec<u8>>) {
             let mut buf = Vec::new();
             let mut bm = vec![0u8; (tile_start + rows.len()).div_ceil(8)];
@@ -134020,7 +134576,7 @@ mod tests {
         verify_negated(&all_nulls, 0, b"google", |_| true);
 
         // End-to-end multi-tile TiledZstdStr test: dense NOT LIKE + sparse NOT LIKE bypass!
-        let dir = temp_test_dir("cb3a_not_like_e2e");
+        let dir = temp_test_dir("fdbp_not_like_e2e");
         let store = CustomTableStore::open(&dir).unwrap();
         let schema = CustomTableSchema::new(
             "t_not_like",
@@ -134159,7 +134715,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cb3a_direct_count_star_like_and_not_like_parity() {
+    fn test_fdbp_direct_count_star_like_and_not_like_parity() {
         let build_tile = |rows: &[Option<&[u8]>], tile_start: usize| -> (Vec<u8>, Option<Vec<u8>>) {
             let mut buf = Vec::new();
             let mut bm = vec![0u8; (tile_start + rows.len()).div_ceil(8)];
@@ -134235,7 +134791,7 @@ mod tests {
         verify_count(&vec![None; 64], 0, b"google");
 
         // Multi-segment E2E: single LIKE, single NOT LIKE, and multi-pred staged COUNT(*)!
-        let dir = temp_test_dir("cb3a_direct_count_e2e");
+        let dir = temp_test_dir("fdbp_direct_count_e2e");
         let store = CustomTableStore::open(&dir).unwrap();
         let schema = CustomTableSchema::new(
             "t_cnt",
@@ -134420,9 +134976,9 @@ mod tests {
     }
 
     #[test]
-    fn test_cb3a_1str_mixed_with_distinct_and_staged_like_parity() {
+    fn test_fdbp_1str_mixed_with_distinct_and_staged_like_parity() {
         for use_low_card in [false, true] {
-            let dir = temp_test_dir(&format!("cb3a_q22_parity_{use_low_card}"));
+            let dir = temp_test_dir(&format!("fdbp_q22_parity_{use_low_card}"));
             let store = CustomTableStore::open(&dir).unwrap();
             let phrase_type = if use_low_card {
                 CustomColType::LowCardinality(Box::new(CustomColType::String))
@@ -134729,8 +135285,8 @@ mod tests {
     }
 
     #[test]
-    fn test_cb3a_global_cross_seg_bp128_topk_parity() {
-        let dir = temp_test_dir("cb3a_global_topk");
+    fn test_fdbp_global_cross_seg_bp128_topk_parity() {
+        let dir = temp_test_dir("fdbp_global_topk");
         let store = CustomTableStore::open(&dir).unwrap();
         let schema = CustomTableSchema::new(
             "t_topk",
@@ -134937,8 +135493,8 @@ mod tests {
     }
 
     #[test]
-    fn test_cb3b_q32_2int_topk_ties_and_secondary_sort_parity() {
-        let dir = temp_test_dir("cb3b_q32_ties");
+    fn test_sota_agg_q32_2int_topk_ties_and_secondary_sort_parity() {
+        let dir = temp_test_dir("sota_q32_ties");
         let store = CustomTableStore::open(&dir).unwrap();
         let make_schema = |name: &str| {
             CustomTableSchema::new(
@@ -135195,7 +135751,7 @@ mod tests {
                     .aggregate_columnar_fast_multi_topk("t_mix_4", false, &[], &gcols, &aggs, Some(&tk_2key))
                     .unwrap()
                     .unwrap();
-                assert_agg_rows_parity(&format!("cb3b_q32_{g1_col}_2key_desc_{desc}"), &r4, &r1, true);
+                assert_agg_rows_parity(&format!("sota_q32_{g1_col}_2key_desc_{desc}"), &r4, &r1, true);
             }
         }
 
@@ -135204,8 +135760,8 @@ mod tests {
     }
 
     #[test]
-    fn test_cb3b_q33_q34_1str_zipfian_hot_map_and_tail_radix_conservation() {
-        let dir = temp_test_dir("cb3b_q33_q34_hot");
+    fn test_sota_agg_q33_q34_1str_zipfian_hot_map_and_tail_radix_conservation() {
+        let dir = temp_test_dir("sota_q33_q34_hot");
         let store = CustomTableStore::open(&dir).unwrap();
         let make_schema = |name: &str| {
             CustomTableSchema::new(
@@ -135293,7 +135849,7 @@ mod tests {
             .aggregate_columnar_fast_multi_topk("t4", false, &[], &["url".into()], &cs, None)
             .unwrap()
             .unwrap();
-        assert_agg_rows_parity("cb3b_q33_zipf_full", &full_4, &full_1, false);
+        assert_agg_rows_parity("sota_q33_zipf_full", &full_4, &full_1, false);
         let sum_4: i64 = full_4.iter().map(|(_, v)| v[0].as_i64().unwrap()).sum();
         assert_eq!(sum_4 as usize, total, "exact sum conservation across HotStrCountMap + tail radix");
 
@@ -135313,7 +135869,7 @@ mod tests {
             .aggregate_columnar_fast_multi_topk("t4", false, &[], &["url".into()], &cs, Some(&tk_det))
             .unwrap()
             .unwrap();
-        assert_agg_rows_parity("cb3b_q33_zipf_topk_det", &top_4, &top_1, true);
+        assert_agg_rows_parity("sota_q33_zipf_topk_det", &top_4, &top_1, true);
 
         // 3. Q34 shape: GROUP BY 1, URL ORDER BY count DESC LIMIT 10 (single sort key)
         let q34_keys = [
@@ -135343,8 +135899,8 @@ mod tests {
     }
 
     #[test]
-    fn test_cb3b_q16_q18_dict_preagg_lane1_and_lane0_parity() {
-        let dir = temp_test_dir("cb3b_q16_q18_dict_preagg");
+    fn test_sota_agg_q16_q18_dict_preagg_lane1_and_lane0_parity() {
+        let dir = temp_test_dir("sota_q16_q18_dict_preagg");
         let store = CustomTableStore::open(&dir).unwrap();
         let make_schema = |name: &str| {
             CustomTableSchema::new(
@@ -135472,7 +136028,7 @@ mod tests {
             .aggregate_columnar_fast_multi_topk("t4", false, &[], &["uid".into(), "phrase".into()], &cs, None)
             .unwrap()
             .unwrap();
-        assert_agg_rows_parity("cb3b_q16_dict_preagg_full", &q16_f4, &q16_f1, false);
+        assert_agg_rows_parity("sota_q16_dict_preagg_full", &q16_f4, &q16_f1, false);
 
         let tk_q16 = CtAggTopK {
             limit: 12,
@@ -135490,7 +136046,7 @@ mod tests {
             .aggregate_columnar_fast_multi_topk("t4", false, &[], &["uid".into(), "phrase".into()], &cs, Some(&tk_q16))
             .unwrap()
             .unwrap();
-        assert_agg_rows_parity("cb3b_q16_dict_preagg_topk", &q16_t4, &q16_t1, true);
+        assert_agg_rows_parity("sota_q16_dict_preagg_topk", &q16_t4, &q16_t1, true);
 
         // Q18: (uid, EXTRACT(MINUTE FROM ev_time), phrase) — full & deterministic Top-K
         let q18_keys = [
@@ -135506,7 +136062,7 @@ mod tests {
             .aggregate_columnar_fast_keys_topk("t4", false, &[], &q18_keys, &cs, None)
             .unwrap()
             .unwrap();
-        assert_agg_rows_parity("cb3b_q18_dict_preagg_full", &q18_f4, &q18_f1, false);
+        assert_agg_rows_parity("sota_q18_dict_preagg_full", &q18_f4, &q18_f1, false);
 
         let tk_q18 = CtAggTopK {
             limit: 12,
@@ -135525,15 +136081,15 @@ mod tests {
             .aggregate_columnar_fast_keys_topk("t4", false, &[], &q18_keys, &cs, Some(&tk_q18))
             .unwrap()
             .unwrap();
-        assert_agg_rows_parity("cb3b_q18_dict_preagg_topk", &q18_t4, &q18_t1, true);
+        assert_agg_rows_parity("sota_q18_dict_preagg_topk", &q18_t4, &q18_t1, true);
 
         drop(store);
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn test_cb3b_large_single_segment_routes_into_wave2_radix() {
-        let dir = temp_test_dir("cb3b_large_1seg_radix");
+    fn test_sota_agg_large_single_segment_routes_into_wave2_radix() {
+        let dir = temp_test_dir("sota_large_1seg_radix");
         let store = CustomTableStore::open(&dir).unwrap();
         let make_schema = |name: &str| {
             CustomTableSchema::new(
@@ -135615,7 +136171,7 @@ mod tests {
             .aggregate_columnar_fast_multi_topk("big_2seg", false, &[], &["k0".into(), "k1".into()], &cs, Some(&tk2))
             .unwrap()
             .unwrap();
-        assert_agg_rows_parity("cb3b_large_1seg_shape_c", &c1, &c2, true);
+        assert_agg_rows_parity("sota_large_1seg_shape_c", &c1, &c2, true);
 
         let tk1 = CtAggTopK {
             limit: 10,
@@ -135632,7 +136188,7 @@ mod tests {
             .aggregate_columnar_fast_multi_topk("big_2seg", false, &[], &["tag".into()], &cs, Some(&tk1))
             .unwrap()
             .unwrap();
-        assert_agg_rows_parity("cb3b_large_1seg_shape_b", &b1, &b2, true);
+        assert_agg_rows_parity("sota_large_1seg_shape_b", &b1, &b2, true);
 
         let q18_keys = [
             CustomGroupKey::Column("k0".into()),
@@ -135656,14 +136212,14 @@ mod tests {
             .aggregate_columnar_fast_keys_topk("big_2seg", false, &[], &q18_keys, &cs, Some(&tk3))
             .unwrap()
             .unwrap();
-        assert_agg_rows_parity("cb3b_large_1seg_shape_d", &d1, &d2, true);
+        assert_agg_rows_parity("sota_large_1seg_shape_d", &d1, &d2, true);
 
         drop(store);
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn test_cb3c_l1_prededup_collision_stress_and_q04_q08_q09_q13_exact_parity() {
+    fn test_l1_prededup_collision_stress_and_count_distinct_exact_parity() {
         // 1. Direct zero-false-positive collision stress on `L1I64PreDedup`, `L1PairPreDedup`,
         //    and `L1CodeUidPreDedup` (including `0`, `i64::MIN`, `i64::MAX`, and 64 distinct keys
         //    that intentionally collide on the exact same 4K slot `idx = h & 4095`!).
@@ -135999,7 +136555,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cb3c_q05_header_only_fdbp_dict_nulls_and_multi_seg_overlap() {
+    fn test_ungrouped_header_only_fdbp_dict_nulls_and_multi_seg_overlap() {
         let dir = std::env::temp_dir().join(format!(
             "trajectdb_cb3c_q05_{}_{}",
             std::process::id(),
@@ -136113,7 +136669,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cb3c_q27_fused_avg_byte_and_char_len_ascii_and_utf8_parity() {
+    fn test_fused_avg_byte_and_char_len_ascii_and_utf8_parity() {
         let dir = std::env::temp_dir().join(format!(
             "trajectdb_cb3c_q27_{}_{}",
             std::process::id(),
@@ -136126,7 +136682,7 @@ mod tests {
         let store = CustomTableStore::open(&dir).unwrap();
 
         let schema = CustomTableSchema::new(
-            "hits_q27_cb3c",
+            "hits_avg_len_test",
             vec![
                 CustomColDef::new("CounterID", CustomColType::Int32),
                 CustomColDef::new("url_tiled_ascii", CustomColType::String),
@@ -136216,7 +136772,7 @@ mod tests {
 
             store
                 .ingest_columnar_segment_no_wal(
-                    "hits_q27_cb3c",
+                    "hits_avg_len_test",
                     n,
                     vec![
                         (
@@ -136258,7 +136814,7 @@ mod tests {
         let preds_a = [CtColPred::NotEqStr("url_tiled_ascii".into(), String::new())];
         let ra = store
             .aggregate_columnar_fast_multi(
-                "hits_q27_cb3c",
+                "hits_avg_len_test",
                 false,
                 &preds_a,
                 &gkeys,
@@ -136285,7 +136841,7 @@ mod tests {
         let preds_u = [CtColPred::NotEqStr("url_tiled_utf8".into(), String::new())];
         let ru_pair = store
             .aggregate_columnar_fast_multi(
-                "hits_q27_cb3c",
+                "hits_avg_len_test",
                 false,
                 &preds_u,
                 &gkeys,
@@ -136309,7 +136865,7 @@ mod tests {
         }
         let ru_all = store
             .aggregate_columnar_fast_multi(
-                "hits_q27_cb3c",
+                "hits_avg_len_test",
                 false,
                 &preds_u,
                 &gkeys,
@@ -136342,7 +136898,7 @@ mod tests {
         let preds_f = [CtColPred::NotEqStr("url_fdbp_utf8".into(), String::new())];
         let rf = store
             .aggregate_columnar_fast_multi(
-                "hits_q27_cb3c",
+                "hits_avg_len_test",
                 false,
                 &preds_f,
                 &gkeys,
@@ -136378,7 +136934,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cb3c_q28_owned_radix_over_8k_domains_and_dict_memo_parity() {
+    fn test_regexp_replace_owned_radix_over_8k_domains_and_dict_memo_parity() {
         let dir = std::env::temp_dir().join(format!(
             "trajectdb_cb3c_q28_{}_{}",
             std::process::id(),
@@ -139709,12 +140265,12 @@ mod scan_perf_tests {
 }
 
 #[cfg(test)]
-mod ctseg_cb6_stats_and_bloom_tests {
+mod ctseg_cts1_stats_and_bloom_tests {
     use super::*;
 
-    fn cb6_tmp_dir(tag: &str) -> PathBuf {
+    fn cts1_tmp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "trajectdb_cb6_{tag}_{}_{}",
+            "trajectdb_cts1_{tag}_{}_{}",
             std::process::id(),
             now_unix_nanos()
         ));
@@ -139814,7 +140370,7 @@ mod ctseg_cb6_stats_and_bloom_tests {
 
     #[test]
     fn cts1_metadata_only_agg_exact_parity_nulls_negatives_memtable_and_legacy_compat() {
-        let dir = cb6_tmp_dir("cts1_parity");
+        let dir = cts1_tmp_dir("cts1_parity");
         let store = CustomTableStore::open(&dir).unwrap();
         store.set_memtable_max_rows(1 << 20);
 
@@ -140084,7 +140640,7 @@ mod ctseg_cb6_stats_and_bloom_tests {
 
     #[test]
     fn ctb1_multi_segment_lazy_bloom_prunes_overlapping_zonemaps_and_handles_tde_and_corruption() {
-        let dir = cb6_tmp_dir("ctb1_multi");
+        let dir = cts1_tmp_dir("ctb1_multi");
         let store = CustomTableStore::open(&dir).unwrap();
         store.set_memtable_max_rows(1 << 20);
 
@@ -140252,8 +140808,8 @@ mod ctseg_cb6_stats_and_bloom_tests {
 
     #[test]
     fn cts1_and_ctb1_work_under_whole_db_tde() {
-        let dir = cb6_tmp_dir("tde_cb6");
-        let kr = KeyRing::new(1, crate::crypto::aead::derive_key_from_secret("cb6-tde-secret"));
+        let dir = cts1_tmp_dir("tde_cts1");
+        let kr = KeyRing::new(1, crate::crypto::aead::derive_key_from_secret("cts1-tde-secret"));
         let store = CustomTableStore::open_with_keyring(&dir, Some(kr)).unwrap();
         store.set_memtable_max_rows(1 << 20);
         let schema = CustomTableSchema::new(
@@ -140319,7 +140875,7 @@ mod ctseg_cb6_stats_and_bloom_tests {
         drop(store);
 
         // Reopen with same KeyRing -> both CTS1 and TDE .ctb Bloom work!
-        let kr2 = KeyRing::new(1, crate::crypto::aead::derive_key_from_secret("cb6-tde-secret"));
+        let kr2 = KeyRing::new(1, crate::crypto::aead::derive_key_from_secret("cts1-tde-secret"));
         let store2 = CustomTableStore::open_with_keyring(&dir, Some(kr2)).unwrap();
         let res2 = store2
             .aggregate_columnar_fast_multi("tde_hits", false, &[], &[], &aggs)
@@ -140347,10 +140903,10 @@ mod ctseg_cb6_stats_and_bloom_tests {
 }
 
 #[cfg(test)]
-mod cb2_storage_compact_tests {
+mod fdbp_storage_compact_tests {
     use super::*;
 
-    fn cb2_tmp_dir(tag: &str) -> PathBuf {
+    fn fdbp_tmp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "trajectdb_cb2_{tag}_{}_{}",
             std::process::id(),
@@ -140649,9 +141205,9 @@ mod cb2_storage_compact_tests {
 
         // End-to-end header-only `pread` verification on BOTH plaintext AND Whole-DB TDE `.ctseg`!
         for use_tde in [false, true] {
-            let dir = cb2_tmp_dir(if use_tde { "fdbp_hdr_tde" } else { "fdbp_hdr_plain" });
+            let dir = fdbp_tmp_dir(if use_tde { "fdbp_hdr_tde" } else { "fdbp_hdr_plain" });
             let kr = use_tde.then(|| {
-                KeyRing::new(1, crate::crypto::aead::derive_key_from_secret("cb2-tde-key"))
+                KeyRing::new(1, crate::crypto::aead::derive_key_from_secret("fdbp-tde-key"))
             });
             let store = CustomTableStore::open_with_keyring(&dir, kr.clone()).unwrap();
             let schema = CustomTableSchema::new(
@@ -141400,7 +141956,7 @@ mod cb2_storage_compact_tests {
                 };
                 let scheme = if k.is_multiple_of(3) { "https" } else { "http" };
                 urls.push(Some(format!(
-                    "{scheme}://shop-{:03}.example.com/category/{:02}/product/{:06}?ref=cb3",
+                    "{scheme}://shop-{:03}.example.com/category/{:02}/product/{:06}?ref=cat",
                     k % 250,
                     k % 37,
                     k
@@ -141467,11 +142023,11 @@ mod cb2_storage_compact_tests {
     }
 
     #[test]
-    fn iter4b3a_v2_superblocks_partial_pread_like_and_legacy_v2_compat() {
+    fn test_v2_superblocks_partial_pread_like_and_legacy_v2_compat() {
         // Part A: Multi-segment V2_SUPERBLOCKS cold partial-pread LIKE / NOT LIKE (Q20) &
         // Wave Top-K (Q23) brute-force parity + observability verification.
         let dir = std::env::temp_dir().join(format!(
-            "tdb_iter4b3a_sb_{}_{}",
+            "tdb_v2_sb_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -141715,13 +142271,18 @@ mod cb2_storage_compact_tests {
         legacy_v2.extend_from_slice(&(tri_sec.len() as u32).to_le_bytes());
         legacy_v2.extend_from_slice(&(counts_sec.len() as u32).to_le_bytes());
         legacy_v2.extend_from_slice(&(dict_sec.len() as u32).to_le_bytes());
+        let hdr_crc = crc32c(&legacy_v2[1..]);
+        legacy_v2.extend_from_slice(&hdr_crc.to_le_bytes());
         legacy_v2.extend_from_slice(&tri_sec);
         legacy_v2.extend_from_slice(&counts_sec);
         legacy_v2.extend_from_slice(&dict_sec);
+        let tail_start = legacy_v2.len();
         legacy_v2.extend_from_slice(&1u32.to_le_bytes()); // num_tiles = 1
         legacy_v2.extend_from_slice(&0u32.to_le_bytes());
         legacy_v2.extend_from_slice(&299u32.to_le_bytes());
         legacy_v2.extend_from_slice(&bp_stream);
+        let tail_crc = crc32c(&legacy_v2[tail_start..]);
+        legacy_v2.extend_from_slice(&tail_crc.to_le_bytes());
 
         let inflated = inflate_inner_zstd_ct_block(&legacy_v2, 600).unwrap();
         let parsed = ParsedDictStrFdbp::parse(&inflated[1..], 600).unwrap();
@@ -141738,10 +142299,10 @@ mod cb2_storage_compact_tests {
     }
 
     #[test]
-    fn iter4b3b_v2_char_lens_q27_cold_ascii_and_utf8_parity() {
+    fn test_v2_char_lens_cold_ascii_and_utf8_parity() {
         for &with_utf8 in &[false, true] {
             let dir = std::env::temp_dir().join(format!(
-                "tdb_iter4b3b_lens_{with_utf8}_{}_{}",
+                "tdb_v2_lens_{with_utf8}_{}_{}",
                 std::process::id(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -141916,9 +142477,9 @@ mod cb2_storage_compact_tests {
     }
 
     #[test]
-    fn iter4b_q33_q34_pigeonhole_exact_and_spiky() {
+    fn test_1str_topk_pigeonhole_exact_and_spiky() {
         let dir = std::env::temp_dir().join(format!(
-            "tdb_iter4b_q33_q34_{}_{:?}",
+            "tdb_1str_ph_{}_{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
@@ -142105,9 +142666,9 @@ mod cb2_storage_compact_tests {
     }
 
     #[test]
-    fn iter4b_q32_q31_count1_short_circuit_exact() {
+    fn test_2key_count1_short_circuit_exact() {
         let dir = std::env::temp_dir().join(format!(
-            "tdb_iter4b_q32_q31_{}_{:?}",
+            "tdb_2key_c1_{}_{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
@@ -142368,9 +142929,9 @@ mod cb2_storage_compact_tests {
     }
 
     #[test]
-    fn iter4b_q20_q23_flat_simd_contains_cs_boundaries() {
+    fn test_flat_simd_contains_cs_boundaries() {
         let dir = std::env::temp_dir().join(format!(
-            "tdb_iter4b_q20_q23_{}_{:?}",
+            "tdb_flat_simd_{}_{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
@@ -142500,10 +143061,10 @@ mod cb2_storage_compact_tests {
     }
 
     #[test]
-    fn iter4b_q16_q18_lane0_pigeonhole_exact() {
+    fn test_multi_key_lane0_pigeonhole_exact() {
         for include_heavy_non_empty in [false, true] {
             let dir = std::env::temp_dir().join(format!(
-                "tdb_iter4b_q16_q18_{include_heavy_non_empty}_{}_{:?}",
+                "tdb_lane0_ph_{include_heavy_non_empty}_{}_{:?}",
                 std::process::id(),
                 std::thread::current().id()
             ));
@@ -142660,9 +143221,9 @@ mod cb2_storage_compact_tests {
     }
 
     #[test]
-    fn iter4c_q33_q34_mixed_fdbp_and_tiled_pigeonhole_exact() {
+    fn test_1str_mixed_fdbp_and_tiled_pigeonhole_exact() {
         let dir = std::env::temp_dir().join(format!(
-            "tdb_iter4c_q33_mixed_{}_{:?}",
+            "tdb_mixed_ph_{}_{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
@@ -142780,9 +143341,9 @@ mod cb2_storage_compact_tests {
     }
 
     #[test]
-    fn iter4f_q18_k0_cms_prefilter_exact_skewed_ties_and_nulls() {
+    fn test_multi_key_k0_cms_prefilter_exact_skewed_ties_and_nulls() {
         let dir = std::env::temp_dir().join(format!(
-            "tdb_iter4f_q18_cms_{}_{}",
+            "tdb_k0_cms_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -142941,9 +143502,9 @@ mod cb2_storage_compact_tests {
     }
 
     #[test]
-    fn iter4f_q28_two_pass_pigeonhole_having_exact_with_www_bare_and_newlines() {
+    fn test_regexp_replace_two_pass_pigeonhole_having_exact_with_www_bare_and_newlines() {
         let dir = std::env::temp_dir().join(format!(
-            "tdb_iter4f_q28_2p_{}_{}",
+            "tdb_re_2p_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -143081,9 +143642,9 @@ mod cb2_storage_compact_tests {
     }
 
     #[test]
-    fn iter4d_q28_large_host_run_with_embedded_newlines_linear_exact() {
+    fn test_regexp_replace_large_host_run_with_embedded_newlines_linear_exact() {
         let dir = std::env::temp_dir().join(format!(
-            "tdb_iter4d_q28_nl_{}_{}",
+            "tdb_re_nl_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -143215,9 +143776,9 @@ mod cb2_storage_compact_tests {
     }
 
     #[test]
-    fn iter4d_q33_fdbp_first_cms_mixed_fallback_heavy_and_spiky_exact() {
+    fn test_1str_fdbp_first_cms_mixed_fallback_heavy_and_spiky_exact() {
         let dir = std::env::temp_dir().join(format!(
-            "tdb_iter4d_q33_cms_{}_{}",
+            "tdb_fdbp_cms_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -143344,9 +143905,9 @@ mod cb2_storage_compact_tests {
     }
 
     #[test]
-    fn iter4d_q09_non_distinct_order_key_two_phase_exact_with_nulls_and_ties() {
+    fn test_1int_non_distinct_order_key_two_phase_exact_with_nulls_and_ties() {
         let dir = std::env::temp_dir().join(format!(
-            "tdb_iter4d_q09_{}_{}",
+            "tdb_2ph_cd_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -143511,9 +144072,9 @@ mod cb2_storage_compact_tests {
     }
 
     #[test]
-    fn iter4d_q14_header_pigeonhole_1int_1str_exact_with_spiky_and_null_int() {
+    fn test_header_pigeonhole_1int_1str_exact_with_spiky_and_null_int() {
         let dir = std::env::temp_dir().join(format!(
-            "tdb_iter4d_q14_{}_{}",
+            "tdb_1i1s_ph_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -143652,7 +144213,7 @@ mod cb2_storage_compact_tests {
 
     #[test]
     fn sota_fast_paths_stand_down_under_real_replicated_apply_guard() {
-        let dir = cb2_tmp_dir("sota_repl_guard");
+        let dir = fdbp_tmp_dir("sota_repl_guard");
         let store = CustomTableStore::open(&dir).unwrap();
         let schema = CustomTableSchema::new(
             "t_repl_guard",
@@ -143707,6 +144268,151 @@ mod cb2_storage_compact_tests {
             r
         };
         assert_eq!(direct, repl);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fdbp_v2_corrupt_dict_len_rejected_without_oom() {
+        let mut hdr = vec![0u8; DICT_FDBP_V2_HDR_BYTES];
+        hdr[0] = DICT_FDBP_FLAG_COMPACT_V2 | DICT_FDBP_FLAG_LEX_SORTED | DICT_FDBP_FLAG_HAS_COUNTS;
+        hdr[1..5].copy_from_slice(&u32::MAX.to_le_bytes());
+        hdr[5..9].copy_from_slice(&128u32.to_le_bytes());
+        hdr[9..13].copy_from_slice(&0u32.to_le_bytes());
+        hdr[13..17].copy_from_slice(&0u32.to_le_bytes());
+        hdr[17..21].copy_from_slice(&0u32.to_le_bytes());
+        hdr[21..25].copy_from_slice(&(DICT_FDBP_V2_HDR_BYTES as u32).to_le_bytes());
+        let crc = crc32c(&hdr[..25]);
+        hdr[25..29].copy_from_slice(&crc.to_le_bytes());
+        let err = FdbpV2Header::parse_prefix(&hdr, hdr.len()).unwrap_err();
+        assert!(
+            matches!(err, DbError::Corruption(_)),
+            "expected Corruption for oversized dict_len, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn fdbp_v2_cold_partial_readers_detect_flipped_bit_in_raw_section() {
+        let dir = fdbp_tmp_dir("v2_crc_flip");
+        let store = CustomTableStore::open(&dir).unwrap();
+        store.set_compression_profile(CompressionProfile::Fast);
+        let schema = CustomTableSchema::new(
+            "t_v2_crc",
+            vec![
+                CustomColDef::new("id", CustomColType::Int64),
+                CustomColDef::new("url", CustomColType::String),
+            ],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        );
+        store.create_table(schema.clone(), false).unwrap();
+        let mut rows = Vec::with_capacity(600);
+        for i in 0..600usize {
+            let mut r = CustomRow::new();
+            r.insert("id".into(), JsonValue::Int(i as i64));
+            r.insert(
+                "url".into(),
+                JsonValue::String(format!("https://host{:03}.example/path/{}", i % 300, i % 300)),
+            );
+            rows.push(r);
+        }
+        store.insert_rows("t_v2_crc", rows).unwrap();
+        store.flush_table("t_v2_crc").unwrap();
+        let seg_path = store.table_dir("t_v2_crc").join("seg_000001.ctseg");
+        drop(store);
+        let meta = open_ctseg_meta(&seg_path, &schema, 1, None).unwrap();
+        let url_col = schema.columns.iter().find(|c| c.name == "url").unwrap();
+        let ce = meta.cols_by_id.get(&url_col.col_id).unwrap();
+        let mut raw_file = fs::read(&seg_path).unwrap();
+        let blk_off = ce.offset as usize;
+        let v2 = FdbpV2Header::parse_prefix(
+            &raw_file[blk_off + 2..blk_off + ce.compressed_len as usize],
+            (ce.compressed_len as usize).saturating_sub(2),
+        )
+        .unwrap();
+        assert!(v2.has_trigram && v2.tri_sec_len > 6);
+        let flip_pos = blk_off + 2 + v2.tri_start + 3;
+        raw_file[flip_pos] ^= 0x01;
+        fs::write(&seg_path, &raw_file).unwrap();
+
+        let hdr_err = read_dict_str_fdbp_header_only(&meta, &schema, url_col.col_id, None, None)
+            .unwrap_err();
+        assert!(
+            matches!(hdr_err, DbError::Corruption(_)),
+            "cold header-only reader must detect flipped bit, got {hdr_err:?}"
+        );
+        let cl = CompiledLike::compile("%host001%", false, false);
+        let tri_err =
+            try_check_fdbp_v2_like_trigram_empty(&meta, &schema, url_col.col_id, &cl, None, None)
+                .unwrap_err();
+        assert!(
+            matches!(tri_err, DbError::Corruption(_)),
+            "cold trigram-empty reader must detect flipped bit, got {tri_err:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ctb_sidecar_corruption_detected_by_scrubber_and_legacy_writes_v1() {
+        let dir = fdbp_tmp_dir("ctb_scrub_and_v1");
+        let store = CustomTableStore::open(&dir).unwrap();
+        let schema = CustomTableSchema::new(
+            "t_scrub",
+            vec![
+                CustomColDef::new("uid", CustomColType::Int64),
+                CustomColDef::new("s", CustomColType::String),
+            ],
+            CustomTableEngine::MergeTree,
+            vec!["s".into()],
+        );
+        store.create_table(schema.clone(), false).unwrap();
+        let mut rows = Vec::with_capacity(600);
+        for i in 0..600usize {
+            let mut r = CustomRow::new();
+            r.insert("uid".into(), JsonValue::Int((i as i64 * 997) % 100_000));
+            r.insert("s".into(), JsonValue::String(format!("val_{:03}", i % 300)));
+            rows.push(r);
+        }
+        with_ct_int_expr_legacy_for_test(true, || {
+            store.insert_rows("t_scrub", rows.clone()).unwrap();
+            store.flush_table("t_scrub").unwrap();
+        });
+        let seg1 = store.table_dir("t_scrub").join("seg_000001.ctseg");
+        let m1 = open_ctseg_meta(&seg1, &schema, 1, None).unwrap();
+        let s_col = schema.columns.iter().find(|c| c.name == "s").unwrap();
+        let ce1 = m1.cols_by_id.get(&s_col.col_id).unwrap();
+        let mut rdr1 = m1.open_reader().unwrap();
+        let blk1 = rdr1
+            .read_range_exact(ce1.offset, ce1.compressed_len as usize)
+            .unwrap();
+        let raw1 = decompress_ctseg_block(
+            m1.format_version,
+            &blk1,
+            ce1.uncompressed_len as usize,
+            m1.row_count as usize,
+        )
+        .unwrap();
+        assert_eq!(raw1[0], COL_ENC_DICT_STR_FDBP);
+        assert_eq!(
+            raw1[1] & !0x03,
+            0,
+            "legacy/preserve-downgrade write must emit v1.12.0-compatible V1 flags, got {:#x}",
+            raw1[1]
+        );
+
+        let ctb_path = ctseg_ctb_path(&seg1);
+        if ctb_path.exists() {
+            let mut ctb_bytes = fs::read(&ctb_path).unwrap();
+            let last = ctb_bytes.len() - 1;
+            ctb_bytes[last] ^= 0xFF;
+            fs::write(&ctb_path, &ctb_bytes).unwrap();
+            let mut checked = 0usize;
+            let mut errs = Vec::new();
+            let _ = scrub_custom_tables_dir(&store.root_dir, None, &mut checked, &mut errs, None);
+            assert!(
+                errs.iter().any(|e| e.contains("seg_000001.ctb") || e.contains("CTB")),
+                "scrubber must report corrupted .ctb sidecar, got: {errs:?}"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

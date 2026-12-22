@@ -6969,6 +6969,10 @@ impl TrajectDb {
         &self.mv_catalog
     }
 
+    pub(crate) fn has_stateless_s3(&self) -> bool {
+        self.stateless_s3.is_some()
+    }
+
     /// Access the ClickHouse-compatible In-Memory Dictionary catalog (`dictGet`/`dictHas`).
     pub fn dictionaries(&self) -> &Arc<crate::storage::dictionaries::DictionaryStore> {
         &self.dictionaries

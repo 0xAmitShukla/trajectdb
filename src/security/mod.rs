@@ -1147,7 +1147,7 @@ fn open_copy_write_nofollow(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-fn open_copy_read_nofollow(path: &Path) -> Result<File> {
+pub(crate) fn open_copy_read_nofollow(path: &Path) -> Result<File> {
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]

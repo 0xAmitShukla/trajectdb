@@ -87,14 +87,15 @@ fn build_multi_segment_table(db: &TrajectDb, table: &str, with_memtable_tail: bo
     ))
     .unwrap();
 
-    // Seed 5 flushed segments with skewed + flat + tied keys, negative ints, NULLs,
-    // empty strings, UTF-8 multibyte strings (char_len != byte_len), and embedded newlines
-    // so every DictStrFdbp V2 (superblocks + char-lens), CTS1, CTB1, and vectorized agg fast path
-    // exercises real multi-segment state.
+    // Seed 5 flushed segments with >= 280 distinct URLs per segment (exceeding the 256-entry
+    // superblock & char-lens threshold!), 4-byte UTF-8 emoji, skewed + flat + tied keys,
+    // negative ints, NULLs, empty strings, UTF-8 multibyte strings (`char_len != byte_len`),
+    // and embedded newlines (both inside host `http://a\nb/x` and after slash) so every
+    // DictStrFdbp V2, CTS1, CTB1, and vectorized agg fast path exercises real multi-segment state.
     let mut seq = 0i64;
     for seg in 0..5usize {
-        let mut values = Vec::with_capacity(320);
-        for i in 0..320usize {
+        let mut values = Vec::with_capacity(640);
+        for i in 0..640usize {
             seq += 1;
             let seg_k = (seg as i64) * 10 + (i % 7) as i64;
             let grp_i = match i % 25 {
@@ -122,25 +123,36 @@ fn build_multi_segment_table(db: &TrajectDb, table: &str, with_memtable_tail: bo
             let phrase = match i % 16 {
                 0..=2 => "".to_string(),
                 3 | 4 => "café needle alpha".to_string(),
-                5 => "東京検索 needle".to_string(),
+                5 => "東京検索 needle 🚀".to_string(),
                 6 => "beta_only".to_string(),
                 7 => "gamma needle".to_string(),
                 other => format!("phrase_{seg}_{other}_{}", i % 40),
             };
-            let url = match i % 14 {
-                0 | 1 => "".to_string(),
-                2 | 3 => "https://www.café.example/über/search?q=needle".to_string(),
-                4 => "https://example.org/docs/path".to_string(),
-                5 => format!("https://unique{seg}.example/item/{i}?k=needle"),
-                6 => "http://news.example/line1\nline2".to_string(),
-                other => format!("https://site{}.example/page/{}", other % 5, i % 12),
+            let url = if i < 290 {
+                // Guarantee >= 280 distinct dictionary entries per segment so V2 superblocks
+                // (0x04) and char-lens (0x08) actually engage on every segment!
+                match i % 6 {
+                    0 => format!("https://www.café{i:03}.example/über/🚀?q=needle"),
+                    1 => format!("https://unique{seg}.example/item/{i:03}?k=needle"),
+                    _ => format!("https://site{:03}.example/page/{i:03}", i % 290),
+                }
+            } else {
+                match i % 14 {
+                    0 | 1 => "".to_string(),
+                    2 | 3 => "https://www.café.example/über/search?q=needle".to_string(),
+                    4 => "https://example.org/docs/path".to_string(),
+                    5 => format!("https://unique{seg}.example/item/{}?k=needle", i % 60),
+                    6 => "http://news.example/line1\nline2".to_string(),
+                    other => format!("https://site{}.example/page/{}", other % 5, i % 12),
+                }
             };
-            let referer = match i % 10 {
+            let referer = match i % 12 {
                 0 | 1 => "".to_string(),
                 2 | 3 => "https://www.alpha.example/home/ref".to_string(),
                 4 => "http://alpha.example/other/page".to_string(),
                 5 => "https://café.example/path/über".to_string(),
                 6 => "https://nl.example/a\nb".to_string(),
+                7 => "http://host_nl\npart/x".to_string(), // newline inside host before slash!
                 other => format!("https://dom{other}.example/p/{}", i % 6),
             };
             let opt_s = if i % 8 == 0 {
@@ -192,6 +204,12 @@ fn columnar_sota_strict_cte_parity_engagement_and_replicated_stand_down() {
             "cts1_ungrouped_meta",
             "SELECT COUNT(*), SUM(val), AVG(val), MIN(val), MAX(val), SUM(grp_i + 7), COUNT(opt_i) FROM events_sota",
             "WITH x AS (SELECT * FROM events_sota) SELECT COUNT(*), SUM(val), AVG(val), MIN(val), MAX(val), SUM(grp_i + 7), COUNT(opt_i) FROM x",
+            true,
+        ),
+        (
+            "v2_char_len_utf8_having",
+            "SELECT grp_i, AVG(STRLEN(url)) AS l, COUNT(*) AS c FROM events_sota WHERE url <> '' GROUP BY grp_i HAVING COUNT(*) > 5 ORDER BY l DESC, grp_i ASC LIMIT 10",
+            "WITH x AS (SELECT * FROM events_sota) SELECT grp_i, AVG(STRLEN(url)) AS l, COUNT(*) AS c FROM x WHERE url <> '' GROUP BY grp_i HAVING COUNT(*) > 5 ORDER BY l DESC, grp_i ASC LIMIT 10",
             true,
         ),
         (
@@ -267,12 +285,6 @@ fn columnar_sota_strict_cte_parity_engagement_and_replicated_stand_down() {
             false,
         ),
         (
-            "v2_char_len_utf8_having",
-            "SELECT grp_i, AVG(STRLEN(url)) AS l, COUNT(*) AS c FROM events_sota WHERE url <> '' GROUP BY grp_i HAVING COUNT(*) > 5 ORDER BY l DESC, grp_i ASC LIMIT 10",
-            "WITH x AS (SELECT * FROM events_sota) SELECT grp_i, AVG(STRLEN(url)) AS l, COUNT(*) AS c FROM x WHERE url <> '' GROUP BY grp_i HAVING COUNT(*) > 5 ORDER BY l DESC, grp_i ASC LIMIT 10",
-            false,
-        ),
-        (
             "regexp_replace_having_with_newlines_and_utf8",
             "SELECT REGEXP_REPLACE(referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(STRLEN(referer)) AS l, COUNT(*) AS c, MIN(referer) FROM events_sota WHERE referer <> '' GROUP BY k HAVING COUNT(*) > 10 ORDER BY l DESC, k ASC LIMIT 10",
             "WITH x AS (SELECT * FROM events_sota) SELECT REGEXP_REPLACE(referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(STRLEN(referer)) AS l, COUNT(*) AS c, MIN(referer) FROM x WHERE referer <> '' GROUP BY k HAVING COUNT(*) > 10 ORDER BY l DESC, k ASC LIMIT 10",
@@ -282,7 +294,7 @@ fn columnar_sota_strict_cte_parity_engagement_and_replicated_stand_down() {
             "fd_group_by_key_elimination",
             "SELECT grp_i, grp_i - 1, grp_i - 2, COUNT(*) AS c FROM events_sota GROUP BY grp_i, grp_i - 1, grp_i - 2 ORDER BY c DESC, grp_i ASC LIMIT 8",
             "WITH x AS (SELECT * FROM events_sota) SELECT grp_i, grp_i - 1, grp_i - 2, COUNT(*) AS c FROM x GROUP BY grp_i, grp_i - 1, grp_i - 2 ORDER BY c DESC, grp_i ASC LIMIT 8",
-            false,
+            true,
         ),
         (
             "nullable_str_group_by_and_count_distinct",
@@ -294,6 +306,9 @@ fn columnar_sota_strict_cte_parity_engagement_and_replicated_stand_down() {
 
     let mut total_engaged = 0u64;
     for &(label, fast_sql, cte_sql, expect_engaged) in cases {
+        // Clear block cache before each case so cold V2 partial-pread paths (`V2_CHAR_LENS`,
+        // `V2_SUPERBLOCKS`, etc.) are not shadowed by the prior iteration's `SELECT *` CTE scan!
+        db.custom_tables().clear_block_cache();
         let hits_before = ct_sota_fast_path_hits();
         let fast_res = db.query(fast_sql).unwrap();
         let hits_after = ct_sota_fast_path_hits();
@@ -472,5 +487,200 @@ fn copy_from_parquet_wal_durability_cte_parity_and_sandbox() {
         assert_json_exact(&format!("{label}_reopen"), &fast.rows, &cte.rows);
     }
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn non_ascii_ilike_kelvin_sign_parity_cold_and_warm() {
+    let dir = temp_dir("ilike_kelvin");
+    let make_cfg = || DbConfig {
+        enable_query_cache: false,
+        ..DbConfig::new(&dir)
+    };
+    {
+        let db = TrajectDb::open(make_cfg()).unwrap();
+        db.query("CREATE TABLE k_tbl (id Int64, s String) ENGINE = MergeTree() ORDER BY id")
+            .unwrap();
+        let mut vals = Vec::with_capacity(600);
+        for i in 0..600usize {
+            let s = if i == 42 || i == 317 {
+                "\u{212A}IEV city".to_string()
+            } else {
+                format!("ascii_entry_{:03}", i % 280)
+            };
+            vals.push(format!("({i}, '{s}')"));
+        }
+        db.query(&format!("INSERT INTO k_tbl VALUES {}", vals.join(",")))
+            .unwrap();
+        db.custom_tables().flush_table("k_tbl").unwrap();
+    }
+    // Cold reopen: must NEVER falsely prune the segment on `ILIKE '%kiev%'`!
+    let db = TrajectDb::open(make_cfg()).unwrap();
+    for &(label, fast_sql, cte_sql) in &[
+        (
+            "ilike_kelvin_count",
+            "SELECT COUNT(*) FROM k_tbl WHERE s ILIKE '%kiev%' AND id >= 0",
+            "WITH x AS (SELECT * FROM k_tbl) SELECT COUNT(*) FROM x WHERE s ILIKE '%kiev%' AND id >= 0",
+        ),
+        (
+            "not_ilike_kelvin_count",
+            "SELECT COUNT(*) FROM k_tbl WHERE s NOT ILIKE '%kiev%' AND id >= 0",
+            "WITH x AS (SELECT * FROM k_tbl) SELECT COUNT(*) FROM x WHERE s NOT ILIKE '%kiev%' AND id >= 0",
+        ),
+        (
+            "ilike_kelvin_group",
+            "SELECT s, COUNT(*) FROM k_tbl WHERE s ILIKE '%kiev%' GROUP BY s",
+            "WITH x AS (SELECT * FROM k_tbl) SELECT s, COUNT(*) FROM x WHERE s ILIKE '%kiev%' GROUP BY s",
+        ),
+    ] {
+        let fast = db.query(fast_sql).unwrap();
+        let cte = db.query(cte_sql).unwrap();
+        assert_json_exact(label, &fast.rows, &cte.rows);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v2_storage_edge_values_and_optimize_compaction() {
+    let dir = temp_dir("v2_edge_optimize");
+    let make_cfg = || DbConfig {
+        enable_query_cache: false,
+        ..DbConfig::new(&dir)
+    };
+    let big_str = "A".repeat(70_000); // > 64 KiB value
+    {
+        let db = TrajectDb::open(make_cfg()).unwrap();
+        db.query(
+            "CREATE TABLE edge_t (id Int64, s String, same_s String) ENGINE = MergeTree() ORDER BY id",
+        )
+        .unwrap();
+        // Seg 1: single-row segment with > 64 KiB string
+        db.query(&format!(
+            "INSERT INTO edge_t VALUES (1, '{big_str}', 'constant')"
+        ))
+        .unwrap();
+        db.custom_tables().flush_table("edge_t").unwrap();
+        // Seg 2: >= 280 distinct entries including 4-byte emoji + all-identical `same_s`
+        let mut vals = Vec::with_capacity(600);
+        for i in 0..600usize {
+            let s = match i % 290 {
+                0 => "🚀✨emoji_key".to_string(),
+                1 => "".to_string(),
+                k => format!("v2_item_{k:03}_🎉"),
+            };
+            vals.push(format!("({}, '{s}', 'constant')", 10 + i));
+        }
+        db.query(&format!("INSERT INTO edge_t VALUES {}", vals.join(",")))
+            .unwrap();
+        db.custom_tables().flush_table("edge_t").unwrap();
+
+        // Compact via OPTIMIZE TABLE FINAL
+        db.query("OPTIMIZE TABLE edge_t FINAL").unwrap();
+    }
+    let db = TrajectDb::open(make_cfg()).unwrap();
+    for &(label, fast_sql, cte_sql) in &[
+        (
+            "edge_counts_and_lens",
+            "SELECT COUNT(*), SUM(STRLEN(s)), SUM(CHAR_LENGTH(s)), COUNT(DISTINCT same_s) FROM edge_t",
+            "WITH x AS (SELECT * FROM edge_t) SELECT COUNT(*), SUM(STRLEN(s)), SUM(CHAR_LENGTH(s)), COUNT(DISTINCT same_s) FROM x",
+        ),
+        (
+            "edge_emoji_like",
+            "SELECT COUNT(*) FROM edge_t WHERE s LIKE '%🚀%'",
+            "WITH x AS (SELECT * FROM edge_t) SELECT COUNT(*) FROM x WHERE s LIKE '%🚀%'",
+        ),
+        (
+            "edge_single_big_row",
+            "SELECT STRLEN(s) FROM edge_t WHERE id = 1",
+            "WITH x AS (SELECT * FROM edge_t) SELECT STRLEN(s) FROM x WHERE id = 1",
+        ),
+    ] {
+        let fast = db.query(fast_sql).unwrap();
+        let cte = db.query(cte_sql).unwrap();
+        assert_json_exact(label, &fast.rows, &cte.rows);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cts1_int64_wrap_and_derived_eval_error_parity() {
+    let dir = temp_dir("cts1_wrap_and_derived_err");
+    let db = TrajectDb::open(DbConfig {
+        enable_query_cache: false,
+        ..DbConfig::new(&dir)
+    })
+    .unwrap();
+    db.query("CREATE TABLE wrap_t (k Int64, x Int64) ENGINE = MergeTree() ORDER BY k")
+        .unwrap();
+    let mut vals = Vec::with_capacity(128);
+    vals.push(format!("(0, {})", i64::MAX));
+    for i in 1..128i64 {
+        vals.push(format!("({}, 0)", if i < 100 { 1 } else { 2 }));
+    }
+    db.query(&format!("INSERT INTO wrap_t VALUES {}", vals.join(",")))
+        .unwrap();
+    db.custom_tables().flush_table("wrap_t").unwrap();
+
+    // 1. CTS1 SUM(x + 1) MUST fall back on Int64 overflow and match exact wrapping semantics!
+    let fast_wrap = db.query("SELECT SUM(x + 1) FROM wrap_t").unwrap();
+    let cte_wrap = db
+        .query("WITH t AS (SELECT * FROM wrap_t) SELECT SUM(x + 1) FROM t")
+        .unwrap();
+    assert_json_exact("cts1_sum_int64_wrap", &fast_wrap.rows, &cte_wrap.rows);
+    assert_eq!(fast_wrap.rows[0][0], JsonValue::Int(i64::MIN + 127));
+
+    // 2. Fallible DerivedExpr (`TIME_BUCKET(k, 0)`) on group `k = 0` outside `LIMIT 1` MUST still error!
+    let err = db.query(
+        "SELECT k, COUNT(*) AS c, TIME_BUCKET(k, 0) AS b FROM wrap_t GROUP BY k ORDER BY c DESC NULLS LAST LIMIT 1",
+    );
+    assert!(
+        err.is_err(),
+        "fallible DerivedExpr outside LIMIT must still return evaluation error"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tight_memory_budget_and_ctb_layout_independence() {
+    let dir = temp_dir("mem_and_ctb_layout");
+    let make_cfg = |max_mem: usize| DbConfig {
+        enable_query_cache: false,
+        max_query_memory_bytes: max_mem,
+        ..DbConfig::new(&dir)
+    };
+    {
+        let db = TrajectDb::open(make_cfg(0)).unwrap();
+        build_multi_segment_table(&db, "mem_t", false);
+    }
+
+    // 1. Tight `max_query_memory_bytes` must trigger ResourceExhausted inside new SOTA kernels!
+    {
+        let tight_db = TrajectDb::open(make_cfg(1024)).unwrap();
+        let err = tight_db.query(
+            "SELECT url, COUNT(*) AS c FROM mem_t GROUP BY url ORDER BY c DESC LIMIT 10",
+        );
+        assert!(
+            err.is_err(),
+            "tight 1 KiB memory budget must fail inside SOTA Top-K kernel"
+        );
+    }
+
+    // 2. Unordered `GROUP BY ... LIMIT 5` must return identical groups with and without `.ctb`!
+    let q_unord = "SELECT uid, phrase, COUNT(*) FROM mem_t GROUP BY uid, phrase LIMIT 5";
+    let with_ctb = {
+        let db = TrajectDb::open(make_cfg(0)).unwrap();
+        db.query(q_unord).unwrap().rows
+    };
+    let table_dir = dir.join("custom_tables").join("mem_t");
+    for ent in fs::read_dir(&table_dir).unwrap().flatten() {
+        if ent.path().extension().and_then(|e| e.to_str()) == Some("ctb") {
+            fs::remove_file(ent.path()).unwrap();
+        }
+    }
+    let without_ctb = {
+        let db = TrajectDb::open(make_cfg(0)).unwrap();
+        db.query(q_unord).unwrap().rows
+    };
+    assert_json_exact("unordered_limit_ctb_invariance", &with_ctb, &without_ctb);
     let _ = fs::remove_dir_all(&dir);
 }

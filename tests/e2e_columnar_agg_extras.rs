@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use trajectdb::codec::json::JsonValue;
+use trajectdb::storage::custom_tables::ct_sota_fast_path_hits;
 use trajectdb::{DbConfig, TrajectDb};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -24,7 +25,7 @@ impl TempDirGuard {
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "trajectdb_cb7_{tag}_{}_{nanos}_{seq}",
+            "trajectdb_colagg_{tag}_{}_{nanos}_{seq}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -72,7 +73,7 @@ fn assert_sql_parity_with_cte(db: &TrajectDb, table: &str, fast_sql: &str, cte_s
 
 /// 1. Functional-Dependency `GROUP BY` Key Elimination (`Q35` + general pure infallible exprs).
 #[test]
-fn test_cb7_fd_group_by_key_elimination() {
+fn test_colagg_fd_group_by_key_elimination() {
     let (db, _dir) = open_db("fd_gb");
     db.query(
         "CREATE TABLE fd_events (
@@ -139,14 +140,19 @@ fn test_cb7_fd_group_by_key_elimination() {
         ),
     ];
 
+    let hits_before = ct_sota_fast_path_hits();
     for (fast_sql, cte_sql) in queries {
         assert_sql_parity_with_cte(&db, "fd_events", fast_sql, cte_sql);
     }
+    assert!(
+        ct_sota_fast_path_hits() > hits_before,
+        "FD group-by key elimination must engage on fd_events"
+    );
 }
 
 /// 2. 2-Phase `GROUP BY ... LIMIT K` (No `ORDER BY`, No `HAVING`) Exact Key-Selection Pushdown.
 #[test]
-fn test_cb7_2phase_unordered_limit_exact_probe() {
+fn test_colagg_2phase_unordered_limit_exact_probe() {
     let (db, _dir) = open_db("q17_2phase");
     db.query(
         "CREATE TABLE multi_seg_hits (
@@ -209,9 +215,14 @@ fn test_cb7_2phase_unordered_limit_exact_probe() {
     assert_eq!(full_map.len(), 25);
 
     // (a) Exact Q17 shape: `COUNT(*)` with `LIMIT 7` (no ORDER BY, no HAVING)
+    let hits_before = ct_sota_fast_path_hits();
     let q17 = db
         .query("SELECT uid, phrase, COUNT(*) FROM multi_seg_hits GROUP BY uid, phrase LIMIT 7")
         .unwrap();
+    assert!(
+        ct_sota_fast_path_hits() > hits_before,
+        "unordered 2-phase LIMIT probe must engage"
+    );
     assert_eq!(q17.rows.len(), 7);
     let mut seen = std::collections::HashSet::new();
     for row in &q17.rows {
@@ -282,7 +293,7 @@ fn test_cb7_2phase_unordered_limit_exact_probe() {
 
 /// 3. Lex-Sorted `DictStrFdbp` `ORDER BY col ASC/DESC [NULLS FIRST|LAST] LIMIT K [OFFSET O]` (`Q25`).
 #[test]
-fn test_cb7_lex_dict_topk_parity() {
+fn test_colagg_lex_dict_topk_parity() {
     let (db, _dir) = open_db("q25_lex_dict");
     db.query(
         "CREATE TABLE dict_phrases (
@@ -368,7 +379,7 @@ fn test_cb7_lex_dict_topk_parity() {
 /// 4. Per-Segment `(int_col, dict_code)` Local Pre-Aggregation & Fused `<> ''` Bulk Unpack
 ///    (`Q10`/`Q11`/`Q12`/`Q14`), exercising BOTH flat-tile (4 segs) AND multi-segment (20 segs) paths!
 #[test]
-fn test_cb7_dict_local_preagg_q10_q11_q12_q14() {
+fn test_colagg_dict_local_preagg_q10_q11_q12_q14() {
     let (db, _dir) = open_db("dict_preagg");
 
     for (table_name, num_segs) in [("hits_4seg", 4usize), ("hits_20seg", 20usize)] {
@@ -471,8 +482,13 @@ fn test_cb7_dict_local_preagg_q10_q11_q12_q14() {
             ),
         ];
 
+        let hits_before = ct_sota_fast_path_hits();
         for (fast_sql, cte_sql) in queries {
             assert_sql_parity_with_cte(&db, table_name, &fast_sql, &cte_sql);
         }
+        assert!(
+            ct_sota_fast_path_hits() > hits_before,
+            "columnar pre-agg / dict fast paths must engage on {table_name}"
+        );
     }
 }

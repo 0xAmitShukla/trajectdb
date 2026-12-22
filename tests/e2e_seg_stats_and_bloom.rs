@@ -17,7 +17,7 @@ fn tmp_dir(tag: &str) -> PathBuf {
         .unwrap()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_e2e_cb6_{tag}_{}_{}",
+        "trajectdb_e2e_cts1_{tag}_{}_{}",
         std::process::id(),
         nanos
     ));
@@ -27,12 +27,12 @@ fn tmp_dir(tag: &str) -> PathBuf {
 }
 
 #[test]
-fn test_e2e_cb6_cts1_q02_q03_q29_nulls_empty_delete_and_replacing_fallback() {
+fn test_e2e_cts1_cts1_q02_q03_q29_nulls_empty_delete_and_replacing_fallback() {
     let dir = tmp_dir("cts1_sql");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
 
     db.query(
-        "CREATE TABLE hits_cb6 (
+        "CREATE TABLE hits_cts1 (
             CounterID Int64,
             UserID Int64,
             AdvEngineID Int16,
@@ -43,7 +43,7 @@ fn test_e2e_cb6_cts1_q02_q03_q29_nulls_empty_delete_and_replacing_fallback() {
 
     // 1. Empty table returns 0 for COUNT and NULL for SUM/AVG/MIN/MAX.
     let empty_q = db
-        .query("SELECT COUNT(*), COUNT(ResolutionWidth), SUM(AdvEngineID), AVG(ResolutionWidth), MIN(ResolutionWidth), MAX(ResolutionWidth) FROM hits_cb6")
+        .query("SELECT COUNT(*), COUNT(ResolutionWidth), SUM(AdvEngineID), AVG(ResolutionWidth), MIN(ResolutionWidth), MAX(ResolutionWidth) FROM hits_cts1")
         .unwrap();
     assert_eq!(empty_q.rows.len(), 1);
     assert_eq!(empty_q.rows[0][0], JsonValue::Int(0));
@@ -97,7 +97,7 @@ fn test_e2e_cb6_cts1_q02_q03_q29_nulls_empty_delete_and_replacing_fallback() {
         }
         db.custom_tables()
             .ingest_columnar_segment_no_wal(
-                "hits_cb6",
+                "hits_cts1",
                 n,
                 vec![
                     ("CounterID".into(), BulkColumnInput::Int64 { values: cids, null_bm: None }),
@@ -117,10 +117,10 @@ fn test_e2e_cb6_cts1_q02_q03_q29_nulls_empty_delete_and_replacing_fallback() {
 
     // Q02: SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth), MIN, MAX, COUNT(ResolutionWidth)
     let q02 = db
-        .query("SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth), COUNT(ResolutionWidth), MIN(ResolutionWidth), MAX(ResolutionWidth) FROM hits_cb6")
+        .query("SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth), COUNT(ResolutionWidth), MIN(ResolutionWidth), MAX(ResolutionWidth) FROM hits_cts1")
         .unwrap();
     assert_eq!(
-        db.custom_tables().last_scan_cts1_meta_hits("hits_cb6").unwrap(),
+        db.custom_tables().last_scan_cts1_meta_hits("hits_cts1").unwrap(),
         1,
         "Q02 must hit CTS1 metadata-only path"
     );
@@ -134,9 +134,9 @@ fn test_e2e_cb6_cts1_q02_q03_q29_nulls_empty_delete_and_replacing_fallback() {
     assert_eq!(q02.rows[0][5], JsonValue::Int(exp_width_max));
 
     // Q03: AVG(UserID) across huge positive + negative 64-bit integers
-    let q03 = db.query("SELECT AVG(UserID) FROM hits_cb6").unwrap();
+    let q03 = db.query("SELECT AVG(UserID) FROM hits_cts1").unwrap();
     assert_eq!(
-        db.custom_tables().last_scan_cts1_meta_hits("hits_cb6").unwrap(),
+        db.custom_tables().last_scan_cts1_meta_hits("hits_cts1").unwrap(),
         1,
         "Q03 must hit CTS1 metadata-only path"
     );
@@ -155,10 +155,10 @@ fn test_e2e_cb6_cts1_q02_q03_q29_nulls_empty_delete_and_replacing_fallback() {
         })
         .collect();
     exprs.push("SUM(ResolutionWidth - 5)".to_string());
-    let q29_sql = format!("SELECT {} FROM hits_cb6", exprs.join(", "));
+    let q29_sql = format!("SELECT {} FROM hits_cts1", exprs.join(", "));
     let q29 = db.query(&q29_sql).unwrap();
     assert_eq!(
-        db.custom_tables().last_scan_cts1_meta_hits("hits_cb6").unwrap(),
+        db.custom_tables().last_scan_cts1_meta_hits("hits_cts1").unwrap(),
         1,
         "Q29 must hit CTS1 metadata-only path"
     );
@@ -173,9 +173,9 @@ fn test_e2e_cb6_cts1_q02_q03_q29_nulls_empty_delete_and_replacing_fallback() {
     );
 
     // 3. DELETE FROM rewrites segments cleanly and keeps CTS1 exact!
-    db.query("DELETE FROM hits_cb6 WHERE CounterID < 100").unwrap();
+    db.query("DELETE FROM hits_cts1 WHERE CounterID < 100").unwrap();
     let after_del = db
-        .query("SELECT COUNT(*), SUM(AdvEngineID) FROM hits_cb6")
+        .query("SELECT COUNT(*), SUM(AdvEngineID) FROM hits_cts1")
         .unwrap();
     assert_eq!(after_del.rows[0][0], JsonValue::Int(1900));
     let expected_del_adv: i64 = (100..2000i64).map(|g| (g % 13) - 6).sum();
@@ -183,7 +183,7 @@ fn test_e2e_cb6_cts1_q02_q03_q29_nulls_empty_delete_and_replacing_fallback() {
 
     // 4. ReplacingMergeTree with uncompacted tombstone rows MUST fall back cleanly under FINAL!
     db.query(
-        "CREATE TABLE rmt_cb6 (
+        "CREATE TABLE rmt_cts1 (
             id Int64,
             v Int64,
             ver Int64,
@@ -191,7 +191,7 @@ fn test_e2e_cb6_cts1_q02_q03_q29_nulls_empty_delete_and_replacing_fallback() {
         ) ENGINE = ReplacingMergeTree(ver, is_del) ORDER BY id",
     )
     .unwrap();
-    let mut ins = String::from("INSERT INTO rmt_cb6 (id, v, ver, is_del) VALUES ");
+    let mut ins = String::from("INSERT INTO rmt_cts1 (id, v, ver, is_del) VALUES ");
     for i in 0..200i64 {
         if i > 0 {
             ins.push_str(", ");
@@ -199,9 +199,9 @@ fn test_e2e_cb6_cts1_q02_q03_q29_nulls_empty_delete_and_replacing_fallback() {
         ins.push_str(&format!("({i}, {}, 1, 0)", i * 10));
     }
     db.query(&ins).unwrap();
-    db.custom_tables().flush_table("rmt_cb6").unwrap();
+    db.custom_tables().flush_table("rmt_cts1").unwrap();
     // Insert tombstones for ids 0..50 into a second segment (uncompacted!)
-    let mut tomb = String::from("INSERT INTO rmt_cb6 (id, v, ver, is_del) VALUES ");
+    let mut tomb = String::from("INSERT INTO rmt_cts1 (id, v, ver, is_del) VALUES ");
     for i in 0..50i64 {
         if i > 0 {
             tomb.push_str(", ");
@@ -209,10 +209,10 @@ fn test_e2e_cb6_cts1_q02_q03_q29_nulls_empty_delete_and_replacing_fallback() {
         tomb.push_str(&format!("({i}, 999999, 2, 1)"));
     }
     db.query(&tomb).unwrap();
-    db.custom_tables().flush_table("rmt_cb6").unwrap();
+    db.custom_tables().flush_table("rmt_cts1").unwrap();
 
     let rmt_res = db
-        .query("SELECT COUNT(*), SUM(v) FROM rmt_cb6 FINAL")
+        .query("SELECT COUNT(*), SUM(v) FROM rmt_cts1 FINAL")
         .unwrap();
     let want_rmt_sum: i64 = (50..200i64).map(|i| i * 10).sum();
     assert_eq!(rmt_res.rows[0][0], JsonValue::Int(150));
@@ -222,7 +222,7 @@ fn test_e2e_cb6_cts1_q02_q03_q29_nulls_empty_delete_and_replacing_fallback() {
 }
 
 #[test]
-fn test_e2e_cb6_ctb1_q19_point_lookup_and_in_list_sql() {
+fn test_e2e_cts1_ctb1_q19_point_lookup_and_in_list_sql() {
     let dir = tmp_dir("ctb1_sql");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
     db.query(

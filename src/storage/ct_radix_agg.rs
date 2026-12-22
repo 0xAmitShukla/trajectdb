@@ -3151,9 +3151,6 @@ pub(super) fn execute_multi_seg_1str_count_distinct_str(
     key_ring: Option<&KeyRing>,
     block_cache: Option<&CtBlockCache>,
 ) -> Result<Option<(Vec<(Vec<JsonValue>, Vec<JsonValue>)>, u64)>> {
-    if ct_int_expr_legacy() {
-        return Ok(None);
-    }
     const MAX_LOW_CARD_GROUPS: usize = 4_096;
     const NULL_SLOT: u32 = u32::MAX;
 
@@ -3952,9 +3949,6 @@ pub(super) fn execute_multi_seg_dict_str_extract_hour_count(
     key_ring: Option<&KeyRing>,
     block_cache: Option<&CtBlockCache>,
 ) -> Result<Option<(Vec<(Vec<JsonValue>, Vec<JsonValue>)>, u64)>> {
-    if ct_int_expr_legacy() {
-        return Ok(None);
-    }
     const MAX_FLAT_DICT: usize = 16_384;
     const HOURS_STRIDE: usize = 25; // 0..24 = UTC hour, 24 = NULL timestamp
 
@@ -4523,9 +4517,6 @@ pub(super) fn try_execute_multi_seg_1str_minmax_int_radix(
     key_ring: Option<&KeyRing>,
     block_cache: Option<&CtBlockCache>,
 ) -> Result<Option<(Vec<(Vec<JsonValue>, Vec<JsonValue>)>, u64)>> {
-    if ct_int_expr_legacy() {
-        return Ok(None);
-    }
     if active_segs.is_empty() || aggs.is_empty() {
         return Ok(None);
     }
@@ -5479,7 +5470,7 @@ pub(super) fn try_execute_multi_seg_1str_minmax_int_radix(
 }
 
 // =============================================================================
-// Wave A/B Zero-Copy Primitives: L2 Zipfian Hot-Table, Owned Tail Radix, L1 Dedup Filters
+// Zero-Copy Radix Primitives: L2 Zipfian Hot-Table, Owned Tail Radix, L1 Dedup Filters
 // =============================================================================
 
 /// Fixed slot count for L2-resident [`HotStrCountMap`] (`8_192 * 24B = 192 KiB`, fits cleanly in L2).
@@ -5553,7 +5544,7 @@ impl OwnedStrCountSlot {
 /// Worker-reusable Pass-2 open-addressed string frequency table backed by a single contiguous byte
 /// arena for merging `RadixStrChunks<OwnedTailStrRow>` and [`HotStrCountMap`] entries with exact
 /// upfront power-of-2 sizing and zero tile pinning.
-// Wired by Wave B (CB-3) into custom_tables.rs radix engines.
+// Used by custom_tables.rs radix engines.
 #[allow(dead_code)]
 pub(super) struct OwnedStrRadixCountMap {
     arena: Vec<u8>,
@@ -5747,7 +5738,7 @@ const L1_DEDUP_WORDS: usize = L1_DEDUP_SLOTS / 64;
 /// Exactness guarantee: [`Self::seen_or_insert`] returns `true` ONLY when `v` was provably already
 /// observed in this exact filter since creation or [`Self::clear`] (ZERO false positives!). Cache
 /// collisions evict the prior slot and return `false` so downstream exact dedup remains lossless.
-// Wired by Wave B (CB-3) into custom_tables.rs COUNT(DISTINCT) pipelines.
+// Used by custom_tables.rs COUNT(DISTINCT) pipelines.
 #[allow(dead_code)]
 pub(super) struct L1DedupI64Filter {
     last: i64,
@@ -5813,7 +5804,7 @@ impl L1DedupI64Filter {
 ///
 /// Exactness guarantee: [`Self::seen_or_insert`] returns `true` ONLY when exact `(k, u)` was
 /// provably already observed in this filter since creation or [`Self::clear`] (ZERO false positives!).
-// Wired by Wave B (CB-3) into custom_tables.rs COUNT(DISTINCT) pipelines.
+// Used by custom_tables.rs COUNT(DISTINCT) pipelines.
 #[allow(dead_code)]
 pub(super) struct L1DedupPairFilter {
     last_k: i64,
@@ -5880,7 +5871,7 @@ impl L1DedupPairFilter {
 ///
 /// Exactness guarantee: [`Self::seen_or_insert`] returns `true` ONLY when exact `(dict_code, uid)`
 /// was provably already observed in this filter since creation or [`Self::clear`] (ZERO false positives!).
-// Wired by Wave B (CB-3) into custom_tables.rs COUNT(DISTINCT) pipelines.
+// Used by custom_tables.rs COUNT(DISTINCT) pipelines.
 #[allow(dead_code)]
 pub(super) struct L1DedupU32I64Filter {
     last_code: u32,
@@ -5943,7 +5934,7 @@ impl L1DedupU32I64Filter {
 }
 
 // =============================================================================
-// CB3-D: Ultra-Fast Radix Engine 2 (`Q16` + `Q18` / General `(1..=2 Ints, 1 Str) + COUNT(*)`)
+// Disjoint-Lane Radix Engine (`Q16` + `Q18` / General `(1..=2 Ints, 1 Str) + COUNT(*)`)
 // =============================================================================
 //
 // Core architectural breakthroughs (100% general-purpose, zero hardcoded query/table/column names):
@@ -7870,7 +7861,7 @@ fn scan_shape_d_bp128_fdbp_nullfree_tile(
     true
 }
 
-/// CB3-D Ultra-Fast Radix Engine 2 for `(1..=2 Ints, 1 Column Str) + COUNT(*)` (`Q16`, `Q18`, `Q14`).
+/// Disjoint-Lane Radix Engine for `(1..=2 Ints, 1 Column Str) + COUNT(*)` (`Q16`, `Q18`, `Q14`).
 ///
 /// Exact drop-in replacement for `execute_multi_seg_shape_d_empty_str_radix` combining:
 /// - Direct fused BP128 + `DictStrFdbp` null-free block scanner with O(1) all-empty & same-minute skips
@@ -8566,9 +8557,12 @@ fn try_execute_shape_d_k0_cms_prefilter(
     if ct_int_expr_legacy() {
         return Ok(None);
     }
+    ct_query_check()?;
     if active_segs.len() < 4 || !(1..=2).contains(&n_ints) || total_rows < 20_000 {
         return Ok(None);
     }
+    let mut cms_mem = CtMemGuard::current();
+    cms_mem.reserve(65_536)?;
     let Some(tk) = top_k else {
         return Ok(None);
     };
@@ -9132,6 +9126,9 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
     // 512 partitions at >= 20M rows keeps Pass-1 `FlatSlabScatterBufs` at 256 KiB (100% L1 DTLB +
     // 1/2 L2 cache!) and Pass-2 `TopKCountSketch` at <= 256 KiB (L2-resident!).
     let lane0_parts = adaptive_radix_parts(total_rows, 64, 256, 512);
+    ct_query_check()?;
+    let mut shaped_mem = CtMemGuard::current();
+    shaped_mem.reserve(lane0_parts.saturating_mul(256))?;
     let lane1_parts = if n_ints == 2 {
         adaptive_radix_parts(total_rows, 64, 256, 512)
     } else {
@@ -13177,7 +13174,7 @@ mod tests {
         assert_eq!(item.dom_slice(&got[0].bytes), b"google.com");
     }
 
-    fn cb3d_temp_dir(tag: &str) -> PathBuf {
+    fn shape_d_v2_temp_dir(tag: &str) -> PathBuf {
         let nanos = now_unix_nanos();
         let dir = std::env::temp_dir().join(format!(
             "trajectdb_cb3d_{tag}_{}_{nanos}",
@@ -13188,7 +13185,7 @@ mod tests {
         dir
     }
 
-    fn cb3d_run_v2(
+    fn shape_d_v2_run(
         store: &CustomTableStore,
         table_name: &str,
         preds: &[CtColPred],
@@ -13257,7 +13254,7 @@ mod tests {
         rows
     }
 
-    fn cb3d_json_key_cmp(a: &JsonValue, b: &JsonValue) -> Ordering {
+    fn shape_d_v2_json_key_cmp(a: &JsonValue, b: &JsonValue) -> Ordering {
         match (a, b) {
             (JsonValue::Null, JsonValue::Null) => Ordering::Equal,
             (JsonValue::Null, _) => Ordering::Less,
@@ -13268,7 +13265,7 @@ mod tests {
         }
     }
 
-    fn cb3d_apply_oracle_topk(
+    fn shape_d_v2_apply_oracle_topk(
         mut rows: Vec<(Vec<JsonValue>, Vec<JsonValue>)>,
         top_k: Option<&CtAggTopK>,
     ) -> Vec<(Vec<JsonValue>, Vec<JsonValue>)> {
@@ -13277,9 +13274,9 @@ mod tests {
                 rows.sort_by(|a, b| {
                     for ok in &tk.order_by {
                         let ord = if ok.is_group_key {
-                            cb3d_json_key_cmp(&a.0[ok.index], &b.0[ok.index])
+                            shape_d_v2_json_key_cmp(&a.0[ok.index], &b.0[ok.index])
                         } else {
-                            cb3d_json_key_cmp(&a.1[ok.index], &b.1[ok.index])
+                            shape_d_v2_json_key_cmp(&a.1[ok.index], &b.1[ok.index])
                         };
                         let directed = if ok.desc { ord.reverse() } else { ord };
                         if directed != Ordering::Equal {
@@ -13295,7 +13292,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cb3d_fast_minute_window_and_raw_bp128_modes_exact_parity() {
+    fn test_shape_d_v2_fast_minute_window_and_raw_bp128_modes_exact_parity() {
         // 1. Positive seconds, ms, us, ns with minute crossings, hour rollovers, backwards jumps
         let sec_samples: Vec<i64> = vec![
             0, 1, 59, 60, 61, 119, 120, 3539, 3540, 3599, 3600, 3601, 3540, 0,
@@ -13397,7 +13394,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cb3d_flat_slab_l1_wb_and_lane1_preagg_conservation() {
+    fn test_shape_d_v2_flat_slab_l1_wb_and_lane1_preagg_conservation() {
         // 1. FlatSlabPartChunks + FlatSlabScatterBufs + L1SingleWriteBackCache + L1PairWriteBackCache
         let parts = 64usize;
         let single_dst: FlatSlabPartChunks<EmptyStrSingleRow> =
@@ -13528,7 +13525,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cb3d_topk_count_sketch_exact_zero_false_negatives() {
+    fn test_shape_d_v2_topk_count_sketch_exact_zero_false_negatives() {
         // Test counts right across 14/15/16 AND 254/255/256 boundaries + hash saturation
         let mut sketch = TopKCountSketch::new();
         sketch.reset_for_part(8_192);
@@ -13574,8 +13571,8 @@ mod tests {
     }
 
     #[test]
-    fn test_cb3d_q16_radix_v2_exhaustive_parity_vs_bruteforce() {
-        let dir = cb3d_temp_dir("q16_v2_parity");
+    fn test_shape_d_v2_q16_radix_v2_exhaustive_parity_vs_bruteforce() {
+        let dir = shape_d_v2_temp_dir("q16_v2_parity");
         let store = CustomTableStore::open(&dir).unwrap();
 
         // Lower sketch min_items in tests so the 8-bit saturating sketch exercises every path!
@@ -13713,8 +13710,8 @@ mod tests {
                     ],
                 },
             ] {
-                let got = cb3d_run_v2(&store, "q16_zipf", &[], &q16_keys, Some(&tk));
-                let exp = cb3d_apply_oracle_topk(oracle_rows_a.clone(), Some(&tk));
+                let got = shape_d_v2_run(&store, "q16_zipf", &[], &q16_keys, Some(&tk));
+                let exp = shape_d_v2_apply_oracle_topk(oracle_rows_a.clone(), Some(&tk));
                 assert_eq!(got, exp, "Q16 v2 TopK mismatch for {tk:?}");
             }
             assert!(
@@ -13727,12 +13724,12 @@ mod tests {
             );
 
             // Full output parity
-            let mut got_full = cb3d_run_v2(&store, "q16_zipf", &[], &q16_keys, None);
+            let mut got_full = shape_d_v2_run(&store, "q16_zipf", &[], &q16_keys, None);
             let mut exp_full = oracle_rows_a.clone();
             let sort_all = |v: &mut Vec<(Vec<JsonValue>, Vec<JsonValue>)>| {
                 v.sort_by(|a, b| {
-                    cb3d_json_key_cmp(&a.0[0], &b.0[0])
-                        .then_with(|| cb3d_json_key_cmp(&a.0[1], &b.0[1]))
+                    shape_d_v2_json_key_cmp(&a.0[0], &b.0[0])
+                        .then_with(|| shape_d_v2_json_key_cmp(&a.0[1], &b.0[1]))
                 });
             };
             sort_all(&mut got_full);
@@ -13834,8 +13831,8 @@ mod tests {
                     CtAggOrderKey { is_group_key: true, index: 1, desc: false },
                 ],
             };
-            let got_b = cb3d_run_v2(&store, "q16_unique_nulls", &[], &q16_keys, Some(&tk_b));
-            let exp_b = cb3d_apply_oracle_topk(oracle_rows_b, Some(&tk_b));
+            let got_b = shape_d_v2_run(&store, "q16_unique_nulls", &[], &q16_keys, Some(&tk_b));
+            let exp_b = shape_d_v2_apply_oracle_topk(oracle_rows_b, Some(&tk_b));
             assert_eq!(got_b, exp_b, "Q16 v2 nullable + unique TopK mismatch");
 
             // --- Case C: Strictly all-unique (every single key has exact count == 1) ---
@@ -13872,8 +13869,8 @@ mod tests {
                     )
                     .unwrap();
             }
-            let got_c = cb3d_run_v2(&store, "q16_all_ones", &[], &q16_keys, Some(&tk_b));
-            let exp_c = cb3d_apply_oracle_topk(oracle_c, Some(&tk_b));
+            let got_c = shape_d_v2_run(&store, "q16_all_ones", &[], &q16_keys, Some(&tk_b));
+            let exp_c = shape_d_v2_apply_oracle_topk(oracle_c, Some(&tk_b));
             assert_eq!(got_c, exp_c, "Q16 v2 all-unique (max count=1) mismatch");
         }));
 
@@ -13886,8 +13883,8 @@ mod tests {
     }
 
     #[test]
-    fn test_cb3d_q18_radix_v2_exhaustive_parity_vs_bruteforce() {
-        let dir = cb3d_temp_dir("q18_v2_parity");
+    fn test_shape_d_v2_q18_radix_v2_exhaustive_parity_vs_bruteforce() {
+        let dir = shape_d_v2_temp_dir("q18_v2_parity");
         let store = CustomTableStore::open(&dir).unwrap();
 
         let prev_min = TEST_TOPK_SKETCH_MIN_ITEMS.swap(8, AtomicOrdering::Relaxed);
@@ -14011,8 +14008,8 @@ mod tests {
                         CtAggOrderKey { is_group_key: true, index: 2, desc: false },
                     ],
                 };
-                let got = cb3d_run_v2(&store, "q18_gcd_ns", &[], &q18_keys, Some(&tk));
-                let exp = cb3d_apply_oracle_topk(oracle_rows_a.clone(), Some(&tk));
+                let got = shape_d_v2_run(&store, "q18_gcd_ns", &[], &q18_keys, Some(&tk));
+                let exp = shape_d_v2_apply_oracle_topk(oracle_rows_a.clone(), Some(&tk));
                 assert_eq!(got, exp, "Q18 v2 Top-{lim} mismatch");
             }
             assert!(
@@ -14157,8 +14154,8 @@ mod tests {
                     CtAggOrderKey { is_group_key: true, index: 2, desc: false },
                 ],
             };
-            let got_b = cb3d_run_v2(&store, "q18_neg_nulls", &[], &q18_keys, Some(&tk_b));
-            let exp_b = cb3d_apply_oracle_topk(oracle_rows_b, Some(&tk_b));
+            let got_b = shape_d_v2_run(&store, "q18_neg_nulls", &[], &q18_keys, Some(&tk_b));
+            let exp_b = shape_d_v2_apply_oracle_topk(oracle_rows_b, Some(&tk_b));
             assert_eq!(got_b, exp_b, "Q18 v2 negative pre-1970 + NULLs mismatch");
         }));
 

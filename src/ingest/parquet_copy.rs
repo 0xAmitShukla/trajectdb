@@ -5,35 +5,40 @@
 //! worker threads, and commits every `.ctseg` segment through the WAL-backed
 //! `CustomTableStore::ingest_columnar_segment` path.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Write as _;
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 
 use arrow_array::{
-    Array, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array, Decimal128Array,
+    Array, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array,
     FixedSizeBinaryArray, Float16Array, Float32Array, Float64Array, Int8Array, Int16Array,
-    Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, RecordBatch, StringArray,
+    Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, RecordBatch, RecordBatchReader,
+    StringArray,
     StringViewArray, TimestampMicrosecondArray, TimestampMillisecondArray,
     TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
     UInt64Array,
 };
 use arrow_schema::{DataType, Schema, TimeUnit};
+use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
+use crate::codec::json::JsonValue;
 use crate::engine::TrajectDb;
 use crate::error::{DbError, Result};
-use crate::security::validate_copy_path;
+use crate::security::{RlsPolicy, open_copy_read_nofollow, validate_copy_path};
 use crate::storage::custom_tables::{
-    BulkColumnInput, CustomColType, CustomTableSchema, StagedSegment,
+    BulkColumnInput, CustomColType, CustomRow, CustomTableSchema, StagedSegment,
 };
 
 const PARQUET_READ_BATCH_ROWS: usize = 65_536;
 const SPLIT_THRESHOLD_ROWS: usize = 2_000_000;
 const TARGET_SEGMENT_ROWS: usize = 1_000_000;
+const MAX_SEGMENT_ARENA_BYTES: usize = 256 * 1024 * 1024;
 const GROUP_COMMIT_BATCH_SIZE: usize = 16;
+const GUARDED_INSERT_BATCH_ROWS: usize = 8_192;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TargetColKind {
@@ -50,6 +55,10 @@ struct ColPlan {
     /// Target column name as declared in `CREATE TABLE`.
     table_col: String,
     kind: TargetColKind,
+    /// Exact integer clamp bounds matching `CustomColType::coerce_value` for narrow integer types.
+    int_clamp: Option<(i64, i64)>,
+    /// Declared timestamp nanosecond scale for raw integer inputs (`10^(9 - precision)`).
+    ts_scale_ns: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -59,30 +68,46 @@ struct LoadTask {
     expected_rows: usize,
 }
 
-fn target_kind_for_col_type(ct: &CustomColType) -> TargetColKind {
+fn target_kind_and_bounds_for_col_type(
+    ct: &CustomColType,
+) -> (TargetColKind, Option<(i64, i64)>, i64) {
     match ct {
         CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
-            target_kind_for_col_type(inner)
+            target_kind_and_bounds_for_col_type(inner)
         }
-        CustomColType::Date | CustomColType::Date32 => TargetColKind::DateStr,
-        CustomColType::DateTime(_)
-        | CustomColType::DateTime64(_)
-        | CustomColType::DateTime64Tz(_, _) => TargetColKind::DateTimeNs,
-        CustomColType::Int8
-        | CustomColType::Int16
-        | CustomColType::Int32
-        | CustomColType::Int64
-        | CustomColType::Int128
-        | CustomColType::UInt8
-        | CustomColType::UInt16
-        | CustomColType::UInt32
-        | CustomColType::UInt64
-        | CustomColType::UInt128 => TargetColKind::Int64,
+        CustomColType::Date | CustomColType::Date32 => (TargetColKind::DateStr, None, 1),
+        CustomColType::DateTime(_) => (TargetColKind::DateTimeNs, None, 1_000_000_000),
+        CustomColType::DateTime64(p) | CustomColType::DateTime64Tz(p, _) => {
+            let exp = 9u32.saturating_sub(u32::from(*p));
+            (TargetColKind::DateTimeNs, None, 10i64.pow(exp))
+        }
+        CustomColType::Int8 => (
+            TargetColKind::Int64,
+            Some((i8::MIN as i64, i8::MAX as i64)),
+            1,
+        ),
+        CustomColType::Int16 => (
+            TargetColKind::Int64,
+            Some((i16::MIN as i64, i16::MAX as i64)),
+            1,
+        ),
+        CustomColType::Int32 => (
+            TargetColKind::Int64,
+            Some((i32::MIN as i64, i32::MAX as i64)),
+            1,
+        ),
+        CustomColType::Int64 | CustomColType::Int128 => (TargetColKind::Int64, None, 1),
+        CustomColType::UInt8 => (TargetColKind::Int64, Some((0, u8::MAX as i64)), 1),
+        CustomColType::UInt16 => (TargetColKind::Int64, Some((0, u16::MAX as i64)), 1),
+        CustomColType::UInt32 => (TargetColKind::Int64, Some((0, u32::MAX as i64)), 1),
+        CustomColType::UInt64 | CustomColType::UInt128 => {
+            (TargetColKind::Int64, Some((0, i64::MAX)), 1)
+        }
         CustomColType::Float32 | CustomColType::Float64 | CustomColType::Decimal { .. } => {
-            TargetColKind::Float64
+            (TargetColKind::Float64, None, 1)
         }
-        CustomColType::Bool => TargetColKind::Bool,
-        _ => TargetColKind::Str,
+        CustomColType::Bool => (TargetColKind::Bool, None, 1),
+        _ => (TargetColKind::Str, None, 1),
     }
 }
 
@@ -90,9 +115,14 @@ fn build_col_plans(schema: &CustomTableSchema) -> Vec<ColPlan> {
     schema
         .columns
         .iter()
-        .map(|col| ColPlan {
-            table_col: col.name.clone(),
-            kind: target_kind_for_col_type(&col.col_type),
+        .map(|col| {
+            let (kind, int_clamp, ts_scale_ns) = target_kind_and_bounds_for_col_type(&col.col_type);
+            ColPlan {
+                table_col: col.name.clone(),
+                kind,
+                int_clamp,
+                ts_scale_ns,
+            }
         })
         .collect()
 }
@@ -178,7 +208,7 @@ fn discover_parquet_files(path: &Path, allowed_dir: &Path) -> Result<Vec<PathBuf
 fn build_load_tasks(files: &[PathBuf]) -> Result<Vec<LoadTask>> {
     let mut tasks = Vec::with_capacity(files.len());
     for path in files {
-        let f = File::open(path)?;
+        let f = open_copy_read_nofollow(path)?;
         let builder = ParquetRecordBatchReaderBuilder::try_new(f).map_err(|e| {
             DbError::Storage(format!("open parquet '{}': {e}", path.display()))
         })?;
@@ -318,14 +348,18 @@ fn push_days_cached(
 }
 
 #[inline]
-fn raw_ts_int_to_unix_ns(v: i64) -> i64 {
-    let abs = v.unsigned_abs();
-    if abs <= 9_000_000_000 {
-        v.saturating_mul(1_000_000_000)
-    } else if abs <= 9_000_000_000_000 {
-        v.saturating_mul(1_000_000)
-    } else if abs <= 9_000_000_000_000_000 {
-        v.saturating_mul(1_000)
+fn scale_ts_checked(col_name: &str, v: i64, factor: i64) -> Result<i64> {
+    v.checked_mul(factor).ok_or_else(|| {
+        DbError::InvalidArgument(format!(
+            "column '{col_name}' timestamp value {v} overflows int64 nanoseconds"
+        ))
+    })
+}
+
+#[inline]
+fn clamp_int_value(v: i64, bounds: Option<(i64, i64)>) -> i64 {
+    if let Some((lo, hi)) = bounds {
+        v.clamp(lo, hi)
     } else {
         v
     }
@@ -353,37 +387,57 @@ enum ColAccumulator {
 
 impl ColAccumulator {
     fn with_capacity(kind: TargetColKind, cap: usize) -> Self {
+        // Never trust Parquet footer `num_rows` for upfront allocation: cap strictly to a
+        // bounded batch size so crafted footers cannot trigger OOM/capacity aborts.
+        let bounded = cap.min(PARQUET_READ_BATCH_ROWS);
         match kind {
             TargetColKind::Int64 | TargetColKind::DateTimeNs => Self::Int64 {
-                values: Vec::with_capacity(cap),
+                values: Vec::with_capacity(bounded),
                 null_bm: None,
             },
             TargetColKind::Float64 => Self::Float64 {
-                values: Vec::with_capacity(cap),
+                values: Vec::with_capacity(bounded),
                 null_bm: None,
             },
             TargetColKind::Bool => Self::Bool {
-                values: Vec::with_capacity(cap),
+                values: Vec::with_capacity(bounded),
                 null_bm: None,
             },
             TargetColKind::DateStr => {
-                let mut offsets = Vec::with_capacity(cap.saturating_add(1));
+                let mut offsets = Vec::with_capacity(bounded.saturating_add(1));
                 offsets.push(0);
                 Self::StrArena {
-                    data: Vec::with_capacity(cap.saturating_mul(10)),
+                    data: Vec::with_capacity(bounded.saturating_mul(10)),
                     offsets,
                     null_bm: None,
                 }
             }
             TargetColKind::Str => {
-                let mut offsets = Vec::with_capacity(cap.saturating_add(1));
+                let mut offsets = Vec::with_capacity(bounded.saturating_add(1));
                 offsets.push(0);
                 Self::StrArena {
-                    data: Vec::with_capacity(cap.saturating_mul(16).min(16 * 1024 * 1024)),
+                    data: Vec::with_capacity(bounded.saturating_mul(16).min(4 * 1024 * 1024)),
                     offsets,
                     null_bm: None,
                 }
             }
+        }
+    }
+
+    fn approx_bytes(&self) -> usize {
+        match self {
+            Self::Int64 { values, null_bm } => {
+                values.len() * 8 + null_bm.as_ref().map_or(0, Vec::len)
+            }
+            Self::Float64 { values, null_bm } => {
+                values.len() * 8 + null_bm.as_ref().map_or(0, Vec::len)
+            }
+            Self::Bool { values, null_bm } => values.len() + null_bm.as_ref().map_or(0, Vec::len),
+            Self::StrArena {
+                data,
+                offsets,
+                null_bm,
+            } => data.len() + offsets.len() * 4 + null_bm.as_ref().map_or(0, Vec::len),
         }
     }
 
@@ -481,14 +535,18 @@ where
     Ok(())
 }
 
-fn push_lossy_utf8_bytes(data: &mut Vec<u8>, offsets: &mut Vec<u32>, raw: &[u8]) -> Result<()> {
-    match std::str::from_utf8(raw) {
-        Ok(valid) => push_arena_bytes(data, offsets, valid.as_bytes()),
-        Err(_) => {
-            let owned = String::from_utf8_lossy(raw);
-            push_arena_bytes(data, offsets, owned.as_bytes())
-        }
-    }
+fn push_strict_utf8_bytes(
+    col_name: &str,
+    data: &mut Vec<u8>,
+    offsets: &mut Vec<u32>,
+    raw: &[u8],
+) -> Result<()> {
+    let valid = std::str::from_utf8(raw).map_err(|e| {
+        DbError::InvalidArgument(format!(
+            "column '{col_name}' contains invalid UTF-8 bytes: {e}"
+        ))
+    })?;
+    push_arena_bytes(data, offsets, valid.as_bytes())
 }
 
 #[inline]
@@ -631,7 +689,7 @@ fn append_arrow_str_or_bin(
                     append_contiguous_utf8_i32(data, offsets, a.value_data(), arr_offs, n)?;
                 } else {
                     for i in 0..n {
-                        push_lossy_utf8_bytes(data, offsets, a.value(i))?;
+                        push_strict_utf8_bytes(col_name, data, offsets, a.value(i))?;
                     }
                 }
             } else {
@@ -639,7 +697,7 @@ fn append_arrow_str_or_bin(
                     if a.is_null(i) {
                         push_arena_empty(data, offsets)?;
                     } else {
-                        push_lossy_utf8_bytes(data, offsets, a.value(i))?;
+                        push_strict_utf8_bytes(col_name, data, offsets, a.value(i))?;
                     }
                 }
             }
@@ -660,7 +718,7 @@ fn append_arrow_str_or_bin(
                     append_contiguous_utf8_i64(data, offsets, a.value_data(), arr_offs, n)?;
                 } else {
                     for i in 0..n {
-                        push_lossy_utf8_bytes(data, offsets, a.value(i))?;
+                        push_strict_utf8_bytes(col_name, data, offsets, a.value(i))?;
                     }
                 }
             } else {
@@ -668,7 +726,7 @@ fn append_arrow_str_or_bin(
                     if a.is_null(i) {
                         push_arena_empty(data, offsets)?;
                     } else {
-                        push_lossy_utf8_bytes(data, offsets, a.value(i))?;
+                        push_strict_utf8_bytes(col_name, data, offsets, a.value(i))?;
                     }
                 }
             }
@@ -680,14 +738,14 @@ fn append_arrow_str_or_bin(
                 .ok_or_else(|| DbError::Codec(format!("'{col_name}' BinaryViewArray downcast")))?;
             if !has_nulls {
                 for i in 0..n {
-                    push_lossy_utf8_bytes(data, offsets, a.value(i))?;
+                    push_strict_utf8_bytes(col_name, data, offsets, a.value(i))?;
                 }
             } else {
                 for i in 0..n {
                     if a.is_null(i) {
                         push_arena_empty(data, offsets)?;
                     } else {
-                        push_lossy_utf8_bytes(data, offsets, a.value(i))?;
+                        push_strict_utf8_bytes(col_name, data, offsets, a.value(i))?;
                     }
                 }
             }
@@ -701,14 +759,14 @@ fn append_arrow_str_or_bin(
                 })?;
             if !has_nulls {
                 for i in 0..n {
-                    push_lossy_utf8_bytes(data, offsets, a.value(i))?;
+                    push_strict_utf8_bytes(col_name, data, offsets, a.value(i))?;
                 }
             } else {
                 for i in 0..n {
                     if a.is_null(i) {
                         push_arena_empty(data, offsets)?;
                     } else {
-                        push_lossy_utf8_bytes(data, offsets, a.value(i))?;
+                        push_strict_utf8_bytes(col_name, data, offsets, a.value(i))?;
                     }
                 }
             }
@@ -957,6 +1015,14 @@ fn append_column_batch(
                     .as_any()
                     .downcast_ref::<UInt64Array>()
                     .ok_or_else(|| DbError::Codec(format!("'{col_name}' UInt64Array downcast")))?;
+                for i in 0..a.len() {
+                    if !a.is_null(i) && a.value(i) > i64::MAX as u64 {
+                        return Err(DbError::InvalidArgument(format!(
+                            "column '{col_name}' UInt64 date value {} exceeds i64::MAX",
+                            a.value(i)
+                        )));
+                    }
+                }
                 append_date_days(
                     data,
                     offsets,
@@ -1077,7 +1143,14 @@ fn append_column_batch(
                         .ok_or_else(|| {
                             DbError::Codec(format!("'{col_name}' TimestampSecondArray downcast"))
                         })?;
-                    values.extend(a.values().iter().map(|&s| s.saturating_mul(1_000_000_000)));
+                    values.reserve(a.len());
+                    for i in 0..a.len() {
+                        values.push(if a.is_null(i) {
+                            0
+                        } else {
+                            scale_ts_checked(col_name, a.value(i), 1_000_000_000)?
+                        });
+                    }
                 }
                 DataType::Timestamp(TimeUnit::Millisecond, _) => {
                     let a = arr
@@ -1088,7 +1161,14 @@ fn append_column_batch(
                                 "'{col_name}' TimestampMillisecondArray downcast"
                             ))
                         })?;
-                    values.extend(a.values().iter().map(|&ms| ms.saturating_mul(1_000_000)));
+                    values.reserve(a.len());
+                    for i in 0..a.len() {
+                        values.push(if a.is_null(i) {
+                            0
+                        } else {
+                            scale_ts_checked(col_name, a.value(i), 1_000_000)?
+                        });
+                    }
                 }
                 DataType::Timestamp(TimeUnit::Microsecond, _) => {
                     let a = arr
@@ -1099,7 +1179,14 @@ fn append_column_batch(
                                 "'{col_name}' TimestampMicrosecondArray downcast"
                             ))
                         })?;
-                    values.extend(a.values().iter().map(|&us| us.saturating_mul(1_000)));
+                    values.reserve(a.len());
+                    for i in 0..a.len() {
+                        values.push(if a.is_null(i) {
+                            0
+                        } else {
+                            scale_ts_checked(col_name, a.value(i), 1_000)?
+                        });
+                    }
                 }
                 DataType::Timestamp(TimeUnit::Nanosecond, _) => {
                     let a = arr
@@ -1114,33 +1201,53 @@ fn append_column_batch(
                 }
                 DataType::Date32 => {
                     let a = arr.as_any().downcast_ref::<Date32Array>().unwrap();
-                    values.extend(
-                        a.values()
-                            .iter()
-                            .map(|&d| (d as i64).saturating_mul(86_400_000_000_000)),
-                    );
+                    values.reserve(a.len());
+                    for i in 0..a.len() {
+                        values.push(if a.is_null(i) {
+                            0
+                        } else {
+                            scale_ts_checked(col_name, a.value(i) as i64, 86_400_000_000_000)?
+                        });
+                    }
                 }
                 DataType::Date64 => {
                     let a = arr.as_any().downcast_ref::<Date64Array>().unwrap();
-                    values.extend(a.values().iter().map(|&ms| ms.saturating_mul(1_000_000)));
+                    values.reserve(a.len());
+                    for i in 0..a.len() {
+                        values.push(if a.is_null(i) {
+                            0
+                        } else {
+                            scale_ts_checked(col_name, a.value(i), 1_000_000)?
+                        });
+                    }
                 }
                 DataType::Int64 => {
                     let a = arr
                         .as_any()
                         .downcast_ref::<Int64Array>()
                         .ok_or_else(|| DbError::Codec(format!("'{col_name}' Int64Array downcast")))?;
-                    values.extend(a.values().iter().map(|&v| raw_ts_int_to_unix_ns(v)));
+                    values.reserve(a.len());
+                    for i in 0..a.len() {
+                        values.push(if a.is_null(i) {
+                            0
+                        } else {
+                            scale_ts_checked(col_name, a.value(i), plan.ts_scale_ns)?
+                        });
+                    }
                 }
                 DataType::Int32 => {
                     let a = arr
                         .as_any()
                         .downcast_ref::<Int32Array>()
                         .ok_or_else(|| DbError::Codec(format!("'{col_name}' Int32Array downcast")))?;
-                    values.extend(
-                        a.values()
-                            .iter()
-                            .map(|&s| (s as i64).saturating_mul(1_000_000_000)),
-                    );
+                    values.reserve(a.len());
+                    for i in 0..a.len() {
+                        values.push(if a.is_null(i) {
+                            0
+                        } else {
+                            scale_ts_checked(col_name, a.value(i) as i64, plan.ts_scale_ns)?
+                        });
+                    }
                 }
                 DataType::UInt32 => {
                     let a = arr
@@ -1149,11 +1256,14 @@ fn append_column_batch(
                         .ok_or_else(|| {
                             DbError::Codec(format!("'{col_name}' UInt32Array downcast"))
                         })?;
-                    values.extend(
-                        a.values()
-                            .iter()
-                            .map(|&s| (s as i64).saturating_mul(1_000_000_000)),
-                    );
+                    values.reserve(a.len());
+                    for i in 0..a.len() {
+                        values.push(if a.is_null(i) {
+                            0
+                        } else {
+                            scale_ts_checked(col_name, a.value(i) as i64, plan.ts_scale_ns)?
+                        });
+                    }
                 }
                 DataType::UInt64 => {
                     let a = arr
@@ -1162,7 +1272,20 @@ fn append_column_batch(
                         .ok_or_else(|| {
                             DbError::Codec(format!("'{col_name}' UInt64Array downcast"))
                         })?;
-                    values.extend(a.values().iter().map(|&v| raw_ts_int_to_unix_ns(v as i64)));
+                    values.reserve(a.len());
+                    for i in 0..a.len() {
+                        if a.is_null(i) {
+                            values.push(0);
+                        } else {
+                            let raw = i64::try_from(a.value(i)).map_err(|_| {
+                                DbError::InvalidArgument(format!(
+                                    "column '{col_name}' UInt64 timestamp value {} exceeds i64::MAX",
+                                    a.value(i)
+                                ))
+                            })?;
+                            values.push(scale_ts_checked(col_name, raw, plan.ts_scale_ns)?);
+                        }
+                    }
                 }
                 other => {
                     return Err(DbError::InvalidArgument(format!(
@@ -1174,43 +1297,55 @@ fn append_column_batch(
         }
         (TargetColKind::Int64, ColAccumulator::Int64 { values, null_bm }) => {
             mark_nulls(null_bm, base_row, arr);
+            let bounds = plan.int_clamp;
             match arr.data_type() {
                 DataType::Int8 => {
                     let a = arr.as_any().downcast_ref::<Int8Array>().unwrap();
-                    values.extend(a.values().iter().map(|&v| v as i64));
+                    values.extend(a.values().iter().map(|&v| clamp_int_value(v as i64, bounds)));
                 }
                 DataType::Int16 => {
                     let a = arr.as_any().downcast_ref::<Int16Array>().unwrap();
-                    values.extend(a.values().iter().map(|&v| v as i64));
+                    values.extend(a.values().iter().map(|&v| clamp_int_value(v as i64, bounds)));
                 }
                 DataType::Int32 => {
                     let a = arr.as_any().downcast_ref::<Int32Array>().unwrap();
-                    values.extend(a.values().iter().map(|&v| v as i64));
+                    values.extend(a.values().iter().map(|&v| clamp_int_value(v as i64, bounds)));
                 }
                 DataType::Int64 => {
                     let a = arr.as_any().downcast_ref::<Int64Array>().unwrap();
-                    values.extend_from_slice(a.values());
+                    if bounds.is_none() {
+                        values.extend_from_slice(a.values());
+                    } else {
+                        values.extend(a.values().iter().map(|&v| clamp_int_value(v, bounds)));
+                    }
                 }
                 DataType::UInt8 => {
                     let a = arr.as_any().downcast_ref::<UInt8Array>().unwrap();
-                    values.extend(a.values().iter().map(|&v| v as i64));
+                    values.extend(a.values().iter().map(|&v| clamp_int_value(v as i64, bounds)));
                 }
                 DataType::UInt16 => {
                     let a = arr.as_any().downcast_ref::<UInt16Array>().unwrap();
-                    values.extend(a.values().iter().map(|&v| v as i64));
+                    values.extend(a.values().iter().map(|&v| clamp_int_value(v as i64, bounds)));
                 }
                 DataType::UInt32 => {
                     let a = arr.as_any().downcast_ref::<UInt32Array>().unwrap();
-                    values.extend(a.values().iter().map(|&v| v as i64));
+                    values.extend(a.values().iter().map(|&v| clamp_int_value(v as i64, bounds)));
                 }
                 DataType::UInt64 => {
                     let a = arr.as_any().downcast_ref::<UInt64Array>().unwrap();
-                    values.extend(a.values().iter().map(|&v| v as i64));
-                }
-                DataType::Boolean => {
-                    let a = arr.as_any().downcast_ref::<BooleanArray>().unwrap();
+                    values.reserve(a.len());
                     for i in 0..a.len() {
-                        values.push(if !a.is_null(i) && a.value(i) { 1 } else { 0 });
+                        if a.is_null(i) {
+                            values.push(0);
+                        } else {
+                            let v = i64::try_from(a.value(i)).map_err(|_| {
+                                DbError::InvalidArgument(format!(
+                                    "column '{col_name}' UInt64 value {} exceeds i64::MAX",
+                                    a.value(i)
+                                ))
+                            })?;
+                            values.push(clamp_int_value(v, bounds));
+                        }
                     }
                 }
                 other => {
@@ -1268,11 +1403,6 @@ fn append_column_batch(
                     let a = arr.as_any().downcast_ref::<UInt64Array>().unwrap();
                     values.extend(a.values().iter().map(|&v| v as f64));
                 }
-                DataType::Decimal128(_, scale) => {
-                    let a = arr.as_any().downcast_ref::<Decimal128Array>().unwrap();
-                    let factor = 10f64.powi(i32::from(*scale));
-                    values.extend(a.values().iter().map(|&v| (v as f64) / factor));
-                }
                 other => {
                     return Err(DbError::InvalidArgument(format!(
                         "unsupported Arrow type {other:?} for float column '{col_name}'"
@@ -1294,36 +1424,6 @@ fn append_column_batch(
                         for i in 0..a.len() {
                             values.push(!a.is_null(i) && a.value(i));
                         }
-                    }
-                }
-                DataType::Int8 => {
-                    let a = arr.as_any().downcast_ref::<Int8Array>().unwrap();
-                    for i in 0..a.len() {
-                        values.push(!a.is_null(i) && a.value(i) != 0);
-                    }
-                }
-                DataType::Int16 => {
-                    let a = arr.as_any().downcast_ref::<Int16Array>().unwrap();
-                    for i in 0..a.len() {
-                        values.push(!a.is_null(i) && a.value(i) != 0);
-                    }
-                }
-                DataType::Int32 => {
-                    let a = arr.as_any().downcast_ref::<Int32Array>().unwrap();
-                    for i in 0..a.len() {
-                        values.push(!a.is_null(i) && a.value(i) != 0);
-                    }
-                }
-                DataType::Int64 => {
-                    let a = arr.as_any().downcast_ref::<Int64Array>().unwrap();
-                    for i in 0..a.len() {
-                        values.push(!a.is_null(i) && a.value(i) != 0);
-                    }
-                }
-                DataType::UInt8 => {
-                    let a = arr.as_any().downcast_ref::<UInt8Array>().unwrap();
-                    for i in 0..a.len() {
-                        values.push(!a.is_null(i) && a.value(i) != 0);
                     }
                 }
                 other => {
@@ -1362,30 +1462,48 @@ fn resolve_arrow_col_index(arrow_schema: &Schema, col_name: &str) -> Option<usiz
         .position(|f| f.name().eq_ignore_ascii_case(col_name))
 }
 
-fn read_task_to_columns(
+fn stream_task_to_segments<F>(
     task: &LoadTask,
     plans: &[ColPlan],
-) -> Result<(usize, Vec<(String, BulkColumnInput)>)> {
-    let file = File::open(&task.path)?;
+    max_rows_per_chunk: usize,
+    mut on_chunk: F,
+) -> Result<()>
+where
+    F: FnMut(usize, Vec<(String, BulkColumnInput)>) -> Result<()>,
+{
+    let file = open_copy_read_nofollow(&task.path)?;
     let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|e| {
         DbError::Storage(format!("open parquet '{}': {e}", task.path.display()))
     })?;
-    let arrow_schema = builder.schema();
-
-    let mut matched: Vec<(usize, &ColPlan)> = Vec::with_capacity(plans.len());
+    let parquet_schema = builder.parquet_schema().clone();
+    let root_fields = parquet_schema.root_schema().get_fields();
+    let mut root_indices: Vec<usize> = Vec::with_capacity(plans.len());
     for plan in plans {
-        if let Some(idx) = resolve_arrow_col_index(arrow_schema, &plan.table_col) {
-            matched.push((idx, plan));
+        let pos = root_fields
+            .iter()
+            .position(|f| f.name() == plan.table_col)
+            .or_else(|| {
+                root_fields
+                    .iter()
+                    .position(|f| f.name().eq_ignore_ascii_case(&plan.table_col))
+            });
+        if let Some(idx) = pos
+            && !root_indices.contains(&idx)
+        {
+            root_indices.push(idx);
         }
     }
-    if matched.is_empty() {
+    if root_indices.is_empty() {
         return Err(DbError::InvalidArgument(format!(
             "parquet '{}' has no columns matching the target table schema",
             task.path.display()
         )));
     }
+    root_indices.sort_unstable();
+    let proj_mask = ProjectionMask::roots(&parquet_schema, root_indices);
 
     let reader = builder
+        .with_projection(proj_mask)
         .with_row_groups(task.row_groups.clone())
         .with_batch_size(PARQUET_READ_BATCH_ROWS)
         .build()
@@ -1396,9 +1514,24 @@ fn read_task_to_columns(
             ))
         })?;
 
+    let proj_schema = reader.schema();
+    let mut matched: Vec<(usize, &ColPlan)> = Vec::with_capacity(plans.len());
+    for plan in plans {
+        if let Some(idx) = resolve_arrow_col_index(&proj_schema, &plan.table_col) {
+            matched.push((idx, plan));
+        }
+    }
+    if matched.is_empty() {
+        return Err(DbError::InvalidArgument(format!(
+            "parquet '{}' has no columns matching the target table schema",
+            task.path.display()
+        )));
+    }
+
+    let init_cap = task.expected_rows.min(max_rows_per_chunk);
     let mut accs: Vec<ColAccumulator> = matched
         .iter()
-        .map(|(_, p)| ColAccumulator::with_capacity(p.kind, task.expected_rows))
+        .map(|(_, p)| ColAccumulator::with_capacity(p.kind, init_cap))
         .collect();
     let mut date_cache = FastDateCache::new();
     let mut scratch = String::with_capacity(64);
@@ -1417,14 +1550,125 @@ fn read_task_to_columns(
             append_column_batch(plan, acc, arr, row_count, &mut date_cache, &mut scratch)?;
         }
         row_count += n;
+        let mem_bytes: usize = accs.iter().map(ColAccumulator::approx_bytes).sum();
+        if row_count >= max_rows_per_chunk || mem_bytes >= MAX_SEGMENT_ARENA_BYTES {
+            let taken = std::mem::replace(
+                &mut accs,
+                matched
+                    .iter()
+                    .map(|(_, p)| ColAccumulator::with_capacity(p.kind, init_cap))
+                    .collect(),
+            );
+            let columns: Vec<(String, BulkColumnInput)> = matched
+                .iter()
+                .zip(taken)
+                .map(|((_, p), acc)| (p.table_col.clone(), acc.into_bulk_input()))
+                .collect();
+            let rc = row_count;
+            row_count = 0;
+            on_chunk(rc, columns)?;
+        }
     }
 
-    let columns: Vec<(String, BulkColumnInput)> = matched
-        .into_iter()
-        .zip(accs)
-        .map(|((_, p), acc)| (p.table_col.clone(), acc.into_bulk_input()))
-        .collect();
-    Ok((row_count, columns))
+    if row_count > 0 {
+        let columns: Vec<(String, BulkColumnInput)> = matched
+            .into_iter()
+            .zip(accs)
+            .map(|((_, p), acc)| (p.table_col.clone(), acc.into_bulk_input()))
+            .collect();
+        on_chunk(row_count, columns)?;
+    }
+    Ok(())
+}
+
+fn bulk_columns_to_custom_rows(
+    row_count: usize,
+    columns: Vec<(String, BulkColumnInput)>,
+) -> Vec<CustomRow> {
+    let mut rows: Vec<CustomRow> = (0..row_count).map(|_| BTreeMap::new()).collect();
+    for (col_name, col_input) in columns {
+        match col_input {
+            BulkColumnInput::Int64 { values, null_bm } => {
+                for (i, row) in rows.iter_mut().enumerate() {
+                    let is_null = null_bm
+                        .as_deref()
+                        .is_some_and(|bm| (bm[i >> 3] & (1u8 << (i & 7))) != 0);
+                    row.insert(
+                        col_name.clone(),
+                        if is_null {
+                            JsonValue::Null
+                        } else {
+                            JsonValue::Int(values[i])
+                        },
+                    );
+                }
+            }
+            BulkColumnInput::Float64 { values, null_bm } => {
+                for (i, row) in rows.iter_mut().enumerate() {
+                    let is_null = null_bm
+                        .as_deref()
+                        .is_some_and(|bm| (bm[i >> 3] & (1u8 << (i & 7))) != 0);
+                    row.insert(
+                        col_name.clone(),
+                        if is_null {
+                            JsonValue::Null
+                        } else {
+                            JsonValue::Float(values[i])
+                        },
+                    );
+                }
+            }
+            BulkColumnInput::Bool { values, null_bm } => {
+                for (i, row) in rows.iter_mut().enumerate() {
+                    let is_null = null_bm
+                        .as_deref()
+                        .is_some_and(|bm| (bm[i >> 3] & (1u8 << (i & 7))) != 0);
+                    row.insert(
+                        col_name.clone(),
+                        if is_null {
+                            JsonValue::Null
+                        } else {
+                            JsonValue::Bool(values[i])
+                        },
+                    );
+                }
+            }
+            BulkColumnInput::Str { values, null_bm } => {
+                for (i, row) in rows.iter_mut().enumerate() {
+                    let is_null = null_bm
+                        .as_deref()
+                        .is_some_and(|bm| (bm[i >> 3] & (1u8 << (i & 7))) != 0);
+                    row.insert(
+                        col_name.clone(),
+                        if is_null {
+                            JsonValue::Null
+                        } else {
+                            JsonValue::String(values[i].clone())
+                        },
+                    );
+                }
+            }
+            BulkColumnInput::StrArena {
+                data,
+                offsets,
+                null_bm,
+            } => {
+                for (i, row) in rows.iter_mut().enumerate() {
+                    let is_null = null_bm
+                        .as_deref()
+                        .is_some_and(|bm| (bm[i >> 3] & (1u8 << (i & 7))) != 0);
+                    if is_null {
+                        row.insert(col_name.clone(), JsonValue::Null);
+                    } else {
+                        let s = &data[offsets[i] as usize..offsets[i + 1] as usize];
+                        let txt = String::from_utf8(s.to_vec()).unwrap_or_default();
+                        row.insert(col_name.clone(), JsonValue::String(txt));
+                    }
+                }
+            }
+        }
+    }
+    rows
 }
 
 /// Stream one or more Parquet files inside `allowed_dir` into an existing custom table
@@ -1436,6 +1680,22 @@ pub fn copy_parquet_into_table(
     path: &str,
     allowed_dir: &Path,
 ) -> Result<usize> {
+    copy_parquet_into_table_checked(db, table, path, allowed_dir, None, true, &[])
+}
+
+/// Checked entry point for `COPY <table> FROM '<path>' FORMAT PARQUET`, enforcing
+/// `ensure_writable()`, RBAC/RLS policies, geo-residency, materialized view maintenance,
+/// and stateless S3 publishing with exact `INSERT` parity.
+pub(crate) fn copy_parquet_into_table_checked(
+    db: &TrajectDb,
+    table: &str,
+    path: &str,
+    allowed_dir: &Path,
+    active_role: Option<&str>,
+    is_superuser: bool,
+    rls_policies: &[RlsPolicy],
+) -> Result<usize> {
+    db.ensure_writable()?;
     let files = discover_parquet_files(Path::new(path), allowed_dir)?;
 
     let actual_table = db
@@ -1450,6 +1710,38 @@ pub fn copy_parquet_into_table(
         return Ok(0);
     }
 
+    // Whenever per-row security policies (RLS or non-superuser write scope), geo-residency,
+    // materialized views, or stateless S3 publishing are active, stream bounded chunks through
+    // the exact `INSERT` pipeline (`validate_custom_row_write_scope` + `insert_custom_rows_idempotent_in`).
+    let require_row_pipeline = !rls_policies.is_empty()
+        || (active_role.is_some() && !is_superuser)
+        || db.geo_residency_enforcement_active()
+        || db.mv_catalog().has_custom_mvs(&actual_table)
+        || db.has_stateless_s3();
+    if require_row_pipeline {
+        let mut total = 0usize;
+        for task in &tasks {
+            stream_task_to_segments(task, &plans, GUARDED_INSERT_BATCH_ROWS, |rc, cols| {
+                let mut rows = bulk_columns_to_custom_rows(rc, cols);
+                if !rls_policies.is_empty() {
+                    for row in &rows {
+                        if !crate::query::executor::row_satisfies_rls(row, rls_policies) {
+                            return Err(DbError::PermissionDenied(format!(
+                                "new row violates row-level security policy for table '{actual_table}'"
+                            )));
+                        }
+                    }
+                }
+                db.validate_custom_row_write_scope(&actual_table, &mut rows, active_role)?;
+                let (n, _) = db.insert_custom_rows_idempotent_in(&actual_table, None, rows, None)?;
+                total = total.saturating_add(n);
+                Ok(())
+            })?;
+        }
+        db.bump_data_generation();
+        return Ok(total);
+    }
+
     let default_workers = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(4);
@@ -1460,27 +1752,32 @@ pub fn copy_parquet_into_table(
     if workers <= 1 {
         let mut pending: Vec<StagedSegment> = Vec::with_capacity(GROUP_COMMIT_BATCH_SIZE);
         for task in &tasks {
-            let (rc, cols) = read_task_to_columns(task, &plans)?;
-            if rc == 0 {
-                continue;
-            }
-            let staged = db
-                .custom_tables()
-                .prepare_columnar_segment_staged_with_parallelism(
-                    &actual_table,
-                    rc,
-                    cols,
-                    true,
-                )?;
-            pending.push(staged);
-            total_rows.fetch_add(rc, Ordering::Relaxed);
-            if pending.len() >= GROUP_COMMIT_BATCH_SIZE {
-                let batch = std::mem::take(&mut pending);
-                db.custom_tables()
-                    .commit_staged_segments(&actual_table, batch)?;
-            }
+            stream_task_to_segments(task, &plans, TARGET_SEGMENT_ROWS, |rc, cols| {
+                if rc == 0 {
+                    return Ok(());
+                }
+                db.ensure_writable()?;
+                let staged = db
+                    .custom_tables()
+                    .prepare_columnar_segment_staged_with_parallelism(
+                        &actual_table,
+                        rc,
+                        cols,
+                        true,
+                    )?;
+                pending.push(staged);
+                total_rows.fetch_add(rc, Ordering::Relaxed);
+                if pending.len() >= GROUP_COMMIT_BATCH_SIZE {
+                    db.ensure_writable()?;
+                    let batch = std::mem::take(&mut pending);
+                    db.custom_tables()
+                        .commit_staged_segments(&actual_table, batch)?;
+                }
+                Ok(())
+            })?;
         }
         if !pending.is_empty() {
+            db.ensure_writable()?;
             db.custom_tables()
                 .commit_staged_segments(&actual_table, pending)?;
         }
@@ -1549,8 +1846,12 @@ pub fn copy_parquet_into_table(
                         continue;
                     }
                     if let Err(err) = db
-                        .custom_tables()
-                        .commit_staged_segments(&actual_table, batch)
+                        .ensure_writable()
+                        .and_then(|_| {
+                            db.custom_tables()
+                                .commit_staged_segments(&actual_table, batch)
+                                .map(|_| ())
+                        })
                     {
                         abort.store(true, Ordering::Release);
                         let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
@@ -1588,61 +1889,47 @@ pub fn copy_parquet_into_table(
                         let use_parallel_cols =
                             workers < 4 || remaining_after < tail_parallel_threshold;
                         let task = &tasks[idx];
-                        match read_task_to_columns(task, &plans) {
-                            Ok((0, _)) => {}
-                            Ok((rc, cols)) => {
-                                match db
+                        let task_res = stream_task_to_segments(
+                            task,
+                            &plans,
+                            TARGET_SEGMENT_ROWS,
+                            |rc, cols| {
+                                if rc == 0 || abort.load(Ordering::Acquire) {
+                                    return Ok(());
+                                }
+                                let staged = db
                                     .custom_tables()
                                     .prepare_columnar_segment_staged_with_parallelism(
                                         &actual_table,
                                         rc,
                                         cols,
                                         use_parallel_cols,
-                                    ) {
-                                    Ok(staged) => {
-                                        total_rows.fetch_add(rc, Ordering::Relaxed);
-                                        let mut q = commit_queue
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner());
-                                        if q.aborted {
-                                            drop(staged);
-                                            break;
-                                        }
-                                        q.ready.push_back(staged);
-                                        if q.ready.len() >= GROUP_COMMIT_BATCH_SIZE {
-                                            commit_cv.notify_one();
-                                        }
-                                    }
-                                    Err(err) => {
-                                        abort.store(true, Ordering::Release);
-                                        let mut g = first_err
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner());
-                                        if g.is_none() {
-                                            *g = Some(err);
-                                        }
-                                        let mut q = commit_queue
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner());
-                                        q.aborted = true;
-                                        commit_cv.notify_all();
-                                        break;
-                                    }
+                                    )?;
+                                total_rows.fetch_add(rc, Ordering::Relaxed);
+                                let mut q =
+                                    commit_queue.lock().unwrap_or_else(|e| e.into_inner());
+                                if q.aborted {
+                                    drop(staged);
+                                    return Ok(());
                                 }
-                            }
-                            Err(err) => {
-                                abort.store(true, Ordering::Release);
-                                let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
-                                if g.is_none() {
-                                    *g = Some(err);
+                                q.ready.push_back(staged);
+                                if q.ready.len() >= GROUP_COMMIT_BATCH_SIZE {
+                                    commit_cv.notify_one();
                                 }
-                                let mut q = commit_queue
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                q.aborted = true;
-                                commit_cv.notify_all();
-                                break;
+                                Ok(())
+                            },
+                        );
+                        if let Err(err) = task_res {
+                            abort.store(true, Ordering::Release);
+                            let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                            if g.is_none() {
+                                *g = Some(err);
                             }
+                            let mut q = commit_queue.lock().unwrap_or_else(|e| e.into_inner());
+                            q.aborted = true;
+                            q.ready.clear();
+                            commit_cv.notify_all();
+                            break;
                         }
                     }
                 });
@@ -1659,6 +1946,7 @@ pub fn copy_parquet_into_table(
             return Err(err);
         }
         if !remaining.is_empty() {
+            db.ensure_writable()?;
             db.custom_tables()
                 .commit_staged_segments(&actual_table, remaining.into_iter().collect())?;
         }
@@ -1966,6 +2254,216 @@ mod tests {
             let cnt = db.query("SELECT COUNT(*) FROM events_pk").unwrap();
             assert_eq!(cnt.rows[0][0], JsonValue::Int(16));
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_parquet_fresh_table_crash_before_commit_leaves_zero_rows() {
+        let root = unique_temp_dir("fresh_crash_uncommitted");
+        let data_dir = root.join("data");
+        let cfg = DbConfig::new(&data_dir);
+
+        {
+            let db = TrajectDb::open(cfg.clone()).unwrap();
+            db.query("CREATE TABLE fresh_t (id BIGINT NOT NULL) ENGINE = MergeTree ORDER BY (id)")
+                .unwrap();
+            let staged = db
+                .custom_tables()
+                .prepare_columnar_segment_staged(
+                    "fresh_t",
+                    3,
+                    vec![(
+                        "id".into(),
+                        crate::storage::custom_tables::BulkColumnInput::Int64 {
+                            values: vec![1, 2, 3],
+                            null_bm: None,
+                        },
+                    )],
+                )
+                .unwrap();
+            // Simulate hard crash before `commit_staged_segments` writes WAL frame: leak StagedSegment
+            // without running Drop so `.ctseg.staging` remains on disk!
+            std::mem::forget(staged);
+        }
+
+        // Reopen fresh table: uncommitted `.ctseg.staging` MUST NOT be exposed and MUST be swept!
+        {
+            let db = TrajectDb::open(cfg).unwrap();
+            let cnt = db.query("SELECT COUNT(*) FROM fresh_t").unwrap();
+            assert_eq!(cnt.rows[0][0], JsonValue::Int(0));
+            let staging = data_dir
+                .join("custom_tables")
+                .join("fresh_t")
+                .join("seg_000001.ctseg.staging");
+            assert!(!staging.exists(), "orphan staging file must be swept on open");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_parquet_no_resurrection_after_truncate_or_compaction() {
+        let root = unique_temp_dir("no_resurrection");
+        let data_dir = root.join("data");
+        let copy_dir = root.join("imports");
+        std::fs::create_dir_all(&copy_dir).unwrap();
+        let pq_path = copy_dir.join("events.parquet");
+        write_sample_parquet(&pq_path);
+
+        let mut cfg = DbConfig::new(&data_dir);
+        cfg.copy_allowed_dir = Some(copy_dir.clone());
+
+        let wal_path = data_dir.join("custom_tables").join("events_tr.wal");
+        let seg1_path = data_dir
+            .join("custom_tables")
+            .join("events_tr")
+            .join("seg_000001.ctseg");
+
+        let (saved_wal, saved_seg1) = {
+            let db = TrajectDb::open(cfg.clone()).unwrap();
+            db.query(
+                "CREATE TABLE events_tr ( \
+                    id BIGINT NOT NULL, \
+                    grp INTEGER NOT NULL, \
+                    event_date DATE NOT NULL, \
+                    event_time TIMESTAMP NOT NULL, \
+                    score DOUBLE, \
+                    active BOOLEAN NOT NULL, \
+                    label TEXT \
+                ) ENGINE = MergeTree ORDER BY (grp, id)",
+            )
+            .unwrap();
+            db.query(&format!(
+                "COPY events_tr FROM '{}' FORMAT PARQUET",
+                pq_path.display()
+            ))
+            .unwrap();
+            let saved_wal = std::fs::read(&wal_path).unwrap();
+            let saved_seg1 = std::fs::read(&seg1_path).unwrap();
+            db.query("TRUNCATE TABLE events_tr").unwrap();
+            (saved_wal, saved_seg1)
+        };
+
+        // Simulate crash window AFTER manifest publish of TRUNCATE, BEFORE WAL reset & retired-file deletion!
+        std::fs::write(&wal_path, &saved_wal).unwrap();
+        std::fs::write(&seg1_path, &saved_seg1).unwrap();
+
+        {
+            let db = TrajectDb::open(cfg).unwrap();
+            let cnt = db.query("SELECT COUNT(*) FROM events_tr").unwrap();
+            assert_eq!(
+                cnt.rows[0][0],
+                JsonValue::Int(0),
+                "superseded COPY segment MUST NOT resurrect after TRUNCATE"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_parquet_strict_type_refusals_narrow_clamp_and_legacy_fallback() {
+        use arrow_array::{BinaryArray, Decimal128Array, UInt64Array};
+
+        let root = unique_temp_dir("strict_types");
+        let data_dir = root.join("data");
+        let copy_dir = root.join("imports");
+        std::fs::create_dir_all(&copy_dir).unwrap();
+
+        let write_pq = |name: &str, schema: Arc<Schema>, cols: Vec<Arc<dyn arrow_array::Array>>| {
+            let p = copy_dir.join(name);
+            let batch = RecordBatch::try_new(schema.clone(), cols).unwrap();
+            let f = std::fs::File::create(&p).unwrap();
+            let mut w = ArrowWriter::try_new(f, schema, None).unwrap();
+            w.write(&batch).unwrap();
+            w.close().unwrap();
+            p
+        };
+
+        let u64_pq = write_pq(
+            "u64_hi.parquet",
+            Arc::new(Schema::new(vec![Field::new("id", DataType::UInt64, false)])),
+            vec![Arc::new(UInt64Array::from(vec![u64::MAX]))],
+        );
+        let bad_utf8_pq = write_pq(
+            "bad_utf8.parquet",
+            Arc::new(Schema::new(vec![Field::new("s", DataType::Binary, false)])),
+            vec![Arc::new(BinaryArray::from_vec(vec![&[0xFF, 0xFE, 0xFD]]))],
+        );
+        let dec_pq = write_pq(
+            "dec.parquet",
+            Arc::new(Schema::new(vec![Field::new(
+                "f",
+                DataType::Decimal128(18, 2),
+                false,
+            )])),
+            vec![Arc::new(
+                Decimal128Array::from(vec![12345i128])
+                    .with_precision_and_scale(18, 2)
+                    .unwrap(),
+            )],
+        );
+        let bool_int_pq = write_pq(
+            "bool_int.parquet",
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Boolean, false)])),
+            vec![Arc::new(BooleanArray::from(vec![true]))],
+        );
+        let narrow_pq = write_pq(
+            "narrow.parquet",
+            Arc::new(Schema::new(vec![Field::new("tiny", DataType::Int64, false)])),
+            vec![Arc::new(Int64Array::from(vec![500, -500]))],
+        );
+
+        let mut cfg = DbConfig::new(&data_dir);
+        cfg.copy_allowed_dir = Some(copy_dir.clone());
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        db.query("CREATE TABLE t_int (id UInt64) ENGINE = MergeTree ORDER BY (id)")
+            .unwrap();
+        db.query("CREATE TABLE t_str (s String) ENGINE = MergeTree ORDER BY (s)")
+            .unwrap();
+        db.query("CREATE TABLE t_flt (f Float64) ENGINE = MergeTree ORDER BY (f)")
+            .unwrap();
+        db.query("CREATE TABLE t_tiny (tiny Int8) ENGINE = MergeTree ORDER BY (tiny)")
+            .unwrap();
+
+        assert!(
+            db.query(&format!("COPY t_int FROM '{}' FORMAT PARQUET", u64_pq.display()))
+                .is_err(),
+            "UInt64 > i64::MAX must be refused"
+        );
+        assert!(
+            db.query(&format!("COPY t_str FROM '{}' FORMAT PARQUET", bad_utf8_pq.display()))
+                .is_err(),
+            "invalid UTF-8 binary must be refused"
+        );
+        assert!(
+            db.query(&format!("COPY t_flt FROM '{}' FORMAT PARQUET", dec_pq.display()))
+                .is_err(),
+            "lossy Decimal128 -> Float64 must be refused"
+        );
+        assert!(
+            db.query(&format!("COPY t_int FROM '{}' FORMAT PARQUET", bool_int_pq.display()))
+                .is_err(),
+            "Boolean -> Int64 cross-coercion must be refused"
+        );
+
+        // Narrow Int8 clamping must match INSERT (`500 -> 127`, `-500 -> -128`).
+        db.query(&format!("COPY t_tiny FROM '{}' FORMAT PARQUET", narrow_pq.display()))
+            .unwrap();
+        let rows = db.query("SELECT tiny FROM t_tiny ORDER BY tiny ASC").unwrap().rows;
+        assert_eq!(rows, vec![vec![JsonValue::Int(-128)], vec![JsonValue::Int(127)]]);
+
+        // Read-only mode must refuse COPY PARQUET via `ensure_writable()`.
+        drop(db);
+        let mut ro_cfg = DbConfig::new(&data_dir);
+        ro_cfg.copy_allowed_dir = Some(copy_dir.clone());
+        ro_cfg.read_only = true;
+        let ro_db = TrajectDb::open(ro_cfg).unwrap();
+        assert!(
+            ro_db
+                .query(&format!("COPY t_tiny FROM '{}' FORMAT PARQUET", narrow_pq.display()))
+                .is_err(),
+            "read-only database must refuse COPY PARQUET"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

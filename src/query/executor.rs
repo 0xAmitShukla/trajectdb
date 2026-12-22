@@ -5131,7 +5131,7 @@ pub(crate) fn span_satisfies_rls_policies(span: &Span, policies: &[RlsPolicy]) -
     row_satisfies_rls(&span_to_row(span), policies)
 }
 
-fn row_satisfies_rls(row: &BTreeMap<String, JsonValue>, policies: &[RlsPolicy]) -> bool {
+pub(crate) fn row_satisfies_rls(row: &BTreeMap<String, JsonValue>, policies: &[RlsPolicy]) -> bool {
     policies.iter().all(|pol| {
         row.get(&pol.filter_column)
             .or_else(|| {
@@ -9135,12 +9135,28 @@ pub(crate) fn execute_statement_inner(
                 {
                     if format.eq_ignore_ascii_case("PARQUET")
                         && !crate::storage::custom_tables::ct_int_expr_legacy()
+                        && let Some(actual_name) = resolve_custom_table_name(db, &table)
                     {
-                        crate::ingest::parquet_copy::copy_parquet_into_table(
+                        let caller = resolve_caller_identity(db, active_role)?;
+                        let rls_policies = check_dml_table_and_rls(db, active_role, &table)?;
+                        let schema = db.custom_tables().describe_table(&actual_name)?;
+                        if !caller.is_admin
+                            && (schema.owner_role.is_some() || schema.tenant_scope.is_some())
+                        {
+                            schema.check_owner_access(
+                                caller.role_name.as_deref(),
+                                caller.is_admin,
+                                caller.tenant_scope.as_deref(),
+                            )?;
+                        }
+                        crate::ingest::parquet_copy::copy_parquet_into_table_checked(
                             db,
-                            &table,
+                            &actual_name,
                             &path,
                             &allowed_dir,
+                            active_role,
+                            caller.is_superuser,
+                            &rls_policies,
                         )?
                     } else {
                         let imported_rows = read_copy_file(&path, &allowed_dir, &format)?;
@@ -60866,7 +60882,7 @@ fn try_custom_table_fast_agg(
         }
     }
 
-    // Functional-Dependency `GROUP BY` Key Elimination (CB-7):
+    // Functional-Dependency `GROUP BY` Key Elimination:
     // 1. Collect all bare column keys in `resolved_gb` into `group_keys` first.
     // 2. Any other `GROUP BY` expression `ge` that is a strictly pure, deterministic, infallible
     //    expression referencing ONLY columns already present as bare `GROUP BY` keys (e.g.
@@ -60890,9 +60906,11 @@ fn try_custom_table_fast_agg(
                 resolve_expr_col,
                 bare_col_to_gidx,
             )?))),
-            Expr::Binary { left, op, right }
-                if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) =>
-            {
+            Expr::Binary {
+                left,
+                op: op @ (BinOp::Add | BinOp::Sub | BinOp::Mul),
+                right,
+            } => {
                 Some(Expr::Binary {
                     left: Box::new(try_rewrite_fd_group_expr(
                         left,
@@ -61755,7 +61773,6 @@ fn try_custom_table_fast_agg(
     }
 
     // Check cancellation/deadline right before entering `CustomTableStore` fast aggregation.
-    // Wave B (CB-3) hook: thread `qctx` into `aggregate_columnar_fast_*` segment/tile loops here.
     qctx.check()?;
 
     let mut having_pushed_down = false;
@@ -61968,11 +61985,38 @@ fn try_custom_table_fast_agg(
         }
     }
 
-    // When derived projections exist (e.g. FD-eliminated `ClientIP - 1, ClientIP - 2, ClientIP - 3`)
-    // and `ORDER BY` only references direct `GroupKey`/`Agg` columns, sort and apply `OFFSET`/`LIMIT`
-    // BEFORE evaluating derived expressions so we evaluate them ONLY on the final surviving rows!
+    fn expr_is_infallible_derived(expr: &Expr) -> bool {
+        match expr {
+            Expr::Column(_) | Expr::Literal(_) => true,
+            Expr::UnaryNeg(inner) => expr_is_infallible_derived(inner),
+            Expr::Binary {
+                left,
+                op: BinOp::Add | BinOp::Sub | BinOp::Mul,
+                right,
+            } => {
+                expr_is_infallible_derived(left) && expr_is_infallible_derived(right)
+            }
+            Expr::Function { name, args }
+                if name.eq_ignore_ascii_case("ABS") && args.len() == 1 =>
+            {
+                expr_is_infallible_derived(&args[0])
+            }
+            _ => false,
+        }
+    }
+
+    // When all derived projections are pure infallible expressions (e.g. FD-eliminated
+    // `col - 1, col - 2`) and `ORDER BY` only references direct `GroupKey`/`Agg` columns,
+    // sort and apply `OFFSET`/`LIMIT` before evaluating derived expressions. Gated on
+    // `allow_fd_const_opt` so replicated apply and fallible derived expressions (such as
+    // `TIME_BUCKET(k, 0)`) preserve exact full-group error semantics.
     let mut ordered_and_sliced_early = false;
-    if has_derived_proj
+    if allow_fd_const_opt
+        && has_derived_proj
+        && out_kinds.iter().all(|k| match k {
+            OutKind::DerivedExpr(e) => expr_is_infallible_derived(e),
+            _ => true,
+        })
         && order_col_indices
             .iter()
             .all(|&(idx, _, _)| !matches!(out_kinds[idx], OutKind::DerivedExpr(_)))
@@ -62026,6 +62070,10 @@ fn try_custom_table_fast_agg(
             groups.truncate(lim);
         }
         ordered_and_sliced_early = true;
+    }
+
+    if ordered_and_sliced_early || !fd_eliminated.is_empty() {
+        crate::storage::custom_tables::note_ct_sota_fast_path_hit();
     }
 
     let mut rows: Vec<Vec<JsonValue>> = Vec::with_capacity(groups.len());

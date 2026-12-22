@@ -41,7 +41,7 @@ use super::*;
 
 /// Shared read-only dictionary-header interface implemented by BOTH [`ParsedDictStrFdbp`] (cached
 /// zero-copy full-block view) and [`DictStrFdbpHeader`] (cold partial-`pread` header-only view
-/// from `CB2-A` that skips reading/unpacking `BP128` row codes completely).
+/// from Compact V2 FDBP that skips reading/unpacking `BP128` row codes completely).
 #[cfg(test)]
 pub(super) static Q33_PIGEONHOLE_EXECUTIONS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
@@ -3088,12 +3088,15 @@ pub(super) fn try_execute_multi_seg_1str_topk_threshold(
     if ct_int_expr_legacy() {
         return Ok(None);
     }
+    ct_query_check()?;
     if active_segs.is_empty() || !is_count_star_desc_topk(Some(top_k)) {
         return Ok(None);
     }
     let Some(dict_pred) = classify_single_col_dict_pred(pred_plan, col_idx) else {
         return Ok(None);
     };
+    let mut topk_mem = CtMemGuard::current();
+    topk_mem.reserve(top_k.limit.saturating_mul(256).max(8192))?;
     let est_mem = if require_dict_counts {
         64 * 1024 * 1024
     } else {
@@ -3103,7 +3106,7 @@ pub(super) fn try_execute_multi_seg_1str_topk_threshold(
         let cid = schema.columns[col_idx].col_id;
         let num_segs = active_segs.len();
 
-        // Fast zero-BP128 header-only path (`require_dict_counts == true`): uses `CB2-A`'s real
+        // Fast zero-BP128 header-only path (`require_dict_counts == true`): uses Compact V2 FDBP's real
         // `read_dict_str_fdbp_header_only` partial `pread` on all `DICT_STR_FDBP` segments with
         // `dict_counts`, and seamlessly folds in `< 50%` non-dict (`STR_TILED_ZSTD`) segments so
         // mixed-encoding tables NEVER abandon zero-row-scan!
@@ -3948,7 +3951,7 @@ fn count_star_fallback_single_str_seg(
 }
 
 /// Multi-segment pre-prefetch driver for Engine 2 (`SELECT COUNT(*) FROM t WHERE col LIKE ...`).
-/// Runs BEFORE `maybe_prefetch_segment_columns_for_scan` and uses `CB2-A`'s real
+/// Runs BEFORE `maybe_prefetch_segment_columns_for_scan` and uses Compact V2 FDBP's real
 /// `read_dict_str_fdbp_header_only` partial `pread` on all `DICT_STR_FDBP` segments with
 /// `dict_counts` (`>= 50%`), seamlessly folding in exact per-segment counts from any `< 50%`
 /// non-dict (`STR_TILED_ZSTD`) segments!
@@ -3964,6 +3967,7 @@ pub(super) fn try_execute_multi_seg_dict_counts_count_star(
     if ct_int_expr_legacy() {
         return Ok(None);
     }
+    ct_query_check()?;
     if active_segs.is_empty()
         || pred_plan.has_extra()
         || !pred_plan.col_cmps.is_empty()
@@ -4409,6 +4413,13 @@ pub(super) fn execute_regex_replace_on_dict_segments<D: DictStrFdbpLike + Sync>(
     if num_segs == 0 || num_segs != row_counts.len() {
         return None;
     }
+    if ct_query_check().is_err() {
+        return None;
+    }
+    let mut re_mem = CtMemGuard::current();
+    if re_mem.reserve(num_segs.saturating_mul(2048).max(8192)).is_err() {
+        return None;
+    }
     let need_byte_len = aggs
         .iter()
         .any(|a| matches!(a, CustomFastAgg::SumByteLen(_) | CustomFastAgg::AvgByteLen(_)));
@@ -4636,6 +4647,7 @@ pub(super) fn execute_regex_replace_on_dict_segments<D: DictStrFdbpLike + Sync>(
                                 if si >= num_segs {
                                     break;
                                 }
+                                ct_query_check()?;
                                 let d = dicts[si];
                                 let Some(counts) = d.dict_entry_counts() else {
                                     p2_ok_ref.store(false, AtomicOrdering::Relaxed);
@@ -4645,6 +4657,8 @@ pub(super) fn execute_regex_replace_on_dict_segments<D: DictStrFdbpLike + Sync>(
                                                  counts: &[u32],
                                                  lo: usize,
                                                  hi: usize,
+                                                 cand_key: &[u8],
+                                                 scratch: &mut Vec<u8>,
                                                  local: &mut RegexLocalAcc|
                                  -> bool {
                                     if lo >= hi {
@@ -4652,15 +4666,12 @@ pub(super) fn execute_regex_replace_on_dict_segments<D: DictStrFdbpLike + Sync>(
                                     }
                                     let mut seg_start = lo;
                                     while seg_start < hi {
-                                        let (sub_end, next_start) = if false {
-                                            (hi, hi)
-                                        } else {
-                                            match d.dict_range_first_byte_code(seg_start, hi, b'\n')
-                                            {
-                                                Some(None) => (hi, hi),
-                                                Some(Some(bad_c)) => (bad_c, bad_c + 1),
-                                                None => return false,
-                                            }
+                                        let (sub_end, bad_opt, next_start) = match d
+                                            .dict_range_first_byte_code(seg_start, hi, b'\n')
+                                        {
+                                            Some(None) => (hi, None, hi),
+                                            Some(Some(bad_c)) => (bad_c, Some(bad_c), bad_c + 1),
+                                            None => return false,
                                         };
                                         if seg_start < sub_end {
                                             let mut r_cnt = 0u64;
@@ -4718,6 +4729,41 @@ pub(super) fn execute_regex_replace_on_dict_segments<D: DictStrFdbpLike + Sync>(
                                                 }
                                             }
                                         }
+                                        // Evaluate newline-containing entries directly so hosts
+                                        // containing `\n` before the slash (e.g. `http://a\nb/x`)
+                                        // match generic `extract_url_domain_bytes` bit-for-bit!
+                                        if let Some(bad_c) = bad_opt {
+                                            let c = counts[bad_c] as u64;
+                                            if c > 0 {
+                                                let entry = d.dict_bytes(bad_c);
+                                                if pred.matches_bytes(entry)
+                                                    && compiled_re.apply_bytes(entry, scratch)
+                                                        == cand_key
+                                                {
+                                                    local.count = local.count.saturating_add(c);
+                                                    if need_byte_len {
+                                                        local.sum_byte_len = local
+                                                            .sum_byte_len
+                                                            .saturating_add(
+                                                                (entry.len() as u64) * c,
+                                                            );
+                                                    }
+                                                    let idx_u32 = bad_c as u32;
+                                                    if need_min
+                                                        && (local.min_code == u32::MAX
+                                                            || idx_u32 < local.min_code)
+                                                    {
+                                                        local.min_code = idx_u32;
+                                                    }
+                                                    if need_max
+                                                        && (local.max_code == u32::MAX
+                                                            || idx_u32 > local.max_code)
+                                                    {
+                                                        local.max_code = idx_u32;
+                                                    }
+                                                }
+                                            }
+                                        }
                                         seg_start = next_start;
                                     }
                                     true
@@ -4740,7 +4786,15 @@ pub(super) fn execute_regex_replace_on_dict_segments<D: DictStrFdbpLike + Sync>(
                                             pfx_buf.extend_from_slice(k);
                                             pfx_buf.push(b'/');
                                             let (lo, hi) = d.dict_prefix_range_lex(&pfx_buf);
-                                            if !acc_range(d, counts, lo, hi, &mut local) {
+                                            if !acc_range(
+                                                d,
+                                                counts,
+                                                lo,
+                                                hi,
+                                                k.as_slice(),
+                                                &mut scratch,
+                                                &mut local,
+                                            ) {
                                                 p2_ok_ref.store(false, AtomicOrdering::Relaxed);
                                                 break;
                                             }
@@ -6538,7 +6592,7 @@ impl PartitionedDupFilter {
         let can_compact = exact_ok.load(AtomicOrdering::Relaxed) && exact_n <= COMPACT_DUP_MAX_TOTAL;
         if can_compact {
             let bloom_shift: u32 = if exact_n <= 4_096 {
-                17 // 16 KiB: fits 100% inside a single Milan core's 32 KiB L1D cache!
+                17 // 16 KiB: fits 100% inside a single CPU core's 32 KiB L1D cache!
             } else if exact_n <= 16_384 {
                 18 // 32 KiB
             } else {
@@ -7238,6 +7292,7 @@ pub(super) fn execute_high_card_u128_topk_2pass_bloom_with_config(
     if active_segs.is_empty() || total_rows < min_rows {
         return Ok(None);
     }
+    ct_query_check()?;
     let n_aggs = final_inline_kinds.len();
     if n_aggs == 0 || n_aggs > 4 {
         return Ok(None);
@@ -7319,6 +7374,9 @@ fn execute_high_card_u128_topk_2pass_bloom_gated(
     key_ring: Option<&KeyRing>,
     block_cache: Option<&CtBlockCache>,
 ) -> Result<Option<(Vec<(Vec<JsonValue>, Vec<JsonValue>)>, u64)>> {
+    ct_query_check()?;
+    let mut dup_mem = CtMemGuard::current();
+    dup_mem.reserve(tk.limit.saturating_mul(256).max(16_384))?;
     let n_aggs = final_inline_kinds.len();
 
     if !skip_card_probe
@@ -9451,7 +9509,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cb2b_exact_topk_threshold_merge_skewed_partial_ties_nulls_and_fallback() {
+    fn test_topk_exact_exact_topk_threshold_merge_skewed_partial_ties_nulls_and_fallback() {
         let ord_cnt_desc_key_asc = vec![
             CtAggOrderKey {
                 is_group_key: false,
@@ -9590,7 +9648,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cb2b_dict_counts_zero_row_scan_like_and_regex_replace_utf8_nulls() {
+    fn test_topk_exact_dict_counts_zero_row_scan_like_and_regex_replace_utf8_nulls() {
         // Build 3 realistic `ParsedDictStrFdbp` segments with populated `dict_counts` +
         // 64-chunk trigram bloom signatures, including multi-byte UTF-8, empty strings, and NULLs!
         let seg_rows_owned: Vec<Vec<Option<String>>> = (0..3usize)
@@ -9851,7 +9909,7 @@ mod tests {
     }
 
     #[test]
-    fn test_iter4g_u64_dup_filter_zero_birthday_collisions() {
+    fn test_dup_filter_high_card_zero_missed_dups() {
         let fp_parts: RadixPartChunks<u32> = RadixPartChunks::new(DUP_BUCKETS);
         let fp_ref = &fp_parts;
         let total_pushed = AtomicU64::new(0);
@@ -9888,7 +9946,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cb3b_partitioned_dup_filter_zero_false_negatives_and_low_fpr() {
+    fn test_topk_exact_partitioned_dup_filter_zero_false_negatives_and_low_fpr() {
         // Hammer `FpWcScatter` + `PartitionedDupFilter` across 8 threads with exact duplicates
         // (`count == 2`) inserted by DIFFERENT threads + 80,000 unique noise keys:
         // ZERO false negatives allowed, and FPR must be < 2%!
@@ -9949,7 +10007,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cb3b_q31_filtered_not_empty_and_q30_probe_bypass_parity() {
+    fn test_topk_exact_q31_filtered_not_empty_and_q30_probe_bypass_parity() {
         // Multi-segment parity test covering BOTH:
         // 1. Q31 shape (`WatchID, ClientIP ... WHERE SearchPhrase <> ''` on COL_ENC_DICT_STR_FDBP)
         //    exercising fused zero-dict-alloc `ParsedFdbpIdsOnly` block-skipping + saved
@@ -9957,7 +10015,7 @@ mod tests {
         // 2. Q30 shape (`SearchEngineID, ClientIP ... WHERE SearchPhrase <> ''`) verifying
         //    `probe_pair_is_high_cardinality` returns `false` on locally-clustered medium-card
         //    keys AND fused Q30 compact pair radix matches full reference 100%!
-        let dir = temp_test_dir("cb3b_q31_q30_parity");
+        let dir = temp_test_dir("high_card_2pass_bloom_parity");
         let store = CustomTableStore::open(&dir).unwrap();
         let schema = CustomTableSchema::new(
             "t_q31_q30",
@@ -10139,8 +10197,8 @@ mod tests {
     }
 
     #[test]
-    fn test_cb2b_2pass_dup_bloom_e2e_skewed_exact2_ties_nulls_and_all_unique_fallback() {
-        let dir = temp_test_dir("cb2b_2pass_bloom_e2e");
+    fn test_topk_exact_2pass_dup_bloom_e2e_skewed_exact2_ties_nulls_and_all_unique_fallback() {
+        let dir = temp_test_dir("dup_filter_2pass_bloom_e2e");
         let store = CustomTableStore::open(&dir).unwrap();
         let schema = CustomTableSchema::new(
             "t_bloom",
@@ -10350,11 +10408,11 @@ mod tests {
     }
 
     #[test]
-    fn test_cb2b_multi_seg_1str_topk_threshold_e2e_parity() {
+    fn test_topk_exact_multi_seg_1str_topk_threshold_e2e_parity() {
         // Multi-segment E2E test exercising `execute_multi_seg_shape_b_1str` ->
         // `try_execute_multi_seg_1str_topk_threshold` (both unfiltered Q33/Q34 and `<> ''` Q12)
         // on real `.ctseg` `COL_ENC_DICT_STR_FDBP` segments vs 1-segment reference!
-        let dir = temp_test_dir("cb2b_1str_topk_e2e");
+        let dir = temp_test_dir("str_1col_topk_e2e");
         let store = CustomTableStore::open(&dir).unwrap();
         let make_schema = |name: &str| {
             CustomTableSchema::new(
@@ -10502,13 +10560,13 @@ mod tests {
     }
 
     #[test]
-    fn test_cb2a_cb2b_compact_v2_cold_partial_pread_and_hot_parity_zero_bp128() {
-        // End-to-end integration proof of `CB2-A` + `CB2-B`:
+    fn test_compact_v2_cold_partial_pread_and_hot_parity_zero_bp128() {
+        // End-to-end integration proof of Compact V2 FDBP header-only Top-K:
         // 4 real Compact V2 `.ctseg` segments each with >300 distinct strings (so BOTH on-disk
         // `dict_counts` AND real 64-chunk `FdbpTrigramIndex` are written!).
         // Verifies Engines 1, 2, and 3 execute COLD via partial `pread` (`raw_entries == 0`,
         // ZERO BP128 row-code I/O!) AND HOT with 100% exact parity against a 1-seg reference!
-        let dir = temp_test_dir("cb2ab_compact_v2_cold_zero_bp128");
+        let dir = temp_test_dir("compact_v2_cold_zero_bp128");
         let store = CustomTableStore::open(&dir).unwrap();
         let make_schema = |name: &str| {
             CustomTableSchema::new(
@@ -10862,12 +10920,12 @@ mod tests {
     }
 
     #[test]
-    fn test_cb3b_shape_a_1int_hybrid_l2_and_spill_parity() {
+    fn test_topk_exact_shape_a_1int_hybrid_l2_and_spill_parity() {
         // Multi-segment parity for `execute_multi_seg_shape_a_1int` (`Q15` sorted runs + `Q35`
         // clustered/unsorted IPs): exercises BOTH the L2-direct fast path (`<= 16,384` distinct)
         // AND the spill-to-L1-WC `IntRunChunk` radix path (`> 16,384` distinct) with NULLs,
         // ties at K, HAVING, and 4-seg vs 1-seg exact parity!
-        let dir = temp_test_dir("cb3b_shape_a_hybrid");
+        let dir = temp_test_dir("shape_a_hybrid_topk");
         let store = CustomTableStore::open(&dir).unwrap();
         let make_schema = |name: &str| {
             CustomTableSchema::new(
@@ -10983,7 +11041,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cb3b_partitioned_dup_filter_1m_rows_micro_timing() {
+    fn test_topk_exact_partitioned_dup_filter_1m_rows_micro_timing() {
         // Micro-timing & exactness proof on 1,000,000 rows (990K unique + 5K exact count==2
         // duplicates) across 8 threads: ZERO false negatives, < 1% FPR, fast zero-atomic build!
         let n_threads = 8usize;
@@ -11037,13 +11095,13 @@ mod tests {
         }
         let fpr = (fp_hits as f64) / 50_000.0;
         eprintln!(
-            "[CB3-B micro-timing] 1M rows: Pass1a={pass1a_ms:.2}ms Pass1b={pass1b_ms:.2}ms FPR={:.4}% ({fp_hits}/50000)",
+            "[dup-filter timing] 1M rows: Pass1a={pass1a_ms:.2}ms Pass1b={pass1b_ms:.2}ms FPR={:.4}% ({fp_hits}/50000)",
             fpr * 100.0
         );
         assert!(fpr < 0.01, "expected FPR < 1%, got {:.4}%", fpr * 100.0);
     }
 
-    /// Discriminating test for CB3-C Fix 4 (Mixed `DICT_STR_FDBP` + non-dict `STR_TILED_ZSTD`
+    /// Parity test for (Mixed `DICT_STR_FDBP` + non-dict `STR_TILED_ZSTD`
     /// segments in `ct_topk_exact.rs` for `Q33`/`Q12`, `Q20`, and `Q28`!):
     /// Builds 5 segments where Segment 0 & Segment 3 (40% < 50%) have >85% unique strings
     /// (encoding as non-FDBP!) while Segments 1, 2, 4 (60% >= 50%) encode as `DICT_STR_FDBP`
@@ -11055,7 +11113,7 @@ mod tests {
     /// 3. Heavy-pruned fallback verification (`base_max_skipped > 0` under tight `retain_budget`)
     ///    still computes 100% exact global Top-K totals!
     #[test]
-    fn test_cb3c_mixed_dict_and_non_dict_segments_q33_q20_q28_exact() {
+    fn test_topk_exact_mixed_dict_and_non_dict_segments_q33_q20_q28_exact() {
         let dir = std::env::temp_dir().join(format!(
             "trajectdb_cb3c_mixed_{}_{}",
             std::process::id(),
@@ -11099,7 +11157,7 @@ mod tests {
             let mut batch = Vec::with_capacity(240);
             for j in 0..2000usize {
                 let (url, referer) = if is_non_dict {
-                    // > 85% unique strings so even with CB3-A's raised 85% FDBP cap these 2
+                    // > 85% unique strings so even with the raised FDBP dictionary threshold these 2
                     // segments encode as non-FDBP, exercising the real mixed-segment path!
                     if j < 25 {
                         let u = if j == 0 {

@@ -2359,25 +2359,36 @@ fn rt_fdbp_flags_0x08_corrupt_truncated_and_legacy_mixed_segments() {
                     };
                     let _ = writeln!(nd, "{{\"id\":{},\"s\":{s}}}", seg * 200 + i);
                 }
-                db.custom_tables()
-                    .insert_ndjson("rt_fdbp_mix", nd.as_bytes())
-                    .unwrap();
-                db.custom_tables().flush_table("rt_fdbp_mix").unwrap();
+                if seg == 0 {
+                    // Flush seg 0 in legacy V1 format (`flags & !0x03 == 0`) while seg 1 uses
+                    // modern Compact V2 (`flags & 0x10 != 0`) to test mixed V1 + V2 segments.
+                    trajectdb::storage::custom_tables::with_ct_int_expr_legacy_for_test(true, || {
+                        db.custom_tables()
+                            .insert_ndjson("rt_fdbp_mix", nd.as_bytes())
+                            .unwrap();
+                        db.custom_tables().flush_table("rt_fdbp_mix").unwrap();
+                    });
+                } else {
+                    db.custom_tables()
+                        .insert_ndjson("rt_fdbp_mix", nd.as_bytes())
+                        .unwrap();
+                    db.custom_tables().flush_table("rt_fdbp_mix").unwrap();
+                }
             }
         }
         let segs = list_ctsegs_sorted(&tmp.0, "rt_fdbp_mix");
         assert_eq!(segs.len(), 2);
 
-        // Downgrade seg 0 from modern `flags & 0x08` to legacy `flags & !0x08` by clearing bit 0x08
-        // and removing the 4-byte `dict_bytes_len` field at `block_bytes[7..11]`.
-        patch_ctseg_column_block(&segs[0], "s", |block, uncomp_len| {
+        // Verify seg 0 is canonical legacy V1 (no 0x08/0x10) and seg 1 is modern Compact V2 (0x10).
+        patch_ctseg_column_block(&segs[0], "s", |block, _uncomp_len| {
             assert_eq!(block[0], 2, "expected CTSEG_CODEC_RAW");
             assert_eq!(block[1], 12, "expected COL_ENC_DICT_STR_FDBP");
-            assert_eq!(block[2] & 0x04, 0, "expected uncompressed FDBP for 128 rows");
-            assert_ne!(block[2] & 0x08, 0, "expected modern flags & 0x08");
-            block[2] &= !0x08;
-            block.drain(7..11);
-            *uncomp_len = block.len() as u32 - 1;
+            assert_eq!(block[2] & !0x03, 0, "expected legacy V1 flags on seg 0");
+        });
+        patch_ctseg_column_block(&segs[1], "s", |block, _uncomp_len| {
+            assert_eq!(block[0], 2, "expected CTSEG_CODEC_RAW");
+            assert_eq!(block[1], 12, "expected COL_ENC_DICT_STR_FDBP");
+            assert_ne!(block[2] & 0x10, 0, "expected modern Compact V2 flags on seg 1");
         });
 
         let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
@@ -2477,7 +2488,7 @@ fn rt_fdbp_flags_0x08_corrupt_truncated_and_legacy_mixed_segments() {
         patch_ctseg_column_block(&seg, "s", |block, uncomp_len| {
             assert_eq!(block[0], 2);
             assert_eq!(block[1], 12);
-            assert_ne!(block[2] & 0x08, 0);
+            assert_ne!(block[2] & (0x08 | 0x10), 0);
             let orig_dbl = u32::from_le_bytes(block[7..11].try_into().unwrap());
             match mode {
                 0 => block[7..11].copy_from_slice(&u32::MAX.to_le_bytes()),

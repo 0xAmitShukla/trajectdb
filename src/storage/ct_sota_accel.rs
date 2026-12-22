@@ -399,7 +399,7 @@ pub(super) fn dict_str_match_bitset(
 }
 
 /// Exact matched row count for a single-column predicate group on a `ParsedDictStrFdbp` block
-/// when `dict_entry_counts()` is available (CB2-A format). Returns `None` when counts are absent.
+/// when `dict_entry_counts()` is available (Compact V2 FDBP format). Returns `None` when counts are absent.
 pub(super) fn dict_fdbp_exact_matched_rows(
     d: &ParsedDictStrFdbp<'_>,
     ops: &[CompiledPredOp<'_>],
@@ -994,7 +994,7 @@ pub(super) fn try_execute_multi_seg_1int_count_distinct_int_upper_bound(
         return Ok(None);
     }
     let res = run_with_heavy_scan_gate_for_active_segs(active_segs, 128 * 1024 * 1024, || {
-        try_execute_multi_seg_1int_count_distinct_int_upper_bound_inner(
+        if let Some(res) = try_execute_multi_seg_1int_count_distinct_int_upper_bound_inner(
             active_segs,
             schema,
             pred_plan,
@@ -1008,7 +1008,12 @@ pub(super) fn try_execute_multi_seg_1int_count_distinct_int_upper_bound(
             top_k,
             key_ring,
             block_cache,
-        )
+        )? {
+            note_ct_sota_fast_path_hit();
+            Ok(Some(res))
+        } else {
+            Ok(None)
+        }
     })?;
     if res.is_some() {
         note_ct_sota_fast_path_hit();
@@ -1036,10 +1041,13 @@ fn try_execute_multi_seg_1int_count_distinct_int_upper_bound_inner(
     let Some(tk) = is_distinct_desc_topk(top_k, dist_agg_idx, aggs.len()) else {
         return Ok(None);
     };
+    ct_query_check()?;
     let k_lim = tk.limit;
     let other_n = final_other_kinds.len();
     const MAX_STEP1_GROUPS: usize = 524_288;
     const MAX_EVAL_CANDIDATES: usize = 2048;
+    let mut mem = CtMemGuard::current();
+    mem.reserve(k_lim.saturating_mul(256).max(4096))?;
 
     // Step 1 load columns: all needed columns EXCEPT `dist_col_idx` (unless also referenced by a
     // predicate or another aggregate)!
@@ -1811,9 +1819,12 @@ fn try_execute_multi_seg_1str_count_distinct_int_upper_bound_inner(
     let Some(tk) = is_distinct_desc_topk(top_k, 0, 1) else {
         return Ok(None);
     };
+    ct_query_check()?;
     let k_lim = tk.limit;
     const TOP_M_KEEP: usize = 2048;
     const STEP1_SHARDS: usize = 64;
+    let mut mem = CtMemGuard::current();
+    mem.reserve(STEP1_SHARDS * 2048 + k_lim.saturating_mul(256))?;
 
     // Step 1 load cols: all predicate cols + group col (NO `dist_col` unless in predicate!).
     let mut step1_load_cols: Vec<usize> = Vec::with_capacity(load_col_indices.len());
@@ -1838,7 +1849,7 @@ fn try_execute_multi_seg_1str_count_distinct_int_upper_bound_inner(
 
     let (seg_workers, per_seg_workers) = multi_seg_worker_plan(active_segs);
 
-    // Step 1 pre-pass (Iter 4B-2): 100% mathematically exact Pigeonhole Lower-Bound Pruning!
+    // Step 1 pre-pass (pigeonhole lower-bound pruning): 100% mathematically exact Pigeonhole Lower-Bound Pruning!
     // When `S = active_segs.len() >= 4`, `header_dict_pred.is_some()`, and `k_lim <= 64`:
     // 1. Probe up to 3 spread segments' header `entry_counts` and pick the single segment `seg0`
     //    with the highest `k_lim`-th matching `entry_count`.
@@ -2552,7 +2563,7 @@ fn try_execute_multi_seg_1str_count_distinct_int_upper_bound_inner(
             }
             let seg = active_segs[idx];
 
-            // Ultra-Fast Header-Only Path (`CB2-A` + `CB2-C`): read ONLY the Compact V2 FDBP
+            // Ultra-Fast Header-Only Path (Compact V2 FDBP header-only): read ONLY the Compact V2 FDBP
             // dictionary header + `dict_counts` via partial `pread` (ZERO BP128 row-code I/O and
             // ZERO `block_cache` pollution on cold queries!).
             if let Some(ref dpred) = header_dict_pred
@@ -3484,7 +3495,8 @@ pub(super) fn try_zone_map_wave_topk(
     key_ring: Option<&KeyRing>,
     block_cache: Option<&CtBlockCache>,
 ) -> Result<bool> {
-    if candidate_segs.len() < 2
+    if ct_int_expr_legacy()
+        || candidate_segs.len() < 2
         || limit == 0
         || limit > 1024
         || plan.is_empty()
@@ -3493,6 +3505,9 @@ pub(super) fn try_zone_map_wave_topk(
     {
         return Ok(false);
     }
+    ct_query_check()?;
+    let mut mem = CtMemGuard::current();
+    mem.reserve(limit.saturating_mul(128).max(4096))?;
 
     let mut pred_col_indices: Vec<usize> = Vec::new();
     plan.collect_declared_col_indices(&mut pred_col_indices);
@@ -4538,7 +4553,7 @@ pub(super) fn try_zone_map_wave_topk(
     Ok(true)
 }
 
-// (Section 3 `try_execute_multi_seg_1int_sorted_run_topk` was superseded in CB3-B by the
+// (Section 3 `try_execute_multi_seg_1int_sorted_run_topk` was superseded by the
 // single-pass Hybrid L2-Direct + Register-Run-Collapsed L1-WC `IntRunChunk` Radix engine in
 // `execute_multi_seg_shape_a_1int`, eliminating DRAM hash-table thrashing and Pass-2 re-scans.)
 
@@ -4598,9 +4613,12 @@ fn try_execute_multi_seg_1int_1str_not_empty_topk_inner(
     if active_segs.len() < 2 || group_keys.len() != 2 || key_order.len() != 2 {
         return Ok(None);
     }
+    ct_query_check()?;
     let Some(tk) = top_k else {
         return Ok(None);
     };
+    let mut mem = CtMemGuard::current();
+    mem.reserve(tk.limit.saturating_mul(256).max(4096))?;
     if tk.limit == 0
         || tk.limit > 256
         || tk.order_by.is_empty()
@@ -6530,6 +6548,9 @@ fn try_execute_multi_seg_shape_d_dict_codes_inner(
     if !(1..=3).contains(&n_ints) || !(1..=2).contains(&n_strs) || active_segs.is_empty() {
         return Ok(None);
     }
+    ct_query_check()?;
+    let mut mem = CtMemGuard::current();
+    mem.reserve(active_segs.len().saturating_mul(1024).max(4096))?;
     for gk in group_keys {
         if !matches!(
             gk,
@@ -6921,7 +6942,7 @@ mod tests {
 
     /// Unit test for `dict_fdbp_match_bitset` & `dict_fdbp_exact_matched_rows` testing BOTH
     /// fallback (`dict_entry_counts = None`, `trigram_candidate_chunk_mask = u64::MAX`) AND
-    /// populated CB2-A metadata (`Some(counts)` & selective chunk bloom).
+    /// populated FDBP header metadata (`Some(counts)` & selective chunk bloom).
     #[test]
     fn test_dict_fdbp_trigram_bitset_and_cost_counts() {
         let dict_strs: Vec<&[u8]> = vec![
@@ -8082,11 +8103,11 @@ mod tests {
     }
 
     #[test]
-    fn test_cb2c_scaled_bp128_event_time_zone_map_wave_topk_and_q13_cold_header_only() {
-        // Explicit correctness test for `CB2-A` `INT64_BP128` GCD `scale = 1_000_000_000`
+    fn test_sota_scaled_bp128_event_time_zone_map_wave_topk_and_q13_cold_header_only() {
+        // Explicit correctness test for `INT64_BP128` GCD `scale = 1_000_000_000`
         // (nanosecond timestamps) inside `try_zone_map_wave_topk` (`Q23`/`Q24` ASC & DESC)
         // AND cold `read_dict_str_fdbp_header_only` Step 1 in `Q13`!
-        let dir = sota_temp_dir("cb2c_scaled_event_time_wave_topk");
+        let dir = sota_temp_dir("scaled_event_time_wave_topk");
         let store = CustomTableStore::open(&dir).unwrap();
         let schema = CustomTableSchema::new(
             "scaled_events",
@@ -8275,7 +8296,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Discriminating test for CB3-C Fix 3 (`Q39` parallel tiled zero-alloc dict-code `GROUP BY`):
+    /// Parity test for (`Q39` parallel tiled zero-alloc dict-code `GROUP BY`):
     /// Exercises:
     /// 1. Single matching segment (`CounterID = 62`) -> Fast Path A zero-string-hashing Top-K over
     ///    `u32` dict codes, including `CaseWhenIntEqAnd` `else_bytes == ""` colliding with `dict[0] == ""`.
@@ -8284,8 +8305,8 @@ mod tests {
     /// 3. Mixed encoding (`CounterID = 64`: 1 `DICT_STR_FDBP` + 1 non-dict `STR_TILED_ZSTD`) ->
     ///    zero-duplicate-I/O fallback to `FlatMultiIntStrCountMap` with exact parity!
     #[test]
-    fn test_cb3c_q39_parallel_tiled_dict_codes_single_multi_and_mixed_parity() {
-        let dir = sota_temp_dir("cb3c_q39_parity");
+    fn test_sota_q39_parallel_tiled_dict_codes_single_multi_and_mixed_parity() {
+        let dir = sota_temp_dir("shape_d_dict_codes_parity");
         let store = CustomTableStore::open(&dir).unwrap();
         store
             .create_table(make_hits_schema("hits_q39"), false)
@@ -8510,8 +8531,8 @@ mod tests {
     }
 
     #[test]
-    fn iter4b2_q13_pigeonhole_step1_exact_skewed_spiky_and_flat() {
-        let dir = sota_temp_dir("iter4b2_q13_ph");
+    fn test_1str_count_distinct_pigeonhole_step1_exact_skewed_spiky_and_flat() {
+        let dir = sota_temp_dir("str_cd_ph");
         let store = CustomTableStore::open(&dir).unwrap();
         let schema = CustomTableSchema::new(
             "q13_ph",
