@@ -20,6 +20,8 @@ mod e2e_seg_stats_and_bloom;
 mod e2e_backup_tape_and_query_regressions;
 #[path = "e2e_embedded_memory_symlink_and_cli_jsonl.rs"]
 mod e2e_embedded_memory_symlink_and_cli_jsonl;
+#[path = "e2e_merkle_lww_reclaim.rs"]
+mod e2e_merkle_lww_reclaim;
 #[path = "e2e_object_store_timed_publisher.rs"]
 mod e2e_object_store_timed_publisher;
 #[path = "e2e_optimize_spans_under_lww_updates.rs"]
