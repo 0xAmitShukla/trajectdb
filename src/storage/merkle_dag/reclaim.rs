@@ -612,36 +612,6 @@ fn fresh_distinct_lww_epoch(chunks_dir: &Path) -> Result<[u8; 16]> {
     Ok(next_epoch)
 }
 
-/// Rotate `lww_reclaim.epoch` to a fresh 128-bit value, seal it durably to `chunks_dir`, and
-/// only AFTER the new epoch and seal are persisted on disk remove `lww_reclaim.erased`.
-///
-/// Writing and sealing the new epoch before removing `lww_reclaim.erased` prevents any crash or
-/// ENOSPC from leaving the old epoch sealed with an empty exclusion journal:
-/// - Failure before the epoch rename leaves the old epoch + old seal + intact erased journal.
-/// - Failure after the epoch rename and before the seal rename leaves an invalid seal (fail-closed).
-/// - Failure after the seal rename and before unlinking `lww_reclaim.erased` leaves the new epoch
-///   durably sealed, mismatching all pre-rotation backups (fail-closed, zero GDPR resurrection).
-fn rotate_lww_epoch_and_clear_erased_with(
-    chunks_dir: &Path,
-    after_epoch_seal: impl FnOnce() -> Result<()>,
-) -> Result<[u8; 16]> {
-    let next_epoch = fresh_distinct_lww_epoch(chunks_dir)?;
-    write_lww_epoch_and_seal(chunks_dir, next_epoch)?;
-    after_epoch_seal()?;
-    let erased_path = chunks_dir.with_file_name(LWW_ERASED);
-    if erased_path.try_exists()? {
-        fs::remove_file(&erased_path)?;
-        if let Some(parent) = erased_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            crate::storage::kernel_io::sync_dir(parent)?;
-        }
-    }
-    Ok(next_epoch)
-}
-
-fn rotate_lww_epoch_and_clear_erased(chunks_dir: &Path) -> Result<[u8; 16]> {
-    rotate_lww_epoch_and_clear_erased_with(chunks_dir, || Ok(()))
-}
-
 /// Returns `true` when `lww_reclaim.epoch` is present and sealed to `chunks/`.
 ///
 /// Enforces three independent checks on both Unix and Windows (and fails closed on platforms
@@ -1048,12 +1018,48 @@ impl MerkleDagStore {
         Ok(())
     }
 
+    /// Rotate `lww_reclaim.epoch` to a fresh 128-bit value, durably seal it to `self.dir`,
+    /// clear the in-memory `erased_journal` and `pending_erased_unmarks` immediately after the
+    /// new epoch + seal succeed on disk, and only AFTER that unlink `lww_reclaim.erased` and
+    /// fsync the parent directory.
+    ///
+    /// Clearing in-memory state immediately after `write_lww_epoch_and_seal` succeeds (before
+    /// the fallible unlink and post-unlink `sync_dir`) ensures that even if unlink or post-unlink
+    /// `sync_dir` fails (including when `TrajectDb::open` logs the error as non-fatal), the new
+    /// epoch is already durably sealed (mismatching all pre-rotation backups) and subsequent GDPR
+    /// sweeps in the new epoch will never skip journaling a re-dropped hash due to a stale
+    /// in-memory entry.
+    fn rotate_lww_epoch_and_clear_erased_with(
+        &mut self,
+        after_epoch_seal: impl FnOnce() -> Result<()>,
+        after_unlink_sync: impl FnOnce() -> Result<()>,
+    ) -> Result<[u8; 16]> {
+        let next_epoch = fresh_distinct_lww_epoch(&self.dir)?;
+        write_lww_epoch_and_seal(&self.dir, next_epoch)?;
+        self.reclaim.erased_journal.clear();
+        self.reclaim.pending_erased_unmarks.clear();
+        after_epoch_seal()?;
+        let erased_path = self.dir.with_file_name(LWW_ERASED);
+        if erased_path.try_exists()? {
+            fs::remove_file(&erased_path)?;
+            if let Some(parent) = erased_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                crate::storage::kernel_io::sync_dir(parent)?;
+            }
+            after_unlink_sync()?;
+        }
+        Ok(next_epoch)
+    }
+
+    fn rotate_lww_epoch_and_clear_erased(&mut self) -> Result<[u8; 16]> {
+        self.rotate_lww_epoch_and_clear_erased_with(|| Ok(()), || Ok(()))
+    }
+
     /// Append physically dropped GDPR hashes to the sibling exclusion journal `lww_reclaim.erased`
     /// without rewriting the existing file or rotating `lww_reclaim.epoch`, so unrelated
     /// LWW-reclaimed chunks can still merge from pre-erasure `BASE` backups while physically
     /// erased chunks stay strictly excluded. If the journal would exceed
     /// `MAX_LWW_ERASED_JOURNAL_ENTRIES`, writes and durably seals a fresh `lww_reclaim.epoch`
-    /// FIRST, and only then removes `lww_reclaim.erased` (crash-safe fail-closed cap).
+    /// FIRST, clears in-memory state, and only then removes `lww_reclaim.erased`.
     fn append_erased_journal_or_rotate(
         &mut self,
         hashes: impl IntoIterator<Item = Hash256>,
@@ -1091,9 +1097,7 @@ impl MerkleDagStore {
         }
         if self.reclaim.erased_journal.len().saturating_add(newly.len()) > cap {
             let next_epoch =
-                rotate_lww_epoch_and_clear_erased_with(&self.dir, after_epoch_seal)?;
-            self.reclaim.erased_journal.clear();
-            self.reclaim.pending_erased_unmarks.clear();
+                self.rotate_lww_epoch_and_clear_erased_with(after_epoch_seal, || Ok(()))?;
             return Ok(Some(next_epoch));
         }
         let mut buf = Vec::with_capacity(newly.len() * 36);
@@ -1158,9 +1162,7 @@ impl MerkleDagStore {
         if lww_epoch_seal_valid(&self.dir)? {
             return Ok(());
         }
-        rotate_lww_epoch_and_clear_erased(&self.dir)?;
-        self.reclaim.erased_journal.clear();
-        self.reclaim.pending_erased_unmarks.clear();
+        self.rotate_lww_epoch_and_clear_erased()?;
         Ok(())
     }
 
@@ -1792,9 +1794,7 @@ impl MerkleDagStore {
             if seal_valid_before_repacked {
                 write_lww_epoch_seal(&self.dir)?;
             } else {
-                rotate_lww_epoch_and_clear_erased(&self.dir)?;
-                self.reclaim.erased_journal.clear();
-                self.reclaim.pending_erased_unmarks.clear();
+                self.rotate_lww_epoch_and_clear_erased()?;
             }
         }
         Ok(())
@@ -3097,6 +3097,55 @@ mod tests {
         assert!(lww_epoch_seal_valid(&src_chunks).unwrap());
         assert!(!src.join(LWW_ERASED).exists());
         assert!(store.reclaim.erased_journal.is_empty());
+
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn open_time_rotation_clears_memory_journal_even_if_post_unlink_sync_fails() {
+        let root = std::env::temp_dir().join(format!("erased_post_unlink_err_{}", SpanId::new_random()));
+        let src = root.join("src");
+        let src_chunks = src.join("chunks");
+
+        let mut store = MerkleDagStore::open(&src_chunks).unwrap();
+        let h1 = store.intern_blob(b"re-dropped-payload-1").unwrap();
+        store.flush_local_batch(true).unwrap();
+        store.sync_lww_epoch_on_open().unwrap();
+        let ep1 = read_lww_epoch(&src.join(LWW_EPOCH)).unwrap().expect("ep1");
+
+        // Record `h1` under epoch `ep1` and simulate a queued unmark too.
+        assert!(store.append_erased_journal_or_rotate([h1]).unwrap().is_none());
+        store.reclaim.pending_erased_unmarks.insert(h1);
+        assert!(src.join(LWW_ERASED).is_file());
+        assert!(store.reclaim.erased_journal.contains(&h1));
+
+        // Simulate post-unlink `sync_dir` failure during rotation: `rotate_lww_epoch_and_clear_erased_with`
+        // returns Err AFTER writing+sealing `ep2` and unlinking `lww_reclaim.erased`. Even if the
+        // caller (e.g. `TrajectDb::open`) treats that error as non-fatal, in-memory `erased_journal`
+        // and `pending_erased_unmarks` MUST already be empty so re-dropping `h1` in `ep2` writes
+        // `h1` to the new on-disk `lww_reclaim.erased`!
+        let err = store.rotate_lww_epoch_and_clear_erased_with(
+            || Ok(()),
+            || Err(DbError::Storage("simulated EMFILE on post-unlink sync_dir".into())),
+        );
+        assert!(err.is_err());
+        let ep2 = read_lww_epoch(&src.join(LWW_EPOCH)).unwrap().expect("ep2");
+        assert_ne!(ep2, ep1);
+        assert!(lww_epoch_seal_valid(&src_chunks).unwrap());
+        assert!(!src.join(LWW_ERASED).exists());
+        assert!(
+            store.reclaim.erased_journal.is_empty(),
+            "in-memory erased_journal must be cleared right after epoch+seal commit, even if post-unlink sync_dir fails"
+        );
+        assert!(store.reclaim.pending_erased_unmarks.is_empty());
+
+        // Re-erasing `h1` in the new epoch `ep2` MUST write `h1` to disk!
+        assert!(store.append_erased_journal_or_rotate([h1]).unwrap().is_none());
+        assert_eq!(
+            MerkleDagStore::read_lww_erased_exclusions(&src).unwrap(),
+            HashSet::from([h1])
+        );
 
         drop(store);
         fs::remove_dir_all(root).unwrap();
