@@ -2822,3 +2822,219 @@ fn dangling_sensor_frame_ref_cannot_prune_gdpr_erased_hash_from_base_restore() -
     assert!(rm.read_blob(bob_out).is_err());
     Ok(())
 }
+
+/// Regression test: open-time epoch rotation (`sync_lww_epoch_on_open`, e.g. after an in-place
+/// rollback to 1.12.0 that ingested content-identical bytes `H` and replaced `chunks/` while
+/// leaving the old `lww_reclaim.erased`/`epoch`/`seal` untouched) MUST clear the live
+/// `MerkleDagStore`'s in-memory `erased_journal` when it unlinks `lww_reclaim.erased`.
+/// Otherwise, re-erasing `H` in the new epoch without restarting would skip journaling `H`
+/// (seeing the stale in-memory entry) and allow a same-epoch `RESTORE PITR ... BASE` to merge
+/// the GDPR-erased payload back.
+#[test]
+fn open_time_epoch_rotation_clears_in_memory_erased_journal_for_new_epoch_erasure() -> Result<()> {
+    fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
+        fs::create_dir_all(dst)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            let to = dst.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                copy_tree(&entry.path(), &to)?;
+            } else {
+                fs::copy(entry.path(), &to)?;
+            }
+        }
+        Ok(())
+    }
+
+    let f = Fixture::new("lww_open_rot_clears_mem_erased");
+    fs::create_dir_all(&f.0)?;
+    let src_dir = f.0.join("src");
+    let backup_e2 = f.0.join("backup_e2");
+    let restored_pre_dave = f.0.join("restored_pre_dave");
+    let restored_after_dave = f.0.join("restored_after_dave");
+
+    let mut cfg = DbConfig::new(&src_dir);
+    cfg.auto_sketch_embeddings = false;
+    cfg.copy_allowed_dir = Some(f.0.clone());
+
+    let tid_bob = TraceId::new_random();
+    let sid_bob = SpanId::new_random();
+    let tid_dave = TraceId::new_random();
+    let sid_dave = SpanId::new_random();
+    let tid_x = TraceId::new_random();
+    let sid_x = SpanId::new_random();
+    let tid_anchor = TraceId::new_random();
+    let sid_anchor = SpanId::new_random();
+
+    let mut bob_span = make_lww_span(tid_bob, sid_bob, 50, 1, 24, 12);
+    bob_span.user_id = "bob".into();
+    let mut dave_span = make_lww_span(tid_dave, sid_dave, 50, 1, 24, 12);
+    dave_span.user_id = "dave".into();
+    dave_span.output_text = bob_span.output_text.clone();
+    dave_span.input_messages = bob_span.input_messages.clone();
+
+    let mut x_v1 = make_lww_span(tid_x, sid_x, 51, 1, 24, 12);
+    x_v1.user_id = "alice".into();
+    let mut x_v2 = make_lww_span(tid_x, sid_x, 51, 2, 24, 12);
+    x_v2.user_id = "alice".into();
+    let mut anchor = make_lww_span(tid_anchor, sid_anchor, 52, 1, 24, 12);
+    anchor.user_id = "anchor".into();
+
+    // 1. Under this release, Bob is GDPR-erased and swept so `H` (`h_out`, `h_dag`) enters
+    //    `lww_reclaim.erased` under epoch `ep1`.
+    let (h_out, h_dag, ep1_bytes, seal1_bytes, erased1_bytes) = {
+        let db = TrajectDb::open(cfg.clone())?;
+        db.ingest_spans_lww(vec![bob_span.clone()])?;
+        db.flush()?;
+        let stored = db.get_trace_spans(&tid_bob)?[0].clone();
+        let ho = stored.output_blob_ref.expect("bob output");
+        let hd = stored.context_dag_head.expect("bob dag");
+        db.delete_user_data("bob")?;
+        let vac = db.vacuum()?;
+        assert_eq!(
+            vac.get("merkle_reclaim").and_then(JsonValue::as_str),
+            Some("reclaimed_local")
+        );
+        let ep1 = fs::read(src_dir.join("lww_reclaim.epoch"))?;
+        let seal1 = fs::read(src_dir.join("lww_reclaim.seal"))?;
+        let erased1 = fs::read(src_dir.join("lww_reclaim.erased"))?;
+        assert!(erased1.as_chunks::<36>().0.iter().any(|r| r[..32] == ho.0));
+        drop(db);
+        (ho, hd, ep1, seal1, erased1)
+    };
+
+    // 2. Simulate an in-place rollback to 1.12.0: Dave ingests content identical to `H` (and
+    //    Alice writes `X=v1`), 1.12.0 replaces `chunks/` in place, and 1.12.0 leaves the old
+    //    sibling `lww_reclaim.{epoch,seal,erased}` untouched on disk (seal now invalid because
+    //    `chunks/` changed file identity while `lww_reclaim.epoch` kept its old identity).
+    let logs_through_x_v1 = {
+        let db = TrajectDb::open(cfg.clone())?;
+        db.ingest_spans_lww(vec![x_v1.clone(), dave_span.clone()])?;
+        db.flush()?;
+        let d_stored = db.get_trace_spans(&tid_dave)?[0].clone();
+        assert_eq!(d_stored.output_blob_ref, Some(h_out));
+        assert_eq!(d_stored.context_dag_head, Some(h_dag));
+        let logs = list_wal_archive_files(&src_dir)?;
+        drop(db);
+
+        // Restore pre-rollback sibling `lww_reclaim.*` files first (preserving epoch file id),
+        // then replace `chunks/` with a fresh directory copy so `chunks_id` changes while
+        // `epoch_id` matches `seal1` (exact in-place 1.12.0 repack signature).
+        fs::write(src_dir.join("lww_reclaim.epoch"), &ep1_bytes)?;
+        fs::write(src_dir.join("lww_reclaim.seal"), &seal1_bytes)?;
+        fs::write(src_dir.join("lww_reclaim.erased"), &erased1_bytes)?;
+        let chunks_dir = src_dir.join("chunks");
+        let chunks_tmp = src_dir.join(".chunks-sim-112");
+        let chunks_old = src_dir.join(".chunks-sim-old");
+        copy_tree(&chunks_dir, &chunks_tmp)?;
+        fs::rename(&chunks_dir, &chunks_old)?;
+        fs::rename(&chunks_tmp, &chunks_dir)?;
+        fs::remove_dir_all(&chunks_old)?;
+        logs
+    };
+
+    // 3. Re-upgrade open: loads `{h_out, h_dag}` from old `lww_reclaim.erased`, then
+    //    `sync_lww_epoch_on_open` detects the invalid seal, rotates to `ep2 != ep1`, unlinks
+    //    `lww_reclaim.erased`, and MUST clear in-memory `erased_journal`!
+    let (lsn_before_dave_del, lsn_after_dave_del) = {
+        let db = TrajectDb::open(cfg.clone())?;
+        let ep2 = fs::read(src_dir.join("lww_reclaim.epoch"))?;
+        assert_ne!(
+            ep2, ep1_bytes,
+            "open-time seal mismatch must rotate lww_reclaim.epoch to a fresh epoch"
+        );
+        assert!(
+            !src_dir.join("lww_reclaim.erased").exists(),
+            "open-time epoch rotation must remove old-epoch lww_reclaim.erased"
+        );
+
+        // 4. In the SAME live process (no restart!), take same-epoch `BACKUP TO backup_e2`
+        //    (containing Dave's `H` and epoch `ep2`), then GDPR-erase Dave and VACUUM!
+        db.ingest_spans_lww(vec![anchor.clone()])?;
+        db.flush()?;
+        db.backup_to(&backup_e2)?;
+        let lsn_pre_del = db.wal_last_lsn();
+        let bak_m = MerkleDagStore::open(backup_e2.join("chunks"))?;
+        assert!(bak_m.read_blob(h_out).is_ok() && bak_m.reconstruct_messages(h_dag).is_ok());
+        drop(bak_m);
+
+        db.delete_user_data("dave")?;
+        let lsn_post_del = db.wal_last_lsn();
+        let vac_dave = db.vacuum()?;
+        assert_eq!(
+            vac_dave.get("merkle_reclaim").and_then(JsonValue::as_str),
+            Some("reclaimed_local")
+        );
+        assert_eq!(fs::read(src_dir.join("lww_reclaim.epoch"))?, ep2);
+        // Critical: `h_out` and `h_dag` MUST be written to the new on-disk `lww_reclaim.erased`!
+        let new_erased = fs::read(src_dir.join("lww_reclaim.erased"))?;
+        assert!(
+            new_erased.as_chunks::<36>().0.iter().any(|r| r[..32] == h_out.0),
+            "re-erased hash h_out MUST be journaled into new-epoch lww_reclaim.erased"
+        );
+        assert!(
+            new_erased.as_chunks::<36>().0.iter().any(|r| r[..32] == h_dag.0),
+            "re-erased hash h_dag MUST be journaled into new-epoch lww_reclaim.erased"
+        );
+
+        // Also run a routine LWW VACUUM on Alice's X so `lww_reclaim.repacked` is present.
+        db.ingest_spans_lww(vec![x_v2.clone()])?;
+        db.flush()?;
+        db.query("OPTIMIZE TABLE spans")?;
+        for old_wal in &logs_through_x_v1 {
+            if old_wal.exists() {
+                fs::remove_file(old_wal)?;
+            }
+        }
+        let vac_lww = db.vacuum()?;
+        assert_eq!(
+            vac_lww.get("merkle_reclaim").and_then(JsonValue::as_str),
+            Some("reclaimed_local")
+        );
+        assert_eq!(fs::read(src_dir.join("lww_reclaim.epoch"))?, ep2);
+        drop(db);
+        (lsn_pre_del, lsn_post_del)
+    };
+
+    // 5. Negative GDPR control: restoring to `lsn_before_dave_del` from same-epoch `backup_e2`
+    //    MUST fail closed and refuse to resurrect Dave's erased `H`!
+    let err_pre_dave = TrajectDb::restore_point_in_time_from_backup_with_keyring(
+        &src_dir,
+        &backup_e2,
+        &restored_pre_dave,
+        lsn_before_dave_del,
+        None,
+    );
+    let err_msg = err_pre_dave
+        .expect_err("same-epoch BASE restore before DELETE USER dave must refuse to resurrect H")
+        .to_string()
+        .to_ascii_lowercase();
+    assert!(
+        err_msg.contains("not found") || err_msg.contains("missing"),
+        "expected missing-payload hydration refusal for Dave's erased H, got: {err_msg}"
+    );
+    assert!(!restored_pre_dave.exists());
+
+    // Positive availability control: restoring to `lsn_after_dave_del` hydrates Alice's X=v1
+    // while Dave's erased `H` stays physically absent from `restored_after_dave/chunks/`.
+    TrajectDb::restore_point_in_time_from_backup_with_keyring(
+        &src_dir,
+        &backup_e2,
+        &restored_after_dave,
+        lsn_after_dave_del,
+        None,
+    )?;
+    let mut rcfg = DbConfig::new(&restored_after_dave);
+    rcfg.auto_sketch_embeddings = false;
+    let restored = TrajectDb::open(rcfg)?;
+    assert_eq!(
+        restored.get_trace_spans_hydrated(&tid_x)?[0].output_text,
+        x_v1.output_text
+    );
+    assert!(restored.get_trace_spans(&tid_dave)?.is_empty());
+    drop(restored);
+    let rm = MerkleDagStore::open(restored_after_dave.join("chunks"))?;
+    assert!(rm.read_blob(h_out).is_err());
+    assert!(rm.reconstruct_messages(h_dag).is_err());
+    Ok(())
+}

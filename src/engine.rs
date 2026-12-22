@@ -6712,9 +6712,12 @@ impl TrajectDb {
             _ephemeral_dirs: Arc::new(EphemeralDirsGuard(ephemeral_dirs_to_clean)),
         };
         if !opened.read_only {
-            if let Err(e) = MerkleDagStore::sync_lww_epoch_on_open(
-                &opened.storage_root.join("chunks"),
-            ) {
+            let sync_res = opened
+                .inner
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))
+                .and_then(|mut db| db.merkle.sync_lww_epoch_on_open());
+            if let Err(e) = sync_res {
                 eprintln!("[trajectdb] non-fatal LWW epoch seal sync error: {e}");
             }
             if !opened.storage_root.join("legacy_uploads.migrated").exists()

@@ -1148,15 +1148,19 @@ impl MerkleDagStore {
     /// Initialize or validate `lww_reclaim.epoch` + `lww_reclaim.seal` on writable open.
     /// If the existing seal is invalid (e.g., `chunks/` was replaced in place during a rollback
     /// to an earlier build), rotates to a fresh 128-bit GDPR epoch (failing closed against any
-    /// backup taken prior to the replacement) and seals it to the current `chunks/`.
-    pub(crate) fn sync_lww_epoch_on_open(chunks_dir: &Path) -> Result<()> {
-        if !chunks_dir.is_dir() {
+    /// backup taken prior to the replacement), seals it to the current `chunks/`, removes
+    /// `lww_reclaim.erased`, and clears the in-memory `erased_journal` + `pending_erased_unmarks`
+    /// so subsequent GDPR sweeps in the new epoch always journal newly dropped hashes.
+    pub(crate) fn sync_lww_epoch_on_open(&mut self) -> Result<()> {
+        if !self.dir.is_dir() {
             return Ok(());
         }
-        if lww_epoch_seal_valid(chunks_dir)? {
+        if lww_epoch_seal_valid(&self.dir)? {
             return Ok(());
         }
-        rotate_lww_epoch_and_clear_erased(chunks_dir)?;
+        rotate_lww_epoch_and_clear_erased(&self.dir)?;
+        self.reclaim.erased_journal.clear();
+        self.reclaim.pending_erased_unmarks.clear();
         Ok(())
     }
 
@@ -2982,7 +2986,7 @@ mod tests {
         let h3 = store.intern_blob(b"erased-payload-3").unwrap();
         store.flush_local_batch(true).unwrap();
 
-        MerkleDagStore::sync_lww_epoch_on_open(&src_chunks).unwrap();
+        store.sync_lww_epoch_on_open().unwrap();
         atomic_write_bytes(&src.join(LWW_REPACKED), b"1").unwrap();
         let ep0 = read_lww_epoch(&src.join(LWW_EPOCH)).unwrap().expect("ep0");
         assert!(lww_epoch_seal_valid(&src_chunks).unwrap());
@@ -3033,13 +3037,13 @@ mod tests {
 
         // Reopen: sync_lww_epoch_on_open keeps the validly sealed `ep1`, still rejecting `bak`.
         drop(store);
-        MerkleDagStore::sync_lww_epoch_on_open(&src_chunks).unwrap();
+        let mut store = MerkleDagStore::open(&src_chunks).unwrap();
+        store.sync_lww_epoch_on_open().unwrap();
         assert_eq!(read_lww_epoch(&src.join(LWW_EPOCH)).unwrap(), Some(ep1));
         assert!(!MerkleDagStore::can_merge_base_backup_chunks(&src, &bak).unwrap());
 
         // Normal cap rotation completes: rotates to `ep2 != ep1`, seals validly, and removes the
         // old journal file.
-        let mut store = MerkleDagStore::open(&src_chunks).unwrap();
         let ep2 = store
             .append_erased_journal_or_rotate_with([h3], 2, || Ok(()))
             .unwrap()
