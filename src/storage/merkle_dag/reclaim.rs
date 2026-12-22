@@ -22,8 +22,9 @@ const LWW_SEAL_MAGIC: &[u8; 4] = b"LWS2";
 const LWW_SEAL_LEN: usize = 144;
 const LWW_FP_SAMPLE_BYTES: usize = 4096;
 /// Hard entry cap on the append-only GDPR-erased exclusion journal (`lww_reclaim.erased`, ~4.5 MiB
-/// at 36 B/record). If a store ever exceeds this cap, `queue_purge` rotates `lww_reclaim.epoch`
-/// and clears the journal (fail-closed against pre-cap backups while bounding disk size).
+/// at 36 B/record). If a store ever exceeds this cap, publishing the GDPR sweep writes and seals
+/// a new `lww_reclaim.epoch` before clearing the journal (fail-closed against pre-cap backups
+/// while bounding disk size).
 const MAX_LWW_ERASED_JOURNAL_ENTRIES: usize = 131_072;
 
 fn known_chunk_file(name: &str) -> bool {
@@ -83,10 +84,11 @@ pub(super) struct ReclaimState {
     // reuse a dropped hash are rescued in O(1) without scanning eval-LSM under the write lock.
     reclaim_watch: Option<Arc<HashSet<Hash256>>>,
     reclaim_rescued: HashSet<Hash256>,
-    // Append-only journal of hashes explicitly erased via GDPR `DELETE USER` / `PURGE TRACE`
-    // within the current `lww_reclaim.epoch`. Never touched during routine LWW publishes; used by
-    // `RESTORE PITR ... BASE` to exclude only GDPR-erased chunks while still merging unrelated
-    // LWW-reclaimed chunks from pre-erasure backups.
+    // Append-only journal of hashes physically reclaimed by GDPR sweeps (`dropped_purge`)
+    // within the current `lww_reclaim.epoch`. Populated only at sweep publish time (never in
+    // `queue_purge`, while `chunks/purge.pending` blocks BASE merging) so content-shared hashes
+    // kept live for other users are never excluded, and used by `RESTORE PITR ... BASE` to
+    // exclude physically erased GDPR chunks while still merging unrelated LWW-reclaimed chunks.
     erased_journal: HashSet<Hash256>,
     // Pre-existing unreferenced ("orphan") independent uploads captured on first writable open
     // of an older store. Stored outside `chunks/` so routine LWW sweeps never delete them even
@@ -324,6 +326,36 @@ fn mark_manifest(raw: &[u8], marked: &mut HashSet<Hash256>) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn linux_inode_generation(path: &Path) -> u32 {
+    use std::ffi::{c_int, c_long};
+    use std::os::unix::io::AsRawFd;
+    #[cfg(target_env = "musl")]
+    type IoctlReq = c_int;
+    #[cfg(not(target_env = "musl"))]
+    type IoctlReq = std::ffi::c_ulong;
+    // Linux `_IOR('v', 1, long)` (`FS_IOC_GETVERSION`), which returns the filesystem
+    // inode generation (`i_generation`) incremented on every freed-inode reuse on ext4/xfs/btrfs.
+    const FS_IOC_GETVERSION: IoctlReq = ((2usize << 30)
+        | (std::mem::size_of::<c_long>() << 16)
+        | ((b'v' as usize) << 8)
+        | 1) as IoctlReq;
+    unsafe extern "C" {
+        fn ioctl(fd: c_int, request: IoctlReq, ...) -> c_int;
+    }
+    let Ok(f) = File::open(path) else {
+        return 0;
+    };
+    let mut gen_num: c_long = 0;
+    // SAFETY: `FS_IOC_GETVERSION` writes one `c_long` inode generation number into
+    // `&mut gen_num` for the valid open file descriptor `f`.
+    if unsafe { ioctl(f.as_raw_fd(), FS_IOC_GETVERSION, &raw mut gen_num) } == 0 {
+        gen_num as u32
+    } else {
+        0
+    }
+}
+
 #[cfg(unix)]
 fn path_file_identity(path: &Path) -> std::io::Result<[u8; 24]> {
     use std::os::unix::fs::MetadataExt;
@@ -331,6 +363,27 @@ fn path_file_identity(path: &Path) -> std::io::Result<[u8; 24]> {
     let mut id = [0u8; 24];
     id[0..8].copy_from_slice(&m.dev().to_le_bytes());
     id[8..16].copy_from_slice(&m.ino().to_le_bytes());
+    // Disambiguate freed-inode reuse (e.g. deleting a directory/workspace and immediately
+    // unpacking or restoring a fresh copy in the same parent) using immutable creation metadata:
+    // birth time (`stx_btime`/`st_birthtimespec`) and, on Linux, `FS_IOC_GETVERSION`
+    // (`i_generation`, which increments even on same-jiffy inode reuse).
+    let btime_ns = m
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0u64, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+    #[cfg(target_os = "linux")]
+    let gen_num = linux_inode_generation(path);
+    #[cfg(not(target_os = "linux"))]
+    let gen_num = 0u32;
+    if btime_ns != 0 || gen_num != 0 {
+        let mut h = Blake3Hasher::new();
+        h.update(b"trajectdb-unix-id-gen-v1\0");
+        h.update(&btime_ns.to_le_bytes());
+        h.update(&gen_num.to_le_bytes());
+        let dig = h.finalize();
+        id[16..24].copy_from_slice(&dig[..8]);
+    }
     Ok(id)
 }
 
@@ -529,7 +582,11 @@ fn write_lww_epoch_seal(chunks_dir: &Path) -> Result<()> {
     rec[108..140].copy_from_slice(&dag_fp);
     let crc = crc32c(&rec[..140]);
     rec[140..144].copy_from_slice(&crc.to_le_bytes());
-    atomic_write_bytes(&seal_path, &rec)
+    atomic_write_bytes(&seal_path, &rec)?;
+    if let Some(parent) = seal_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        crate::storage::kernel_io::sync_dir(parent)?;
+    }
+    Ok(())
 }
 
 fn write_lww_epoch_and_seal(chunks_dir: &Path, epoch: [u8; 16]) -> Result<()> {
@@ -540,6 +597,45 @@ fn write_lww_epoch_and_seal(chunks_dir: &Path, epoch: [u8; 16]) -> Result<()> {
     rec[16..20].copy_from_slice(&crc.to_le_bytes());
     atomic_write_bytes(&epoch_path, &rec)?;
     write_lww_epoch_seal(chunks_dir)
+}
+
+fn fresh_distinct_lww_epoch(chunks_dir: &Path) -> Result<[u8; 16]> {
+    let prev = read_lww_epoch(&chunks_dir.with_file_name(LWW_EPOCH))?;
+    let mut next_epoch = new_lww_epoch();
+    while prev == Some(next_epoch) {
+        next_epoch = new_lww_epoch();
+    }
+    Ok(next_epoch)
+}
+
+/// Rotate `lww_reclaim.epoch` to a fresh 128-bit value, seal it durably to `chunks_dir`, and
+/// only AFTER the new epoch and seal are persisted on disk remove `lww_reclaim.erased`.
+///
+/// Writing and sealing the new epoch before removing `lww_reclaim.erased` prevents any crash or
+/// ENOSPC from leaving the old epoch sealed with an empty exclusion journal:
+/// - Failure before the epoch rename leaves the old epoch + old seal + intact erased journal.
+/// - Failure after the epoch rename and before the seal rename leaves an invalid seal (fail-closed).
+/// - Failure after the seal rename and before unlinking `lww_reclaim.erased` leaves the new epoch
+///   durably sealed, mismatching all pre-rotation backups (fail-closed, zero GDPR resurrection).
+fn rotate_lww_epoch_and_clear_erased_with(
+    chunks_dir: &Path,
+    after_epoch_seal: impl FnOnce() -> Result<()>,
+) -> Result<[u8; 16]> {
+    let next_epoch = fresh_distinct_lww_epoch(chunks_dir)?;
+    write_lww_epoch_and_seal(chunks_dir, next_epoch)?;
+    after_epoch_seal()?;
+    let erased_path = chunks_dir.with_file_name(LWW_ERASED);
+    if erased_path.try_exists()? {
+        fs::remove_file(&erased_path)?;
+        if let Some(parent) = erased_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            crate::storage::kernel_io::sync_dir(parent)?;
+        }
+    }
+    Ok(next_epoch)
+}
+
+fn rotate_lww_epoch_and_clear_erased(chunks_dir: &Path) -> Result<[u8; 16]> {
+    rotate_lww_epoch_and_clear_erased_with(chunks_dir, || Ok(()))
 }
 
 /// Returns `true` when `lww_reclaim.epoch` is present and sealed to `chunks/`.
@@ -896,38 +992,49 @@ impl MerkleDagStore {
         Ok(())
     }
 
-    /// Append newly GDPR-erased hashes to the sibling exclusion journal `lww_reclaim.erased`
+    /// Append physically dropped GDPR hashes to the sibling exclusion journal `lww_reclaim.erased`
     /// without rewriting the existing file or rotating `lww_reclaim.epoch`, so unrelated
-    /// LWW-reclaimed chunks can still merge from pre-erasure `BASE` backups while erased chunks
-    /// stay strictly excluded. If the journal would exceed `MAX_LWW_ERASED_JOURNAL_ENTRIES`,
-    /// falls back to rotating `lww_reclaim.epoch` and clearing the journal (fail-closed cap).
+    /// LWW-reclaimed chunks can still merge from pre-erasure `BASE` backups while physically
+    /// erased chunks stay strictly excluded. If the journal would exceed
+    /// `MAX_LWW_ERASED_JOURNAL_ENTRIES`, writes and durably seals a fresh `lww_reclaim.epoch`
+    /// FIRST, and only then removes `lww_reclaim.erased` (crash-safe fail-closed cap).
     fn append_erased_journal_or_rotate(
         &mut self,
         hashes: impl IntoIterator<Item = Hash256>,
-    ) -> Result<bool> {
+    ) -> Result<Option<[u8; 16]>> {
+        self.append_erased_journal_or_rotate_with(
+            hashes,
+            MAX_LWW_ERASED_JOURNAL_ENTRIES,
+            || Ok(()),
+        )
+    }
+
+    fn append_erased_journal_or_rotate_with(
+        &mut self,
+        hashes: impl IntoIterator<Item = Hash256>,
+        cap: usize,
+        after_epoch_seal: impl FnOnce() -> Result<()>,
+    ) -> Result<Option<[u8; 16]>> {
         let mut newly = Vec::new();
+        let mut seen = HashSet::new();
         for h in hashes {
             if h != Hash256::ZERO
                 && !self.reclaim.standalone.contains(&h)
                 && !self.reclaim.edge_owned.contains_key(&h)
                 && !self.reclaim.erased_journal.contains(&h)
+                && seen.insert(h)
             {
                 newly.push(h);
             }
         }
         if newly.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
-        if self.reclaim.erased_journal.len().saturating_add(newly.len())
-            > MAX_LWW_ERASED_JOURNAL_ENTRIES
-        {
-            let erased_path = self.dir.with_file_name(LWW_ERASED);
-            if erased_path.try_exists()? {
-                fs::remove_file(&erased_path)?;
-            }
+        if self.reclaim.erased_journal.len().saturating_add(newly.len()) > cap {
+            let next_epoch =
+                rotate_lww_epoch_and_clear_erased_with(&self.dir, after_epoch_seal)?;
             self.reclaim.erased_journal.clear();
-            write_lww_epoch_and_seal(&self.dir, new_lww_epoch())?;
-            return Ok(true);
+            return Ok(Some(next_epoch));
         }
         let mut buf = Vec::with_capacity(newly.len() * 36);
         for h in &newly {
@@ -938,7 +1045,7 @@ impl MerkleDagStore {
         for h in newly {
             self.reclaim.erased_journal.insert(h);
         }
-        Ok(false)
+        Ok(None)
     }
 
     pub(crate) fn read_lww_erased_exclusions(src: &Path) -> Result<HashSet<Hash256>> {
@@ -989,11 +1096,8 @@ impl MerkleDagStore {
         if lww_epoch_seal_valid(chunks_dir)? {
             return Ok(());
         }
-        let erased_path = chunks_dir.with_file_name(LWW_ERASED);
-        if erased_path.try_exists()? {
-            fs::remove_file(&erased_path)?;
-        }
-        write_lww_epoch_and_seal(chunks_dir, new_lww_epoch())
+        rotate_lww_epoch_and_clear_erased(chunks_dir)?;
+        Ok(())
     }
 
     /// Copy routine LWW reclamation and legacy-upload journals from `src` to a staged PITR
@@ -1570,14 +1674,9 @@ impl MerkleDagStore {
         // Deny newly captured addresses until the engine has applied the row
         // removals and marked surviving references, even on partial failure.
         self.invalidate_visibility();
-        let newly_erased_for_journal: Vec<Hash256> = hashes
-            .iter()
-            .copied()
-            .filter(|h| {
-                !self.reclaim.standalone.contains(h) && !self.reclaim.edge_owned.contains_key(h)
-            })
-            .collect();
-        self.reclaim.erased.extend(newly_erased_for_journal.iter().copied());
+        self.reclaim.erased.extend(hashes.iter().copied().filter(|h| {
+            !self.reclaim.standalone.contains(h) && !self.reclaim.edge_owned.contains_key(h)
+        }));
         if !hashes.is_subset(&self.reclaim.pending) {
             hashes.extend(self.reclaim.pending.iter().copied());
             let bytes: Vec<u8> = hashes.iter().copied().flat_map(hash_record).collect();
@@ -1585,10 +1684,12 @@ impl MerkleDagStore {
             self.reclaim.pending = Arc::new(hashes);
         }
         let mut created_repacked = false;
+        let mut seal_valid_before_repacked = false;
         if !remove.is_empty() {
             // Even a trace with only opaque compaction hashes can retire a log
             // prefix without adding a physical pack candidate.
             if !self.dir.join(REPACKED).try_exists()? {
+                seal_valid_before_repacked = lww_epoch_seal_valid(&self.dir)?;
                 File::create(self.dir.join(REPACKED))?.sync_all()?;
                 crate::storage::kernel_io::sync_dir(&self.dir)?;
                 created_repacked = true;
@@ -1613,15 +1714,18 @@ impl MerkleDagStore {
             }
             self.rewrite_compaction_edges_log_atomic()?;
         }
-        // Append only newly erased hashes to `lww_reclaim.erased` (zero writes on WAL-replayed
-        // purges at open) and keep the current `lww_reclaim.epoch` unless the hard journal cap
-        // is exceeded. Refresh `lww_reclaim.seal` only if `chunks/repacked` was newly created.
-        let rotated = self.append_erased_journal_or_rotate(newly_erased_for_journal)?;
-        if !rotated && created_repacked {
-            if self.dir.with_file_name(LWW_EPOCH).try_exists()? {
+        // Do NOT append to `lww_reclaim.erased` here: `chunks/purge.pending` already blocks
+        // `RESTORE PITR ... BASE` merging until the GDPR sweep publishes, and journaling only
+        // `dropped_purge` at publish time avoids permanently excluding content-shared hashes
+        // that remain live for other users. If creating `chunks/repacked` above changed the
+        // seal input, refresh the seal only when the prior seal was valid; otherwise rotate
+        // fail-closed (epoch + seal written before clearing any stale journal).
+        if created_repacked {
+            if seal_valid_before_repacked {
                 write_lww_epoch_seal(&self.dir)?;
             } else {
-                write_lww_epoch_and_seal(&self.dir, new_lww_epoch())?;
+                rotate_lww_epoch_and_clear_erased(&self.dir)?;
+                self.reclaim.erased_journal.clear();
             }
         }
         Ok(())
@@ -2438,25 +2542,24 @@ impl MerkleDagStore {
                 .copied(),
         );
         drop(plan);
-        // Ensure every physically omitted GDPR purge candidate is recorded in `lww_reclaim.erased`
-        // (normally already appended during `queue_purge`). Preserve the sealed `lww_reclaim.epoch`
-        // across both routine LWW sweeps and GDPR sweeps within the journal cap so unrelated
-        // LWW-reclaimed chunks can still merge from `BASE` backups while erased hashes stay
-        // excluded; rotate fail-closed if the seal was invalidated or the journal cap was exceeded.
+        // Record every physically omitted GDPR purge candidate (`dropped_purge`) in
+        // `lww_reclaim.erased` before swapping in the new generation and removing
+        // `chunks/purge.pending`. Content-shared hashes kept live for other users are absent from
+        // `dropped_purge`, so they stay eligible for `BASE` backup merging if a later LWW sweep
+        // reclaims them. Preserve the sealed `lww_reclaim.epoch` across both routine LWW sweeps
+        // and GDPR sweeps within the journal cap; when rotating (cap exceeded or seal invalid),
+        // always write and seal the new epoch BEFORE removing `lww_reclaim.erased`.
         let seal_valid = lww_epoch_seal_valid(&dir)?;
-        let cap_rotated = if seal_valid && !dropped_purge.is_empty() {
+        let clear_erased_after_seal = !seal_valid;
+        let rotated_epoch = if seal_valid && !dropped_purge.is_empty() {
             self.append_erased_journal_or_rotate(dropped_purge)?
         } else {
-            false
+            None
         };
-        let next_epoch = if cap_rotated || !seal_valid {
-            if !seal_valid {
-                let erased_path = dir.with_file_name(LWW_ERASED);
-                if erased_path.try_exists()? {
-                    fs::remove_file(&erased_path)?;
-                }
-            }
-            new_lww_epoch()
+        let next_epoch = if let Some(ep) = rotated_epoch {
+            ep
+        } else if !seal_valid {
+            fresh_distinct_lww_epoch(&dir)?
         } else {
             read_lww_epoch(&dir.with_file_name(LWW_EPOCH))?.unwrap_or_else(new_lww_epoch)
         };
@@ -2477,6 +2580,12 @@ impl MerkleDagStore {
             parent.sync_all()?;
             fs::rename(&next, &dir)?;
             write_lww_epoch_and_seal(&dir, next_epoch)?;
+            if clear_erased_after_seal {
+                let erased_path = dir.with_file_name(LWW_ERASED);
+                if erased_path.try_exists()? {
+                    fs::remove_file(&erased_path)?;
+                }
+            }
             let reclaim_path = dir.with_file_name(RECLAIM_PENDING);
             if next_reclaim.is_empty() {
                 if reclaim_path.try_exists()? {
@@ -2789,6 +2898,137 @@ mod tests {
         store.release_edge_owner(&alice, None).unwrap();
         assert_eq!(len(), one);
         assert_eq!(store.edge_owner_hashes(&bob, None), HashSet::from([chunk]));
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn erased_journal_cap_rotation_persists_new_epoch_before_removing_journal() {
+        let root = std::env::temp_dir().join(format!("erased_cap_rot_{}", SpanId::new_random()));
+        let src = root.join("src");
+        let bak = root.join("bak");
+        let src_chunks = src.join("chunks");
+        let bak_chunks = bak.join("chunks");
+        fs::create_dir_all(&bak_chunks).unwrap();
+
+        let mut store = MerkleDagStore::open(&src_chunks).unwrap();
+        let h1 = store.intern_blob(b"erased-payload-1").unwrap();
+        let h2 = store.intern_blob(b"erased-payload-2").unwrap();
+        let h3 = store.intern_blob(b"erased-payload-3").unwrap();
+        store.flush_local_batch(true).unwrap();
+
+        MerkleDagStore::sync_lww_epoch_on_open(&src_chunks).unwrap();
+        atomic_write_bytes(&src.join(LWW_REPACKED), b"1").unwrap();
+        let ep0 = read_lww_epoch(&src.join(LWW_EPOCH)).unwrap().expect("ep0");
+        assert!(lww_epoch_seal_valid(&src_chunks).unwrap());
+        fs::copy(src.join(LWW_EPOCH), bak.join(LWW_EPOCH)).unwrap();
+        assert!(MerkleDagStore::can_merge_base_backup_chunks(&src, &bak).unwrap());
+
+        // Appending up to the cap keeps `ep0` and populates `lww_reclaim.erased`.
+        let rotated = store
+            .append_erased_journal_or_rotate_with([h1, h2], 2, || Ok(()))
+            .unwrap();
+        assert!(rotated.is_none());
+        assert_eq!(read_lww_epoch(&src.join(LWW_EPOCH)).unwrap(), Some(ep0));
+        assert_eq!(
+            MerkleDagStore::read_lww_erased_exclusions(&src).unwrap(),
+            HashSet::from([h1, h2])
+        );
+        assert!(MerkleDagStore::can_merge_base_backup_chunks(&src, &bak).unwrap());
+
+        // Simulate a crash or I/O error AFTER writing+sealing the rotated epoch and BEFORE
+        // unlinking `lww_reclaim.erased`. The new epoch must already be durably sealed on disk
+        // (never leaving `ep0` sealed with an empty journal), so pre-rotation backup `bak` fails
+        // closed even across reopen.
+        let err = store.append_erased_journal_or_rotate_with([h3], 2, || {
+            Err(DbError::Storage("simulated crash before unlink".into()))
+        });
+        assert!(err.is_err());
+        let ep1 = read_lww_epoch(&src.join(LWW_EPOCH)).unwrap().expect("ep1");
+        assert_ne!(
+            ep1, ep0,
+            "new epoch must be persisted BEFORE removing lww_reclaim.erased"
+        );
+        assert!(
+            lww_epoch_seal_valid(&src_chunks).unwrap(),
+            "new epoch must already be durably sealed before journal removal"
+        );
+        assert!(
+            src.join(LWW_ERASED).is_file(),
+            "journal must not be removed when failure occurs before unlink"
+        );
+        assert_eq!(
+            MerkleDagStore::read_lww_erased_exclusions(&src).unwrap(),
+            HashSet::from([h1, h2])
+        );
+        assert!(
+            !MerkleDagStore::can_merge_base_backup_chunks(&src, &bak).unwrap(),
+            "pre-rotation backup must fail closed after epoch-first rotation even if crash precedes unlink"
+        );
+
+        // Reopen: sync_lww_epoch_on_open keeps the validly sealed `ep1`, still rejecting `bak`.
+        drop(store);
+        MerkleDagStore::sync_lww_epoch_on_open(&src_chunks).unwrap();
+        assert_eq!(read_lww_epoch(&src.join(LWW_EPOCH)).unwrap(), Some(ep1));
+        assert!(!MerkleDagStore::can_merge_base_backup_chunks(&src, &bak).unwrap());
+
+        // Normal cap rotation completes: rotates to `ep2 != ep1`, seals validly, and removes the
+        // old journal file.
+        let mut store = MerkleDagStore::open(&src_chunks).unwrap();
+        let ep2 = store
+            .append_erased_journal_or_rotate_with([h3], 2, || Ok(()))
+            .unwrap()
+            .expect("cap rotation must return new epoch");
+        assert_ne!(ep2, ep1);
+        assert_eq!(read_lww_epoch(&src.join(LWW_EPOCH)).unwrap(), Some(ep2));
+        assert!(lww_epoch_seal_valid(&src_chunks).unwrap());
+        assert!(!src.join(LWW_ERASED).exists());
+        assert!(store.reclaim.erased_journal.is_empty());
+
+        // Verify `queue_purge` invalid-seal guard: if `lww_reclaim.seal` is invalid when
+        // `queue_purge` creates `chunks/repacked`, it must rotate the epoch instead of blindly
+        // re-sealing the stale epoch.
+        let _ = store
+            .append_erased_journal_or_rotate_with([h1], 2, || Ok(()))
+            .unwrap();
+        assert!(src.join(LWW_ERASED).is_file());
+        fs::remove_file(src.join(LWW_SEAL)).unwrap();
+        assert!(!lww_epoch_seal_valid(&src_chunks).unwrap());
+        let trace_id = TraceId::new_random();
+        let trace_str = trace_id.to_hex();
+        store
+            .record_compaction_edge(CompactionEdge::new(
+                trace_str,
+                "default",
+                0,
+                h1.0,
+                vec![h1.0],
+                h2.0,
+                Some(h3.0),
+                100,
+                20,
+                1,
+                "sliding_summary",
+                BTreeMap::new(),
+            ))
+            .unwrap();
+        store
+            .queue_purge(
+                MerkleRoots::default(),
+                &HashSet::from([trace_id]),
+                HashMap::new(),
+                HashMap::new(),
+            )
+            .unwrap();
+        let ep3 = read_lww_epoch(&src.join(LWW_EPOCH)).unwrap().expect("ep3");
+        assert_ne!(
+            ep3, ep2,
+            "queue_purge must rotate rather than re-seal an invalid epoch when creating chunks/repacked"
+        );
+        assert!(lww_epoch_seal_valid(&src_chunks).unwrap());
+        assert!(!src.join(LWW_ERASED).exists());
+        assert!(store.reclaim.erased_journal.is_empty());
+
         drop(store);
         fs::remove_dir_all(root).unwrap();
     }
