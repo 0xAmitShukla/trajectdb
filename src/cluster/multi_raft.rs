@@ -5882,11 +5882,15 @@ fn classify_local_http_write_response(
                     body_str.as_deref().unwrap_or("")
                 )));
             }
-            "geo_residency_violation" => {
+            "geo_residency_violation"
+                if crate::cluster::apply_level::apply_semantics_at_least(
+                    crate::cluster::apply_level::LEVEL_GEO_RESIDENCY_ENFORCEMENT,
+                ) =>
+            {
                 // Geo-residency refusals depend on node-local residency policy (not ordered by the
                 // Raft log). Even when wrapped in an HTTP 200 JSON-RPC envelope (MCP tools/call),
                 // a follower whose policy is stricter than the leader's MUST halt apply instead of
-                // silently advancing and diverging from the leader.
+                // silently advancing and diverging from the leader (at apply level 2+).
                 let detail = body_str
                     .clone()
                     .unwrap_or_else(|| String::from_utf8_lossy(&resp.body).into_owned());

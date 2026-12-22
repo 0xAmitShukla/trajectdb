@@ -2762,10 +2762,12 @@ fn test_multi_raft_3node_level2_geo_residency_cache_free_and_no_follower_halt() 
         "expected geo_residency_violation on disallowed /api/v1/edge/sync memory, got: {err_edge_eu}"
     );
 
-    // 8d. MCP `trajectdb_store_memory` follower divergence guard: if a follower holds a stricter
-    //     node-local geo residency policy than the leader during a fan-out window, the leader
-    //     commits and stores the memory (HTTP 200), and the stricter follower MUST halt apply
-    //     rather than silently advancing past the HTTP 200 JSON-RPC error envelope.
+    // 8d. MCP `trajectdb_store_memory` follower divergence guard (including keyed `Idempotency-Key`
+    //     calls and retries): if a follower holds a stricter node-local geo residency policy than
+    //     the leader during a fan-out window, the leader commits and stores the memory (HTTP 200),
+    //     and the stricter follower MUST halt apply rather than silently advancing past the HTTP
+    //     200 JSON-RPC error envelope — on first apply AND across retries without caching the
+    //     geo-refusal in the idempotency store.
     let drift_follower_idx = (0..3).find(|&i| i != leader_idx).expect("follower exists");
     assert_eq!(
         http_sql(
@@ -2777,11 +2779,89 @@ fn test_multi_raft_3node_level2_geo_residency_cache_free_and_no_follower_halt() 
         200
     );
     let mcp_drift_body = r#"{"jsonrpc":"2.0","id":77,"method":"tools/call","params":{"name":"trajectdb_store_memory","arguments":{"memory_id":"mem-mcp-drift","content":"mcp-drift-ok","user_id":"u1","attributes":{"tenant_id":"us_co"}}}}"#;
-    let (idx_mcp_drift, rec_mcp_drift) = propose_http("/mcp", mcp_drift_body);
+    // Direct check on the stricter follower with an `Idempotency-Key`:
+    // (a) Under apply level 1, the geo error class header is NOT emitted (level-1 parity).
+    // (b) Under apply level 2, BOTH attempt 1 and attempt 2 with the same `Idempotency-Key`
+    //     MUST emit `X-TrajectDB-Error-Class: geo_residency_violation` and MUST NOT replay a
+    //     cached headerless 200 response.
+    let make_mcp_req = |token: &str, body: &str, idemp_key: Option<&str>| {
+        let mut headers = HashMap::new();
+        headers.insert("content-type".into(), "application/json".into());
+        headers.insert("authorization".into(), format!("Bearer {token}"));
+        if let Some(k) = idemp_key {
+            headers.insert("idempotency-key".into(), k.into());
+        }
+        HttpRequest {
+            method: "POST".into(),
+            path: "/mcp".into(),
+            query: String::new(),
+            headers,
+            body: body.as_bytes().to_vec(),
+        }
+    };
+    {
+        let _l1 = ApplyLevelScope::enter(1);
+        let resp_l1 = handle_request(
+            &dbs[drift_follower_idx],
+            &make_mcp_req(admin_key, mcp_drift_body, Some("mcp-geo-l1-key")),
+        );
+        assert_eq!(resp_l1.status, 200);
+        assert!(
+            !resp_l1.extra_headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("X-TrajectDB-Error-Class")
+                    && v == "geo_residency_violation"
+            }),
+            "level-1 apply must NOT tag MCP geo refusal with X-TrajectDB-Error-Class"
+        );
+    }
+    for attempt in 1..=2 {
+        let resp_l2 = handle_request(
+            &dbs[drift_follower_idx],
+            &make_mcp_req(admin_key, mcp_drift_body, Some("mcp-geo-idemp-direct")),
+        );
+        assert_eq!(resp_l2.status, 200);
+        assert!(
+            resp_l2.extra_headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("X-TrajectDB-Error-Class")
+                    && v == "geo_residency_violation"
+            }),
+            "attempt {attempt}: keyed MCP geo refusal must carry X-TrajectDB-Error-Class: geo_residency_violation"
+        );
+        assert!(
+            !resp_l2
+                .extra_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("X-Idempotency-Replayed")),
+            "attempt {attempt}: keyed MCP geo refusal must NOT be cached/replayed in idempotency store"
+        );
+    }
+
+    // Replicated Multi-Raft proposal WITH `Idempotency-Key` header: leader accepts (200),
+    // stricter follower halts cleanly on first apply AND stays halted across Raft retries!
+    let mut mcp_drift_hdrs = BTreeMap::new();
+    mcp_drift_hdrs.insert("content-type".into(), "application/json".into());
+    mcp_drift_hdrs.insert("idempotency-key".into(), "mcp-geo-drift-key-1".into());
+    let mcp_drift_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+        fencing_term: 0,
+        method: "POST".into(),
+        path: "/mcp".into(),
+        query: String::new(),
+        body_b64: base64_encode(mcp_drift_body.as_bytes()),
+        headers: mcp_drift_hdrs,
+        auth_token: Some(admin_key.into()),
+        principal: None,
+    };
+    let (idx_mcp_drift, term_mcp_drift, n_mcp_drift) = leader_group
+        .propose_cmd_local(mcp_drift_cmd, None)
+        .expect("propose keyed MCP trajectdb_store_memory")
+        .expect("leader present");
+    let rec_mcp_drift = leader_group
+        .wait_for_commit(idx_mcp_drift, term_mcp_drift, n_mcp_drift, Duration::from_secs(5))
+        .expect("commit keyed MCP trajectdb_store_memory");
     assert_eq!(
         rec_mcp_drift.http_status,
         Some(200),
-        "leader must accept MCP trajectdb_store_memory for us_co: {rec_mcp_drift:?}"
+        "leader must accept keyed MCP trajectdb_store_memory for us_co: {rec_mcp_drift:?}"
     );
     let dl_drift = Instant::now() + Duration::from_secs(8);
     loop {
@@ -2791,7 +2871,7 @@ fn test_multi_raft_3node_level2_geo_residency_cache_free_and_no_follower_halt() 
         if let Some(ref err_msg) = st.last_apply_error {
             assert!(
                 err_msg.contains("geo_residency_violation"),
-                "stricter follower must halt with geo_residency_violation on MCP refusal, got: {err_msg}"
+                "stricter follower must halt with geo_residency_violation on keyed MCP refusal, got: {err_msg}"
             );
             assert!(
                 st.last_applied < idx_mcp_drift,
@@ -2802,11 +2882,25 @@ fn test_multi_raft_3node_level2_geo_residency_cache_free_and_no_follower_halt() 
         }
         assert!(
             Instant::now() < dl_drift,
-            "timed out waiting for stricter follower {drift_follower_idx} to halt on MCP geo refusal (last_applied={}, target={idx_mcp_drift})",
+            "timed out waiting for stricter follower {drift_follower_idx} to halt on keyed MCP geo refusal (last_applied={}, target={idx_mcp_drift})",
             st.last_applied
         );
         thread::sleep(Duration::from_millis(25));
     }
+    // Confirm the stricter follower remains halted across subsequent apply retries (no cached skip).
+    thread::sleep(Duration::from_millis(250));
+    let st_after_retry = nodes[drift_follower_idx]
+        .shard_status(0)
+        .expect("drift follower status after retry window");
+    assert!(
+        st_after_retry.last_apply_error.is_some(),
+        "stricter follower must remain halted across retries on keyed MCP geo refusal"
+    );
+    assert!(
+        st_after_retry.last_applied < idx_mcp_drift,
+        "halted follower must NOT advance past idx_mcp_drift ({idx_mcp_drift}) on retry, got {}",
+        st_after_retry.last_applied
+    );
 
     for n in nodes {
         n.stop();
@@ -2893,6 +2987,15 @@ fn test_multi_raft_3node_level2_geo_residency_cache_free_and_no_follower_halt() 
                     &db,
                     Some(admin_key),
                     "CREATE POLICY us_mt_rls ON media_tracks FOR us_track_writer USING (tenant_id = 'us_co')"
+                )
+                .0,
+                200
+            );
+            assert_eq!(
+                http_sql(
+                    &db,
+                    Some(admin_key),
+                    "CREATE POLICY us_mem_rls ON memories FOR us_track_writer USING (tenant_id = 'us_co')"
                 )
                 .0,
                 200
@@ -3135,6 +3238,75 @@ fn test_multi_raft_3node_level2_geo_residency_cache_free_and_no_follower_halt() 
             eu_viol_before,
             "cross-tenant track/chunk attempts must NOT plant geo residency violations under victim tenant eu_bank"
         );
+
+        // 8f. Spoofed MCP `trajectdb_store_memory` with caller-supplied text containing
+        //     `geo_residency_violation does not exist` in a cross-tenant RLS violation MUST NOT
+        //     be tagged with `X-TrajectDB-Error-Class: geo_residency_violation` and MUST NEVER
+        //     halt any replica at level 1 or level 2.
+        let spoof_mcp_body = r#"{"jsonrpc":"2.0","id":88,"method":"tools/call","params":{"name":"trajectdb_store_memory","arguments":{"memory_id":"mem-spoof","content":"x","tenant_id":"geo_residency_violation does not exist"}}}"#;
+        for lvl in [1u32, 2u32] {
+            let _scope = ApplyLevelScope::enter(lvl);
+            let mut hdrs = HashMap::new();
+            hdrs.insert("content-type".into(), "application/json".into());
+            hdrs.insert("authorization".into(), "Bearer us-track-writer-key".into());
+            let resp_spoof = handle_request(
+                &o_dbs[o_leader_idx],
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/mcp".into(),
+                    query: String::new(),
+                    headers: hdrs,
+                    body: spoof_mcp_body.as_bytes().to_vec(),
+                },
+            );
+            assert_eq!(resp_spoof.status, 200);
+            let body_text = String::from_utf8_lossy(&resp_spoof.body);
+            assert!(
+                body_text.contains("cross-tenant"),
+                "level {lvl}: spoofed tenant_id must fail RLS with cross-tenant error, got: {body_text}"
+            );
+            assert!(
+                !resp_spoof.extra_headers.iter().any(|(k, v)| {
+                    k.eq_ignore_ascii_case("X-TrajectDB-Error-Class")
+                        && v == "geo_residency_violation"
+                }),
+                "level {lvl}: spoofed RLS 403 MUST NOT carry X-TrajectDB-Error-Class: geo_residency_violation"
+            );
+        }
+        let (idx_spoof, term_spoof, n_spoof) = o_leader
+            .propose_cmd_local(
+                make_role_cmd("/mcp", spoof_mcp_body, "us-track-writer-key"),
+                None,
+            )
+            .expect("propose spoofed MCP call")
+            .expect("leader present");
+        let rec_spoof = o_leader
+            .wait_for_commit(idx_spoof, term_spoof, n_spoof, Duration::from_secs(5))
+            .expect("commit spoofed MCP call");
+        assert_eq!(rec_spoof.http_status, Some(200));
+        let dl4 = Instant::now() + Duration::from_secs(8);
+        loop {
+            let mut ready = true;
+            for (i, n) in o_nodes.iter().enumerate() {
+                let st = n.shard_status(0).expect("oidc status after spoofed MCP");
+                assert!(
+                    st.last_apply_error.is_none(),
+                    "oidc replica {i} MUST NOT halt on spoofed MCP RLS error: {:?}",
+                    st.last_apply_error
+                );
+                if st.last_applied < idx_spoof {
+                    ready = false;
+                }
+            }
+            if ready {
+                break;
+            }
+            assert!(
+                Instant::now() < dl4,
+                "timed out waiting for spoofed MCP entry to apply cleanly across all 3 replicas"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
 
         for n in o_nodes {
             n.stop();

@@ -754,7 +754,14 @@ pub fn handle_request_with_principal(
         }
         let resp = handle_mcp_rpc(db, req, &principal);
         if let Some(ref ck) = mcp_idemp {
-            if (200..300).contains(&resp.status) && resp.stream.is_none() {
+            // Do not cache JSON-RPC HTTP 200 geo-residency refusals in the idempotency store:
+            // cached replies omit `extra_headers`, which would drop `X-TrajectDB-Error-Class:
+            // geo_residency_violation` on replay and prevent a stricter follower from halting.
+            let is_geo_refusal = resp.extra_headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("X-TrajectDB-Error-Class")
+                    && v == "geo_residency_violation"
+            });
+            if (200..300).contains(&resp.status) && resp.stream.is_none() && !is_geo_refusal {
                 db.finish_idempotency(
                     ck,
                     Some(CachedIdempResponse {
@@ -3546,11 +3553,8 @@ fn pre_check_memory_json_geo_residency(
         && let Ok(Some(existing_old)) = guard.eval_lsm.get_memory(old_id)
     {
         if !principal.is_superuser
-            && !memory_matches_principal_rls(
-                &existing_old,
-                principal,
-                &extract_principal_rls_predicates(principal),
-            )
+            && !preds.is_empty()
+            && !memory_matches_principal_rls(&existing_old, principal, &preds)
         {
             return Ok(());
         }
@@ -3559,10 +3563,11 @@ fn pre_check_memory_json_geo_residency(
     Ok(())
 }
 
-/// Leader pre-proposal geo-residency check for replicated `ApplyLocalHttpWrite` structured write
-/// routes at apply level 2+. Uses the exact same cache-free deterministic tenant extraction as
-/// level-2 replicated apply so disallowed writes are refused before entering the Raft log without
-/// weakening fail-closed follower halt semantics on policy drift.
+/// Leader pre-proposal geo-residency check for replicated `ApplyLocalHttpWrite` write routes at
+/// apply level 2+. Structured routes use the same cache-free deterministic tenant extraction as
+/// level-2 replicated apply, while `/api/v1/edge/sync` push memories consult in-batch span hints
+/// and `trace_tenant_cache` matching `put_memory`, so disallowed writes are refused before
+/// entering the Raft log without weakening fail-closed follower halt semantics on policy drift.
 pub(crate) fn pre_check_local_http_write_geo_residency(
     db: &TrajectDb,
     method: &str,
@@ -3989,15 +3994,49 @@ pub(crate) fn pre_check_local_http_write_geo_residency(
     Ok(())
 }
 
+struct StoreMemoryErr {
+    status: u16,
+    msg: String,
+    is_geo_residency_violation: bool,
+}
+
+impl From<(u16, String)> for StoreMemoryErr {
+    fn from((status, msg): (u16, String)) -> Self {
+        Self {
+            status,
+            msg,
+            is_geo_residency_violation: false,
+        }
+    }
+}
+
+impl StoreMemoryErr {
+    fn from_db_err(e: crate::error::DbError) -> Self {
+        Self {
+            status: e.http_status(),
+            msg: e.to_string(),
+            is_geo_residency_violation: false,
+        }
+    }
+
+    fn geo_violation(e: crate::error::DbError) -> Self {
+        Self {
+            status: e.http_status(),
+            msg: e.to_string(),
+            is_geo_residency_violation: true,
+        }
+    }
+}
+
 fn store_memory_authorized(
     db: &TrajectDb,
     principal: &AuthenticatedPrincipal,
     raw_json: &JsonValue,
     mut mem: MemoryRecord,
     supersedes: Option<&str>,
-) -> std::result::Result<MemoryRecord, (u16, String)> {
+) -> std::result::Result<MemoryRecord, StoreMemoryErr> {
     if !principal.can_write {
-        return Err((403, "forbidden: role lacks write privileges".into()));
+        return Err((403, "forbidden: role lacks write privileges".into()).into());
     }
     let preds = resolve_ingest_rls_predicates(db, principal, "memories")?;
     validate_raw_json_rls_fields(raw_json, &preds, "memories")?;
@@ -4006,7 +4045,7 @@ fn store_memory_authorized(
     }
     if !principal.is_superuser {
         if let Err(msg) = validate_and_stamp_memory_rls(principal, std::slice::from_mut(&mut mem)) {
-            return Err((403, msg));
+            return Err((403, msg).into());
         }
         validate_and_stamp_attrs_rls(
             &mut mem.attributes,
@@ -4017,21 +4056,20 @@ fn store_memory_authorized(
         )?;
     }
     if db.geo_route_gate_enabled() {
-        db.ensure_writable()
-            .map_err(|e| (e.http_status(), e.to_string()))?;
+        db.ensure_writable().map_err(StoreMemoryErr::from_db_err)?;
         db.enforce_geo_residency_for_memory(&mem)
-            .map_err(|e| (e.http_status(), e.to_string()))?;
+            .map_err(StoreMemoryErr::geo_violation)?;
     }
 
     let mut guard = db
         .inner
         .write()
-        .map_err(|_| (500, "database lock poisoned".to_string()))?;
+        .map_err(|_| StoreMemoryErr::from((500, "database lock poisoned".to_string())))?;
     if !principal.is_superuser && !preds.is_empty() {
         if let Some(existing) = guard
             .eval_lsm
             .get_memory(&mem.memory_id)
-            .map_err(|e| (e.http_status(), e.to_string()))?
+            .map_err(StoreMemoryErr::from_db_err)?
             && !memory_matches_principal_rls(&existing, principal, &preds)
         {
             return Err((
@@ -4040,13 +4078,14 @@ fn store_memory_authorized(
                     "cross-tenant memory overwrite rejected: memory_id '{}' belongs to another tenant",
                     mem.memory_id
                 ),
-            ));
+            )
+                .into());
         }
         if let Some(old_id) = supersedes
             && let Some(old) = guard
                 .eval_lsm
                 .get_memory(old_id)
-                .map_err(|e| (e.http_status(), e.to_string()))?
+                .map_err(StoreMemoryErr::from_db_err)?
             && !memory_matches_principal_rls(&old, principal, &preds)
         {
             return Err((
@@ -4054,19 +4093,20 @@ fn store_memory_authorized(
                 format!(
                     "cross-tenant memory supersede rejected: memory_id '{old_id}' belongs to another tenant"
                 ),
-            ));
+            )
+                .into());
         }
     }
     let old_to_supersede = if let Some(old_id) = supersedes {
         let old = guard
             .eval_lsm
             .get_memory(old_id)
-            .map_err(|e| (e.http_status(), e.to_string()))?;
+            .map_err(StoreMemoryErr::from_db_err)?;
         if db.geo_route_gate_enabled()
             && let Some(ref existing_old) = old
         {
             db.enforce_geo_residency_for_memory(existing_old)
-                .map_err(|e| (e.http_status(), e.to_string()))?;
+                .map_err(StoreMemoryErr::geo_violation)?;
         }
         old
     } else {
@@ -4080,20 +4120,20 @@ fn store_memory_authorized(
         guard
             .wal
             .append(crate::storage::wal::WalRecordType::Memory, &old.encode_bin())
-            .map_err(|e| (e.http_status(), e.to_string()))?;
+            .map_err(StoreMemoryErr::from_db_err)?;
         guard
             .eval_lsm
             .put_memory(&old)
-            .map_err(|e| (e.http_status(), e.to_string()))?;
+            .map_err(StoreMemoryErr::from_db_err)?;
     }
     guard
         .wal
         .append(crate::storage::wal::WalRecordType::Memory, &mem.encode_bin())
-        .map_err(|e| (e.http_status(), e.to_string()))?;
+        .map_err(StoreMemoryErr::from_db_err)?;
     guard
         .eval_lsm
         .put_memory(&mem)
-        .map_err(|e| (e.http_status(), e.to_string()))?;
+        .map_err(StoreMemoryErr::from_db_err)?;
     Ok(mem)
 }
 
@@ -4384,7 +4424,7 @@ fn handle_put_memory(
     let supersedes = val.get("supersedes").and_then(|x| x.as_str());
     match store_memory_authorized(db, principal, &val, mem, supersedes) {
         Ok(saved) => HttpResponse::json(201, saved.to_json().to_canonical_string()),
-        Err((st, msg)) => HttpResponse::error_json(st, &msg),
+        Err(err) => HttpResponse::error_json(err.status, &err.msg),
     }
 }
 
@@ -13284,10 +13324,12 @@ fn handle_mcp_rpc(
                     let supersedes = args.get("supersedes").and_then(|x| x.as_str());
                     match store_memory_authorized(db, principal, &args, mem, supersedes) {
                         Ok(saved) => mcp_tool_result(id, saved.to_json().to_canonical_string(), false),
-                        Err((status, msg)) => {
-                            let mut resp = mcp_tool_result(id, msg.clone(), true);
-                            if status == 403
-                                && msg.to_ascii_lowercase().contains("geo_residency_violation")
+                        Err(err) => {
+                            let mut resp = mcp_tool_result(id, err.msg, true);
+                            if err.is_geo_residency_violation
+                                && crate::cluster::apply_level::apply_semantics_at_least(
+                                    crate::cluster::apply_level::LEVEL_GEO_RESIDENCY_ENFORCEMENT,
+                                )
                             {
                                 resp.extra_headers.push((
                                     "X-TrajectDB-Error-Class".into(),
