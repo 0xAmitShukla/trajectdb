@@ -7760,6 +7760,7 @@ fn map_db_error_to_clickhouse_http(err: &crate::error::DbError) -> (u16, i32) {
     use crate::server::clickhouse_tcp::{
         CH_ERR_ACCESS_DENIED, CH_ERR_BAD_ARGUMENTS, CH_ERR_CORRUPTED_DATA,
         CH_ERR_MEMORY_LIMIT_EXCEEDED, CH_ERR_NOT_ENOUGH_SPACE, CH_ERR_QUERY_WAS_CANCELLED,
+        CH_ERR_SIZES_OF_ARRAYS_DONT_MATCH,
         CH_ERR_SYNTAX_ERROR, CH_ERR_TIMEOUT_EXCEEDED, CH_ERR_TOO_MANY_SIMULTANEOUS_QUERIES,
         CH_ERR_UNKNOWN_TABLE,
     };
@@ -7804,6 +7805,10 @@ fn map_db_error_to_clickhouse_http(err: &crate::error::DbError) -> (u16, i32) {
                 || low.contains("permission")
             {
                 (403, CH_ERR_ACCESS_DENIED)
+            } else if low.contains("different array size")
+                || low.contains("sizes_of_arrays_dont_match")
+            {
+                (400, CH_ERR_SIZES_OF_ARRAYS_DONT_MATCH)
             } else {
                 (400, CH_ERR_BAD_ARGUMENTS)
             }
@@ -9122,7 +9127,9 @@ fn format_ch_http_json_cell(v: &JsonValue, col_type: Option<&str>) -> JsonValue 
         return JsonValue::String(dt);
     }
     if let JsonValue::Bool(b) = v
-        && col_type.is_some_and(|t| t.eq_ignore_ascii_case("UInt8"))
+        && col_type.is_some_and(|t| {
+            t.eq_ignore_ascii_case("UInt8") || t.eq_ignore_ascii_case("Nullable(UInt8)")
+        })
     {
         return JsonValue::Int(i64::from(*b));
     }
@@ -9146,10 +9153,10 @@ fn format_clickhouse_tsv_rows(rows: &[Vec<JsonValue>], col_types: &[String], out
                 },
                 JsonValue::Float(f) => format!("{f}"),
                 JsonValue::Bool(b) => {
-                    if col_types
-                        .get(idx)
-                        .is_some_and(|t| t.eq_ignore_ascii_case("UInt8"))
-                    {
+                    if col_types.get(idx).is_some_and(|t| {
+                        t.eq_ignore_ascii_case("UInt8")
+                            || t.eq_ignore_ascii_case("Nullable(UInt8)")
+                    }) {
                         if *b { "1".into() } else { "0".into() }
                     } else {
                         b.to_string()
@@ -13753,6 +13760,44 @@ fn handle_admin_record_migration(
         // a later statement fails, so every non-empty `down` entry is checked too, including one
         // that this run may not need. A replicated copy of this request applies as before.
         if !replicated {
+            let require_no_row_policies = !crate::cluster::apply_level::apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+            );
+            let dict_mode = if require_no_row_policies {
+                crate::query::executor::DictPrecheckMode::ReplicatedWrite {
+                    require_no_row_policies: true,
+                }
+            } else {
+                crate::query::executor::DictPrecheckMode::SelectUpfront
+            };
+            let mut parsed_downs = Vec::new();
+            for down_sql in down_stmts.iter().flatten().filter(|sql| !sql.is_empty()) {
+                // `parse_migration_down` already parsed every non-empty entry; a failure here
+                // refuses the request rather than skipping the check.
+                let parsed_down = match crate::query::parser::parse_query(down_sql) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return HttpResponse::error_json(
+                            400,
+                            &format!("migration '{version}': 'down' entry parse failed: {e}"),
+                        );
+                    }
+                };
+                parsed_downs.push(parsed_down);
+            }
+            let mut batch_for_dict_check =
+                Vec::with_capacity(parsed_stmts.len() + parsed_downs.len());
+            batch_for_dict_check.extend(parsed_stmts.iter().cloned());
+            batch_for_dict_check.extend(parsed_downs.iter().cloned());
+            if let Err(e) = crate::query::executor::pre_check_statements_dict_reads_batch(
+                db,
+                &batch_for_dict_check,
+                role,
+                dict_mode,
+                crate::query::lexer::SqlDialect::Standard,
+            ) {
+                return HttpResponse::error_json(e.http_status(), &e.to_string());
+            }
             for parsed_stmt in &parsed_stmts {
                 match crate::query::executor::replicated_write_reads_masked_media_track_stats(
                     db,
@@ -13769,21 +13814,10 @@ fn handle_admin_record_migration(
                     Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
                 }
             }
-            for down_sql in down_stmts.iter().flatten().filter(|sql| !sql.is_empty()) {
-                // `parse_migration_down` already parsed every non-empty entry; a failure here
-                // refuses the request rather than skipping the check.
-                let parsed_down = match crate::query::parser::parse_query(down_sql) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        return HttpResponse::error_json(
-                            400,
-                            &format!("migration '{version}': 'down' entry parse failed: {e}"),
-                        );
-                    }
-                };
+            for parsed_down in &parsed_downs {
                 match crate::query::executor::replicated_write_reads_masked_media_track_stats(
                     db,
-                    &parsed_down,
+                    parsed_down,
                     role,
                 ) {
                     Ok(false) => {}
@@ -14804,6 +14838,36 @@ fn handle_admin_rollback_migration(
     // One intent before any inverse statement runs or the record is removed (`TRA-88`).
     if let Err(e) = db.require_audit_intent(role, &format!("migration.rollback:{version}")) {
         return HttpResponse::error_json(e.http_status(), &e.to_string());
+    }
+    if !crate::engine::in_replicated_apply()
+        && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
+    {
+        let require_no_row_policies = !crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+        );
+        let dict_mode = if require_no_row_policies {
+            crate::query::executor::DictPrecheckMode::ReplicatedWrite {
+                require_no_row_policies: true,
+            }
+        } else {
+            crate::query::executor::DictPrecheckMode::SelectUpfront
+        };
+        let mut parsed_inverses = Vec::with_capacity(inverse_sqls.len());
+        for sql in &inverse_sqls {
+            match crate::query::parser::parse_query(sql) {
+                Ok(parsed) => parsed_inverses.push(parsed),
+                Err(e) => return HttpResponse::error_json(400, &e.to_string()),
+            }
+        }
+        if let Err(e) = crate::query::executor::pre_check_statements_dict_reads_batch(
+            db,
+            &parsed_inverses,
+            role,
+            dict_mode,
+            crate::query::lexer::SqlDialect::Standard,
+        ) {
+            return HttpResponse::error_json(e.http_status(), &e.to_string());
+        }
     }
     let mut rolled_back_stmts = 0usize;
     let rb_session = format!(

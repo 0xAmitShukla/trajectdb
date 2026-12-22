@@ -44,8 +44,8 @@ use crate::storage::custom_tables::{
     CustomTableEngine, CustomTableSchema, TableCheckPartReport,
 };
 use crate::storage::dictionaries::{
-    DictKey, DictValue, DictionaryAttrDef, DictionaryAttrType, DictionaryDef, DictionaryLayout,
-    DictionarySource, DictionaryStore,
+    DictKey, DictReadScope, DictValue, DictionaryAttrDef, DictionaryAttrType, DictionaryDef,
+    DictionaryLayout, DictionarySource, DictionaryStore,
 };
 use crate::storage::materialized_views::{
     merge_states, AggregateState, MaterializedViewDef, MvAggregateFunc, MvAggregateSpec, MvFilter,
@@ -879,6 +879,12 @@ impl QueryResult {
                     if let Some(ty) = pos_ty {
                         return ty.clone();
                     }
+                    if let Some(elem_hints) = hints.array_zip_positional.get(&idx) {
+                        return infer_array_zip_sample_type(&self.rows, idx, elem_hints);
+                    }
+                    if let Some(elem_hints) = hints.tuple_positional.get(&idx) {
+                        return infer_tuple_sample_type(&self.rows, idx, elem_hints);
+                    }
                     if is_computed {
                         if let Some(sample_ty) = infer_sample_ch_type_from_rows(&self.rows, idx) {
                             return sample_ty;
@@ -892,6 +898,20 @@ impl QueryResult {
                     .or_else(|| hints.expr_types.get(&low))
                 {
                     return explicit.clone();
+                }
+                if let Some(elem_hints) = hints
+                    .array_zip_by_name
+                    .get(col_name)
+                    .or_else(|| hints.array_zip_by_name.get(&low))
+                {
+                    return infer_array_zip_sample_type(&self.rows, idx, elem_hints);
+                }
+                if let Some(elem_hints) = hints
+                    .tuple_by_name
+                    .get(col_name)
+                    .or_else(|| hints.tuple_by_name.get(&low))
+                {
+                    return infer_tuple_sample_type(&self.rows, idx, elem_hints);
                 }
                 if hints.computed_cols.contains(&low) {
                     if let Some(sample_ty) = infer_sample_ch_type_from_rows(&self.rows, idx) {
@@ -1093,30 +1113,151 @@ fn infer_json_value_ch_type(v: &JsonValue) -> String {
         JsonValue::Bool(_) => "Bool".into(),
         JsonValue::Object(_) => "Map(String, String)".into(),
         JsonValue::Array(arr) => {
-            let elem_ty = arr
-                .iter()
-                .find(|x| !matches!(x, JsonValue::Null))
-                .map(|x| match x {
-                    JsonValue::Float(_) => "Float64",
-                    JsonValue::Int(_) => "Int64",
-                    JsonValue::Bool(_) => "Bool",
-                    _ => "String",
-                })
-                .unwrap_or("String");
-            format!("Array({elem_ty})")
+            let mut has_null = false;
+            let mut has_int = false;
+            let mut has_float = false;
+            let mut has_bool = false;
+            let mut has_other = false;
+            for x in arr {
+                match x {
+                    JsonValue::Null => has_null = true,
+                    JsonValue::Int(_) => has_int = true,
+                    JsonValue::Float(_) => has_float = true,
+                    JsonValue::Bool(_) => has_bool = true,
+                    _ => has_other = true,
+                }
+            }
+            let base = if has_int && !has_float && !has_bool && !has_other {
+                "Int64"
+            } else if has_float && !has_bool && !has_other {
+                "Float64"
+            } else if has_bool && !has_int && !has_float && !has_other {
+                "Bool"
+            } else {
+                "String"
+            };
+            if has_null {
+                format!("Array(Nullable({base}))")
+            } else {
+                format!("Array({base})")
+            }
         }
         JsonValue::String(_) | JsonValue::Null => "String".into(),
     }
 }
 
+fn infer_array_zip_sample_type(
+    rows: &[Vec<JsonValue>],
+    idx: usize,
+    elem_hints: &[Option<String>],
+) -> String {
+    let arity = elem_hints.len();
+    let mut fields: Vec<String> = Vec::with_capacity(arity);
+    for (field_i, static_hint) in elem_hints.iter().enumerate() {
+        if let Some(ty) = static_hint {
+            fields.push(ty.clone());
+            continue;
+        }
+        let mut acc: Option<String> = None;
+        let mut has_null = false;
+        'scan: for row in rows {
+            let Some(JsonValue::Array(outer)) = row.get(idx) else {
+                continue;
+            };
+            for tup in outer {
+                let JsonValue::Array(elems) = tup else {
+                    continue;
+                };
+                let Some(val) = elems.get(field_i) else {
+                    continue;
+                };
+                if matches!(val, JsonValue::Null) {
+                    has_null = true;
+                } else {
+                    let cur = infer_json_value_ch_type(val);
+                    acc = Some(match acc {
+                        None => cur,
+                        Some(prev) if prev == cur => prev,
+                        Some(prev) => common_ch_supertype(&prev, &cur),
+                    });
+                }
+                if has_null && acc.as_deref() == Some("String") {
+                    break 'scan;
+                }
+            }
+        }
+        let field_ty = match acc {
+            None if has_null => "Nullable(Nothing)".to_string(),
+            None => "Nothing".to_string(),
+            Some(ty) if has_null => wrap_nullable_ch_type(ty),
+            Some(ty) => ty,
+        };
+        fields.push(field_ty);
+    }
+    format!("Array(Tuple({}))", fields.join(", "))
+}
+
+fn infer_tuple_sample_type(
+    rows: &[Vec<JsonValue>],
+    idx: usize,
+    elem_hints: &[Option<String>],
+) -> String {
+    let arity = elem_hints.len();
+    let mut fields: Vec<String> = Vec::with_capacity(arity);
+    for (field_i, static_hint) in elem_hints.iter().enumerate() {
+        if let Some(ty) = static_hint {
+            fields.push(ty.clone());
+            continue;
+        }
+        let mut acc: Option<String> = None;
+        let mut has_null = false;
+        for row in rows {
+            let Some(JsonValue::Array(elems)) = row.get(idx) else {
+                continue;
+            };
+            let Some(val) = elems.get(field_i) else {
+                continue;
+            };
+            if matches!(val, JsonValue::Null) {
+                has_null = true;
+            } else {
+                let cur = infer_json_value_ch_type(val);
+                acc = Some(match acc {
+                    None => cur,
+                    Some(prev) if prev == cur => prev,
+                    Some(prev) => common_ch_supertype(&prev, &cur),
+                });
+            }
+            if has_null && acc.as_deref() == Some("String") {
+                break;
+            }
+        }
+        let field_ty = match acc {
+            None if has_null => "Nullable(Nothing)".to_string(),
+            None => "Nothing".to_string(),
+            Some(ty) if has_null => wrap_nullable_ch_type(ty),
+            Some(ty) => ty,
+        };
+        fields.push(field_ty);
+    }
+    format!("Tuple({})", fields.join(", "))
+}
+
 fn infer_sample_ch_type_from_rows(rows: &[Vec<JsonValue>], idx: usize) -> Option<String> {
     let mut acc: Option<String> = None;
     let mut non_null_seen = 0usize;
+    let mut saw_empty_array = false;
     for row in rows {
         let Some(v) = row.get(idx) else {
             continue;
         };
         if matches!(v, JsonValue::Null) {
+            continue;
+        }
+        if let JsonValue::Array(arr) = v
+            && arr.is_empty()
+        {
+            saw_empty_array = true;
             continue;
         }
         let cur = infer_json_value_ch_type(v);
@@ -1130,7 +1271,15 @@ fn infer_sample_ch_type_from_rows(rows: &[Vec<JsonValue>], idx: usize) -> Option
             break;
         }
     }
-    acc
+    if saw_empty_array {
+        match acc {
+            None => Some("Array(String)".into()),
+            Some(ref prev) if strip_ch_type_wrapper(prev, "Array").is_some() => acc,
+            Some(prev) => Some(common_ch_supertype(&prev, "Array(String)")),
+        }
+    } else {
+        acc
+    }
 }
 
 fn clickhouse_column_type_unqualified_fallback(col_name: &str) -> String {
@@ -1216,23 +1365,301 @@ pub fn clickhouse_column_type(
     clickhouse_column_type_unqualified_fallback(col_name)
 }
 
+const MAX_CH_TYPE_DEPTH: usize = 16;
+const MAX_EXPR_INFER_DEPTH: usize = 128;
+
+fn strip_ch_type_wrapper<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let trimmed = s.trim();
+    if trimmed.len() < prefix.len() + 2 {
+        return None;
+    }
+    let head = trimmed.get(..prefix.len())?;
+    if !head.eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    let rest = trimmed.get(prefix.len()..)?.trim();
+    if !rest.starts_with('(') || !rest.ends_with(')') {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                if i + 1 < bytes.len() && bytes[i + 1] == q {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+        } else {
+            match b {
+                b'\'' | b'"' | b'`' => quote = Some(b),
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && i != bytes.len() - 1 {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if depth == 0 && quote.is_none() {
+        Some(rest[1..rest.len() - 1].trim())
+    } else {
+        None
+    }
+}
+
+fn split_ch_type_top_level_commas(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                if i + 1 < bytes.len() && bytes[i + 1] == q {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+        } else {
+            match b {
+                b'\'' | b'"' | b'`' => quote = Some(b),
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    let part = s[start..i].trim();
+                    if !part.is_empty() {
+                        out.push(part);
+                    }
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+fn is_valid_ch_type_or_nothing_depth(ty: &str, depth: usize) -> bool {
+    if depth >= MAX_CH_TYPE_DEPTH {
+        return false;
+    }
+    let s = ty.trim();
+    if s.is_empty() {
+        return false;
+    }
+    if s.eq_ignore_ascii_case("Nothing")
+        || s.eq_ignore_ascii_case("Null")
+        || CustomColType::parse_ch_type(s).is_ok()
+    {
+        return true;
+    }
+    if let Some(inner) = strip_ch_type_wrapper(s, "Nullable")
+        .or_else(|| strip_ch_type_wrapper(s, "LowCardinality"))
+        .or_else(|| strip_ch_type_wrapper(s, "Array"))
+    {
+        return is_valid_ch_type_or_nothing_depth(inner, depth + 1);
+    }
+    if let Some(inner) = strip_ch_type_wrapper(s, "Map") {
+        let parts = split_ch_type_top_level_commas(inner);
+        return parts.len() == 2
+            && is_valid_ch_type_or_nothing_depth(parts[0], depth + 1)
+            && is_valid_ch_type_or_nothing_depth(parts[1], depth + 1);
+    }
+    if let Some(inner) = strip_ch_type_wrapper(s, "Tuple") {
+        let parts = split_ch_type_top_level_commas(inner);
+        return !parts.is_empty()
+            && parts.len() <= 64
+            && parts.iter().all(|p| {
+                let (_, elem_ty) = split_ch_named_tuple_element(p);
+                is_valid_ch_type_or_nothing_depth(elem_ty, depth + 1)
+            });
+    }
+    false
+}
+
+fn split_ch_named_tuple_element(elem: &str) -> (Option<String>, &str) {
+    let s = elem.trim();
+    // Parse multi-word SQL/ClickHouse types (e.g. `DOUBLE PRECISION`, `CHARACTER VARYING`,
+    // `TIMESTAMP WITH TIME ZONE`) as standalone unnamed types BEFORE splitting on whitespace.
+    if s.eq_ignore_ascii_case("Nothing")
+        || s.eq_ignore_ascii_case("Null")
+        || CustomColType::parse_ch_type(s).is_ok()
+    {
+        return (None, s);
+    }
+    let bytes = s.as_bytes();
+    if let Some(&first) = bytes.first()
+        && (first == b'`' || first == b'"')
+    {
+        let mut i = 1usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == first {
+                if i + 1 < bytes.len() && bytes[i + 1] == first {
+                    i += 2;
+                    continue;
+                }
+                let rest = s[i + 1..].trim();
+                if !rest.is_empty() && !rest.starts_with('(') && !rest.starts_with('=') {
+                    let raw_name = &s[1..i];
+                    let q = first as char;
+                    let unescaped = raw_name
+                        .replace(&format!("{q}{q}"), &q.to_string())
+                        .replace(&format!("\\{q}"), &q.to_string());
+                    return (Some(unescaped), rest);
+                }
+                break;
+            }
+            i += 1;
+        }
+    }
+    if let Some((lead, rest)) = s.split_once(char::is_whitespace) {
+        let rest = rest.trim();
+        let lead_is_sql_type_modifier = lead.eq_ignore_ascii_case("UNSIGNED")
+            || lead.eq_ignore_ascii_case("SIGNED")
+            || lead.eq_ignore_ascii_case("DOUBLE")
+            || lead.eq_ignore_ascii_case("CHARACTER")
+            || lead.eq_ignore_ascii_case("TIMESTAMP");
+        if !lead.is_empty()
+            && (!lead_is_sql_type_modifier || is_valid_ch_type_or_nothing_depth(rest, 0))
+            && !lead.contains('(')
+            && !lead.contains(')')
+            && !lead.contains('\'')
+            && !lead.contains(',')
+            && !rest.is_empty()
+            && !rest.starts_with('(')
+            && !rest.starts_with('=')
+        {
+            return (Some(lead.to_string()), rest);
+        }
+    }
+    (None, s)
+}
+
+fn strip_ch_named_tuple_element(elem: &str) -> &str {
+    split_ch_named_tuple_element(elem).1
+}
+
+fn normalize_ch_type_str_depth(ty: &str, depth: usize) -> Option<String> {
+    if depth >= MAX_CH_TYPE_DEPTH {
+        return None;
+    }
+    let s = ty.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(inner) = strip_ch_type_wrapper(s, "Nullable") {
+        let norm = normalize_ch_type_str_depth(inner, depth + 1)?;
+        return Some(format!("Nullable({norm})"));
+    }
+    if let Some(inner) = strip_ch_type_wrapper(s, "LowCardinality") {
+        let norm = normalize_ch_type_str_depth(inner, depth + 1)?;
+        return Some(format!("LowCardinality({norm})"));
+    }
+    if let Some(inner) = strip_ch_type_wrapper(s, "Array") {
+        let norm = normalize_ch_type_str_depth(inner, depth + 1)?;
+        return Some(format!("Array({norm})"));
+    }
+    if let Some(inner) = strip_ch_type_wrapper(s, "Map") {
+        let parts = split_ch_type_top_level_commas(inner);
+        if parts.len() != 2 {
+            return None;
+        }
+        let k = normalize_ch_type_str_depth(parts[0], depth + 1)?;
+        let v = normalize_ch_type_str_depth(parts[1], depth + 1)?;
+        return Some(format!("Map({k}, {v})"));
+    }
+    if let Some(inner) = strip_ch_type_wrapper(s, "Tuple") {
+        let parts = split_ch_type_top_level_commas(inner);
+        if parts.is_empty() || parts.len() > 64 {
+            return None;
+        }
+        let mut elems = Vec::with_capacity(parts.len());
+        for part in parts {
+            let elem_ty = strip_ch_named_tuple_element(part);
+            elems.push(normalize_ch_type_str_depth(elem_ty, depth + 1)?);
+        }
+        return Some(format!("Tuple({})", elems.join(", ")));
+    }
+    Some(s.to_string())
+}
+
+fn contains_ch_nothing_depth(ty: &str, depth: usize) -> bool {
+    if depth >= MAX_CH_TYPE_DEPTH {
+        return true;
+    }
+    let s = ty.trim();
+    if s.eq_ignore_ascii_case("Nothing") || s.eq_ignore_ascii_case("Null") {
+        return true;
+    }
+    if let Some(inner) = strip_ch_type_wrapper(s, "Nullable")
+        .or_else(|| strip_ch_type_wrapper(s, "LowCardinality"))
+        .or_else(|| strip_ch_type_wrapper(s, "Array"))
+    {
+        return contains_ch_nothing_depth(inner, depth + 1);
+    }
+    if let Some(inner) = strip_ch_type_wrapper(s, "Map") {
+        return split_ch_type_top_level_commas(inner)
+            .into_iter()
+            .any(|p| contains_ch_nothing_depth(p, depth + 1));
+    }
+    if let Some(inner) = strip_ch_type_wrapper(s, "Tuple") {
+        return split_ch_type_top_level_commas(inner)
+            .into_iter()
+            .any(|p| contains_ch_nothing_depth(strip_ch_named_tuple_element(p), depth + 1));
+    }
+    false
+}
+
+fn is_structural_or_nothing_ch_type(ty: &str) -> bool {
+    let (inner, _) = unwrap_ch_type_wrappers(ty);
+    strip_ch_type_wrapper(inner, "Array").is_some()
+        || strip_ch_type_wrapper(inner, "Tuple").is_some()
+        || strip_ch_type_wrapper(inner, "Map").is_some()
+        || contains_ch_nothing_depth(inner, 0)
+}
+
 fn unwrap_ch_type_wrappers(ty: &str) -> (&str, bool) {
     let mut cur = ty.trim();
     let mut nullable = false;
-    loop {
-        if let Some(inner) = cur
-            .strip_prefix("Nullable(")
-            .and_then(|s| s.strip_suffix(')'))
-        {
+    for _ in 0..MAX_CH_TYPE_DEPTH {
+        if let Some(inner) = strip_ch_type_wrapper(cur, "Nullable") {
             nullable = true;
-            cur = inner.trim();
+            cur = inner;
             continue;
         }
-        if let Some(inner) = cur
-            .strip_prefix("LowCardinality(")
-            .and_then(|s| s.strip_suffix(')'))
-        {
-            cur = inner.trim();
+        if let Some(inner) = strip_ch_type_wrapper(cur, "LowCardinality") {
+            cur = inner;
             continue;
         }
         break;
@@ -1281,6 +1708,10 @@ fn is_float_ch_type(ty: &str) -> bool {
 }
 
 fn common_ch_supertype(a: &str, b: &str) -> String {
+    common_ch_supertype_depth(a, b, 0, false)
+}
+
+fn common_ch_supertype_depth(a: &str, b: &str, depth: usize, legacy_mode: bool) -> String {
     if a.eq_ignore_ascii_case(b) {
         return a.to_string();
     }
@@ -1301,6 +1732,9 @@ fn common_ch_supertype(a: &str, b: &str) -> String {
         }
     };
 
+    if !legacy_mode && depth >= MAX_CH_TYPE_DEPTH {
+        return wrap("String".into());
+    }
     if ia.eq_ignore_ascii_case(ib) {
         return wrap(ia.to_string());
     }
@@ -1309,6 +1743,49 @@ fn common_ch_supertype(a: &str, b: &str) -> String {
     }
     if ib.eq_ignore_ascii_case("Nothing") || ib.eq_ignore_ascii_case("Null") {
         return wrap(ia.to_string());
+    }
+    if !legacy_mode {
+        if let (Some(ea), Some(eb)) = (
+            strip_ch_type_wrapper(ia, "Array"),
+            strip_ch_type_wrapper(ib, "Array"),
+        ) {
+            let elem = common_ch_supertype_depth(ea, eb, depth + 1, false);
+            return format!("Array({elem})");
+        }
+        if let (Some(ma), Some(mb)) = (
+            strip_ch_type_wrapper(ia, "Map"),
+            strip_ch_type_wrapper(ib, "Map"),
+        ) {
+            let pa = split_ch_type_top_level_commas(ma);
+            let pb = split_ch_type_top_level_commas(mb);
+            if pa.len() == 2 && pb.len() == 2 {
+                let k = common_ch_supertype_depth(pa[0], pb[0], depth + 1, false);
+                let v = common_ch_supertype_depth(pa[1], pb[1], depth + 1, false);
+                return format!("Map({k}, {v})");
+            }
+        }
+        if let (Some(ta), Some(tb)) = (
+            strip_ch_type_wrapper(ia, "Tuple"),
+            strip_ch_type_wrapper(ib, "Tuple"),
+        ) {
+            let pa = split_ch_type_top_level_commas(ta);
+            let pb = split_ch_type_top_level_commas(tb);
+            if !pa.is_empty() && pa.len() == pb.len() && pa.len() <= 64 {
+                let merged: Vec<String> = pa
+                    .into_iter()
+                    .zip(pb)
+                    .map(|(ea, eb)| {
+                        common_ch_supertype_depth(
+                            strip_ch_named_tuple_element(ea),
+                            strip_ch_named_tuple_element(eb),
+                            depth + 1,
+                            false,
+                        )
+                    })
+                    .collect();
+                return format!("Tuple({})", merged.join(", "));
+            }
+        }
     }
     if is_float_ch_type(ia) || is_float_ch_type(ib) {
         if (is_float_ch_type(ia) || is_integer_ch_type(ia))
@@ -1369,7 +1846,173 @@ fn strip_trailing_format_clause(sql: &str) -> &str {
     trimmed
 }
 
+fn extract_int_literal(expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::Literal(Literal::Int(i)) => Some(*i),
+        Expr::UnaryNeg(inner) => match inner.as_ref() {
+            Expr::Literal(Literal::Int(i)) => i.checked_neg(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_zero_literal(mut expr: &Expr) -> bool {
+    while let Expr::UnaryNeg(inner) = expr {
+        expr = inner;
+    }
+    matches!(expr, Expr::Literal(Literal::Int(0)))
+        || matches!(expr, Expr::Literal(Literal::Float(v)) if *v == 0.0)
+}
+
+fn wrap_nullable_ch_type(ty: String) -> String {
+    let t = ty.trim();
+    if let Some(lc_inner) = strip_ch_type_wrapper(t, "LowCardinality") {
+        return format!(
+            "LowCardinality({})",
+            wrap_nullable_ch_type(lc_inner.to_string())
+        );
+    }
+    if t.starts_with("Nullable(")
+        || t.starts_with("Array(")
+        || t.starts_with("Map(")
+        || t.starts_with("Tuple(")
+    {
+        ty
+    } else {
+        format!("Nullable({t})")
+    }
+}
+
+fn extract_tuple_elem_hints(ty: &str) -> Option<Vec<Option<String>>> {
+    let tuple_inner = strip_ch_type_wrapper(ty, "Tuple")?;
+    let parts = split_ch_type_top_level_commas(tuple_inner);
+    if parts.is_empty() || parts.len() > 64 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        let elem = strip_ch_named_tuple_element(part);
+        let norm = normalize_ch_type_str_depth(elem, 0)?;
+        out.push(Some(norm));
+    }
+    Some(out)
+}
+
+fn extract_array_tuple_elem_hints(ty: &str) -> Option<Vec<Option<String>>> {
+    let inner = strip_ch_type_wrapper(ty, "Array")?;
+    extract_tuple_elem_hints(inner)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InferMode {
+    /// Column-hint inference: untyped sub-expressions are conservatively treated as possibly
+    /// Nullable so NULL values inside arrays/tuples are never coerced to non-null defaults.
+    Hints,
+    /// `toTypeName` evaluation: untyped sub-expressions (e.g. subquery literals not bound in
+    /// `subscript_column_types`) are not speculatively wrapped in `Nullable(...)`.
+    TypeName,
+    /// Replicated-apply compatibility mode matching earlier binary versions.
+    Legacy,
+}
+
+impl InferMode {
+    fn is_legacy(self) -> bool {
+        matches!(self, Self::Legacy)
+    }
+
+    fn unknown_is_nullable(self) -> bool {
+        matches!(self, Self::Hints)
+    }
+}
+
+fn ch_type_opt_is_nullable(expr: &Expr, ty: Option<&str>, unknown_is_nullable: bool) -> bool {
+    matches!(expr, Expr::Literal(Literal::Null))
+        || match ty {
+            Some(t) => unwrap_ch_type_wrappers(t).1,
+            None => unknown_is_nullable,
+        }
+}
+
+fn infer_ch_element_expr_type(
+    expr: &Expr,
+    column_type: &dyn Fn(&str) -> Option<String>,
+    depth: usize,
+    mode: InferMode,
+) -> Option<String> {
+    if depth >= MAX_EXPR_INFER_DEPTH {
+        return None;
+    }
+    if let Some(i) = extract_int_literal(expr) {
+        return Some(clickhouse_int_type_name(i).into());
+    }
+    if matches!(expr, Expr::Literal(Literal::Null)) {
+        return Some("Nullable(Nothing)".into());
+    }
+    infer_expr_ch_type_depth(expr, column_type, depth, mode)
+}
+
 fn infer_expr_ch_type(expr: &Expr, column_type: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    infer_expr_ch_type_depth(expr, column_type, 0, InferMode::Hints)
+}
+
+fn infer_expr_ch_type_for_name(
+    expr: &Expr,
+    column_type: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    infer_expr_ch_type_depth(expr, column_type, 0, InferMode::TypeName)
+}
+
+fn infer_expr_ch_type_legacy(
+    expr: &Expr,
+    column_type: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    infer_expr_ch_type_depth(expr, column_type, 0, InferMode::Legacy)
+}
+
+fn expr_is_nullable_ch_type(
+    expr: &Expr,
+    column_type: &dyn Fn(&str) -> Option<String>,
+    depth: usize,
+    mode: InferMode,
+) -> bool {
+    matches!(expr, Expr::Literal(Literal::Null))
+        || match infer_expr_ch_type_depth(expr, column_type, depth, mode) {
+            Some(t) => unwrap_ch_type_wrappers(&t).1,
+            None => mode.unknown_is_nullable(),
+        }
+}
+
+fn any_arg_nullable_ch_type(
+    args: &[Expr],
+    column_type: &dyn Fn(&str) -> Option<String>,
+    depth: usize,
+    mode: InferMode,
+) -> bool {
+    args.iter()
+        .any(|arg| expr_is_nullable_ch_type(arg, column_type, depth, mode))
+}
+
+fn maybe_wrap_nullable(ty: &str, wrap: bool) -> String {
+    if wrap {
+        wrap_nullable_ch_type(ty.to_string())
+    } else {
+        ty.to_string()
+    }
+}
+
+fn infer_expr_ch_type_depth(
+    expr: &Expr,
+    column_type: &dyn Fn(&str) -> Option<String>,
+    depth: usize,
+    mode: InferMode,
+) -> Option<String> {
+    let legacy_mode = mode.is_legacy();
+    // Keep legacy replicated-apply inference unbounded so deep arithmetic trees (e.g. a 17-term
+    // sum) keep the exact pre-change `toTypeName` result across rolling upgrades.
+    if !legacy_mode && depth >= MAX_EXPR_INFER_DEPTH {
+        return None;
+    }
     match expr {
         Expr::Column(c) => column_type(c),
         Expr::Literal(lit) => match lit {
@@ -1379,11 +2022,25 @@ fn infer_expr_ch_type(expr: &Expr, column_type: &dyn Fn(&str) -> Option<String>)
             Literal::Str(_) => Some("String".into()),
             Literal::Null => None,
         },
-        Expr::UnaryNeg(inner) => match infer_expr_ch_type(inner, column_type).as_deref() {
-            Some(t) if is_float_ch_type(t) => Some("Float64".into()),
-            Some(t) if is_integer_ch_type(t) => Some("Int64".into()),
-            _ => None,
-        },
+        Expr::UnaryNeg(inner) => {
+            match infer_expr_ch_type_depth(inner, column_type, depth + 1, mode).as_deref() {
+                Some(t) if is_float_ch_type(t) => {
+                    if !legacy_mode && unwrap_ch_type_wrappers(t).1 {
+                        Some("Nullable(Float64)".into())
+                    } else {
+                        Some("Float64".into())
+                    }
+                }
+                Some(t) if is_integer_ch_type(t) => {
+                    if !legacy_mode && unwrap_ch_type_wrappers(t).1 {
+                        Some("Nullable(Int64)".into())
+                    } else {
+                        Some("Int64".into())
+                    }
+                }
+                _ => None,
+            }
+        }
         Expr::CountDistinct(_) => Some("UInt64".into()),
         Expr::Cast { target_type, .. } => {
             if let Ok(ct) = CustomColType::parse_ch_type(target_type) {
@@ -1399,34 +2056,55 @@ fn infer_expr_ch_type(expr: &Expr, column_type: &dyn Fn(&str) -> Option<String>)
             | "UNIQIF" | "UNIQ_IF" | "UNIQCOMBINEDIF" | "UNIQCOMBINED64IF" | "UNIQHLL12IF"
             | "UNIQARRAY"
             | "UNIQ_EXACT" | "UNIQEXACTIF" | "UNIQ_EXACT_IF" | "UNIQMERGE" | "UNIQEXACTMERGE"
-            | "TOUINT64" | "TOUINT32" | "TOUINT16" | "TOUINT8" | "DICTGETUINT64"
-            | "DICTGETUINT64ORDEFAULT" | "DICTGETUINT32" | "DICTGETUINT8" | "LENGTH" | "LEN"
-            | "ARRAYLENGTH" | "ARRAY_LENGTH" | "OCTET_LENGTH" => {
+            | "DICTGETUINT64ORDEFAULT" => {
                 Some("UInt64".into())
             }
+            "TOUINT64" | "TOUINT32" | "TOUINT16" | "TOUINT8" | "DICTGETUINT64"
+            | "DICTGETUINT32" | "DICTGETUINT8" | "LENGTH" | "LEN" | "ARRAYLENGTH"
+            | "ARRAY_LENGTH" | "OCTET_LENGTH" | "DAMERAULEVENSHTEINDISTANCE" => {
+                Some(maybe_wrap_nullable(
+                    "UInt64",
+                    !legacy_mode && any_arg_nullable_ch_type(args, column_type, depth + 1, mode),
+                ))
+            }
             "ISNULL" | "ISNOTNULL" | "NOTEMPTY" | "ISNOTEMPTY" | "MAPCONTAINS" | "HAS"
-            | "ARRAY_CONTAINS" | "HAS_ANY" | "HASANY" | "HAS_ALL" | "HASALL" | "CONTAINS"
-            | "STARTS_WITH" | "STARTSWITH" | "ENDS_WITH" | "ENDSWITH" | "MAPCONTAINS_COLUMN"
-            | "JSONHAS" | "SEARCH_TEXT" | "TEXT_SEARCH" | "ANY_ATTR_CONTAINS"
-            | "SEARCH_ALL_ATTRS" | "PHRASE_SEARCH" | "FUZZY_SEARCH" | "ST_DWITHIN"
-            | "ST_WITHIN_BBOX" | "ST_BBOX_INTERSECTS" | "HASTOKEN" | "HASALLTOKENS"
-            | "HASANYTOKENS" | "MATCHPHRASE" | "MATCHPROXIMITY" => Some("Bool".into()),
+            | "ARRAY_CONTAINS" | "HAS_ANY" | "HASANY" | "HAS_ALL" | "HASALL"
+            | "MAPCONTAINS_COLUMN" | "JSONHAS" | "SEARCH_TEXT" | "TEXT_SEARCH"
+            | "ANY_ATTR_CONTAINS" | "SEARCH_ALL_ATTRS" | "PHRASE_SEARCH" | "FUZZY_SEARCH"
+            | "ST_DWITHIN" | "ST_WITHIN_BBOX" | "ST_BBOX_INTERSECTS" | "HASTOKEN"
+            | "HASALLTOKENS" | "HASANYTOKENS" | "MATCHPHRASE" | "MATCHPROXIMITY" => {
+                Some("Bool".into())
+            }
+            "CONTAINS" | "STARTS_WITH" | "STARTSWITH" | "ENDS_WITH" | "ENDSWITH" => {
+                Some(maybe_wrap_nullable(
+                    "Bool",
+                    !legacy_mode && any_arg_nullable_ch_type(args, column_type, depth + 1, mode),
+                ))
+            }
             "MATCH" | "REGEXP_LIKE" | "LIKE" | "ILIKE" | "NOTLIKE" | "NOTILIKE"
             | "__LIKE_ESCAPE__" | "__ILIKE_ESCAPE__" | "__NOT_LIKE_ESCAPE__"
             | "__NOT_ILIKE_ESCAPE__" | "TOHOUR" | "TOMINUTE" | "TOSECOND" | "TOQUARTER" => {
-                Some("UInt8".into())
+                Some(maybe_wrap_nullable(
+                    "UInt8",
+                    !legacy_mode && any_arg_nullable_ch_type(args, column_type, depth + 1, mode),
+                ))
             }
-            "DAMERAULEVENSHTEINDISTANCE" => Some("UInt64".into()),
             "TOKENS" => Some("Array(String)".into()),
             "DICTHAS" => Some("UInt8".into()),
-            "TOINT64" | "TOINT32" | "TOINT16" | "TOINT8" | "DICTGETINT64"
-            | "DICTGETINT64ORDEFAULT" | "DICTGETINT32" | "TOUNIXTIMESTAMP"
-            | "TOUNIXTIMESTAMP64MICRO" | "TOUNIXTIMESTAMP64MILLI" | "TOUNIXTIMESTAMP64NANO"
-            | "DATEDIFF" | "DATE_DIFF" | "NOW" | "REVISION" | "UPTIME" | "TOYEAR" | "TOMONTH"
-            | "TODAYOFMONTH" | "TODAYOFWEEK" => Some("Int64".into()),
+            "DICTGETINT64ORDEFAULT" | "NOW" | "REVISION" | "UPTIME" => Some("Int64".into()),
+            "TOINT64" | "TOINT32" | "TOINT16" | "TOINT8" | "DICTGETINT64" | "DICTGETINT32"
+            | "TOUNIXTIMESTAMP" | "TOUNIXTIMESTAMP64MICRO" | "TOUNIXTIMESTAMP64MILLI"
+            | "TOUNIXTIMESTAMP64NANO" | "DATEDIFF" | "DATE_DIFF" | "TOYEAR" | "TOMONTH"
+            | "TODAYOFMONTH" | "TODAYOFWEEK" => Some(maybe_wrap_nullable(
+                "Int64",
+                !legacy_mode && any_arg_nullable_ch_type(args, column_type, depth + 1, mode),
+            )),
             "SUM" | "SUM_IF" | "SUMIF" | "SUMORNULL" | "SUMORNULLIF" | "SUMIFORNULL"
             | "SUMKAHAN" | "SUMKAHANIF" | "SUMARRAY" | "SUMMERGE" => {
-                match args.first().and_then(|a| infer_expr_ch_type(a, column_type)) {
+                match args
+                    .first()
+                    .and_then(|a| infer_expr_ch_type_depth(a, column_type, depth + 1, mode))
+                {
                     Some(ref t) if is_unsigned_int_ch_type(t) => Some("UInt64".into()),
                     Some(ref t) if is_signed_int_ch_type(t) => Some("Int64".into()),
                     _ => Some("Float64".into()),
@@ -1440,16 +2118,19 @@ fn infer_expr_ch_type(expr: &Expr, column_type: &dyn Fn(&str) -> Option<String>)
             | "QUANTILEMERGE" | "QUANTILETDIGESTMERGE"
             | "QUANTILEEXACTMERGE" | "STDDEV" | "STDDEVPOP" | "STDDEV_POP" | "STDDEVSAMP"
             | "STDDEV_SAMP" | "VAR" | "VARPOP" | "VAR_POP" | "VARSAMP" | "VAR_SAMP" | "VARIANCE"
-            | "CORR" | "COVARPOP" | "COVAR_POP" | "COVARSAMP" | "COVAR_SAMP" | "ROUND" | "ABS"
-            | "CEIL" | "CEILING" | "FLOOR" | "SQRT" | "LN" | "LOG" | "LOG2" | "LOG10" | "EXP"
-            | "POWER" | "POW"
-            | "TOFLOAT64" | "TOFLOAT32" | "DICTGETFLOAT64" | "DICTGETFLOAT64ORDEFAULT"
-            | "DICTGETFLOAT32" | "COSINEDISTANCE" | "COSINE_DISTANCE" | "L2_DISTANCE"
-            | "L2DISTANCE" | "EUCLIDEAN_DISTANCE" | "DOT_PRODUCT" | "DOTPRODUCT"
-            | "INNER_PRODUCT" | "RRF" | "RECIPROCAL_RANK_FUSION" | "PASS_AT_K" | "PASS_POW_K"
-            | "BM25_SCORE" | "BM25" | "ST_DISTANCE" | "ST_IOU_3D" => {
+            | "CORR" | "COVARPOP" | "COVAR_POP" | "COVARSAMP" | "COVAR_SAMP"
+            | "DICTGETFLOAT64ORDEFAULT" | "RRF" | "RECIPROCAL_RANK_FUSION" | "PASS_AT_K"
+            | "PASS_POW_K" | "BM25_SCORE" | "BM25" => {
                 Some("Float64".into())
             }
+            "ROUND" | "ABS" | "CEIL" | "CEILING" | "FLOOR" | "SQRT" | "LN" | "LOG" | "LOG2"
+            | "LOG10" | "EXP" | "POWER" | "POW" | "TOFLOAT64" | "TOFLOAT32" | "DICTGETFLOAT64"
+            | "DICTGETFLOAT32" | "COSINEDISTANCE" | "COSINE_DISTANCE" | "L2_DISTANCE"
+            | "L2DISTANCE" | "EUCLIDEAN_DISTANCE" | "DOT_PRODUCT" | "DOTPRODUCT"
+            | "INNER_PRODUCT" | "ST_DISTANCE" | "ST_IOU_3D" => Some(maybe_wrap_nullable(
+                "Float64",
+                !legacy_mode && any_arg_nullable_ch_type(args, column_type, depth + 1, mode),
+            )),
             "QUANTILES" | "QUANTILESEXACT" | "QUANTILESTDIGEST" | "QUANTILESIF"
             | "QUANTILESEXACTIF" | "QUANTILESTDIGESTIF" | "QUANTILESEXACTWEIGHTED"
             | "QUANTILESEXACTWEIGHTEDIF" | "QUANTILESTDIGESTMERGE"
@@ -1465,18 +2146,40 @@ fn infer_expr_ch_type(expr: &Expr, column_type: &dyn Fn(&str) -> Option<String>)
             | "TOSTARTOFMONTH"
             | "DATE_TRUNC"
             | "TIME_BUCKET"
-            | "DICTGETDATETIME" => Some("DateTime64(9)".into()),
-            "TODATE" | "TODATE32" | "TODAY" | "YESTERDAY" => Some("Date".into()),
+            | "DICTGETDATETIME" => Some(maybe_wrap_nullable(
+                "DateTime64(9)",
+                !legacy_mode && any_arg_nullable_ch_type(args, column_type, depth + 1, mode),
+            )),
+            "TODAY" | "YESTERDAY" => Some("Date".into()),
+            "TODATE" | "TODATE32" => Some(maybe_wrap_nullable(
+                "Date",
+                !legacy_mode && any_arg_nullable_ch_type(args, column_type, depth + 1, mode),
+            )),
             "TOSTARTOFQUARTER" | "TOSTARTOFYEAR" => {
-                if args
+                // Infer argument once to avoid exponential blowup on nested calls.
+                let first_ty = args
                     .first()
-                    .and_then(|a| infer_expr_ch_type(a, column_type))
-                    .is_some_and(|t| t.eq_ignore_ascii_case("Date") || t.eq_ignore_ascii_case("Date32"))
-                {
-                    Some("Date".into())
-                } else {
-                    Some("DateTime64(9)".into())
-                }
+                    .and_then(|a| infer_expr_ch_type_depth(a, column_type, depth + 1, mode));
+                let is_date = first_ty.as_deref().is_some_and(|t| {
+                    let base = if legacy_mode {
+                        t
+                    } else {
+                        unwrap_ch_type_wrappers(t).0
+                    };
+                    base.eq_ignore_ascii_case("Date") || base.eq_ignore_ascii_case("Date32")
+                });
+                let base = if is_date { "Date" } else { "DateTime64(9)" };
+                let nullable = !legacy_mode
+                    && (!args.is_empty()
+                        && (ch_type_opt_is_nullable(
+                            &args[0],
+                            first_ty.as_deref(),
+                            mode.unknown_is_nullable(),
+                        ) || args
+                            .iter()
+                            .skip(1)
+                            .any(|arg| expr_is_nullable_ch_type(arg, column_type, depth + 1, mode))));
+                Some(maybe_wrap_nullable(base, nullable))
             }
             "DATEADD" | "DATE_ADD" => {
                 let unit_is_date = args.first().is_some_and(|u| match u {
@@ -1487,71 +2190,522 @@ fn infer_expr_ch_type(expr: &Expr, column_type: &dyn Fn(&str) -> Option<String>)
                     ),
                     _ => false,
                 });
-                let arg_is_date = args
+                // Infer the date/timestamp operand once to avoid exponential blowup on nested calls.
+                let target_ty = args
                     .get(2)
-                    .and_then(|a| infer_expr_ch_type(a, column_type))
-                    .is_some_and(|t| t.eq_ignore_ascii_case("Date") || t.eq_ignore_ascii_case("Date32"));
-                if unit_is_date && arg_is_date {
-                    Some("Date".into())
+                    .and_then(|a| infer_expr_ch_type_depth(a, column_type, depth + 1, mode));
+                let arg_is_date = target_ty.as_deref().is_some_and(|t| {
+                    let base = if legacy_mode {
+                        t
+                    } else {
+                        unwrap_ch_type_wrappers(t).0
+                    };
+                    base.eq_ignore_ascii_case("Date") || base.eq_ignore_ascii_case("Date32")
+                });
+                let base = if unit_is_date && arg_is_date {
+                    "Date"
                 } else {
-                    Some("DateTime64(9)".into())
-                }
+                    "DateTime64(9)"
+                };
+                let nullable = !legacy_mode
+                    && (args.get(2).is_some_and(|arg| {
+                        ch_type_opt_is_nullable(
+                            arg,
+                            target_ty.as_deref(),
+                            mode.unknown_is_nullable(),
+                        )
+                    }) || args
+                        .get(1)
+                        .is_some_and(|arg| {
+                            expr_is_nullable_ch_type(arg, column_type, depth + 1, mode)
+                        }));
+                Some(maybe_wrap_nullable(base, nullable))
             }
+            "STRING_AGG" | "GROUP_CONCAT" | "DICTGETSTRINGORDEFAULT" | "VERSION"
+            | "CURRENT_DATABASE" | "CURRENTDATABASE" | "CURRENT_SCHEMA" | "TIMEZONE"
+            | "SERVERTIMEZONE" | "SERVER_TIMEZONE" | "DISPLAYNAME" | "DISPLAY_NAME"
+            | "CURRENTUSER" | "CURRENT_USER" | "TOTYPENAME" => Some("String".into()),
             "TOSTRING" | "TOUUID" | "LOWER" | "LOWERUTF8" | "UPPER" | "UPPERUTF8" | "TRIM"
-            | "REPLACE" | "SUBSTR" | "SUBSTRING" | "CONCAT" | "SPLIT_PART" | "STRING_AGG"
-            | "GROUP_CONCAT" | "HEX" | "DICTGETSTRING" | "DICTGETSTRINGORDEFAULT"
-            | "DICTGETUUID" | "VERSION" | "CURRENT_DATABASE" | "CURRENTDATABASE"
-            | "CURRENT_SCHEMA" | "TIMEZONE" | "SERVERTIMEZONE" | "SERVER_TIMEZONE"
-            | "DISPLAYNAME" | "DISPLAY_NAME" | "CURRENTUSER" | "CURRENT_USER"
-            | "JSONEXTRACTSTRING" | "TOTYPENAME" => {
-                Some("String".into())
-            }
+            | "REPLACE" | "SUBSTR" | "SUBSTRING" | "CONCAT" | "SPLIT_PART" | "HEX"
+            | "DICTGETSTRING" | "DICTGETUUID" | "JSONEXTRACTSTRING" => Some(maybe_wrap_nullable(
+                "String",
+                !legacy_mode && any_arg_nullable_ch_type(args, column_type, depth + 1, mode),
+            )),
             "MIN" | "MAX" | "MINIF" | "MIN_IF" | "MAXIF" | "MAX_IF" | "MINORNULL" | "MAXORNULL"
             | "MINMERGE" | "MAXMERGE" | "ARGMAX" | "ARG_MAX" | "ARGMIN" | "ARG_MIN" | "ARGMAXIF"
             | "ARG_MAX_IF" | "ARGMINIF" | "ARG_MIN_IF" | "ARGMAXMERGE" | "ARGMINMERGE" | "ANY"
             | "ANYLAST" | "ANY_LAST" | "ANYHEAVY" | "ANYIF" | "ANY_IF" | "ANYLASTIF"
             | "ANY_LAST_IF" => args
                 .first()
-                .and_then(|a| infer_expr_ch_type(a, column_type)),
+                .and_then(|a| infer_expr_ch_type_depth(a, column_type, depth + 1, mode)),
             "PERCENTILE_DISC_ASC" | "PERCENTILE_DISC_DESC" => args
                 .get(1)
                 .map(percentile_disc_ordered_expr)
-                .and_then(|a| infer_expr_ch_type(a, column_type)),
-            "COALESCE" | "IFNULL" => {
-                let mut acc: Option<String> = None;
+                .and_then(|a| infer_expr_ch_type_depth(a, column_type, depth + 1, mode)),
+            "ARRAY" if !legacy_mode => {
+                if args.is_empty() {
+                    return Some("Array(Nothing)".into());
+                }
+                let mut all_int_or_null = true;
+                let mut has_null = false;
+                let mut int_bounds: Option<(i64, i64)> = None;
                 for arg in args {
-                    if let Some(ty) = infer_expr_ch_type(arg, column_type) {
-                        acc = Some(match acc {
-                            None => ty,
-                            Some(prev) => common_ch_supertype(&prev, &ty),
+                    if let Some(i) = extract_int_literal(arg) {
+                        int_bounds = Some(match int_bounds {
+                            None => (i, i),
+                            Some((mn, mx)) => (mn.min(i), mx.max(i)),
                         });
+                    } else if matches!(arg, Expr::Literal(Literal::Null)) {
+                        has_null = true;
+                    } else {
+                        all_int_or_null = false;
+                        break;
                     }
                 }
-                acc
+                if all_int_or_null {
+                    let elem = match int_bounds {
+                        None => "Nullable(Nothing)".to_string(),
+                        Some((mn, mx)) => {
+                            let base = if mn >= 0 {
+                                clickhouse_int_type_name(mx)
+                            } else if mn >= i64::from(i8::MIN) && mx <= i64::from(i8::MAX) {
+                                "Int8"
+                            } else if mn >= i64::from(i16::MIN) && mx <= i64::from(i16::MAX) {
+                                "Int16"
+                            } else if mn >= i64::from(i32::MIN) && mx <= i64::from(i32::MAX) {
+                                "Int32"
+                            } else {
+                                "Int64"
+                            };
+                            if has_null {
+                                format!("Nullable({base})")
+                            } else {
+                                base.to_string()
+                            }
+                        }
+                    };
+                    return Some(format!("Array({elem})"));
+                }
+                let mut inferred_elems: Vec<(Option<i64>, String)> = Vec::with_capacity(args.len());
+                for arg in args {
+                    let lit_i = extract_int_literal(arg);
+                    let ty = infer_ch_element_expr_type(arg, column_type, depth + 1, mode)?;
+                    inferred_elems.push((lit_i, ty));
+                }
+                let has_signed = inferred_elems
+                    .iter()
+                    .any(|(_, t)| is_signed_int_ch_type(t));
+                let mut acc: Option<String> = None;
+                for (lit_i, mut ty) in inferred_elems {
+                    if has_signed && lit_i.is_some() && ty == "UInt64" {
+                        ty = "Int64".into();
+                    }
+                    acc = Some(match acc {
+                        None => ty,
+                        Some(prev) => common_ch_supertype_depth(&prev, &ty, depth + 1, false),
+                    });
+                }
+                acc.map(|elem| format!("Array({elem})"))
+            }
+            "TUPLE" if !legacy_mode => {
+                if args.is_empty() || args.len() > 64 {
+                    return None;
+                }
+                let mut elems = Vec::with_capacity(args.len());
+                for arg in args {
+                    elems.push(infer_ch_element_expr_type(arg, column_type, depth + 1, mode)?);
+                }
+                Some(format!("Tuple({})", elems.join(", ")))
+            }
+            "TUPLECONCAT" if !legacy_mode => {
+                if args.is_empty() {
+                    return None;
+                }
+                let mut out_elems = Vec::new();
+                for arg in args {
+                    let ty = infer_expr_ch_type_depth(arg, column_type, depth + 1, mode)?;
+                    let inner = strip_ch_type_wrapper(&ty, "Tuple")?;
+                    for part in split_ch_type_top_level_commas(inner) {
+                        let cleaned = strip_ch_named_tuple_element(part);
+                        let norm = normalize_ch_type_str_depth(cleaned, depth + 1)?;
+                        out_elems.push(norm);
+                    }
+                }
+                if out_elems.is_empty() || out_elems.len() > 64 {
+                    return None;
+                }
+                Some(format!("Tuple({})", out_elems.join(", ")))
+            }
+            "ARRAYZIP" if !legacy_mode => {
+                if args.is_empty() || args.len() > 64 {
+                    return None;
+                }
+                let mut tuple_elems = Vec::with_capacity(args.len());
+                for arg in args {
+                    let ty = infer_expr_ch_type_depth(arg, column_type, depth + 1, mode)?;
+                    let inner = strip_ch_type_wrapper(&ty, "Array")?;
+                    let norm = normalize_ch_type_str_depth(inner, 0)?;
+                    tuple_elems.push(norm);
+                }
+                Some(format!("Array(Tuple({}))", tuple_elems.join(", ")))
+            }
+            "SPLITBYCHAR" | "SPLITBYSTRING" | "SPLITBYWHITESPACE" | "SPLITBYNONALPHA"
+            | "SPLITBYREGEXP" | "EXTRACTALL" | "JSONEXTRACTARRAYRAW" | "JSONEXTRACTKEYS"
+                if !legacy_mode =>
+            {
+                Some("Array(String)".into())
+            }
+            "MAPKEYS" if !legacy_mode => {
+                let key_ty = args
+                    .first()
+                    .and_then(|a| infer_expr_ch_type_depth(a, column_type, depth + 1, mode))
+                    .and_then(|ty| {
+                        let inner = strip_ch_type_wrapper(&ty, "Map")?;
+                        let parts = split_ch_type_top_level_commas(inner);
+                        parts.first().and_then(|k| normalize_ch_type_str_depth(k, 0))
+                    })
+                    .unwrap_or_else(|| "String".into());
+                Some(format!("Array({key_ty})"))
+            }
+            "MAPVALUES" if !legacy_mode => {
+                let ty = args
+                    .first()
+                    .and_then(|a| infer_expr_ch_type_depth(a, column_type, depth + 1, mode))?;
+                let inner = strip_ch_type_wrapper(&ty, "Map")?;
+                let parts = split_ch_type_top_level_commas(inner);
+                let val_ty = parts
+                    .get(1)
+                    .and_then(|v| normalize_ch_type_str_depth(v, 0))?;
+                Some(format!("Array({val_ty})"))
+            }
+            "GROUPARRAY" | "GROUP_ARRAY" | "ARRAY_AGG" | "GROUPARRAYIF" | "GROUP_ARRAY_IF"
+            | "GROUPUNIQARRAY" | "GROUP_UNIQ_ARRAY" | "GROUPUNIQARRAYIF"
+            | "GROUPARRAYSORTED" | "GROUP_ARRAY_SORTED" | "GROUPARRAYSORTEDIF"
+                if !legacy_mode =>
+            {
+                let elem = args
+                    .first()
+                    .and_then(|a| infer_expr_ch_type_depth(a, column_type, depth + 1, mode))
+                    .and_then(|t| normalize_ch_type_str_depth(&t, 0))?;
+                Some(format!("Array({elem})"))
+            }
+            "ARRAYENUMERATE" | "RANGE" if !legacy_mode => Some("Array(Int64)".into()),
+            "ARRAYDISTINCT" | "ARRAYCOMPACT" | "ARRAYSLICE" | "ARRAYREVERSE"
+                if !legacy_mode =>
+            {
+                let ty = args
+                    .first()
+                    .and_then(|a| infer_expr_ch_type_depth(a, column_type, depth + 1, mode))?;
+                strip_ch_type_wrapper(&ty, "Array")?;
+                normalize_ch_type_str_depth(&ty, 0)
+            }
+            "ARRAYFILTER" if !legacy_mode => {
+                let ty = args
+                    .get(1)
+                    .and_then(|a| infer_expr_ch_type_depth(a, column_type, depth + 1, mode))?;
+                strip_ch_type_wrapper(&ty, "Array")?;
+                normalize_ch_type_str_depth(&ty, 0)
+            }
+            "ARRAYSORT" | "ARRAYREVERSESORT" if !legacy_mode => {
+                let arr_arg = if matches!(args.first(), Some(Expr::Lambda { .. })) {
+                    args.get(1)
+                } else {
+                    args.first()
+                };
+                let ty = arr_arg
+                    .and_then(|a| infer_expr_ch_type_depth(a, column_type, depth + 1, mode))?;
+                strip_ch_type_wrapper(&ty, "Array")?;
+                normalize_ch_type_str_depth(&ty, 0)
+            }
+            "ARRAYCONCAT" if !legacy_mode => {
+                if args.is_empty() {
+                    return None;
+                }
+                let mut acc: Option<String> = None;
+                for arg in args {
+                    let ty = infer_expr_ch_type_depth(arg, column_type, depth + 1, mode)?;
+                    let inner = strip_ch_type_wrapper(&ty, "Array")?;
+                    let norm = normalize_ch_type_str_depth(inner, 0)?;
+                    acc = Some(match acc {
+                        None => norm,
+                        Some(prev) => common_ch_supertype_depth(&prev, &norm, 0, false),
+                    });
+                }
+                acc.map(|elem| format!("Array({elem})"))
+            }
+            "ARRAYMAP" if !legacy_mode => {
+                let Some(Expr::Lambda { params, body }) = args.first() else {
+                    return None;
+                };
+                if args.len() < 2 {
+                    return None;
+                }
+                // Always shadow every lambda parameter name so an untyped array argument never
+                // falls through to a same-named outer table column.
+                let mut bindings: HashMap<String, Option<String>> =
+                    HashMap::with_capacity(params.len());
+                let mut unknown_params: HashSet<String> = HashSet::new();
+                for (idx, param) in params.iter().enumerate() {
+                    let elem_ty = args
+                        .get(idx + 1)
+                        .and_then(|arr_arg| {
+                            infer_expr_ch_type_depth(arr_arg, column_type, depth + 1, mode)
+                        })
+                        .and_then(|arr_ty| {
+                            let inner = strip_ch_type_wrapper(&arr_ty, "Array")?;
+                            normalize_ch_type_str_depth(inner, 0)
+                        });
+                    let low = param.to_ascii_lowercase();
+                    if elem_ty.is_none() {
+                        unknown_params.insert(low.clone());
+                    }
+                    bindings.insert(low, elem_ty);
+                }
+                if !unknown_params.is_empty() && expr_references_any_col_in(body, &unknown_params) {
+                    return None;
+                }
+                let lambda_col_type = |c: &str| -> Option<String> {
+                    if let Some(bound) = bindings.get(&c.to_ascii_lowercase()) {
+                        return bound.clone();
+                    }
+                    column_type(c)
+                };
+                let body_ty = infer_ch_element_expr_type(body, &lambda_col_type, depth + 1, mode)?;
+                let norm = normalize_ch_type_str_depth(&body_ty, 0)?;
+                Some(format!("Array({norm})"))
+            }
+            "JSONEXTRACTKEYSANDVALUESRAW" if !legacy_mode => {
+                Some("Array(Tuple(String, String))".into())
+            }
+            "JSONEXTRACTKEYSANDVALUES" if !legacy_mode => {
+                if args.len() < 2 {
+                    return None;
+                }
+                let Expr::Literal(Literal::Str(type_spec)) = args.last()? else {
+                    return None;
+                };
+                let ct = CustomColType::parse_ch_type(type_spec).ok()?;
+                let val_ty = normalize_ch_type_str_depth(&ct.to_ch_type_str(), depth + 1)?;
+                Some(format!("Array(Tuple(String, {val_ty}))"))
+            }
+            "COALESCE" | "IFNULL" => {
+                let mut acc: Option<String> = None;
+                let mut saw_unknown = false;
+                for arg in args {
+                    if let Some(ty) =
+                        infer_expr_ch_type_depth(arg, column_type, depth + 1, mode)
+                    {
+                        acc = Some(match acc {
+                            None => ty,
+                            Some(prev) => {
+                                common_ch_supertype_depth(&prev, &ty, depth + 1, legacy_mode)
+                            }
+                        });
+                    } else if !legacy_mode && !matches!(arg, Expr::Literal(Literal::Null)) {
+                        saw_unknown = true;
+                    }
+                }
+                // Match `IF`: never adopt a one-sided branch type when another non-NULL argument
+                // is untyped (it may return a wider type such as Float64 or NULL).
+                if !legacy_mode && saw_unknown {
+                    None
+                } else {
+                    acc
+                }
+            }
+            "NULLIF" if !legacy_mode => {
+                let a_ty = args
+                    .first()
+                    .and_then(|a| infer_expr_ch_type_depth(a, column_type, depth + 1, mode))?;
+                if is_structural_or_nothing_ch_type(&a_ty) {
+                    None
+                } else {
+                    Some(wrap_nullable_ch_type(a_ty))
+                }
             }
             "IF" if args.len() >= 3 => {
+                let n1 = matches!(&args[1], Expr::Literal(Literal::Null));
+                let n2 = matches!(&args[2], Expr::Literal(Literal::Null));
                 match (
-                    infer_expr_ch_type(&args[1], column_type),
-                    infer_expr_ch_type(&args[2], column_type),
+                    infer_expr_ch_type_depth(&args[1], column_type, depth + 1, mode),
+                    infer_expr_ch_type_depth(&args[2], column_type, depth + 1, mode),
                 ) {
-                    (Some(a), Some(b)) => Some(common_ch_supertype(&a, &b)),
-                    (Some(a), None) | (None, Some(a)) => Some(a),
-                    (None, None) => None,
+                    (Some(a), Some(b)) => {
+                        Some(common_ch_supertype_depth(&a, &b, depth + 1, legacy_mode))
+                    }
+                    (Some(a), None) => {
+                        if legacy_mode {
+                            Some(a)
+                        } else if n2 {
+                            if is_structural_or_nothing_ch_type(&a) {
+                                None
+                            } else {
+                                Some(wrap_nullable_ch_type(a))
+                            }
+                        } else {
+                            // Never adopt a one-sided branch type when the other branch is an
+                            // untyped non-NULL expression (it may return NULL or a wider type).
+                            None
+                        }
+                    }
+                    (None, Some(b)) => {
+                        if legacy_mode {
+                            Some(b)
+                        } else if n1 {
+                            if is_structural_or_nothing_ch_type(&b) {
+                                None
+                            } else {
+                                Some(wrap_nullable_ch_type(b))
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    (None, None) => {
+                        if !legacy_mode && n1 && n2 {
+                            Some("Nullable(Nothing)".into())
+                        } else {
+                            None
+                        }
+                    }
+                }
+            }
+            "MULTIIF" if !legacy_mode && args.len() >= 3 && (args.len() & 1 == 1) => {
+                let mut acc: Option<String> = None;
+                let mut saw_null = false;
+                let mut saw_unknown = false;
+                let mut idx = 1usize;
+                while idx < args.len() {
+                    let br = &args[idx];
+                    if matches!(br, Expr::Literal(Literal::Null)) {
+                        saw_null = true;
+                    } else if let Some(ty) =
+                        infer_expr_ch_type_depth(br, column_type, depth + 1, mode)
+                    {
+                        acc = Some(match acc {
+                            None => ty,
+                            Some(prev) => common_ch_supertype_depth(&prev, &ty, 0, false),
+                        });
+                    } else {
+                        saw_unknown = true;
+                    }
+                    idx = if idx + 2 < args.len() {
+                        idx + 2
+                    } else if idx + 1 < args.len() {
+                        args.len() - 1
+                    } else {
+                        break;
+                    };
+                }
+                if saw_unknown {
+                    None
+                } else if let Some(ty) = acc {
+                    if saw_null {
+                        if is_structural_or_nothing_ch_type(&ty) {
+                            None
+                        } else {
+                            Some(wrap_nullable_ch_type(ty))
+                        }
+                    } else {
+                        Some(ty)
+                    }
+                } else if saw_null {
+                    Some("Nullable(Nothing)".into())
+                } else {
+                    None
                 }
             }
             _ => None,
         },
+        Expr::Case {
+            branches,
+            else_expr,
+            ..
+        } if !legacy_mode => {
+            let mut acc: Option<String> = None;
+            let mut saw_null = else_expr.is_none();
+            let mut saw_unknown = false;
+            for (_, val_expr) in branches {
+                if matches!(val_expr, Expr::Literal(Literal::Null)) {
+                    saw_null = true;
+                } else if let Some(ty) =
+                    infer_expr_ch_type_depth(val_expr, column_type, depth + 1, mode)
+                {
+                    acc = Some(match acc {
+                        None => ty,
+                        Some(prev) => common_ch_supertype_depth(&prev, &ty, 0, false),
+                    });
+                } else {
+                    saw_unknown = true;
+                }
+            }
+            if let Some(el) = else_expr.as_deref() {
+                if matches!(el, Expr::Literal(Literal::Null)) {
+                    saw_null = true;
+                } else if let Some(ty) =
+                    infer_expr_ch_type_depth(el, column_type, depth + 1, mode)
+                {
+                    acc = Some(match acc {
+                        None => ty,
+                        Some(prev) => common_ch_supertype_depth(&prev, &ty, 0, false),
+                    });
+                } else {
+                    saw_unknown = true;
+                }
+            }
+            if saw_unknown {
+                None
+            } else if let Some(ty) = acc {
+                if saw_null {
+                    if is_structural_or_nothing_ch_type(&ty) {
+                        None
+                    } else {
+                        Some(wrap_nullable_ch_type(ty))
+                    }
+                } else {
+                    Some(ty)
+                }
+            } else if saw_null {
+                Some("Nullable(Nothing)".into())
+            } else {
+                None
+            }
+        }
         Expr::Binary { op, left, right } => match op {
             BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And
-            | BinOp::Or => Some("Bool".into()),
+            | BinOp::Or => {
+                let any_null = !legacy_mode
+                    && (expr_is_nullable_ch_type(left, column_type, depth + 1, mode)
+                        || expr_is_nullable_ch_type(right, column_type, depth + 1, mode));
+                Some(maybe_wrap_nullable("Bool", any_null))
+            }
             BinOp::Like | BinOp::ILike | BinOp::NotLike | BinOp::NotILike | BinOp::Regex
-            | BinOp::IRegex | BinOp::NotRegex | BinOp::NotIRegex => Some("UInt8".into()),
+            | BinOp::IRegex | BinOp::NotRegex | BinOp::NotIRegex => {
+                let any_null = !legacy_mode
+                    && (expr_is_nullable_ch_type(left, column_type, depth + 1, mode)
+                        || expr_is_nullable_ch_type(right, column_type, depth + 1, mode));
+                Some(maybe_wrap_nullable("UInt8", any_null))
+            }
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Mod => {
-                let lt = infer_expr_ch_type(left, column_type);
-                let rt = infer_expr_ch_type(right, column_type);
+                // Infer each operand exactly once so deep left-associated chains stay linear.
+                let lt = infer_expr_ch_type_depth(left, column_type, depth + 1, mode);
+                let rt = infer_expr_ch_type_depth(right, column_type, depth + 1, mode);
+                let l_null_lit = matches!(left.as_ref(), Expr::Literal(Literal::Null));
+                let r_null_lit = matches!(right.as_ref(), Expr::Literal(Literal::Null));
+                let mod_div_zero = matches!(op, BinOp::Mod) && is_zero_literal(right);
+                let any_null = !legacy_mode
+                    && (mod_div_zero
+                        || l_null_lit
+                        || r_null_lit
+                        || ch_type_opt_is_nullable(left, lt.as_deref(), mode.unknown_is_nullable())
+                        || ch_type_opt_is_nullable(
+                            right,
+                            rt.as_deref(),
+                            mode.unknown_is_nullable(),
+                        ));
                 match (lt.as_deref(), rt.as_deref()) {
                     (Some(l), Some(r)) if is_integer_ch_type(l) && is_integer_ch_type(r) => {
-                        Some("Int64".into())
+                        Some(if any_null { "Nullable(Int64)" } else { "Int64" }.into())
                     }
                     (Some(l), Some(r))
                         if l.starts_with("Float")
@@ -1559,23 +2713,75 @@ fn infer_expr_ch_type(expr: &Expr, column_type: &dyn Fn(&str) -> Option<String>)
                             || r.starts_with("Float")
                             || r.starts_with("Nullable(Float") =>
                     {
-                        Some("Float64".into())
+                        Some(if any_null { "Nullable(Float64)" } else { "Float64" }.into())
+                    }
+                    (Some(l), None) if !legacy_mode && r_null_lit => {
+                        if is_float_ch_type(l) {
+                            Some("Nullable(Float64)".into())
+                        } else if is_integer_ch_type(l) {
+                            Some("Nullable(Int64)".into())
+                        } else {
+                            None
+                        }
+                    }
+                    (None, Some(r)) if !legacy_mode && l_null_lit => {
+                        if is_float_ch_type(r) {
+                            Some("Nullable(Float64)".into())
+                        } else if is_integer_ch_type(r) {
+                            Some("Nullable(Int64)".into())
+                        } else {
+                            None
+                        }
                     }
                     (Some(l), None) | (None, Some(l))
-                        if l.starts_with("Float") || l.starts_with("Nullable(Float") =>
+                        if legacy_mode
+                            && (l.starts_with("Float") || l.starts_with("Nullable(Float")) =>
                     {
                         Some("Float64".into())
                     }
                     _ => None,
                 }
             }
-            BinOp::Div => Some("Float64".into()),
-            BinOp::Concat => Some("String".into()),
+            BinOp::Div => {
+                if legacy_mode {
+                    Some("Float64".into())
+                } else {
+                    // Explicit division by a zero literal always yields NULL at runtime; otherwise
+                    // Div is nullable only when either operand is nullable (or untyped in Hints).
+                    let div_zero = is_zero_literal(right);
+                    let any_null = div_zero
+                        || expr_is_nullable_ch_type(left, column_type, depth + 1, mode)
+                        || expr_is_nullable_ch_type(right, column_type, depth + 1, mode);
+                    Some(if any_null { "Nullable(Float64)" } else { "Float64" }.into())
+                }
+            }
+            BinOp::Concat => {
+                if legacy_mode {
+                    Some("String".into())
+                } else {
+                    let any_null = expr_is_nullable_ch_type(left, column_type, depth + 1, mode)
+                        || expr_is_nullable_ch_type(right, column_type, depth + 1, mode);
+                    Some(if any_null { "Nullable(String)" } else { "String" }.into())
+                }
+            }
         },
-        Expr::Not(inner) => match infer_expr_ch_type(inner, column_type).as_deref() {
-            Some("UInt8") => Some("UInt8".into()),
-            _ => Some("Bool".into()),
-        },
+        Expr::Not(inner) => {
+            // Infer operand once so nested NOT chains stay linear.
+            let inner_ty = infer_expr_ch_type_depth(inner, column_type, depth + 1, mode);
+            if legacy_mode {
+                return match inner_ty.as_deref() {
+                    Some("UInt8") => Some("UInt8".into()),
+                    _ => Some("Bool".into()),
+                };
+            }
+            let is_null =
+                ch_type_opt_is_nullable(inner, inner_ty.as_deref(), mode.unknown_is_nullable());
+            let base = match inner_ty.as_deref().map(|t| unwrap_ch_type_wrappers(t).0) {
+                Some("UInt8") => "UInt8",
+                _ => "Bool",
+            };
+            Some(maybe_wrap_nullable(base, is_null))
+        }
         _ => None,
     }
 }
@@ -1597,15 +2803,42 @@ fn percentile_disc_ordered_expr(ordered: &Expr) -> &Expr {
     ordered
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct SqlColumnTypeHints {
     table_hint: Option<String>,
     expr_types: HashMap<String, String>,
     /// Positional projections: `(output_name, inferred_type, is_computed_expr)`.
     positional: Vec<(String, Option<String>, bool)>,
+    /// Positions whose projection expression is literally `NULL`, so `merge_set_op_hints`
+    /// preserves a paired branch's scalar type wrapped in `Nullable(...)`.
+    null_lit_positional: HashSet<usize>,
+    /// Partial element type hints for `arrayZip(...)` projections whose full static type is unknown.
+    array_zip_positional: HashMap<usize, Vec<Option<String>>>,
+    array_zip_by_name: HashMap<String, Vec<Option<String>>>,
+    /// Partial element type hints for unnested `ARRAY JOIN` tuple projections.
+    tuple_positional: HashMap<usize, Vec<Option<String>>>,
+    tuple_by_name: HashMap<String, Vec<Option<String>>>,
     /// Lowercase names of projections produced by non-column expressions.
     computed_cols: HashSet<String>,
     has_wildcard: bool,
+    /// First positional index affected by a wildcard whose full column list could not
+    /// be resolved in order (for example a physical table without a complete schema,
+    /// a JOIN wildcard, or `s.*` / `* EXCEPT (...)`).
+    unresolved_wildcard_from: Option<usize>,
+}
+
+impl SqlColumnTypeHints {
+    fn record_unresolved_wildcard(&mut self, pos: usize) {
+        self.unresolved_wildcard_from = Some(match self.unresolved_wildcard_from {
+            Some(prev) => prev.min(pos),
+            None => pos,
+        });
+    }
+}
+
+fn is_wildcard_expr(expr: &Expr) -> bool {
+    matches!(expr, Expr::Column(c) if c == "*" || c.ends_with(".*"))
+        || matches!(expr, Expr::Function { name, .. } if name == "__WILDCARD_EXCEPT__")
 }
 
 pub(crate) fn extract_sql_column_type_hints_pub(
@@ -1615,15 +2848,43 @@ pub(crate) fn extract_sql_column_type_hints_pub(
     (hints.table_hint, hints.expr_types)
 }
 
-type TableSchemaCols = (Vec<(String, String)>, HashMap<String, String>);
+type ArrayZipHintsMap = HashMap<String, Vec<Option<String>>>;
+
+#[derive(Default, Clone)]
+struct ResolvedSourceSchema {
+    /// Ordered columns: `(name, inferred_type, is_computed)`.
+    /// Keeping `None`-typed columns preserves exact column positions when expanding `SELECT *`.
+    ordered: Vec<(String, Option<String>, bool)>,
+    map: HashMap<String, String>,
+    null_lit_positional: HashSet<usize>,
+    array_zip_positional: HashMap<usize, Vec<Option<String>>>,
+    array_zip_by_name: ArrayZipHintsMap,
+    tuple_positional: HashMap<usize, Vec<Option<String>>>,
+    tuple_by_name: ArrayZipHintsMap,
+    unresolved_wildcard_from: Option<usize>,
+}
+
+impl ResolvedSourceSchema {
+    fn from_hints(h: &SqlColumnTypeHints) -> Self {
+        Self {
+            ordered: h.positional.clone(),
+            map: h.expr_types.clone(),
+            null_lit_positional: h.null_lit_positional.clone(),
+            array_zip_positional: h.array_zip_positional.clone(),
+            array_zip_by_name: h.array_zip_by_name.clone(),
+            tuple_positional: h.tuple_positional.clone(),
+            tuple_by_name: h.tuple_by_name.clone(),
+            unresolved_wildcard_from: h.unresolved_wildcard_from,
+        }
+    }
+}
 
 fn lookup_table_schema_columns(
     db: Option<&TrajectDb>,
     schema_override: Option<(&str, &[(String, String)])>,
     table_name: &str,
-) -> TableSchemaCols {
-    let mut ordered = Vec::new();
-    let mut map = HashMap::new();
+) -> ResolvedSourceSchema {
+    let mut out = ResolvedSourceSchema::default();
     if let Some((ov_tbl, cols)) = schema_override {
         let ov_bare = ov_tbl
             .rsplit('.')
@@ -1637,15 +2898,16 @@ fn lookup_table_schema_columns(
             .trim_matches(|c| c == '`' || c == '"');
         if ov_tbl.eq_ignore_ascii_case(table_name) || ov_bare.eq_ignore_ascii_case(tbl_bare) {
             for (name, ty) in cols {
-                ordered.push((name.clone(), ty.clone()));
-                map.insert(name.clone(), ty.clone());
-                map.insert(name.to_ascii_lowercase(), ty.clone());
+                out.ordered.push((name.clone(), Some(ty.clone()), false));
+                out.map.insert(name.clone(), ty.clone());
+                out.map.insert(name.to_ascii_lowercase(), ty.clone());
             }
-            return (ordered, map);
+            return out;
         }
     }
     let Some(db) = db else {
-        return (ordered, map);
+        out.unresolved_wildcard_from = Some(0);
+        return out;
     };
     if let Ok(cs) = db
         .custom_tables()
@@ -1654,11 +2916,11 @@ fn lookup_table_schema_columns(
     {
         for c in &cs.columns {
             let ty = c.col_type.to_ch_type_str();
-            ordered.push((c.name.clone(), ty.clone()));
-            map.insert(c.name.clone(), ty.clone());
-            map.insert(c.name.to_ascii_lowercase(), ty);
+            out.ordered.push((c.name.clone(), Some(ty.clone()), false));
+            out.map.insert(c.name.clone(), ty.clone());
+            out.map.insert(c.name.to_ascii_lowercase(), ty);
         }
-        return (ordered, map);
+        return out;
     }
     if let Some(mv) = db
         .mv_catalog()
@@ -1675,26 +2937,28 @@ fn lookup_table_schema_columns(
         for gk in &mv.group_by_keys {
             let name = gk.output_name().to_string();
             let ty = mv_group_key_ch_type(gk);
-            ordered.push((name.clone(), ty.clone()));
-            map.insert(name.clone(), ty.clone());
-            map.insert(name.to_ascii_lowercase(), ty);
+            out.ordered.push((name.clone(), Some(ty.clone()), false));
+            out.map.insert(name.clone(), ty.clone());
+            out.map.insert(name.to_ascii_lowercase(), ty);
         }
         for agg in &mv.aggregates {
             let ty = mv_agg_ch_type(&agg.func);
-            ordered.push((agg.alias.clone(), ty.clone()));
-            map.insert(agg.alias.clone(), ty.clone());
-            map.insert(agg.alias.to_ascii_lowercase(), ty);
+            out.ordered.push((agg.alias.clone(), Some(ty.clone()), false));
+            out.map.insert(agg.alias.clone(), ty.clone());
+            out.map.insert(agg.alias.to_ascii_lowercase(), ty);
         }
-        return (ordered, map);
+        return out;
     }
     if let Some(tbl) = normalize_builtin_extensible_table(table_name) {
         for ext in db.builtin_table_extensions(tbl) {
             let ty = ext.col_type.to_ch_type_str();
-            ordered.push((ext.name.clone(), ty.clone()));
-            map.insert(ext.name.clone(), ty.clone());
-            map.insert(ext.name.to_ascii_lowercase(), ty);
+            out.ordered.push((ext.name.clone(), Some(ty.clone()), false));
+            out.map.insert(ext.name.clone(), ty.clone());
+            out.map.insert(ext.name.to_ascii_lowercase(), ty);
         }
-        return (ordered, map);
+        // Only extension columns are listed here; built-in columns are not included in order.
+        out.unresolved_wildcard_from = Some(0);
+        return out;
     }
     if let Some(view) = db
         .list_materialized_views()
@@ -1707,44 +2971,165 @@ fn lookup_table_schema_columns(
             .unwrap_or(&view.query_sql);
         let (clean, _) = strip_view_dialect_prefix(raw);
         let vhints = extract_sql_column_type_hints_with_db(Some(db), Some(clean));
-        for (name, ty_opt, _) in vhints.positional {
-            if let Some(ty) = ty_opt {
-                ordered.push((name.clone(), ty.clone()));
-                map.insert(name.clone(), ty.clone());
-                map.insert(name.to_ascii_lowercase(), ty);
-            }
+        let mut res = ResolvedSourceSchema::from_hints(&vhints);
+        if res.ordered.is_empty() {
+            res.unresolved_wildcard_from = Some(0);
         }
-        for (k, v) in vhints.expr_types {
-            map.entry(k).or_insert(v);
-        }
+        return res;
     }
-    (ordered, map)
+    out.unresolved_wildcard_from = Some(0);
+    out
 }
 
 fn merge_set_op_hints(mut base: SqlColumnTypeHints, other: SqlColumnTypeHints) -> SqlColumnTypeHints {
+    let unresolved_from = match (base.unresolved_wildcard_from, other.unresolved_wildcard_from) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
     let n = base.positional.len().min(other.positional.len());
+    let mut merged_az_pos: HashMap<usize, Vec<Option<String>>> = HashMap::new();
+    let mut merged_tup_pos: HashMap<usize, Vec<Option<String>>> = HashMap::new();
     for i in 0..n {
+        let lhs_az = base
+            .array_zip_positional
+            .get(&i)
+            .cloned()
+            .or_else(|| {
+                base.positional[i]
+                    .1
+                    .as_deref()
+                    .and_then(extract_array_tuple_elem_hints)
+            });
+        let rhs_az = other
+            .array_zip_positional
+            .get(&i)
+            .cloned()
+            .or_else(|| {
+                other.positional[i]
+                    .1
+                    .as_deref()
+                    .and_then(extract_array_tuple_elem_hints)
+            });
+        let lhs_tup = base
+            .tuple_positional
+            .get(&i)
+            .cloned()
+            .or_else(|| {
+                base.positional[i]
+                    .1
+                    .as_deref()
+                    .and_then(extract_tuple_elem_hints)
+            });
+        let rhs_tup = other
+            .tuple_positional
+            .get(&i)
+            .cloned()
+            .or_else(|| {
+                other.positional[i]
+                    .1
+                    .as_deref()
+                    .and_then(extract_tuple_elem_hints)
+            });
         let merged_ty = match (&base.positional[i].1, &other.positional[i].1) {
             (Some(a), Some(b)) => Some(common_ch_supertype(a, b)),
-            (Some(a), None) => Some(a.clone()),
-            (None, Some(b)) => Some(b.clone()),
-            (None, None) => None,
+            (Some(a), None) if other.null_lit_positional.contains(&i) => {
+                Some(wrap_nullable_ch_type(a.clone()))
+            }
+            (None, Some(b)) if base.null_lit_positional.contains(&i) => {
+                Some(wrap_nullable_ch_type(b.clone()))
+            }
+            // Never adopt a one-sided type in UNION/CTE when the other branch is unknown;
+            // leave it None so runtime sampling sees both branches' real values (e.g. Float64 vs Int64).
+            (Some(_), None) | (None, Some(_)) | (None, None) => None,
         };
+        if merged_ty.is_none() {
+            if let (Some(la), Some(ra)) = (lhs_az, rhs_az)
+                && la.len() == ra.len()
+                && !la.is_empty()
+            {
+                let combined: Vec<Option<String>> = la
+                    .into_iter()
+                    .zip(ra)
+                    .map(|(lf, rf)| match (lf, rf) {
+                        (Some(a), Some(b)) => Some(common_ch_supertype(&a, &b)),
+                        // Never adopt a one-sided field type when the other branch is unknown;
+                        // leave it None so runtime tuple sampling inspects both branches' rows.
+                        _ => None,
+                    })
+                    .collect();
+                merged_az_pos.insert(i, combined);
+            } else if let (Some(lt), Some(rt)) = (lhs_tup, rhs_tup)
+                && lt.len() == rt.len()
+                && !lt.is_empty()
+            {
+                let combined: Vec<Option<String>> = lt
+                    .into_iter()
+                    .zip(rt)
+                    .map(|(lf, rf)| match (lf, rf) {
+                        (Some(a), Some(b)) => Some(common_ch_supertype(&a, &b)),
+                        _ => None,
+                    })
+                    .collect();
+                merged_tup_pos.insert(i, combined);
+            }
+        }
         base.positional[i].1 = merged_ty;
+        // Preserve `null_lit_positional` only when BOTH merged branches are pure NULL literals.
+        // Otherwise an unknown non-NULL branch (e.g. `NULL UNION ALL arrayElement(...)`) would
+        // stay tagged as NULL and adopt a later branch's narrower type on a subsequent UNION.
+        if !(base.null_lit_positional.contains(&i) && other.null_lit_positional.contains(&i)) {
+            base.null_lit_positional.remove(&i);
+        }
         base.positional[i].2 = base.positional[i].2 || other.positional[i].2;
     }
+    if base.has_wildcard || other.has_wildcard {
+        for i in n..base.positional.len() {
+            base.positional[i].1 = None;
+            base.null_lit_positional.remove(&i);
+        }
+    }
+    if let Some(u) = unresolved_from {
+        for i in u..base.positional.len() {
+            base.positional[i].1 = None;
+            base.null_lit_positional.remove(&i);
+            merged_az_pos.remove(&i);
+            merged_tup_pos.remove(&i);
+        }
+    }
     base.has_wildcard = base.has_wildcard || other.has_wildcard;
+    base.unresolved_wildcard_from = unresolved_from;
     base.table_hint = None;
     base.expr_types.clear();
+    base.array_zip_positional = merged_az_pos;
+    base.array_zip_by_name.clear();
+    base.tuple_positional = merged_tup_pos;
+    base.tuple_by_name.clear();
     base.computed_cols.clear();
-    for (name, ty_opt, is_computed) in &base.positional {
+    let mut name_counts: HashMap<String, usize> = HashMap::with_capacity(base.positional.len());
+    for (name, _, _) in &base.positional {
+        *name_counts.entry(name.to_ascii_lowercase()).or_insert(0) += 1;
+    }
+    for (idx, (name, ty_opt, is_computed)) in base.positional.iter().enumerate() {
         let low = name.to_ascii_lowercase();
         if *is_computed {
             base.computed_cols.insert(low.clone());
         }
+        // Omit duplicate output names from by-name maps so wildcard fallback never applies one
+        // duplicate column's narrower type to another position.
+        if name_counts.get(&low).copied().unwrap_or(0) > 1 {
+            continue;
+        }
         if let Some(ty) = ty_opt {
             base.expr_types.insert(name.clone(), ty.clone());
-            base.expr_types.insert(low, ty.clone());
+            base.expr_types.insert(low.clone(), ty.clone());
+        } else if let Some(az) = base.array_zip_positional.get(&idx) {
+            base.array_zip_by_name.insert(name.clone(), az.clone());
+            base.array_zip_by_name.insert(low, az.clone());
+        } else if let Some(tup) = base.tuple_positional.get(&idx) {
+            base.tuple_by_name.insert(name.clone(), tup.clone());
+            base.tuple_by_name.insert(low, tup.clone());
         }
     }
     base
@@ -1773,96 +3158,230 @@ fn extract_select_column_type_hints(
     schema_override: Option<(&str, &[(String, String)])>,
     outer_ctes: &HashMap<String, SqlColumnTypeHints>,
     depth: usize,
-) -> SqlColumnTypeHints {
+) -> (SqlColumnTypeHints, HashMap<String, SqlColumnTypeHints>) {
     let mut out = SqlColumnTypeHints::default();
+    let mut visible_ctes: HashMap<String, SqlColumnTypeHints> = outer_ctes.clone();
     if depth >= 8 {
-        return out;
+        out.unresolved_wildcard_from = Some(0);
+        return (out, visible_ctes);
     }
 
-    let mut cte_map: HashMap<String, TableSchemaCols> = HashMap::new();
-    for (k, v) in outer_ctes {
-        let ordered = v
-            .positional
-            .iter()
-            .filter_map(|(n, ty, _)| ty.as_ref().map(|t| (n.clone(), t.clone())))
-            .collect();
-        cte_map.insert(k.clone(), (ordered, v.expr_types.clone()));
-    }
     for cte in &sel.ctes {
-        let cte_hints = extract_select_column_type_hints(
+        let (cte_hints, _) = extract_select_column_type_hints(
             &cte.query,
             db,
             schema_override,
-            outer_ctes,
+            &visible_ctes,
             depth + 1,
         );
-        let ordered = cte_hints
-            .positional
-            .iter()
-            .filter_map(|(n, ty, _)| ty.as_ref().map(|t| (n.clone(), t.clone())))
-            .collect();
-        cte_map.insert(
-            cte.name.to_ascii_lowercase(),
-            (ordered, cte_hints.expr_types),
-        );
+        visible_ctes.insert(cte.name.to_ascii_lowercase(), cte_hints);
     }
 
-    let (table_hint, (source_ordered, source_map)): (Option<String>, TableSchemaCols) =
+    let (table_hint, mut source): (Option<String>, ResolvedSourceSchema) =
         if let TableRef::Subquery(ref inner_sel) = sel.from {
-            let ih = extract_select_column_type_hints(
+            let (ih, _) = extract_select_column_type_hints(
                 inner_sel,
                 db,
                 schema_override,
-                outer_ctes,
+                &visible_ctes,
                 depth + 1,
             );
-            let ordered = ih
-                .positional
-                .iter()
-                .filter_map(|(n, ty, _)| ty.as_ref().map(|t| (n.clone(), t.clone())))
-                .collect();
             // Outer query reads from the subquery's projected schema, NOT a built-in table directly.
-            (None, (ordered, ih.expr_types))
+            (None, ResolvedSourceSchema::from_hints(&ih))
         } else {
             let th = resolve_physical_table_name(sel.from_raw_name.as_deref(), &sel.from);
             if let Some(ref name) = th
-                && let Some((ordered, map)) = cte_map.get(&name.to_ascii_lowercase())
+                && let Some(cte_hints) = visible_ctes.get(&name.to_ascii_lowercase())
             {
-                (None, (ordered.clone(), map.clone()))
+                (None, ResolvedSourceSchema::from_hints(cte_hints))
             } else if let Some(ref name) = th {
                 (
                     Some(name.clone()),
                     lookup_table_schema_columns(db, schema_override, name),
                 )
             } else {
-                (None, (Vec::new(), HashMap::new()))
+                (
+                    None,
+                    ResolvedSourceSchema {
+                        unresolved_wildcard_from: Some(0),
+                        ..Default::default()
+                    },
+                )
             }
         };
 
     // Also index columns from JOINed tables so qualified/unqualified source column references work.
     let mut join_map: HashMap<String, String> = HashMap::new();
+    let mut join_az_map: ArrayZipHintsMap = HashMap::new();
+    let mut join_tup_map: ArrayZipHintsMap = HashMap::new();
     for j in &sel.joins {
         if let TableRef::Subquery(ref sub) = j.table {
-            let jh = extract_select_column_type_hints(
+            let (jh, _) = extract_select_column_type_hints(
                 sub,
                 db,
                 schema_override,
-                outer_ctes,
+                &visible_ctes,
                 depth + 1,
             );
             for (k, v) in jh.expr_types {
                 join_map.entry(k).or_insert(v);
             }
+            for (k, v) in jh.array_zip_by_name {
+                join_az_map.entry(k).or_insert(v);
+            }
+            for (k, v) in jh.tuple_by_name {
+                join_tup_map.entry(k).or_insert(v);
+            }
         } else if let Some(jtbl) = resolve_physical_table_name(j.table_raw_name.as_deref(), &j.table) {
-            if let Some((_, cmap)) = cte_map.get(&jtbl.to_ascii_lowercase()) {
-                for (k, v) in cmap {
+            let jlow = jtbl.to_ascii_lowercase();
+            if let Some(cte_hints) = visible_ctes.get(&jlow) {
+                for (k, v) in &cte_hints.expr_types {
                     join_map.entry(k.clone()).or_insert_with(|| v.clone());
                 }
+                for (k, v) in &cte_hints.array_zip_by_name {
+                    join_az_map.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+                for (k, v) in &cte_hints.tuple_by_name {
+                    join_tup_map.entry(k.clone()).or_insert_with(|| v.clone());
+                }
             } else {
-                let (_, jcols) = lookup_table_schema_columns(db, schema_override, &jtbl);
-                for (k, v) in jcols {
+                let jschema = lookup_table_schema_columns(db, schema_override, &jtbl);
+                for (k, v) in jschema.map {
                     join_map.entry(k).or_insert(v);
                 }
+            }
+        }
+    }
+
+    let source_ordered = &mut source.ordered;
+    let source_map = &mut source.map;
+    let source_az_map = &mut source.array_zip_by_name;
+    let source_tup_map = &mut source.tuple_by_name;
+
+    // Apply `ARRAY JOIN` / `LEFT ARRAY JOIN`: unnest `Array(T) -> T` (and move partial
+    // `arrayZip` hints to single-tuple hints) so projected unnested columns never announce the
+    // pre-join `Array(...)` type.
+    for aj in &sel.array_joins {
+        let target_name = aj.alias.clone().unwrap_or_else(|| match &aj.expr {
+            Expr::Column(c) => c.rsplit('.').next().unwrap_or(c).to_string(),
+            other => default_expr_name(other),
+        });
+        let target_low = target_name.to_ascii_lowercase();
+        let pre_join_ty = {
+            let lookup = |c: &str| -> Option<String> {
+                let bare = c.rsplit('.').next().unwrap_or(c);
+                let low = bare.to_ascii_lowercase();
+                if let Some(ty) = source_map.get(bare).or_else(|| source_map.get(&low)) {
+                    return Some(ty.clone());
+                }
+                if let Some(ty) = join_map.get(bare).or_else(|| join_map.get(&low)) {
+                    return Some(ty.clone());
+                }
+                if table_hint.as_deref().is_some_and(is_known_builtin_table) {
+                    return known_builtin_column_type(table_hint.as_deref(), bare);
+                }
+                None
+            };
+            infer_expr_ch_type(&aj.expr, &lookup)
+        };
+        let az_elems: Option<Vec<Option<String>>> = if pre_join_ty.is_none() {
+            match &aj.expr {
+                Expr::Column(c) => {
+                    let bare = c.rsplit('.').next().unwrap_or(c);
+                    let bare_low = bare.to_ascii_lowercase();
+                    source_az_map
+                        .get(bare)
+                        .or_else(|| source_az_map.get(&bare_low))
+                        .or_else(|| join_az_map.get(bare))
+                        .or_else(|| join_az_map.get(&bare_low))
+                        .cloned()
+                }
+                Expr::Function { name, args }
+                    if name.eq_ignore_ascii_case("ARRAYZIP")
+                        && !args.is_empty()
+                        && args.len() <= 64 =>
+                {
+                    let lookup = |c: &str| -> Option<String> {
+                        let bare = c.rsplit('.').next().unwrap_or(c);
+                        let low = bare.to_ascii_lowercase();
+                        source_map
+                            .get(bare)
+                            .or_else(|| source_map.get(&low))
+                            .or_else(|| join_map.get(bare))
+                            .or_else(|| join_map.get(&low))
+                            .cloned()
+                            .or_else(|| {
+                                table_hint
+                                    .as_deref()
+                                    .is_some_and(is_known_builtin_table)
+                                    .then(|| known_builtin_column_type(table_hint.as_deref(), bare))
+                                    .flatten()
+                            })
+                    };
+                    Some(
+                        args.iter()
+                            .map(|a| {
+                                infer_expr_ch_type(a, &lookup).and_then(|ty| {
+                                    let inner = strip_ch_type_wrapper(&ty, "Array")?;
+                                    normalize_ch_type_str_depth(inner, 0)
+                                })
+                            })
+                            .collect(),
+                    )
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        if let Some(elem_hints) = az_elems {
+            source_map.remove(&target_name);
+            source_map.remove(&target_low);
+            source_az_map.remove(&target_name);
+            source_az_map.remove(&target_low);
+            if let Some((_, slot, is_comp)) = source_ordered
+                .iter_mut()
+                .find(|(n, _, _)| n.eq_ignore_ascii_case(&target_name))
+            {
+                *slot = None;
+                *is_comp = true;
+            }
+            source_tup_map.insert(target_name, elem_hints.clone());
+            source_tup_map.insert(target_low, elem_hints);
+        } else if let Some(elem_ty) = pre_join_ty
+            .as_deref()
+            .and_then(|ty| strip_ch_type_wrapper(ty, "Array"))
+            .and_then(|inner| normalize_ch_type_str_depth(inner, 0))
+        {
+            source_az_map.remove(&target_name);
+            source_az_map.remove(&target_low);
+            source_tup_map.remove(&target_name);
+            source_tup_map.remove(&target_low);
+            source_map.insert(target_name.clone(), elem_ty.clone());
+            source_map.insert(target_low, elem_ty.clone());
+            if let Some((_, slot, is_comp)) = source_ordered
+                .iter_mut()
+                .find(|(n, _, _)| n.eq_ignore_ascii_case(&target_name))
+            {
+                *slot = Some(elem_ty);
+                *is_comp = true;
+            } else {
+                source_ordered.push((target_name, Some(elem_ty), true));
+            }
+        } else {
+            source_map.remove(&target_name);
+            source_map.remove(&target_low);
+            source_az_map.remove(&target_name);
+            source_az_map.remove(&target_low);
+            source_tup_map.remove(&target_name);
+            source_tup_map.remove(&target_low);
+            if let Some((_, slot, is_comp)) = source_ordered
+                .iter_mut()
+                .find(|(n, _, _)| n.eq_ignore_ascii_case(&target_name))
+            {
+                *slot = None;
+                *is_comp = true;
             }
         }
     }
@@ -1882,17 +3401,89 @@ fn extract_select_column_type_hints(
         None
     };
 
+    let has_agg = !sel.group_by.is_empty()
+        || !sel.group_by_exprs.is_empty()
+        || sel.having.is_some()
+        || sel.projections.iter().any(|p| match p {
+            SelectItem::Expr { expr, .. } => expr_contains_agg(expr),
+            _ => false,
+        });
+
     out.table_hint = table_hint.clone();
     for proj in &sel.projections {
         match proj {
             SelectItem::Wildcard => {
+                let base_pos = out.positional.len();
                 out.has_wildcard = true;
-                for (k, v) in &source_ordered {
-                    out.positional.push((k.clone(), Some(v.clone()), false));
+                if has_agg {
+                    // Aggregation expands `*` in `GROUP BY` order rather than source schema order,
+                    // so positional pairing cannot trust source order.
+                    out.record_unresolved_wildcard(base_pos);
+                    for (k, _, is_comp) in source_ordered.iter() {
+                        if *is_comp {
+                            out.computed_cols.insert(k.to_ascii_lowercase());
+                        }
+                    }
+                } else {
+                    if !sel.joins.is_empty() || !sel.array_joins.is_empty() {
+                        out.record_unresolved_wildcard(base_pos);
+                    }
+                    for (col_idx, (k, v_opt, is_comp)) in source_ordered.iter().enumerate() {
+                        if source.unresolved_wildcard_from == Some(col_idx) {
+                            out.record_unresolved_wildcard(out.positional.len());
+                        }
+                        if out.positional.iter().any(|(existing, _, _)| existing == k) {
+                            continue;
+                        }
+                        let pos_idx = out.positional.len();
+                        out.positional.push((k.clone(), v_opt.clone(), *is_comp));
+                        if *is_comp {
+                            out.computed_cols.insert(k.to_ascii_lowercase());
+                        }
+                        if source.null_lit_positional.contains(&col_idx) {
+                            out.null_lit_positional.insert(pos_idx);
+                        }
+                        if let Some(az) = source.array_zip_positional.get(&col_idx) {
+                            out.array_zip_positional.insert(pos_idx, az.clone());
+                        }
+                        if let Some(tup) = source.tuple_positional.get(&col_idx) {
+                            out.tuple_positional.insert(pos_idx, tup.clone());
+                        }
+                    }
+                    if let Some(u) = source.unresolved_wildcard_from
+                        && u >= source_ordered.len()
+                    {
+                        out.record_unresolved_wildcard(out.positional.len());
+                    }
                 }
-                for (k, v) in &source_map {
-                    out.expr_types.insert(k.clone(), v.clone());
+                for (k, v) in source_map.iter() {
+                    out.expr_types.entry(k.clone()).or_insert_with(|| v.clone());
                 }
+                for (k, v) in source_az_map.iter() {
+                    out.array_zip_by_name
+                        .entry(k.clone())
+                        .or_insert_with(|| v.clone());
+                }
+                for (k, v) in &join_az_map {
+                    out.array_zip_by_name
+                        .entry(k.clone())
+                        .or_insert_with(|| v.clone());
+                }
+                for (k, v) in source_tup_map.iter() {
+                    out.tuple_by_name
+                        .entry(k.clone())
+                        .or_insert_with(|| v.clone());
+                }
+                for (k, v) in &join_tup_map {
+                    out.tuple_by_name
+                        .entry(k.clone())
+                        .or_insert_with(|| v.clone());
+                }
+            }
+            SelectItem::Expr { expr, .. } if is_wildcard_expr(expr) => {
+                let pos_idx = out.positional.len();
+                out.has_wildcard = true;
+                out.record_unresolved_wildcard(pos_idx);
             }
             SelectItem::Expr { expr, alias } => {
                 let out_name = alias.clone().unwrap_or_else(|| default_expr_name(expr));
@@ -1905,6 +3496,54 @@ fn extract_select_column_type_hints(
                 if let Some(ref ty) = inferred {
                     out.expr_types.insert(out_name.clone(), ty.clone());
                     out.expr_types.insert(low, ty.clone());
+                } else if let Expr::Column(c) = expr {
+                    let bare = c.rsplit('.').next().unwrap_or(c);
+                    let bare_low = bare.to_ascii_lowercase();
+                    if let Some(elem_hints) = source_az_map
+                        .get(bare)
+                        .or_else(|| source_az_map.get(&bare_low))
+                        .or_else(|| join_az_map.get(bare))
+                        .or_else(|| join_az_map.get(&bare_low))
+                    {
+                        let pos_idx = out.positional.len();
+                        out.array_zip_positional.insert(pos_idx, elem_hints.clone());
+                        out.array_zip_by_name
+                            .insert(out_name.clone(), elem_hints.clone());
+                        out.array_zip_by_name.insert(low, elem_hints.clone());
+                    } else if let Some(elem_hints) = source_tup_map
+                        .get(bare)
+                        .or_else(|| source_tup_map.get(&bare_low))
+                        .or_else(|| join_tup_map.get(bare))
+                        .or_else(|| join_tup_map.get(&bare_low))
+                    {
+                        let pos_idx = out.positional.len();
+                        out.tuple_positional.insert(pos_idx, elem_hints.clone());
+                        out.tuple_by_name
+                            .insert(out_name.clone(), elem_hints.clone());
+                        out.tuple_by_name.insert(low, elem_hints.clone());
+                    }
+                } else if let Expr::Function { name, args } = expr
+                    && name.eq_ignore_ascii_case("ARRAYZIP")
+                    && !args.is_empty()
+                    && args.len() <= 64
+                {
+                    let elem_hints: Vec<Option<String>> = args
+                        .iter()
+                        .map(|a| {
+                            infer_expr_ch_type(a, &source_col_ty).and_then(|ty| {
+                                let inner = strip_ch_type_wrapper(&ty, "Array")?;
+                                normalize_ch_type_str_depth(inner, 0)
+                            })
+                        })
+                        .collect();
+                    let pos_idx = out.positional.len();
+                    out.array_zip_positional.insert(pos_idx, elem_hints.clone());
+                    out.array_zip_by_name.insert(out_name.clone(), elem_hints.clone());
+                    out.array_zip_by_name.insert(low, elem_hints);
+                }
+                let pos_idx = out.positional.len();
+                if matches!(expr, Expr::Literal(Literal::Null)) {
+                    out.null_lit_positional.insert(pos_idx);
                 }
                 out.positional.push((out_name, inferred, is_computed));
             }
@@ -1912,16 +3551,16 @@ fn extract_select_column_type_hints(
     }
 
     for (_, rhs) in &sel.set_ops {
-        let rhs_hints = extract_select_column_type_hints(
+        let (rhs_hints, _) = extract_select_column_type_hints(
             rhs,
             db,
             schema_override,
-            outer_ctes,
+            &visible_ctes,
             depth + 1,
         );
         out = merge_set_op_hints(out, rhs_hints);
     }
-    out
+    (out, visible_ctes)
 }
 
 fn extract_stmt_column_type_hints(
@@ -1931,14 +3570,19 @@ fn extract_stmt_column_type_hints(
     depth: usize,
 ) -> SqlColumnTypeHints {
     if depth >= 16 {
-        return SqlColumnTypeHints::default();
+        return SqlColumnTypeHints {
+            unresolved_wildcard_from: Some(0),
+            ..Default::default()
+        };
     }
     match stmt {
         Statement::Select(s) => {
             let empty_ctes = HashMap::new();
-            extract_select_column_type_hints(s, db, schema_override, &empty_ctes, depth)
+            extract_select_column_type_hints(s, db, schema_override, &empty_ctes, depth).0
         }
         Statement::SetOp { left, right, .. } => {
+            // Top-level SetOp branches execute independently without sharing left-branch CTEs,
+            // so never let a left-side CTE shadow a real table in the right branch.
             let lh = extract_stmt_column_type_hints(left, db, schema_override, depth + 1);
             let rh = extract_stmt_column_type_hints(right, db, schema_override, depth + 1);
             merge_set_op_hints(lh, rh)
@@ -3453,8 +5097,16 @@ fn check_table_and_rls(
         )));
     }
     let mut pols = Vec::new();
+    let case_insensitive_role = crate::cluster::apply_level::apply_semantics_at_least(
+        crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+    );
     for p in guard.all_policies_effective()? {
-        if p.role_name == role_name && (p.table_name == table_lower || p.table_name == "*") {
+        let role_matches = if case_insensitive_role {
+            p.role_name.eq_ignore_ascii_case(role_name)
+        } else {
+            p.role_name == role_name
+        };
+        if role_matches && (p.table_name == table_lower || p.table_name == "*") {
             pols.push(p);
         }
     }
@@ -3528,6 +5180,38 @@ fn visible_and_matches(
     ctx: &EvalContext,
 ) -> bool {
     row_satisfies_rls(row, policies) && terms.iter().all(|term| eval_bool(term, row, ctx))
+}
+
+thread_local! {
+    /// Worker-side copy of whether the calling thread keeps legacy (apply-level-1) `TRAJECTORY`
+    /// evaluation semantics during replicated apply, forwarded exclusively for this gate by
+    /// `morsel::run_scoped` and `morsel::run_scoped_limited`.
+    static WORKER_TRAJECTORY_PREFILTER_LEGACY: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// `true` while this thread (or the caller that dispatched this scoped pool worker) must keep
+/// level-1 `TRAJECTORY` prefilter, fast-path, and visibility semantics during replicated apply
+/// (`LEVEL_TRAJECTORY_PREFILTER_ORDER`).
+pub(crate) fn trajectory_prefilter_legacy() -> bool {
+    WORKER_TRAJECTORY_PREFILTER_LEGACY.with(std::cell::Cell::get)
+        || crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_TRAJECTORY_PREFILTER_ORDER,
+        )
+}
+
+/// Run `f` with this thread's [`WORKER_TRAJECTORY_PREFILTER_LEGACY`] worker flag set to `legacy`,
+/// restoring the previous value afterwards (including on unwind).
+pub(crate) fn with_trajectory_prefilter_legacy<R>(legacy: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0;
+            WORKER_TRAJECTORY_PREFILTER_LEGACY.with(|c| c.set(prev));
+        }
+    }
+    let _restore = Restore(WORKER_TRAJECTORY_PREFILTER_LEGACY.with(|c| c.replace(legacy)));
+    f()
 }
 
 /// A policy on an offloaded attribute must see the decoded value. Inspect
@@ -4517,6 +6201,10 @@ fn enforce_explain_select_access(
     if active_role.is_none() {
         return Ok(());
     }
+    let caller = resolve_caller_identity(db, active_role)?;
+    if let Some(scope) = db.dict_read_scope(active_role, caller.tenant_scope)? {
+        authorize_select_dict_reads(db, sel, &scope)?;
+    }
     let mut ctes = parent_ctes.clone();
     for cte in &sel.ctes {
         enforce_explain_select_access(db, &cte.query, active_role, &ctes)?;
@@ -5057,7 +6745,7 @@ pub(crate) fn execute_statement_inner(
         }
         return Err(err);
     }
-    ensure_tx_writable_if_mutating(db, session_id, &stmt)?;
+    ensure_tx_writable_if_mutating(db, session_id, &stmt, active_role)?;
     // Ensure custom_tables shares the database master `KeyRing` (if whole-DB TDE is enabled).
     if db.custom_tables().key_ring_clone().is_none()
         && db.has_key_ring()
@@ -5137,8 +6825,32 @@ pub(crate) fn execute_statement_inner(
                         validate_constant_regexes_in_expr(e)?;
                     }
                 }
+                let caller = resolve_caller_identity(db, active_role)?;
+                let dict_access =
+                    db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
+                if crate::cluster::apply_level::apply_semantics_at_least(
+                    crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+                ) && let Some(ref scope) = dict_access
+                {
+                    let ob_ctx = DictPrecheckCtx {
+                        scope,
+                        mode: DictPrecheckMode::SelectUpfront,
+                        dialect: crate::query::lexer::SqlDialect::Standard,
+                        depth: 0,
+                        pending_prepared: None,
+                    };
+                    for ob in &order_by {
+                        if let Some(ref e) = ob.expr {
+                            authorize_expr_dict_reads_with_ctx(db, e, &ob_ctx)?;
+                        }
+                    }
+                }
                 let eval_ctx = EvalContext {
                     dictionaries: Some(Arc::clone(db.dictionaries())),
+                    caller_tenant: caller.tenant_scope,
+                    is_admin: caller.is_admin,
+                    is_superuser: caller.is_superuser,
+                    dict_access,
                     db: Some(db.clone()),
                     active_role: active_role.map(str::to_string),
                     normalize_otel_trace_id: false,
@@ -5326,10 +7038,14 @@ pub(crate) fn execute_statement_inner(
                 let caller = resolve_caller_identity(db, active_role)?;
                 let mut registered = 0usize;
                 if let Some(builtin_tbl) = normalize_builtin_extensible_table(&name) {
+                    let dict_access =
+                        db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
                     let empty_ctx = EvalContext {
                         dictionaries: Some(Arc::clone(db.dictionaries())),
                         caller_tenant: caller.tenant_scope.clone(),
                         is_admin: caller.is_admin,
+                        is_superuser: caller.is_superuser,
+                        dict_access,
                         ..EvalContext::default()
                     };
                     let empty_row = BTreeMap::new();
@@ -5340,7 +7056,14 @@ pub(crate) fn execute_statement_inner(
                                 (None, Some(expr_to_sql(dexpr)))
                             }
                             Some(ref dexpr) => {
-                                (Some(eval_expr(dexpr, &empty_row, &empty_ctx)), None)
+                                let val = eval_expr(dexpr, &empty_row, &empty_ctx);
+                                if crate::cluster::apply_level::apply_semantics_at_least(
+                                    crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+                                ) && let Some(msg) = empty_ctx.permission_error.get()
+                                {
+                                    return Err(DbError::PermissionDenied(msg.clone()));
+                                }
+                                (Some(val), None)
                             }
                             None => (None, None),
                         };
@@ -5386,10 +7109,13 @@ pub(crate) fn execute_statement_inner(
                     allow_shared_retry = if_not_exists && role.allows_table(&table_lower);
                 }
             }
+            let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
             let empty_ctx = EvalContext {
                 dictionaries: Some(Arc::clone(db.dictionaries())),
                 caller_tenant: caller.tenant_scope.clone(),
                 is_admin: caller.is_admin,
+                is_superuser: caller.is_superuser,
+                dict_access,
                 ..EvalContext::default()
             };
             let empty_row = BTreeMap::new();
@@ -5401,7 +7127,14 @@ pub(crate) fn execute_statement_inner(
                     if expr_is_dynamic_default(dexpr) {
                         def = def.with_default_expr(expr_to_sql(dexpr));
                     } else {
-                        def = def.with_default(eval_expr(dexpr, &empty_row, &empty_ctx));
+                        let val = eval_expr(dexpr, &empty_row, &empty_ctx);
+                        if crate::cluster::apply_level::apply_semantics_at_least(
+                            crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+                        ) && let Some(msg) = empty_ctx.permission_error.get()
+                        {
+                            return Err(DbError::PermissionDenied(msg.clone()));
+                        }
+                        def = def.with_default(val);
                     }
                 }
                 if let Some(ref mexpr) = c.materialized_expr {
@@ -5519,6 +7252,13 @@ pub(crate) fn execute_statement_inner(
             let database = database.as_deref().unwrap_or(active_db);
             let caller = resolve_caller_identity(db, active_role)?;
             let rls_policies = check_dml_table_and_rls(db, active_role, &table)?;
+            db.ensure_writable()?;
+            let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
+            if let Some(ref scope) = dict_access
+                && !db.dictionaries().is_empty()
+            {
+                scope.warm_source_table_meta();
+            }
             // Keep `db: None` during DML row evaluation so scalar helpers such as
             // `MERKLE_LCA`/`DIVERGENCE_POINT`/`MERKLE_PREFIX_SHARE` never re-enter
             // `db.inner.read()` while this thread holds `db.inner.write()` (`TRA-181`).
@@ -5526,6 +7266,8 @@ pub(crate) fn execute_statement_inner(
                 dictionaries: Some(Arc::clone(db.dictionaries())),
                 caller_tenant: caller.tenant_scope.clone(),
                 is_admin: caller.is_admin,
+                is_superuser: caller.is_superuser,
+                dict_access,
                 active_role: active_role.map(str::to_string),
                 normalize_otel_trace_id: is_spans_table_alias(&table),
                 comparison_sources: ComparisonSources {
@@ -6286,6 +8028,7 @@ pub(crate) fn execute_statement_inner(
                 caller.is_admin,
                 caller.tenant_scope.as_deref(),
             )?;
+            db.dictionaries().invalidate_table_source(&actual_old);
             db.bump_table_idempotency_generation(&actual_old);
             if !old_name.eq_ignore_ascii_case(&actual_old) {
                 db.bump_table_idempotency_generation(&old_name);
@@ -6361,6 +8104,7 @@ pub(crate) fn execute_statement_inner(
                     return Err(DbError::NotFound(format!("table '{database}.{name}' not found")));
                 }
                 if dropped {
+                    db.dictionaries().invalidate_table_source(&actual_name);
                     db.bump_table_idempotency_generation(&actual_name);
                     if !name.eq_ignore_ascii_case(&actual_name) {
                         db.bump_table_idempotency_generation(&name);
@@ -6403,10 +8147,13 @@ pub(crate) fn execute_statement_inner(
             let database = database.as_deref().unwrap_or(active_db);
             let caller = resolve_caller_identity(db, active_role)?;
             let rls_policies = check_dml_table_and_rls(db, active_role, &table)?;
+            let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
             let empty_ctx = EvalContext {
                 dictionaries: Some(Arc::clone(db.dictionaries())),
                 caller_tenant: caller.tenant_scope.clone(),
                 is_admin: caller.is_admin,
+                is_superuser: caller.is_superuser,
+                dict_access,
                 ..EvalContext::default()
             };
             let empty_row = BTreeMap::new();
@@ -6517,11 +8264,17 @@ pub(crate) fn execute_statement_inner(
                         .flatten()
                 })
             {
-                dict_def.check_owner_access(
-                    caller.role_name.as_deref(),
-                    caller.is_admin,
-                    caller.tenant_scope.as_deref(),
-                )?;
+                if !caller.is_admin
+                    && dict_def
+                        .check_owner_access(
+                            caller.role_name.as_deref(),
+                            false,
+                            caller.tenant_scope.as_deref(),
+                        )
+                        .is_err()
+                {
+                    return Err(DbError::NotFound(format!("table '{table}' not found")));
+                }
                 let target_cols: Vec<String> = if columns.is_empty() {
                     let mut all = dict_def.primary_keys.clone();
                     for a in &dict_def.attributes {
@@ -6637,12 +8390,20 @@ pub(crate) fn execute_statement_inner(
             for (_, expr) in &assignments {
                 validate_constant_regexes_in_expr(expr)?;
             }
+            let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
+            if let Some(ref scope) = dict_access
+                && !db.dictionaries().is_empty()
+            {
+                scope.warm_source_table_meta();
+            }
             // Keep `db: None` during DML evaluation so Merkle functions never take
             // `db.inner.read()` while holding `db.inner.write()` (`TRA-181`).
             let mut ctx = EvalContext {
                 dictionaries: Some(Arc::clone(db.dictionaries())),
                 caller_tenant: caller.tenant_scope.clone(),
                 is_admin: caller.is_admin,
+                is_superuser: caller.is_superuser,
+                dict_access,
                 active_role: active_role.map(str::to_string),
                 normalize_otel_trace_id: false,
                 comparison_sources,
@@ -6763,6 +8524,12 @@ pub(crate) fn execute_statement_inner(
             if let Some(ref wc) = where_clause {
                 validate_constant_regexes_in_expr(wc)?;
             }
+            let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
+            if let Some(ref scope) = dict_access
+                && !db.dictionaries().is_empty()
+            {
+                scope.warm_source_table_meta();
+            }
             // Keep `db: None` during DML evaluation so Merkle functions never take
             // `db.inner.read()` while holding `db.inner.write()`; restore `normalize_otel_trace_id`
             // for `DELETE FROM spans` so uppercase/dashed trace IDs match and flush (`TRA-181`).
@@ -6770,6 +8537,8 @@ pub(crate) fn execute_statement_inner(
                 dictionaries: Some(Arc::clone(db.dictionaries())),
                 caller_tenant: caller.tenant_scope.clone(),
                 is_admin: caller.is_admin,
+                is_superuser: caller.is_superuser,
+                dict_access,
                 active_role: active_role.map(str::to_string),
                 normalize_otel_trace_id: is_spans,
                 comparison_sources: ComparisonSources { bare_spans: is_spans, ..comparison_sources },
@@ -8986,10 +10755,13 @@ pub(crate) fn execute_statement_inner(
                 .iter()
                 .map(|k| k.to_ascii_lowercase())
                 .collect();
+            let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
             let empty_ctx = EvalContext {
                 dictionaries: Some(Arc::clone(db.dictionaries())),
                 caller_tenant: caller.tenant_scope.clone(),
                 is_admin: caller.is_admin,
+                is_superuser: caller.is_superuser,
+                dict_access,
                 ..EvalContext::default()
             };
             let empty_row = BTreeMap::new();
@@ -9001,6 +10773,12 @@ pub(crate) fn execute_statement_inner(
                 let attr_type = DictionaryAttrType::parse(&col.ch_type)?;
                 let default_value = if let Some(ref dexpr) = col.default_expr {
                     let jv = eval_expr(dexpr, &empty_row, &empty_ctx);
+                    if crate::cluster::apply_level::apply_semantics_at_least(
+                        crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+                    ) && let Some(msg) = empty_ctx.permission_error.get()
+                    {
+                        return Err(DbError::PermissionDenied(msg.clone()));
+                    }
                     DictValue::from_json(&jv)
                 } else {
                     default_dict_value_for_type(&attr_type)
@@ -9058,13 +10836,22 @@ pub(crate) fn execute_statement_inner(
         }
         Statement::DropDictionary { name, if_exists } => {
             let caller = resolve_caller_identity(db, active_role)?;
-            let existed = db.dictionaries().drop_dictionary_checked(
+            let existed = match db.dictionaries().drop_dictionary_checked(
                 &name,
                 caller.role_name.as_deref(),
                 caller.is_admin,
                 caller.tenant_scope.as_deref(),
-            )?;
+            ) {
+                Ok(existed) => existed,
+                Err(DbError::PermissionDenied(_)) if !caller.is_admin => {
+                    return Err(dict_ddl_denied(&caller, &name));
+                }
+                Err(e) => return Err(e),
+            };
             if !existed && !if_exists {
+                if !caller.is_admin {
+                    return Err(dict_ddl_denied(&caller, &name));
+                }
                 return Err(DbError::NotFound(format!("dictionary '{name}' not found")));
             }
             Ok(ok_status_res(&format!("DROP DICTIONARY {name}"), 0, start))
@@ -9073,13 +10860,21 @@ pub(crate) fn execute_statement_inner(
             let caller = resolve_caller_identity(db, active_role)?;
             let dict_opt = db.dictionaries().get_dictionary(&name)?;
             let Some(def) = dict_opt else {
+                if !caller.is_admin {
+                    return Err(dict_ddl_denied(&caller, &name));
+                }
                 return Err(DbError::NotFound(format!("dictionary '{name}' not found")));
             };
-            def.check_owner_access(
-                caller.role_name.as_deref(),
-                caller.is_admin,
-                caller.tenant_scope.as_deref(),
-            )?;
+            if def
+                .check_owner_access(
+                    caller.role_name.as_deref(),
+                    caller.is_admin,
+                    caller.tenant_scope.as_deref(),
+                )
+                .is_err()
+            {
+                return Err(dict_ddl_denied(&caller, &name));
+            }
             let count = match &def.source {
                 DictionarySource::JsonFile(_) => {
                     if !caller.is_admin {
@@ -12898,6 +14693,8 @@ pub(crate) struct EvalContext {
     dictionaries: Option<Arc<DictionaryStore>>,
     caller_tenant: Option<String>,
     is_admin: bool,
+    is_superuser: bool,
+    dict_access: Option<Arc<DictReadScope>>,
     permission_error: Arc<std::sync::OnceLock<String>>,
     /// First evaluation error (correlated subquery error, unsupported regex escape, invalid
     /// `DATE_TRUNC` unit, etc.) recorded during expression evaluation so outer queries always fail
@@ -12927,6 +14724,8 @@ impl Default for EvalContext {
             dictionaries: None,
             caller_tenant: None,
             is_admin: true,
+            is_superuser: true,
+            dict_access: None,
             permission_error: Arc::new(std::sync::OnceLock::new()),
             eval_error: Arc::new(std::sync::Mutex::new(None)),
             eval_failed: Arc::new(AtomicBool::new(false)),
@@ -13210,6 +15009,763 @@ struct CallerIdentity {
     is_admin: bool,
     is_superuser: bool,
     tenant_scope: Option<String>,
+}
+
+#[inline]
+fn dict_ddl_denied(caller: &CallerIdentity, name: &str) -> DbError {
+    DbError::PermissionDenied(format!(
+        "permission denied for role '{}' on dictionary '{name}'",
+        caller.role_name.as_deref().unwrap_or("")
+    ))
+}
+
+fn is_dict_lookup_function(name: &str) -> bool {
+    matches!(
+        name.to_ascii_uppercase().as_str(),
+        "DICTHAS"
+            | "DICTGET"
+            | "DICTGETSTRING"
+            | "DICTGETINT64"
+            | "DICTGETINT32"
+            | "DICTGETUINT64"
+            | "DICTGETUINT32"
+            | "DICTGETUINT8"
+            | "DICTGETFLOAT64"
+            | "DICTGETFLOAT32"
+            | "DICTGETUUID"
+            | "DICTGETDATETIME"
+            | "DICTGETORDEFAULT"
+            | "DICTGETSTRINGORDEFAULT"
+            | "DICTGETINT64ORDEFAULT"
+            | "DICTGETUINT64ORDEFAULT"
+            | "DICTGETFLOAT64ORDEFAULT"
+            | "DICTGETORNULL"
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum DictPrecheckMode {
+    SelectUpfront,
+    ReplicatedWrite { require_no_row_policies: bool },
+}
+
+const MAX_DICT_PRECHECK_DEPTH: usize = 8;
+const PREPARED_PARAM_STR_SENTINEL: &str = "__trajectdb_prepared_param__";
+
+struct DictPrecheckCtx<'a> {
+    scope: &'a DictReadScope,
+    mode: DictPrecheckMode,
+    dialect: crate::query::lexer::SqlDialect,
+    depth: usize,
+    pending_prepared: Option<&'a HashMap<String, Option<String>>>,
+}
+
+impl<'a> DictPrecheckCtx<'a> {
+    fn nested(&self, dialect: crate::query::lexer::SqlDialect) -> Result<Self> {
+        let next_depth = self.depth + 1;
+        if next_depth > MAX_DICT_PRECHECK_DEPTH {
+            return Err(DbError::PermissionDenied(format!(
+                "permission denied for role '{}': dictionary pre-check recursion depth exceeded",
+                self.scope.role_name
+            )));
+        }
+        Ok(Self {
+            scope: self.scope,
+            mode: self.mode,
+            dialect,
+            depth: next_depth,
+            pending_prepared: self.pending_prepared,
+        })
+    }
+}
+
+fn max_prepared_placeholder_index(template: &str) -> usize {
+    let bytes = template.as_bytes();
+    let mut max_idx = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if let Ok(idx) = template[start..end].parse::<usize>()
+                && idx <= 1024
+            {
+                max_idx = max_idx.max(idx);
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    max_idx
+}
+
+fn authorize_expr_dict_reads_with_ctx(
+    db: &TrajectDb,
+    expr: &Expr,
+    ctx: &DictPrecheckCtx<'_>,
+) -> Result<()> {
+    match expr {
+        Expr::Function { name, args } => {
+            if is_dict_lookup_function(name) {
+                match ctx.mode {
+                    DictPrecheckMode::SelectUpfront => {
+                        if let Some(Expr::Literal(Literal::Str(dict_name))) = args.first()
+                            && dict_name != PREPARED_PARAM_STR_SENTINEL
+                        {
+                            db.dictionaries()
+                                .authorize_dictionary_read(dict_name, ctx.scope)?;
+                        }
+                    }
+                    DictPrecheckMode::ReplicatedWrite {
+                        require_no_row_policies,
+                    } => {
+                        let Some(Expr::Literal(Literal::Str(dict_name))) = args.first() else {
+                            return Err(DbError::PermissionDenied(format!(
+                                "permission denied for role '{}': non-literal dictionary name is not permitted in replicated DML",
+                                ctx.scope.role_name
+                            )));
+                        };
+                        if dict_name == PREPARED_PARAM_STR_SENTINEL {
+                            return Err(DbError::PermissionDenied(format!(
+                                "permission denied for role '{}': parameterized dictionary name is not permitted in replicated DML",
+                                ctx.scope.role_name
+                            )));
+                        }
+                        db.dictionaries()
+                            .authorize_dictionary_read_for_replicated_write(
+                                dict_name,
+                                ctx.scope,
+                                require_no_row_policies,
+                            )?;
+                    }
+                }
+            }
+            for arg in args {
+                authorize_expr_dict_reads_with_ctx(db, arg, ctx)?;
+            }
+        }
+        Expr::Lambda { body, .. }
+        | Expr::CountDistinct(body)
+        | Expr::UnaryNeg(body)
+        | Expr::Cast { expr: body, .. }
+        | Expr::Not(body)
+        | Expr::InList { expr: body, .. }
+        | Expr::NotInList { expr: body, .. }
+        | Expr::IsNull { expr: body, .. } => {
+            authorize_expr_dict_reads_with_ctx(db, body, ctx)?;
+        }
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            for arg in args {
+                authorize_expr_dict_reads_with_ctx(db, arg, ctx)?;
+            }
+            for pe in partition_by_exprs {
+                authorize_expr_dict_reads_with_ctx(db, pe, ctx)?;
+            }
+            for ob in order_by {
+                if let Some(ref e) = ob.expr {
+                    authorize_expr_dict_reads_with_ctx(db, e, ctx)?;
+                }
+            }
+        }
+        Expr::InSubquery { expr: inner, subquery }
+        | Expr::NotInSubquery { expr: inner, subquery } => {
+            authorize_expr_dict_reads_with_ctx(db, inner, ctx)?;
+            authorize_select_dict_reads_with_ctx(db, subquery, ctx)?;
+        }
+        Expr::Exists(subquery) | Expr::ScalarSubquery(subquery) => {
+            authorize_select_dict_reads_with_ctx(db, subquery, ctx)?;
+        }
+        Expr::Binary { left, right, .. } => {
+            authorize_expr_dict_reads_with_ctx(db, left, ctx)?;
+            authorize_expr_dict_reads_with_ctx(db, right, ctx)?;
+        }
+        Expr::Between { expr: e, low, high, .. } => {
+            authorize_expr_dict_reads_with_ctx(db, e, ctx)?;
+            authorize_expr_dict_reads_with_ctx(db, low, ctx)?;
+            authorize_expr_dict_reads_with_ctx(db, high, ctx)?;
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                authorize_expr_dict_reads_with_ctx(db, op, ctx)?;
+            }
+            for (cond, val) in branches {
+                authorize_expr_dict_reads_with_ctx(db, cond, ctx)?;
+                authorize_expr_dict_reads_with_ctx(db, val, ctx)?;
+            }
+            if let Some(el) = else_expr {
+                authorize_expr_dict_reads_with_ctx(db, el, ctx)?;
+            }
+        }
+        Expr::Literal(_)
+        | Expr::Column(_)
+        | Expr::JsonExtract { .. }
+        | Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_) => {}
+    }
+    Ok(())
+}
+
+fn authorize_select_dict_reads(
+    db: &TrajectDb,
+    stmt: &SelectStmt,
+    scope: &DictReadScope,
+) -> Result<()> {
+    if !crate::cluster::apply_level::apply_semantics_at_least(
+        crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+    ) {
+        return Ok(());
+    }
+    let ctx = DictPrecheckCtx {
+        scope,
+        mode: DictPrecheckMode::SelectUpfront,
+        dialect: crate::query::lexer::SqlDialect::Standard,
+        depth: 0,
+        pending_prepared: None,
+    };
+    authorize_select_dict_reads_with_ctx(db, stmt, &ctx)
+}
+
+fn pre_check_live_view_dict_reads(
+    db: &TrajectDb,
+    view_name: &str,
+    ctx: &DictPrecheckCtx<'_>,
+) -> Result<()> {
+    let bare = match view_name.split_once('.') {
+        Some((database, object)) if database.eq_ignore_ascii_case("default") => object,
+        _ => view_name,
+    };
+    let raw_sql = {
+        let guard = db
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        guard
+            .eval_lsm
+            .get_materialized_view(bare)?
+            .or_else(|| {
+                guard
+                    .eval_lsm
+                    .get_materialized_view(&bare.to_ascii_lowercase())
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|mv| mv.query_sql.strip_prefix(LIVE_VIEW_PREFIX).map(str::to_string))
+    };
+    let Some(raw_sql) = raw_sql else {
+        return Ok(());
+    };
+    let (parsed, is_ch) = parse_view_sql_with_dialect(&raw_sql)?;
+    let view_dialect = if is_ch {
+        crate::query::lexer::SqlDialect::ClickHouse
+    } else {
+        crate::query::lexer::SqlDialect::Standard
+    };
+    let child = ctx.nested(view_dialect)?;
+    pre_check_statement_dict_reads_inner(db, &parsed, &child)
+}
+
+fn authorize_select_dict_reads_with_ctx(
+    db: &TrajectDb,
+    stmt: &SelectStmt,
+    ctx: &DictPrecheckCtx<'_>,
+) -> Result<()> {
+    let mut cte_names: HashSet<String> = HashSet::new();
+    for cte in &stmt.ctes {
+        cte_names.insert(cte.name.to_ascii_lowercase());
+        authorize_select_dict_reads_with_ctx(db, &cte.query, ctx)?;
+    }
+    match &stmt.from {
+        TableRef::Subquery(sub) => {
+            authorize_select_dict_reads_with_ctx(db, sub, ctx)?;
+        }
+        TableRef::MaterializedView(name)
+            if matches!(ctx.mode, DictPrecheckMode::ReplicatedWrite { .. })
+                && !cte_names.contains(&name.to_ascii_lowercase()) =>
+        {
+            pre_check_live_view_dict_reads(db, name, ctx)?;
+        }
+        _ => {}
+    }
+    for jc in &stmt.joins {
+        match &jc.table {
+            TableRef::Subquery(sub) => {
+                authorize_select_dict_reads_with_ctx(db, sub, ctx)?;
+            }
+            TableRef::MaterializedView(name)
+                if matches!(ctx.mode, DictPrecheckMode::ReplicatedWrite { .. })
+                    && !cte_names.contains(&name.to_ascii_lowercase()) =>
+            {
+                pre_check_live_view_dict_reads(db, name, ctx)?;
+            }
+            _ => {}
+        }
+        if let Some(ref on_e) = jc.on {
+            authorize_expr_dict_reads_with_ctx(db, on_e, ctx)?;
+        }
+    }
+    for aj in &stmt.array_joins {
+        authorize_expr_dict_reads_with_ctx(db, &aj.expr, ctx)?;
+    }
+    if let Some(ref w) = stmt.where_clause {
+        authorize_expr_dict_reads_with_ctx(db, w, ctx)?;
+    }
+    if let Some(ref h) = stmt.having {
+        authorize_expr_dict_reads_with_ctx(db, h, ctx)?;
+    }
+    for p in &stmt.projections {
+        if let SelectItem::Expr { expr, .. } = p {
+            authorize_expr_dict_reads_with_ctx(db, expr, ctx)?;
+        }
+    }
+    for ge in &stmt.group_by_exprs {
+        authorize_expr_dict_reads_with_ctx(db, ge, ctx)?;
+    }
+    for ob in &stmt.order_by {
+        if let Some(ref e) = ob.expr {
+            authorize_expr_dict_reads_with_ctx(db, e, ctx)?;
+        }
+    }
+    if let Some((_, ref lb_exprs)) = stmt.limit_by {
+        for le in lb_exprs {
+            authorize_expr_dict_reads_with_ctx(db, le, ctx)?;
+        }
+    }
+    for (_, branch) in &stmt.set_ops {
+        authorize_select_dict_reads_with_ctx(db, branch, ctx)?;
+    }
+    Ok(())
+}
+
+/// Pre-authorize every dictionary lookup inside a SQL statement on the Multi-Raft leader before
+/// proposing to the Raft log, ensuring view bodies parsed in the ClickHouse dialect are re-parsed
+/// with the same dialect when inspecting nested expressions.
+pub(crate) fn pre_check_statement_dict_reads_with_dialect(
+    db: &TrajectDb,
+    stmt: &Statement,
+    active_role: Option<&str>,
+    require_no_row_policies: bool,
+    dialect: crate::query::lexer::SqlDialect,
+) -> Result<()> {
+    pre_check_statement_dict_reads_with_mode(
+        db,
+        stmt,
+        active_role,
+        DictPrecheckMode::ReplicatedWrite {
+            require_no_row_policies,
+        },
+        dialect,
+        None,
+    )
+}
+
+/// Pre-authorize a sequential batch of SQL statements (such as a migration script), tracking
+/// `PREPARE` and `DEALLOCATE` statements declared earlier in the same batch so subsequent
+/// `EXECUTE` statements resolve against the exact template they will run.
+pub(crate) fn pre_check_statements_dict_reads_batch(
+    db: &TrajectDb,
+    stmts: &[Statement],
+    active_role: Option<&str>,
+    mode: DictPrecheckMode,
+    dialect: crate::query::lexer::SqlDialect,
+) -> Result<()> {
+    let mut pending_prepared: HashMap<String, Option<String>> = HashMap::new();
+    for stmt in stmts {
+        pre_check_statement_dict_reads_with_mode(
+            db,
+            stmt,
+            active_role,
+            mode,
+            dialect,
+            Some(&pending_prepared),
+        )?;
+        match stmt {
+            Statement::PrepareStmt { name, sql_template } => {
+                pending_prepared.insert(name.to_ascii_lowercase(), Some(sql_template.clone()));
+            }
+            Statement::DeallocatePrepared { name } => {
+                pending_prepared.insert(name.to_ascii_lowercase(), None);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn pre_check_statement_dict_reads_with_mode(
+    db: &TrajectDb,
+    stmt: &Statement,
+    active_role: Option<&str>,
+    mode: DictPrecheckMode,
+    dialect: crate::query::lexer::SqlDialect,
+    pending_prepared: Option<&HashMap<String, Option<String>>>,
+) -> Result<()> {
+    if let Statement::RefreshMaterializedView { name } = stmt {
+        return pre_check_refresh_mv_dict_reads(db, name, mode, 0);
+    }
+    let caller = resolve_caller_identity(db, active_role)?;
+    if caller.is_superuser {
+        return Ok(());
+    }
+    let Some(scope) = db.dict_read_scope(active_role, caller.tenant_scope)? else {
+        return Ok(());
+    };
+    let ctx = DictPrecheckCtx {
+        scope: &scope,
+        mode,
+        dialect,
+        depth: 0,
+        pending_prepared,
+    };
+    pre_check_statement_dict_reads_inner(db, stmt, &ctx)
+}
+
+fn pre_check_refresh_mv_dict_reads(
+    db: &TrajectDb,
+    name: &str,
+    mode: DictPrecheckMode,
+    depth: usize,
+) -> Result<()> {
+    if depth > MAX_DICT_PRECHECK_DEPTH {
+        return Err(DbError::PermissionDenied(
+            "permission denied: dictionary pre-check recursion depth exceeded".into(),
+        ));
+    }
+    let bare = match name.split_once('.') {
+        Some((database, object)) if database.eq_ignore_ascii_case("default") => object,
+        _ => name,
+    };
+    let existing = {
+        let guard = db
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        guard
+            .eval_lsm
+            .get_materialized_view(bare)?
+            .or_else(|| {
+                guard
+                    .eval_lsm
+                    .get_materialized_view(&bare.to_ascii_lowercase())
+                    .ok()
+                    .flatten()
+            })
+    };
+    let Some(mv) = existing else {
+        return Ok(());
+    };
+    let Some(owner_role) = mv.owner_role.as_deref() else {
+        // Admin/superuser-owned views run with superuser DEFINER semantics on refresh.
+        return Ok(());
+    };
+    let owner_caller = resolve_caller_identity(db, Some(owner_role))?;
+    if owner_caller.is_superuser {
+        return Ok(());
+    }
+    let Some(owner_scope) = db.dict_read_scope(Some(owner_role), owner_caller.tenant_scope)? else {
+        return Ok(());
+    };
+    let body = mv
+        .query_sql
+        .strip_prefix(LIVE_VIEW_PREFIX)
+        .unwrap_or(&mv.query_sql);
+    let (parsed, is_ch) = parse_view_sql_with_dialect(body)?;
+    let mv_dialect = if is_ch {
+        crate::query::lexer::SqlDialect::ClickHouse
+    } else {
+        crate::query::lexer::SqlDialect::Standard
+    };
+    let child_ctx = DictPrecheckCtx {
+        scope: &owner_scope,
+        mode,
+        dialect: mv_dialect,
+        depth: depth + 1,
+        pending_prepared: None,
+    };
+    pre_check_statement_dict_reads_inner(db, &parsed, &child_ctx)
+}
+
+fn pre_check_statement_dict_reads_inner(
+    db: &TrajectDb,
+    stmt: &Statement,
+    ctx: &DictPrecheckCtx<'_>,
+) -> Result<()> {
+    match stmt {
+        Statement::Select(s) => authorize_select_dict_reads_with_ctx(db, s, ctx),
+        Statement::SetOp {
+            left,
+            right,
+            order_by,
+            ..
+        } => {
+            pre_check_statement_dict_reads_inner(db, left, ctx)?;
+            pre_check_statement_dict_reads_inner(db, right, ctx)?;
+            for ob in order_by {
+                if let Some(ref e) = ob.expr {
+                    authorize_expr_dict_reads_with_ctx(db, e, ctx)?;
+                }
+            }
+            Ok(())
+        }
+        Statement::InsertInto { values, .. } => {
+            for row in values {
+                for expr in row {
+                    authorize_expr_dict_reads_with_ctx(db, expr, ctx)?;
+                }
+            }
+            Ok(())
+        }
+        Statement::UpdateTable {
+            assignments,
+            where_clause,
+            ..
+        } => {
+            for (_, expr) in assignments {
+                authorize_expr_dict_reads_with_ctx(db, expr, ctx)?;
+            }
+            if let Some(w) = where_clause {
+                authorize_expr_dict_reads_with_ctx(db, w, ctx)?;
+            }
+            Ok(())
+        }
+        Statement::DeleteFrom { where_clause, .. }
+        | Statement::PromoteDataset { where_clause, .. } => {
+            if let Some(w) = where_clause {
+                authorize_expr_dict_reads_with_ctx(db, w, ctx)?;
+            }
+            Ok(())
+        }
+        Statement::AlterTable { actions, .. } => {
+            for action in actions {
+                match action {
+                    AlterTableAction::Update {
+                        assignments,
+                        where_clause,
+                    } => {
+                        for (_, expr) in assignments {
+                            authorize_expr_dict_reads_with_ctx(db, expr, ctx)?;
+                        }
+                        authorize_expr_dict_reads_with_ctx(db, where_clause, ctx)?;
+                    }
+                    AlterTableAction::DeleteWhere { where_clause } => {
+                        authorize_expr_dict_reads_with_ctx(db, where_clause, ctx)?;
+                    }
+                    AlterTableAction::AddColumn { column, .. } => {
+                        for expr in column
+                            .default_expr
+                            .iter()
+                            .chain(column.materialized_expr.iter())
+                            .chain(column.alias_expr.iter())
+                        {
+                            authorize_expr_dict_reads_with_ctx(db, expr, ctx)?;
+                        }
+                    }
+                    AlterTableAction::ModifyColumn {
+                        default_expr,
+                        materialized_expr,
+                        alias_expr,
+                        ..
+                    } => {
+                        for expr in default_expr
+                            .iter()
+                            .chain(materialized_expr.iter())
+                            .chain(alias_expr.iter())
+                        {
+                            authorize_expr_dict_reads_with_ctx(db, expr, ctx)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        Statement::CreateCustomTable { columns, .. } | Statement::CreateDictionary { columns, .. } => {
+            for col in columns {
+                for expr in col
+                    .default_expr
+                    .iter()
+                    .chain(col.materialized_expr.iter())
+                    .chain(col.alias_expr.iter())
+                {
+                    authorize_expr_dict_reads_with_ctx(db, expr, ctx)?;
+                }
+            }
+            Ok(())
+        }
+        Statement::CreateClickHouseMv { select, .. } => {
+            authorize_select_dict_reads_with_ctx(db, select, ctx)
+        }
+        Statement::CreateView { query_sql, .. }
+        | Statement::CreateMaterializedView { query_sql, .. } => {
+            let (clean, has_ch_prefix) = strip_view_dialect_prefix(query_sql);
+            let view_dialect = if has_ch_prefix {
+                crate::query::lexer::SqlDialect::ClickHouse
+            } else {
+                ctx.dialect
+            };
+            let inner = crate::query::parser::parse_query_with_dialect(clean, view_dialect)?;
+            let child = ctx.nested(view_dialect)?;
+            pre_check_statement_dict_reads_inner(db, &inner, &child)
+        }
+        Statement::RefreshMaterializedView { name } => {
+            pre_check_refresh_mv_dict_reads(db, name, ctx.mode, ctx.depth + 1)
+        }
+        Statement::PrepareStmt { sql_template, .. } => {
+            let max_idx = max_prepared_placeholder_index(sql_template);
+            let parsed = if max_idx == 0 {
+                crate::query::parser::parse_query_with_dialect(
+                    sql_template,
+                    crate::query::lexer::SqlDialect::Standard,
+                )?
+            } else {
+                let num_params = vec!["0".to_string(); max_idx];
+                let probe_num = crate::security::bind_prepared_params(sql_template, &num_params)?;
+                match crate::query::parser::parse_query_with_dialect(
+                    &probe_num,
+                    crate::query::lexer::SqlDialect::Standard,
+                ) {
+                    Ok(parsed_stmt) => parsed_stmt,
+                    Err(first_err) => {
+                        let str_params = vec![PREPARED_PARAM_STR_SENTINEL.to_string(); max_idx];
+                        let probe_str =
+                            crate::security::bind_prepared_params(sql_template, &str_params)?;
+                        crate::query::parser::parse_query_with_dialect(
+                            &probe_str,
+                            crate::query::lexer::SqlDialect::Standard,
+                        )
+                        .map_err(|_| first_err)?
+                    }
+                }
+            };
+            let child = ctx.nested(crate::query::lexer::SqlDialect::Standard)?;
+            pre_check_statement_dict_reads_inner(db, &parsed, &child)
+        }
+        Statement::ExecutePrepared { name, params } => {
+            let key_name = name.to_ascii_lowercase();
+            let template = match ctx.pending_prepared.and_then(|m| m.get(&key_name)) {
+                Some(Some(t)) => t.clone(),
+                Some(None) => {
+                    return Err(DbError::NotFound(format!(
+                        "prepared statement '{name}' not found"
+                    )));
+                }
+                None => db
+                    .get_prepared_statement(Some(&ctx.scope.role_name), name)?
+                    .ok_or_else(|| {
+                        DbError::NotFound(format!("prepared statement '{name}' not found"))
+                    })?,
+            };
+            let bound_sql = crate::security::bind_prepared_params(&template, params)?;
+            let bound_stmt = crate::query::parser::parse_query_with_dialect(
+                &bound_sql,
+                crate::query::lexer::SqlDialect::Standard,
+            )?;
+            let child = ctx.nested(crate::query::lexer::SqlDialect::Standard)?;
+            pre_check_statement_dict_reads_inner(db, &bound_stmt, &child)
+        }
+        Statement::CopyTo { table, .. }
+            if matches!(ctx.mode, DictPrecheckMode::ReplicatedWrite { .. }) =>
+        {
+            pre_check_live_view_dict_reads(db, table, ctx)
+        }
+        Statement::Explain(inner)
+        | Statement::ExplainAnalyze(inner)
+        | Statement::ExplainEstimate(inner) => {
+            let child = ctx.nested(ctx.dialect)?;
+            pre_check_statement_dict_reads_inner(db, inner, &child)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn eval_dict_has_lookup(
+    store: &DictionaryStore,
+    dict_name: &str,
+    dict_key: &DictKey,
+    ctx: &EvalContext,
+) -> bool {
+    let enforce_lvl2 = crate::cluster::apply_level::apply_semantics_at_least(
+        crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+    );
+    let res = if !enforce_lvl2 {
+        store.dict_has_scoped(
+            dict_name,
+            dict_key,
+            ctx.caller_tenant.as_deref(),
+            ctx.is_admin,
+        )
+    } else if let Some(ref scope) = ctx.dict_access {
+        store.dict_has_authorized(dict_name, dict_key, scope)
+    } else if !ctx.is_superuser {
+        Err(DbError::PermissionDenied(format!(
+            "permission denied on dictionary '{dict_name}'"
+        )))
+    } else {
+        store.dict_has_scoped(dict_name, dict_key, None, true)
+    };
+    match res {
+        Ok(v) => v,
+        Err(DbError::PermissionDenied(msg)) => {
+            if enforce_lvl2 {
+                ctx.record_eval_error(DbError::PermissionDenied(msg));
+            } else {
+                let _ = ctx.permission_error.set(msg);
+            }
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+fn eval_dict_get_lookup(
+    store: &DictionaryStore,
+    dict_name: &str,
+    attr_name: &str,
+    dict_key: &DictKey,
+    ctx: &EvalContext,
+) -> Result<Option<DictValue>> {
+    let enforce_lvl2 = crate::cluster::apply_level::apply_semantics_at_least(
+        crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+    );
+    let res = if !enforce_lvl2 {
+        store.dict_get_scoped(
+            dict_name,
+            attr_name,
+            dict_key,
+            ctx.caller_tenant.as_deref(),
+            ctx.is_admin,
+        )
+    } else if let Some(ref scope) = ctx.dict_access {
+        store.dict_get_authorized(dict_name, attr_name, dict_key, scope)
+    } else if !ctx.is_superuser {
+        Err(DbError::PermissionDenied(format!(
+            "permission denied on dictionary '{dict_name}'"
+        )))
+    } else {
+        store.dict_get_scoped(dict_name, attr_name, dict_key, None, true)
+    };
+    if let Err(DbError::PermissionDenied(ref msg)) = res {
+        if enforce_lvl2 {
+            ctx.record_eval_error(DbError::PermissionDenied(msg.clone()));
+        } else {
+            let _ = ctx.permission_error.set(msg.clone());
+        }
+    }
+    res
 }
 
 fn resolve_caller_identity(db: &TrajectDb, active_role: Option<&str>) -> Result<CallerIdentity> {
@@ -18092,7 +20648,11 @@ fn inspect_expr_for_fast_path(
                     | "ARG_MAX_MERGE"
                     | "ARGMINMERGE"
                     | "ARG_MIN_MERGE"
-            ) || (name == "INTERVAL" && !args.iter().all(expr_is_pure_vec_const))
+            ) || (name == "DICTGETORNULL"
+                && crate::cluster::apply_level::apply_semantics_at_least(
+                    crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+                ))
+                || (name == "INTERVAL" && !args.iter().all(expr_is_pure_vec_const))
                 || (name == "TOSTARTOFINTERVAL"
                     && (args.len() < 2 || !expr_is_pure_vec_const(&args[1])))
             {
@@ -22261,6 +24821,7 @@ fn select_has_row_multiplying_func(stmt: &SelectStmt) -> bool {
 /// flat `SelectStmt` whenever `inner` is a pure projection/filter/join (no GROUP BY, aggregates,
 /// DISTINCT, LIMIT/OFFSET, HAVING, window functions, set ops, CTEs, or derived column aliases).
 fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
+    let legacy_apply = crate::storage::custom_tables::ct_int_expr_legacy();
     if !stmt.joins.is_empty()
         || !stmt.array_joins.is_empty()
         || !stmt.from_column_aliases.is_empty()
@@ -22269,10 +24830,10 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
         || stmt.time_travel.is_some()
         || stmt.branch.is_some()
         || !stmt.ctes.is_empty()
-        || stmt
-            .projections
-            .iter()
-            .any(|p| matches!(p, SelectItem::Wildcard))
+        || stmt.projections.iter().any(|p| match p {
+            SelectItem::Wildcard => true,
+            SelectItem::Expr { expr, .. } => !legacy_apply && is_wildcard_expr(expr),
+        })
     {
         return false;
     }
@@ -22324,7 +24885,8 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
         let SelectItem::Expr { expr, alias } = p else {
             return false;
         };
-        if expr_contains_agg(expr)
+        if (!legacy_apply && is_wildcard_expr(expr))
+            || expr_contains_agg(expr)
             || expr_contains_subquery_or_volatile(expr)
             || (!crate::cluster::apply_level::replicated_apply_below(
                 crate::cluster::apply_level::LEVEL_ARRAY_JOIN_DERIVED_NO_MERGE,
@@ -29201,9 +31763,10 @@ fn numeric_operand(expr: &Expr, numeric_col: &dyn Fn(&str) -> bool) -> bool {
         } => true,
         Expr::Cast { target_type, .. } => numeric_type_name(target_type),
         Expr::Function { .. } => matches!(
-            infer_expr_ch_type(expr, &|c| {
+            infer_expr_ch_type_legacy(expr, &|c| {
                 (!is_timestamp_col_name(c) && numeric_col(c)).then(|| "Int64".into())
-            }).as_deref(),
+            })
+            .as_deref(),
             Some("Int64" | "UInt64" | "Float64")
         ),
         _ => false,
@@ -29387,6 +31950,10 @@ fn execute_select_leaf_inner(
     }
 
     let caller_id = resolve_caller_identity(db, active_role)?;
+    let dict_access = db.dict_read_scope(active_role, caller_id.tenant_scope.clone())?;
+    if let Some(ref scope) = dict_access {
+        authorize_select_dict_reads(db, &stmt, scope)?;
+    }
     let extras = Some(Box::new(EvalContextExtras {
         active_database: qctx.active_database.clone(),
         active_actor: qctx.active_actor.clone(),
@@ -29399,6 +31966,8 @@ fn execute_select_leaf_inner(
         dictionaries: Some(Arc::clone(db.dictionaries())),
         caller_tenant: caller_id.tenant_scope.clone(),
         is_admin: caller_id.is_admin,
+        is_superuser: caller_id.is_superuser,
+        dict_access,
         db: Some(db.clone()),
         active_role: active_role.map(str::to_string),
         extras,
@@ -30006,6 +32575,33 @@ fn execute_select_leaf_inner(
         },
         _ => false,
     });
+    // Keep replicated-apply `TRAJECTORY` reads (both policy-free and RLS-scoped) identical to
+    // earlier releases below `LEVEL_TRAJECTORY_PREFILTER_ORDER` so every replica observes the same
+    // pruning, fast-path, visibility, and memory-charge behaviour during a mixed-version window.
+    let legacy_traj_eval = trajectory_prefilter_legacy();
+    let traj_rls_policies: &[RlsPolicy] = if legacy_traj_eval {
+        &[]
+    } else {
+        &span_rls_policies
+    };
+    let traj_rls_fast_ok = legacy_traj_eval
+        || all_hints.trajectory_patterns.is_empty()
+        || span_rls_policies.is_empty()
+        || (!guard.columnar.segments.iter().any(|seg| {
+            seg.attrs_may_require_hydration()
+                && span_rls_policies
+                    .iter()
+                    .any(|p| seg_attr_unindexed(seg, &p.filter_column.to_ascii_lowercase()))
+        }) && !span_rls_policies.iter().any(|p| {
+            let col_raw = p.filter_column.trim();
+            let col_low = col_raw.to_ascii_lowercase();
+            col_raw != col_low
+                || col_low == "conversation_id"
+                || guard.memtable_has_cdc_attr_key(&col_low)
+                || span_extensions
+                    .iter()
+                    .any(|ext| ext.name.eq_ignore_ascii_case(&col_low))
+        }));
     let use_span_fast_path = raw_fast
         && non_main_branch.is_none()
         && !has_rrf
@@ -30022,6 +32618,7 @@ fn execute_select_leaf_inner(
         && !stmt.with_rollup
         && !stmt_has_window(&stmt)
         && rls_fast_compatible
+        && traj_rls_fast_ok
         && ctx.exists_flags.is_empty();
     let mut stmt = stmt;
     if use_span_fast_path && !rls_policies.is_empty() {
@@ -30292,6 +32889,7 @@ fn execute_select_leaf_inner(
         } else {
             0
         };
+        let span_seg_prune = all_hints.trajectory_patterns.is_empty() || legacy_traj_eval;
         let mut matching_segs: Vec<Arc<ColumnarSegment>> = if stmt_uses_bm25 {
             for seg in &g.columnar.segments {
                 seg.verify_legacy_crc()?;
@@ -30301,7 +32899,7 @@ fn execute_select_leaf_inner(
             let mut kept = Vec::with_capacity(g.columnar.segments.len());
             for seg in &g.columnar.segments {
                 seg.verify_legacy_crc()?;
-                if segment_may_match(&seg.zonemap, &plan.hints, true) {
+                if segment_may_match(&seg.zonemap, &plan.hints, span_seg_prune) {
                     kept.push(seg.clone());
                 }
             }
@@ -30430,34 +33028,48 @@ fn execute_select_leaf_inner(
         // Fast-path skip: pure aggregations like `SELECT count(), uniq(trace_id) FROM spans`
         // produce identical results whether raw IDs are present or not -> skip `confirm_raw_id_active`
         // (avoids touching `SA02` `shredded_attrs` completely on `Q1`!).
+        let mut fast_traj_fallback = false;
         if !all_hints.trajectory_patterns.is_empty() && !is_lww_now {
-            evaluate_trajectory_patterns_columnar(
+            if evaluate_trajectory_patterns_columnar(
                 &all_hints.trajectory_patterns,
                 &matching_segs,
                 &memtable_snap,
+                traj_rls_policies,
+                &span_extensions,
                 stmt.where_clause.as_ref(),
                 &plan.hints,
                 &mut ctx,
                 qctx,
-            )?;
+                !legacy_traj_eval,
+            )? {
+                if !stmt_uses_bm25 && !span_seg_prune {
+                    matching_segs.retain(|seg| segment_may_match(&seg.zonemap, &plan.hints, true));
+                    plan.segments_scanned = matching_segs.len();
+                    plan.segments_pruned = plan.segments_total.saturating_sub(matching_segs.len());
+                }
+            } else if !legacy_traj_eval {
+                fast_traj_fallback = true;
+            }
         }
         // Hoist `.tidx` FST candidate pruning above ALL vectorized agg & scan paths (when `!is_lww_now`)
         // so `raw_id_agg_direct`, `stmt_raw_id_vec_agg_eligible`, `raw_id_scan_eligible`, and non-raw-ID
         // paths all share ONE zero-duplicate FST pass!
-        let fst_plan = if !is_lww_now && !stmt_uses_bm25 {
+        let fst_plan = if !is_lww_now && !fast_traj_fallback && !stmt_uses_bm25 {
             extract_fst_where_plan(stmt.where_clause.as_ref())
         } else {
             FstPushdownPlan::default()
         };
-        let (fst_cand_map, fst_verified_cache) = if !is_lww_now && !stmt_uses_bm25 {
-            prune_segments_with_fst_verified(&mut matching_segs, &fst_plan, &mut plan, qctx)?
-        } else {
-            (HashMap::new(), FstVerifiedCache::default())
-        };
+        let (fst_cand_map, fst_verified_cache) =
+            if !is_lww_now && !fast_traj_fallback && !stmt_uses_bm25 {
+                prune_segments_with_fst_verified(&mut matching_segs, &fst_plan, &mut plan, qctx)?
+            } else {
+                (HashMap::new(), FstVerifiedCache::default())
+            };
 
         // Only rank here when every other predicate (including injected RLS)
         // is exact on the projected columns. Otherwise use the live row snapshot.
         if !is_lww_now
+            && !fast_traj_fallback
             && !needs_raw_id
             && let Some(rank) = &mut ranking
             && rank.try_columnar(
@@ -30472,6 +33084,7 @@ fn execute_select_leaf_inner(
         }
         let raw_id_agg_direct = ranking.is_none()
             && !is_lww_now
+            && !fast_traj_fallback
             && needs_raw_id
             && !stmt.distinct
             && stmt.limit_by.is_none()
@@ -30505,6 +33118,7 @@ fn execute_select_leaf_inner(
         }
         let is_raw_id_now = ranking.is_none()
             && !is_lww_now
+            && !fast_traj_fallback
             && needs_raw_id
             && confirm_raw_id_active(
                 &matching_segs,
@@ -30567,6 +33181,12 @@ fn execute_select_leaf_inner(
                     let _ = crate::engine::hydrate_attr_value(cell, &merkle_handle_fast)?;
                 }
             }
+            if crate::cluster::apply_level::apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+            ) && let Some(msg) = ctx.permission_error.get()
+            {
+                return Err(DbError::PermissionDenied(msg.clone()));
+            }
             return Ok(scan_res);
         }
         let needs_payload_fallback = stream_array_agg
@@ -30616,7 +33236,7 @@ fn execute_select_leaf_inner(
         {
             return Ok(agg_res);
         }
-        if is_lww_now || is_raw_id_now || ranking.is_some() {
+        if is_lww_now || fast_traj_fallback || is_raw_id_now || ranking.is_some() {
             // Read-time LWW active OR lossless non-canonical raw IDs (`__trajectdb_raw_*`) present:
             // route into full span path so LWW dedup + exact display_span_id()/display_trace_id()
             // and collision-proof exact WHERE matching are guaranteed!
@@ -30699,6 +33319,12 @@ fn execute_select_leaf_inner(
                 for cell in row.iter_mut() {
                     let _ = crate::engine::hydrate_attr_value(cell, &merkle_handle_fast)?;
                 }
+            }
+            if crate::cluster::apply_level::apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+            ) && let Some(msg) = ctx.permission_error.get()
+            {
+                return Err(DbError::PermissionDenied(msg.clone()));
             }
             return Ok(scan_res);
         }
@@ -30845,6 +33471,9 @@ fn execute_select_leaf_inner(
     let policy_needs_payload = rls_policies.iter().any(|p| {
         expr_needs_payload_hydration(&Expr::Column(p.filter_column.clone()))
     });
+    let span_policy_needs_payload = span_rls_policies.iter().any(|p| {
+        expr_needs_payload_hydration(&Expr::Column(p.filter_column.clone()))
+    });
 
     // Standard full-row / multi-granularity path:
     // Snapshot segments + memtable (+ scores if needed) and DROP `guard` BEFORE scanning `.tseg` files!
@@ -30895,12 +33524,18 @@ fn execute_select_leaf_inner(
             Vec::new()
         };
 
-        let fst_plan = if is_span_table && stmt.joins.is_empty() && !stmt_uses_bm25 {
+        let fst_plan = if is_span_table
+            && stmt.joins.is_empty()
+            && !stmt_uses_bm25
+            && (all_hints.trajectory_patterns.is_empty() || legacy_traj_eval)
+        {
             extract_fst_where_plan_excluding(stmt.where_clause.as_ref(), &no_prefilter_ext_cols)
         } else {
             FstPushdownPlan::default()
         };
-        let (time_min_ns, time_max_ns) = if stmt_uses_bm25 {
+        let (time_min_ns, time_max_ns) = if stmt_uses_bm25
+            || (!all_hints.trajectory_patterns.is_empty() && !legacy_traj_eval)
+        {
             (None, None)
         } else {
             extract_time_bounds_ns(stmt.where_clause.as_ref(), &plan.hints)
@@ -31207,6 +33842,8 @@ fn execute_select_leaf_inner(
                 ) && !span_rls_policies.is_empty()
                     && needs_scores_for_entity;
 
+                let span_seg_prune = is_span_table
+                    && (all_hints.trajectory_patterns.is_empty() || legacy_traj_eval);
                 let mut matching_segs: Vec<Arc<ColumnarSegment>> = {
                     let mut kept = Vec::with_capacity(g.columnar.segments.len());
                     for seg in &g.columnar.segments {
@@ -31231,7 +33868,7 @@ fn execute_select_leaf_inner(
                                 .as_ref()
                                 .is_none_or(|tid| seg.zonemap.may_match_trace(tid))
                         } else {
-                            segment_may_match(&seg.zonemap, &plan.hints, is_span_table)
+                            segment_may_match(&seg.zonemap, &plan.hints, span_seg_prune)
                         };
                         if keep {
                             kept.push(seg.clone());
@@ -31340,42 +33977,63 @@ fn execute_select_leaf_inner(
             };
         let merkle_handle = merkle_handle_opt.as_ref().unwrap();
 
-        // Row-ID-aligned `.tidx` FST inverted index pushdown for `FROM spans` (`SEARCH_TEXT`,
-        // `ANY_ATTR_CONTAINS`, `CONTAINS`, `ILIKE`, `positionCaseInsensitive(...) > 0`, `OR` chains, `~*`)!
-        // Skips zero-hit segments with ZERO `.tseg`/Merkle I/O and seeks ONLY candidate `row_idx: u32`s.
-        // Bypassed when read-time LWW is active so tombstones/newer versions cannot be pruned out.
-        let fst_plan = if is_span_table && stmt.joins.is_empty() && !lww_active && !stmt_uses_bm25 {
-            extract_fst_where_plan_excluding(stmt.where_clause.as_ref(), &no_prefilter_ext_cols)
+        let (mut fst_cand_map, mut fst_part_map) = if legacy_traj_eval {
+            let fst_plan =
+                if is_span_table && stmt.joins.is_empty() && !lww_active && !stmt_uses_bm25 {
+                    extract_fst_where_plan_excluding(
+                        stmt.where_clause.as_ref(),
+                        &no_prefilter_ext_cols,
+                    )
+                } else {
+                    FstPushdownPlan::default()
+                };
+            prune_segments_with_fst_partitioned(&mut matching_segs, &fst_plan, &mut plan, qctx)?
         } else {
-            FstPushdownPlan::default()
+            (HashMap::new(), HashMap::new())
         };
-        let (fst_cand_map, fst_part_map) =
-            prune_segments_with_fst_partitioned(&mut matching_segs, &fst_plan, &mut plan, qctx)?;
 
-        // Wave-2: ALWAYS run parallel `LightTrajSpan` columnar trajectory matcher FIRST (BEFORE entity
-        // rollup or span decoding!), short-circuit immediately on empty intersection, and push matching
-        // `trace_id IN (<tids>)` straight into `matching_segs` Bloom pruning + `try_vectorized_entity_rollup`!
+        // Wave-2: ALWAYS run parallel `LightTrajSpan` columnar trajectory matcher FIRST (BEFORE FST
+        // pruning, entity rollup, or span decoding!), short-circuit immediately on empty intersection,
+        // and push matching `trace_id IN (<tids>)` straight into `matching_segs` Bloom pruning +
+        // `try_vectorized_entity_rollup`!
         if !all_hints.trajectory_patterns.is_empty()
             && !lww_active
+            && (legacy_traj_eval || non_main_branch.is_none())
             && all_hints
                 .trajectory_patterns
                 .iter()
                 .any(|p| !ctx.trajectory_traces.contains_key(p))
         {
-            evaluate_trajectory_patterns_columnar(
+            let _ = evaluate_trajectory_patterns_columnar(
                 &all_hints.trajectory_patterns,
                 &matching_segs,
                 &memtable_snap,
+                traj_rls_policies,
+                &span_extensions,
                 stmt.where_clause.as_ref(),
                 &plan.hints,
                 &mut ctx,
                 qctx,
+                !legacy_traj_eval,
             )?;
         }
         let traj_ready = all_hints
             .trajectory_patterns
             .iter()
             .all(|p| ctx.trajectory_traces.contains_key(p));
+        let traj_filter_ready = traj_ready || legacy_traj_eval;
+
+        if !legacy_traj_eval
+            && traj_ready
+            && !all_hints.trajectory_patterns.is_empty()
+            && is_span_table
+            && !stmt_uses_bm25
+            && !lww_active
+        {
+            matching_segs.retain(|seg| segment_may_match(&seg.zonemap, &plan.hints, true));
+            plan.segments_scanned = matching_segs.len();
+            plan.segments_pruned = plan.segments_total.saturating_sub(matching_segs.len());
+        }
 
         let conj_traj_tids: Option<HashSet<TraceId>> = if traj_ready
             && !all_hints.trajectory_patterns.is_empty()
@@ -31404,7 +34062,28 @@ fn execute_select_leaf_inner(
             plan.segments_pruned = plan.segments_total.saturating_sub(matching_segs.len());
         }
 
+        // Row-ID-aligned `.tidx` FST inverted index pushdown for `FROM spans` (`SEARCH_TEXT`,
+        // `ANY_ATTR_CONTAINS`, `CONTAINS`, `ILIKE`, `positionCaseInsensitive(...) > 0`, `OR` chains, `~*`)!
+        // Skips zero-hit segments with ZERO `.tseg`/Merkle I/O and seeks ONLY candidate `row_idx: u32`s.
+        // Bypassed when read-time LWW is active or trajectory matching is still deferred so sibling
+        // spans in the same trace cannot be pruned out before trajectory evaluation.
+        if !legacy_traj_eval {
+            let fst_plan = if is_span_table
+                && stmt.joins.is_empty()
+                && !lww_active
+                && !stmt_uses_bm25
+                && traj_ready
+            {
+                extract_fst_where_plan_excluding(stmt.where_clause.as_ref(), &no_prefilter_ext_cols)
+            } else {
+                FstPushdownPlan::default()
+            };
+            (fst_cand_map, fst_part_map) =
+                prune_segments_with_fst_partitioned(&mut matching_segs, &fst_plan, &mut plan, qctx)?;
+        }
+
         if entity_fast_eligible
+            && traj_filter_ready
             && let Some(ent_res) = try_vectorized_entity_rollup(
                 &stmt,
                 &matching_segs,
@@ -32775,6 +35454,7 @@ fn execute_select_leaf_inner(
             && ranking.is_none()
             && qctx.exclude_migrated_ring.is_none()
             && !lww_active
+            && traj_filter_ready
             && stmt.joins.len() == 1
             && matches!(stmt.joins[0].table, TableRef::Spans)
             && matches!(stmt.joins[0].kind, JoinKind::Inner)
@@ -32802,6 +35482,7 @@ fn execute_select_leaf_inner(
             && ranking.is_none()
             && qctx.exclude_migrated_ring.is_none()
             && !lww_active
+            && traj_filter_ready
             && !stmt.joins.is_empty()
             && rls_policies.is_empty()
             && stmt.from_alias.is_some()
@@ -32826,7 +35507,7 @@ fn execute_select_leaf_inner(
             // `trace_id IN`, `start_time`, `attributes.<k>`, etc.) BEFORE `Span::decode_bin` whenever
             // `!lww_active && is_span_table && !stmt_uses_bm25` so 0..50 matching spans NEVER decode all 221k spans!
             let mut fb_filter_attrs: Vec<String> = Vec::new();
-            let fb_where_owned: Option<Expr> = if non_main_branch.is_none() && is_span_table && !lww_active && !stmt_uses_bm25 {
+            let fb_where_owned: Option<Expr> = if non_main_branch.is_none() && is_span_table && !lww_active && !stmt_uses_bm25 && traj_filter_ready {
                 if stmt.joins.is_empty() {
                     stmt.where_clause.clone()
                 } else if stmt
@@ -32839,15 +35520,34 @@ fn execute_select_leaf_inner(
                 } else {
                     None
                 }
+                } else {
+                    None
+                };
+            let fb_vec_pred = if fb_where_owned.is_some() {
+                extract_pushable_vec_pred_excluding(
+                    fb_where_owned.as_ref(),
+                    &mut fb_filter_attrs,
+                    Some(&ctx),
+                    &no_prefilter_ext_cols,
+                )
+            } else if is_span_table
+                && !lww_active
+                && !stmt_uses_bm25
+                && !traj_filter_ready
+                && !legacy_traj_eval
+                && stmt.joins.is_empty()
+                && no_prefilter_ext_cols.is_empty()
+            {
+                build_trajectory_prefilter(
+                    stmt.where_clause.as_ref(),
+                    &plan.hints,
+                    &mut fb_filter_attrs,
+                    &ctx,
+                )
+                .filter(|p| !vec_pred_references_col(p, "conversation_id"))
             } else {
                 None
             };
-            let fb_vec_pred = extract_pushable_vec_pred_excluding(
-                fb_where_owned.as_ref(),
-                &mut fb_filter_attrs,
-                Some(&ctx),
-                &no_prefilter_ext_cols,
-            );
             let mut fb_filter_mask = crate::storage::columnar_seg::ColMask::default();
             if let Some(ref vp) = fb_vec_pred {
                 collect_vec_pred_col_mask(vp, &mut fb_filter_mask);
@@ -32873,6 +35573,7 @@ fn execute_select_leaf_inner(
                 && stmt.joins.is_empty()
                 && stmt.array_joins.is_empty()
                 && !stmt_uses_bm25
+                && traj_filter_ready
             {
                 extract_core_span_pre_where(
                     stmt.where_clause.as_ref(),
@@ -33007,7 +35708,11 @@ fn execute_select_leaf_inner(
                         |rg| {
                             lww_active
                                 || stmt_uses_bm25
-                                || row_group_may_match(rg, &plan.hints, is_span_table)
+                                || row_group_may_match(
+                                    rg,
+                                    &plan.hints,
+                                    is_span_table && traj_filter_ready,
+                                )
                         },
                         |batch| {
                             qctx.check()?;
@@ -33119,14 +35824,28 @@ fn execute_select_leaf_inner(
         );
     if derived_span_rollup_rls {
         let mut invisible_traces: HashSet<TraceId> = HashSet::new();
-        loaded_spans.retain(|sp| {
-            let row = span_to_row(sp);
-            let ok = row_satisfies_rls(&row, &span_rls_policies);
-            if !ok {
+        let mut kept: Vec<Span> = Vec::with_capacity(loaded_spans.len());
+        for mut sp in loaded_spans {
+            if !legacy_traj_eval {
+                let defer_policy = span_policy_needs_payload
+                    || deferred_policy_value(&sp, &span_rls_policies, &span_extensions);
+                if defer_policy
+                    && let Some(ref mh) = merkle_handle_opt
+                {
+                    let hbytes = crate::engine::hydrate_span_with_handle(&mut sp, mh)?;
+                    if hbytes > 0 {
+                        qctx.reserve_memory(hbytes)?;
+                    }
+                }
+            }
+            let row = span_to_row(&sp);
+            if row_satisfies_rls(&row, &span_rls_policies) {
+                kept.push(sp);
+            } else {
                 invisible_traces.insert(sp.trace_id);
             }
-            ok
-        });
+        }
+        loaded_spans = kept;
         if let Some(ref mut sc_list) = preloaded_scores {
             let allowed_traces: HashSet<TraceId> =
                 loaded_spans.iter().map(|s| s.trace_id).collect();
@@ -33152,7 +35871,57 @@ fn execute_select_leaf_inner(
             .cloned()
             .collect();
         if !missing.is_empty() {
-            evaluate_trajectory_patterns_over_spans(&missing, &loaded_spans, &mut ctx)?;
+            if !legacy_traj_eval {
+                let mut traj_prefilter_attrs: Vec<String> = Vec::new();
+                let traj_prefilter = build_trajectory_prefilter(
+                    stmt.where_clause.as_ref(),
+                    &plan.hints,
+                    &mut traj_prefilter_attrs,
+                    &ctx,
+                );
+                let check_span_rls = !derived_span_rollup_rls && !span_rls_policies.is_empty();
+                let needs_attr_hydrate = |sp: &Span| -> bool {
+                    traj_prefilter_attrs.iter().any(|k| {
+                        sp.attributes
+                            .get(k)
+                            .and_then(JsonValue::as_str)
+                            .is_some_and(|v| {
+                                v.starts_with(crate::engine::ATTR_CDC_STR_PREFIX)
+                                    || v.starts_with(crate::engine::ATTR_CDC_JSON_PREFIX)
+                            })
+                    })
+                };
+                if let Some(ref mh) = merkle_handle_opt {
+                    for sp in &mut loaded_spans {
+                        let hydrate_for_rls = check_span_rls
+                            && (span_policy_needs_payload
+                                || deferred_policy_value(sp, &span_rls_policies, &span_extensions));
+                        if hydrate_for_rls || needs_attr_hydrate(sp) {
+                            let hbytes = crate::engine::hydrate_span_with_handle(sp, mh)?;
+                            if hbytes > 0 {
+                                qctx.reserve_memory(hbytes)?;
+                            }
+                        }
+                    }
+                }
+                let visible_spans: Vec<&Span> = loaded_spans
+                    .iter()
+                    .filter(|sp| {
+                        let rls_ok = !check_span_rls || {
+                            let row = span_to_row_with_exts(sp, &span_extensions);
+                            row_satisfies_rls(&row, &span_rls_policies)
+                        };
+                        rls_ok
+                            && traj_prefilter
+                                .as_ref()
+                                .is_none_or(|p| eval_vec_pred_span(p, sp))
+                    })
+                    .collect();
+                evaluate_trajectory_patterns_over_spans(&missing, &visible_spans, &mut ctx)?;
+            } else {
+                let all_refs: Vec<&Span> = loaded_spans.iter().collect();
+                evaluate_trajectory_patterns_over_spans(&missing, &all_refs, &mut ctx)?;
+            }
         }
     }
 
@@ -34878,6 +37647,7 @@ fn execute_select_leaf_inner(
                             apply_final,
                             fast_preds_slice,
                             &stmt,
+                            &ctx,
                             qctx,
                             start,
                         )? {
@@ -40514,7 +43284,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                         _ => None,
                     };
                     // A replicated entry applies with the names earlier versions returned.
-                    if crate::engine::in_replicated_apply() {
+                    if crate::storage::custom_tables::ct_int_expr_legacy() {
                         return legacy;
                     }
                     // Span columns report the type Native TCP and HTTP declare for them
@@ -40548,7 +43318,12 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                         };
                         return JsonValue::String(ty.to_string());
                     }
-                    if let Some(inferred) = infer_expr_ch_type(arg, &col_type_lookup) {
+                    let inferred = if crate::storage::custom_tables::ct_int_expr_legacy() {
+                        infer_expr_ch_type_legacy(arg, &col_type_lookup)
+                    } else {
+                        infer_expr_ch_type_for_name(arg, &col_type_lookup)
+                    };
+                    if let Some(inferred) = inferred {
                         return JsonValue::String(inferred);
                     }
                 }
@@ -42470,19 +45245,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let dict_name = format_cell(&eval_expr(d_arg, row, ctx));
                 let key_val = eval_expr(k_arg, row, ctx);
                 let dict_key = json_to_dict_key(&key_val);
-                let has = match store.dict_has_scoped(
-                    &dict_name,
-                    &dict_key,
-                    ctx.caller_tenant.as_deref(),
-                    ctx.is_admin,
-                ) {
-                    Ok(v) => v,
-                    Err(DbError::PermissionDenied(msg)) => {
-                        let _ = ctx.permission_error.set(msg);
-                        false
-                    }
-                    Err(_) => false,
-                };
+                let has = eval_dict_has_lookup(store, &dict_name, &dict_key, ctx);
                 JsonValue::Int(if has { 1 } else { 0 })
             }
             "DICTGET"
@@ -42505,13 +45268,8 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let attr_name = format_cell(&eval_expr(a_arg, row, ctx));
                 let key_val = eval_expr(k_arg, row, ctx);
                 let dict_key = json_to_dict_key(&key_val);
-                let raw = match store.dict_get_scoped(
-                    &dict_name,
-                    &attr_name,
-                    &dict_key,
-                    ctx.caller_tenant.as_deref(),
-                    ctx.is_admin,
-                ) {
+                let raw = match eval_dict_get_lookup(store, &dict_name, &attr_name, &dict_key, ctx)
+                {
                     Ok(Some(dv)) => dv.to_json(),
                     Ok(None) => store
                         .get_dictionary(&dict_name)
@@ -42524,10 +45282,6 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                                 .map(|a| a.default_value.to_json())
                         })
                         .unwrap_or(JsonValue::Null),
-                    Err(DbError::PermissionDenied(msg)) => {
-                        let _ = ctx.permission_error.set(msg);
-                        JsonValue::Null
-                    }
                     Err(_) => JsonValue::Null,
                 };
                 coerce_dict_get_result(name.as_str(), raw)
@@ -42550,19 +45304,11 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let attr_name = format_cell(&eval_expr(a_arg, row, ctx));
                 let key_val = eval_expr(k_arg, row, ctx);
                 let dict_key = json_to_dict_key(&key_val);
-                let raw = match store.dict_get_scoped(
-                    &dict_name,
-                    &attr_name,
-                    &dict_key,
-                    ctx.caller_tenant.as_deref(),
-                    ctx.is_admin,
-                ) {
+                let raw = match eval_dict_get_lookup(store, &dict_name, &attr_name, &dict_key, ctx)
+                {
                     Ok(Some(dv)) => dv.to_json(),
                     Ok(None) => eval_expr(def_arg, row, ctx),
-                    Err(DbError::PermissionDenied(msg)) => {
-                        let _ = ctx.permission_error.set(msg);
-                        JsonValue::Null
-                    }
+                    Err(DbError::PermissionDenied(_)) => JsonValue::Null,
                     Err(_) => eval_expr(def_arg, row, ctx),
                 };
                 coerce_dict_get_result(name.as_str(), raw)
@@ -42577,20 +45323,9 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let attr_name = format_cell(&eval_expr(a_arg, row, ctx));
                 let key_val = eval_expr(k_arg, row, ctx);
                 let dict_key = json_to_dict_key(&key_val);
-                match store.dict_get_scoped(
-                    &dict_name,
-                    &attr_name,
-                    &dict_key,
-                    ctx.caller_tenant.as_deref(),
-                    ctx.is_admin,
-                ) {
+                match eval_dict_get_lookup(store, &dict_name, &attr_name, &dict_key, ctx) {
                     Ok(Some(dv)) => dv.to_json(),
-                    Ok(None) => JsonValue::Null,
-                    Err(DbError::PermissionDenied(msg)) => {
-                        let _ = ctx.permission_error.set(msg);
-                        JsonValue::Null
-                    }
-                    Err(_) => JsonValue::Null,
+                    Ok(None) | Err(_) => JsonValue::Null,
                 }
             }
             "__IN_EXPR_LIST__" | "__NOT_IN_EXPR_LIST__" => {
@@ -42945,6 +45680,22 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     eval_thread_charged().saturating_sub(mark),
                 );
                 if ctx.has_eval_error() || !ctx.check_limits() {
+                    return JsonValue::Null;
+                }
+                let expected_len = arrs[0].len();
+                if !crate::storage::custom_tables::ct_int_expr_legacy()
+                    && let Some((idx, bad)) = arrs
+                        .iter()
+                        .enumerate()
+                        .skip(1)
+                        .find(|(_, a)| a.len() != expected_len)
+                {
+                    ctx.record_eval_error(DbError::InvalidArgument(format!(
+                        "SIZES_OF_ARRAYS_DONT_MATCH: The argument {} of function arrayZip has different array size ({} != {})",
+                        idx + 1,
+                        bad.len(),
+                        expected_len,
+                    )));
                     return JsonValue::Array(Vec::new());
                 }
                 let min_len = arrs.iter().map(|a| a.len()).min().unwrap_or(0);
@@ -43726,7 +46477,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let (path_slice, target_ty) = if !is_raw && args.len() >= 2 {
                     let ty = format_cell(&eval_expr(args.last().unwrap(), row, ctx))
                         .trim()
-                        .to_ascii_uppercase();
+                        .to_string();
                     (&args[1..args.len() - 1], Some(ty))
                 } else {
                     (&args[1..], None)
@@ -43743,21 +46494,26 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 } else {
                     resolve_json_doc_and_path(&doc, &path_args)
                 };
+                let legacy_apply = crate::storage::custom_tables::ct_int_expr_legacy();
                 match target {
-                    Some(JsonValue::Object(map)) => JsonValue::Array(
-                        map.into_iter()
-                            .map(|(k, v)| {
-                                let out_v = if is_raw {
-                                    JsonValue::String(v.to_canonical_string())
-                                } else if let Some(ref ty) = target_ty {
-                                    coerce_json_value_to_ch_type(v, ty)
+                    Some(JsonValue::Object(map)) => {
+                        let mut pairs = Vec::with_capacity(map.len());
+                        for (k, v) in map {
+                            let out_v = if is_raw {
+                                JsonValue::String(v.to_canonical_string())
+                            } else if let Some(ref ty) = target_ty {
+                                if legacy_apply {
+                                    coerce_json_value_to_ch_type(v, &ty.to_ascii_uppercase())
                                 } else {
-                                    v
-                                };
-                                JsonValue::Array(vec![JsonValue::String(k), out_v])
-                            })
-                            .collect(),
-                    ),
+                                    coerce_json_kv_value_to_ch_type(v, ty, 0)
+                                }
+                            } else {
+                                v
+                            };
+                            pairs.push(JsonValue::Array(vec![JsonValue::String(k), out_v]));
+                        }
+                        JsonValue::Array(pairs)
+                    }
                     _ => JsonValue::Array(Vec::new()),
                 }
             }
@@ -44855,6 +47611,170 @@ fn coerce_json_value_to_ch_type(val: JsonValue, type_str: &str) -> JsonValue {
                 .map(JsonValue::Float)
                 .unwrap_or(JsonValue::Null)
         }
+        "BOOL" | "BOOLEAN" => JsonValue::Bool(json_truthy(&val)),
+        _ => val,
+    }
+}
+
+/// Coerce a JSON object value for `JSONExtractKeysAndValues` so emitted values strictly match the
+/// announced ClickHouse value type: `Nullable(T)` emits `NULL` when conversion fails or the JSON
+/// field is `null`, whereas non-nullable `T` emits ClickHouse's default value (`0`, `0.0`, `""`,
+/// `false`, `[]`, `{}`, or a default-filled tuple). Named `Tuple(...)` fields are looked up by
+/// name; unnamed (or mixed) `Tuple(...)` types fill elements positionally from the object's values
+/// (`JsonValue::Object` is a `BTreeMap`, so iteration order is sorted by key).
+fn coerce_json_kv_value_to_ch_type(
+    val: JsonValue,
+    type_str: &str,
+    depth: usize,
+) -> JsonValue {
+    if depth >= MAX_CH_TYPE_DEPTH {
+        return val;
+    }
+    let (inner_raw, is_nullable) = unwrap_ch_type_wrappers(type_str);
+    let inner_norm: String = inner_raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_uppercase();
+
+    if let Some(elem_ty) = strip_ch_type_wrapper(inner_raw, "Array") {
+        return match val {
+            JsonValue::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(coerce_json_kv_value_to_ch_type(item, elem_ty, depth + 1));
+                }
+                JsonValue::Array(out)
+            }
+            JsonValue::Null if is_nullable => JsonValue::Null,
+            _ => JsonValue::Array(Vec::new()),
+        };
+    }
+    if let Some(map_inner) = strip_ch_type_wrapper(inner_raw, "Map") {
+        let parts = split_ch_type_top_level_commas(map_inner);
+        let val_ty = parts.get(1).copied().unwrap_or("String");
+        return match val {
+            JsonValue::Object(map) => {
+                let mut out = BTreeMap::new();
+                for (k, v) in map {
+                    out.insert(k, coerce_json_kv_value_to_ch_type(v, val_ty, depth + 1));
+                }
+                JsonValue::Object(out)
+            }
+            JsonValue::Null if is_nullable => JsonValue::Null,
+            _ => JsonValue::Object(BTreeMap::new()),
+        };
+    }
+    if let Some(tuple_inner) = strip_ch_type_wrapper(inner_raw, "Tuple") {
+        let parts = split_ch_type_top_level_commas(tuple_inner);
+        if !parts.is_empty() && parts.len() <= 64 {
+            let mut elems = Vec::with_capacity(parts.len());
+            match val {
+                JsonValue::Array(items) => {
+                    for (idx, part) in parts.into_iter().enumerate() {
+                        let (_, elem_ty) = split_ch_named_tuple_element(part);
+                        let elem_v = items.get(idx).cloned().unwrap_or(JsonValue::Null);
+                        elems.push(coerce_json_kv_value_to_ch_type(elem_v, elem_ty, depth + 1));
+                    }
+                }
+                JsonValue::Object(map) => {
+                    let parsed_parts: Vec<(Option<String>, &str)> = parts
+                        .into_iter()
+                        .map(split_ch_named_tuple_element)
+                        .collect();
+                    if parsed_parts.iter().all(|(name, _)| name.is_some()) {
+                        for (field_name, elem_ty) in parsed_parts {
+                            let elem_v = field_name
+                                .as_deref()
+                                .and_then(|name| map.get(name))
+                                .cloned()
+                                .unwrap_or(JsonValue::Null);
+                            elems.push(coerce_json_kv_value_to_ch_type(elem_v, elem_ty, depth + 1));
+                        }
+                    } else {
+                        let mut vals = map.into_values();
+                        for (_, elem_ty) in parsed_parts {
+                            let elem_v = vals.next().unwrap_or(JsonValue::Null);
+                            elems.push(coerce_json_kv_value_to_ch_type(elem_v, elem_ty, depth + 1));
+                        }
+                    }
+                }
+                _ => {
+                    for part in parts {
+                        let (_, elem_ty) = split_ch_named_tuple_element(part);
+                        elems.push(coerce_json_kv_value_to_ch_type(
+                            JsonValue::Null,
+                            elem_ty,
+                            depth + 1,
+                        ));
+                    }
+                }
+            }
+            return JsonValue::Array(elems);
+        }
+    }
+
+    let is_str_wrapper = strip_ch_type_wrapper(inner_raw, "FixedString").is_some()
+        || strip_ch_type_wrapper(inner_raw, "VARCHAR").is_some()
+        || strip_ch_type_wrapper(inner_raw, "CHAR").is_some()
+        || strip_ch_type_wrapper(inner_raw, "CHARACTER VARYING").is_some()
+        || strip_ch_type_wrapper(inner_raw, "NVARCHAR").is_some()
+        || strip_ch_type_wrapper(inner_raw, "NCHAR").is_some()
+        || strip_ch_type_wrapper(inner_raw, "BINARY").is_some()
+        || strip_ch_type_wrapper(inner_raw, "VARBINARY").is_some();
+
+    if matches!(val, JsonValue::Null) {
+        if is_nullable {
+            return JsonValue::Null;
+        }
+        return match inner_norm.as_str() {
+            "STRING" | "TEXT" | "VARCHAR" | "CHAR" | "CHARACTER" | "CHARACTER VARYING"
+            | "NCHAR" | "NVARCHAR" | "CLOB" | "BYTEA" | "BLOB" | "BINARY" | "VARBINARY"
+            | "UUID" => JsonValue::String(String::new()),
+            "INT8" | "TINYINT" | "INT1" | "INT16" | "SMALLINT" | "INT2" | "INT32" | "INT4"
+            | "INT64" | "INT" | "INTEGER" | "BIGINT" | "UINT8" | "UINT16" | "UINT32" | "UINT64"
+            | "DATE" | "DATE32" => JsonValue::Int(0),
+            "FLOAT32" | "FLOAT4" | "REAL" | "FLOAT64" | "FLOAT8" | "FLOAT" | "DOUBLE"
+            | "DOUBLE PRECISION" | "NUMERIC" | "DECIMAL" => JsonValue::Float(0.0),
+            "BOOL" | "BOOLEAN" => JsonValue::Bool(false),
+            _ if is_str_wrapper => JsonValue::String(String::new()),
+            _ if inner_norm.starts_with("DATETIME") => JsonValue::Int(0),
+            _ => JsonValue::Null,
+        };
+    }
+    let coerce_checked_int = |min_v: i64, max_v: i64| -> JsonValue {
+        match parse_json_to_i64(&val).filter(|&i| (min_v..=max_v).contains(&i)) {
+            Some(i) => JsonValue::Int(i),
+            None if is_nullable => JsonValue::Null,
+            None => JsonValue::Int(0),
+        }
+    };
+    match inner_norm.as_str() {
+        "STRING" | "TEXT" | "VARCHAR" | "CHAR" | "CHARACTER" | "CHARACTER VARYING" | "NCHAR"
+        | "NVARCHAR" | "CLOB" | "BYTEA" | "BLOB" | "BINARY" | "VARBINARY" | "UUID" => match val {
+            JsonValue::String(s) => JsonValue::String(s),
+            other => JsonValue::String(format_cell(&other)),
+        },
+        _ if is_str_wrapper => match val {
+            JsonValue::String(s) => JsonValue::String(s),
+            other => JsonValue::String(format_cell(&other)),
+        },
+        "INT8" | "TINYINT" | "INT1" => coerce_checked_int(i64::from(i8::MIN), i64::from(i8::MAX)),
+        "INT16" | "SMALLINT" | "INT2" => {
+            coerce_checked_int(i64::from(i16::MIN), i64::from(i16::MAX))
+        }
+        "INT32" | "INT4" => coerce_checked_int(i64::from(i32::MIN), i64::from(i32::MAX)),
+        "INT64" | "INT" | "INTEGER" | "BIGINT" => coerce_checked_int(i64::MIN, i64::MAX),
+        "UINT8" => coerce_checked_int(0, i64::from(u8::MAX)),
+        "UINT16" => coerce_checked_int(0, i64::from(u16::MAX)),
+        "UINT32" => coerce_checked_int(0, i64::from(u32::MAX)),
+        "UINT64" => coerce_checked_int(0, i64::MAX),
+        "FLOAT32" | "FLOAT4" | "REAL" | "FLOAT64" | "FLOAT8" | "FLOAT" | "DOUBLE"
+        | "DOUBLE PRECISION" | "NUMERIC" | "DECIMAL" => match parse_json_to_f64(&val) {
+            Some(f) => JsonValue::Float(f),
+            None if is_nullable => JsonValue::Null,
+            None => JsonValue::Float(0.0),
+        },
         "BOOL" | "BOOLEAN" => JsonValue::Bool(json_truthy(&val)),
         _ => val,
     }
@@ -47850,7 +50770,15 @@ fn merged_type_name(arg: Option<&Expr>, value: &JsonValue) -> String {
     if let Some(Expr::Literal(Literal::Int(i))) = arg {
         return clickhouse_int_type_name(*i).into();
     }
-    if let Some(ty) = arg.and_then(|a| infer_expr_ch_type(a, &|_| None)) {
+    let legacy_apply = crate::storage::custom_tables::ct_int_expr_legacy();
+    let inferred = arg.and_then(|a| {
+        if legacy_apply {
+            infer_expr_ch_type_legacy(a, &|_| None)
+        } else {
+            infer_expr_ch_type_for_name(a, &|_| None)
+        }
+    });
+    if let Some(ty) = inferred {
         return ty;
     }
     match value {
@@ -57438,6 +60366,7 @@ fn try_custom_table_fast_agg(
     apply_final: bool,
     ct_preds: &[CtColPred],
     stmt: &SelectStmt,
+    eval_ctx: &EvalContext,
     qctx: &QueryExecutionContext,
     start: Instant,
 ) -> Result<Option<QueryResult>> {
@@ -58659,10 +61588,26 @@ fn try_custom_table_fast_agg(
                 .get_or_insert_with(|| Box::new(EvalContextExtras::default()))
                 .raw_ns_columns = Some(Arc::clone(ns_cols));
         }
-        let hav_ctx = EvalContext {
-            normalize_otel_trace_id: false,
-            extras: hav_extras,
-            ..EvalContext::default()
+        let hav_ctx = if crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+        ) {
+            EvalContext {
+                normalize_otel_trace_id: false,
+                dictionaries: eval_ctx.dictionaries.clone(),
+                caller_tenant: eval_ctx.caller_tenant.clone(),
+                is_admin: eval_ctx.is_admin,
+                is_superuser: eval_ctx.is_superuser,
+                dict_access: eval_ctx.dict_access.clone(),
+                active_role: eval_ctx.active_role.clone(),
+                extras: hav_extras,
+                ..EvalContext::default()
+            }
+        } else {
+            EvalContext {
+                normalize_otel_trace_id: false,
+                extras: hav_extras,
+                ..EvalContext::default()
+            }
         };
         let mut synth = BTreeMap::new();
         let g_names: Vec<String> = (0..group_keys.len()).map(|i| format!("__fg_{i}")).collect();
@@ -58739,10 +61684,26 @@ fn try_custom_table_fast_agg(
                 .get_or_insert_with(|| Box::new(EvalContextExtras::default()))
                 .raw_ns_columns = Some(Arc::clone(ns_cols));
         }
-        let proj_ctx = EvalContext {
-            normalize_otel_trace_id: false,
-            extras: proj_extras,
-            ..EvalContext::default()
+        let proj_ctx = if crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+        ) {
+            EvalContext {
+                normalize_otel_trace_id: false,
+                dictionaries: eval_ctx.dictionaries.clone(),
+                caller_tenant: eval_ctx.caller_tenant.clone(),
+                is_admin: eval_ctx.is_admin,
+                is_superuser: eval_ctx.is_superuser,
+                dict_access: eval_ctx.dict_access.clone(),
+                active_role: eval_ctx.active_role.clone(),
+                extras: proj_extras,
+                ..EvalContext::default()
+            }
+        } else {
+            EvalContext {
+                normalize_otel_trace_id: false,
+                extras: proj_extras,
+                ..EvalContext::default()
+            }
         };
         let g_names: Vec<String> = (0..group_keys.len()).map(|i| format!("__fg_{i}")).collect();
         let a_names: Vec<String> = (0..fast_aggs.len()).map(|i| format!("__fa_{i}")).collect();
@@ -59641,6 +62602,8 @@ fn try_custom_table_bm25_topk(
         dictionaries: ctx.dictionaries.clone(),
         caller_tenant: ctx.caller_tenant.clone(),
         is_admin: ctx.is_admin,
+        is_superuser: ctx.is_superuser,
+        dict_access: ctx.dict_access.clone(),
         permission_error: Arc::clone(&ctx.permission_error),
         eval_error: Arc::clone(&ctx.eval_error),
         eval_failed: Arc::clone(&ctx.eval_failed),
@@ -76049,20 +79012,112 @@ fn build_trajectory_prefilter(
     Some(iter.fold(first, |acc, p| VecPred::And(Box::new(acc), Box::new(p))))
 }
 
+/// Compile active span RLS policies into a strict (non-relaxable) `VecPred` for columnar
+/// trajectory matching. Returns `Some(None)` when no span RLS policies are active, `Some(Some(p))`
+/// when every policy can be enforced identically to `row_satisfies_rls` on projected columns, and
+/// `None` when trajectory evaluation must defer to the row-level RLS-filtered span path.
+fn compile_trajectory_rls_pred(
+    span_rls_policies: &[RlsPolicy],
+    span_extensions: &[BuiltinColumnExtension],
+    matching_segs: &[Arc<ColumnarSegment>],
+    memtable_snap: &[Arc<Span>],
+    rls_attrs: &mut Vec<String>,
+) -> Option<Option<VecPred>> {
+    if span_rls_policies.is_empty() {
+        return Some(None);
+    }
+    if memtable_snap
+        .iter()
+        .any(|sp| deferred_policy_value(sp, span_rls_policies, span_extensions))
+    {
+        return None;
+    }
+    let mut rls_pred: Option<VecPred> = None;
+    for pol in span_rls_policies {
+        let col_raw = pol.filter_column.trim();
+        let col_low = col_raw.to_ascii_lowercase();
+        if col_raw != col_low
+            || col_low == "conversation_id"
+            || pol.filter_value.eq_ignore_ascii_case("NULL")
+            || span_extensions
+                .iter()
+                .any(|ext| ext.name.eq_ignore_ascii_case(&col_low))
+            || (is_promoted_span_attr(&col_low)
+                && parse_comparison_number(&pol.filter_value).is_some())
+        {
+            return None;
+        }
+        let p_expr = Expr::Binary {
+            left: Box::new(Expr::Column(col_low)),
+            op: BinOp::Eq,
+            right: Box::new(Expr::Literal(Literal::Str(pol.filter_value.clone()))),
+        };
+        let vp = compile_vec_pred(&p_expr, rls_attrs, None)?;
+        rls_pred = Some(match rls_pred {
+            Some(prev) => VecPred::And(Box::new(prev), Box::new(vp)),
+            None => vp,
+        });
+    }
+    if let Some(ref rp) = rls_pred
+        && matching_segs
+            .iter()
+            .any(|seg| seg.attrs_may_require_hydration() && vec_pred_has_unindexed_attr(rp, seg))
+    {
+        return None;
+    }
+    Some(rls_pred)
+}
+
+fn vec_pred_references_col(pred: &VecPred, target: &str) -> bool {
+    match pred {
+        VecPred::And(l, r) | VecPred::Or(l, r) => {
+            vec_pred_references_col(l, target) || vec_pred_references_col(r, target)
+        }
+        VecPred::Not(inner) => vec_pred_references_col(inner, target),
+        VecPred::CoreStrCmp { col, .. }
+        | VecPred::CoreStrIn { col, .. }
+        | VecPred::CoreStrLike { col, .. }
+        | VecPred::CoreStrRegex { col, .. }
+        | VecPred::CoreNumCmp { col, .. }
+        | VecPred::CoreU64Cmp { col, .. } => col == target,
+        _ => false,
+    }
+}
+
 /// Evaluate all `TRAJECTORY '...'` patterns directly from minimal `.tseg` projected columns
 /// (`trace_id`, `start_ns`, `step_index`, `kind`, `status`, plus dict-precomputed `name_filter` bits)
-/// after SIMD `project_id`/`start_time` prefiltering — 24 bytes/span instead of full `Span` decode!
+/// over strictly RLS-visible spans after SIMD prefiltering.
+/// When `strict_prefilter` is `true`, refuses segment-level prefilter relaxation (e.g. bloom
+/// exceptions or CDC-offloaded prefilter attributes) by returning `Ok(false)` so the caller falls
+/// back to exact deferred evaluation.
+/// Returns `Ok(true)` when all patterns were evaluated and stored in `ctx.trajectory_traces`, or
+/// `Ok(false)` when evaluation must fall back to the row-level RLS-filtered span path.
+#[allow(clippy::too_many_arguments)]
 fn evaluate_trajectory_patterns_columnar(
     patterns: &[String],
     matching_segs: &[Arc<ColumnarSegment>],
     memtable_snap: &[Arc<Span>],
+    span_rls_policies: &[RlsPolicy],
+    span_extensions: &[BuiltinColumnExtension],
     where_clause: Option<&Expr>,
     hints: &PushdownHints,
     ctx: &mut EvalContext,
     qctx: &QueryExecutionContext,
-) -> Result<()> {
+    strict_prefilter: bool,
+) -> Result<bool> {
     use crate::codec::columnar::DecodedStringCol;
     use crate::storage::columnar_seg::ColMask;
+
+    let mut rls_attrs: Vec<String> = Vec::new();
+    let Some(rls_pred) = compile_trajectory_rls_pred(
+        span_rls_policies,
+        span_extensions,
+        matching_segs,
+        memtable_snap,
+        &mut rls_attrs,
+    ) else {
+        return Ok(false);
+    };
 
     let mut parsed_pats: Vec<(String, TrajectoryPattern)> = Vec::with_capacity(patterns.len());
     let mut unique_filters: Vec<String> = Vec::new();
@@ -76079,7 +79134,7 @@ fn evaluate_trajectory_patterns_columnar(
                 } else {
                     let pos = unique_filters.len();
                     if pos >= 64 {
-                        return Ok(());
+                        return Ok(false);
                     }
                     unique_filters.push(nfl);
                     pos
@@ -76096,6 +79151,32 @@ fn evaluate_trajectory_patterns_columnar(
     let need_names = !unique_filters.is_empty();
     let mut filter_attrs: Vec<String> = Vec::new();
     let prefilter = build_trajectory_prefilter(where_clause, hints, &mut filter_attrs, ctx);
+    if strict_prefilter
+        && let Some(ref p) = prefilter
+    {
+        if matching_segs
+            .iter()
+            .any(|seg| seg.attrs_may_require_hydration() && vec_pred_has_unindexed_attr(p, seg))
+            || (!matching_segs.is_empty() && vec_pred_references_col(p, "conversation_id"))
+        {
+            return Ok(false);
+        }
+        if !filter_attrs.is_empty()
+            && memtable_snap.iter().any(|sp| {
+                filter_attrs.iter().any(|k| {
+                    sp.attributes
+                        .get(k)
+                        .and_then(JsonValue::as_str)
+                        .is_some_and(|v| {
+                            v.starts_with(crate::engine::ATTR_CDC_STR_PREFIX)
+                                || v.starts_with(crate::engine::ATTR_CDC_JSON_PREFIX)
+                        })
+                })
+            })
+        {
+            return Ok(false);
+        }
+    }
 
     let mut col_mask = ColMask::default();
     col_mask.add(ColMask::TRACE_ID);
@@ -76108,6 +79189,9 @@ fn evaluate_trajectory_patterns_columnar(
         col_mask.add(ColMask::MODEL);
         col_mask.add(ColMask::NAME);
         col_mask.add(ColMask::AGENT);
+    }
+    if let Some(ref rp) = rls_pred {
+        collect_vec_pred_col_mask(rp, &mut col_mask);
     }
     if let Some(ref p) = prefilter {
         collect_vec_pred_col_mask(p, &mut col_mask);
@@ -76183,26 +79267,34 @@ fn evaluate_trajectory_patterns_columnar(
             return Ok(());
         }
         let proj = seg.read_projected_columns(col_mask)?;
-        let seg_prefilter = prefilter
-            .as_ref()
-            .and_then(|p| relax_vec_pred_for_seg(p, seg));
-        let shredded = if seg_prefilter.is_none() || filter_attrs.is_empty() {
-            HashMap::new()
-        } else if !seg.attrs_may_require_hydration() {
-            seg.read_shredded_attributes_cached(&filter_attrs)?
+        let seg_prefilter = if strict_prefilter {
+            prefilter.clone()
         } else {
-            let safe_attrs: Vec<String> = filter_attrs
-                .iter()
-                .filter(|k| !seg_attr_unindexed(seg, k))
-                .cloned()
-                .collect();
-            if safe_attrs.is_empty() {
-                HashMap::new()
-            } else {
-                seg.read_shredded_attributes_cached(&safe_attrs)?
-            }
+            prefilter
+                .as_ref()
+                .and_then(|p| relax_vec_pred_for_seg(p, seg))
         };
-        let mask_opt: Option<Vec<u64>> = match seg_prefilter.as_ref() {
+        let seg_pred = match (&rls_pred, seg_prefilter) {
+            (Some(rp), Some(pp)) => Some(VecPred::And(Box::new(rp.clone()), Box::new(pp))),
+            (Some(rp), None) => Some(rp.clone()),
+            (None, Some(pp)) => Some(pp),
+            (None, None) => None,
+        };
+        let mut load_attrs: Vec<String> = rls_attrs.clone();
+        if seg_pred.is_some() && !filter_attrs.is_empty() {
+            let needs_hydration = seg.attrs_may_require_hydration();
+            for k in &filter_attrs {
+                if !load_attrs.contains(k) && (!needs_hydration || !seg_attr_unindexed(seg, k)) {
+                    load_attrs.push(k.clone());
+                }
+            }
+        }
+        let shredded = if load_attrs.is_empty() {
+            HashMap::new()
+        } else {
+            seg.read_shredded_attributes_cached(&load_attrs)?
+        };
+        let mask_opt: Option<Vec<u64>> = match seg_pred.as_ref() {
             Some(p) => {
                 let mut m = eval_vec_pred_bitmask(p, seg, &proj, &shredded, n);
                 if seg.deleted_row_count() > 0 {
@@ -76329,6 +79421,11 @@ fn evaluate_trajectory_patterns_columnar(
     }
 
     for sp in memtable_snap {
+        if let Some(ref rp) = rls_pred
+            && !eval_vec_pred_span(rp, sp)
+        {
+            continue;
+        }
         if let Some(ref p) = prefilter
             && !eval_vec_pred_span(p, sp)
         {
@@ -76384,13 +79481,14 @@ fn evaluate_trajectory_patterns_columnar(
         }
         ctx.trajectory_traces.insert(pat_str, tr_set);
     }
-    Ok(())
+    Ok(true)
 }
 
-/// Zero-Span-clone trajectory pattern evaluator for fallback paths (e.g. LWW-active queries).
+/// Zero-Span-clone trajectory pattern evaluator for fallback paths (e.g. LWW-active queries or
+/// RLS policies requiring row-level evaluation).
 fn evaluate_trajectory_patterns_over_spans(
     patterns: &[String],
-    spans: &[Span],
+    spans: &[&Span],
     ctx: &mut EvalContext,
 ) -> Result<()> {
     let mut parsed_pats: Vec<(String, TrajectoryPattern)> = Vec::with_capacity(patterns.len());
@@ -76410,7 +79508,7 @@ fn evaluate_trajectory_patterns_over_spans(
                     if pos >= 64 {
                         // Extreme >64-filter edge case: evaluate via reference slices
                         let mut by_trace_ref: HashMap<TraceId, Vec<Span>> = HashMap::new();
-                        for sp in spans {
+                        for &sp in spans {
                             by_trace_ref
                                 .entry(sp.trace_id)
                                 .or_default()
@@ -76442,7 +79540,7 @@ fn evaluate_trajectory_patterns_over_spans(
 
     let need_names = !unique_filters.is_empty();
     let mut by_trace: HashMap<TraceId, Vec<LightTrajSpan>> = HashMap::new();
-    for sp in spans {
+    for &sp in spans {
         let mut name_match_mask = 0u64;
         if need_names {
             let tl = sp.tool_name.to_ascii_lowercase();
@@ -101112,16 +104210,26 @@ fn build_show_create_ddl(
     let low = name.to_ascii_lowercase();
     match kind {
         ShowCreateKind::Dictionary => {
-            let def = db
+            let dict_opt = db
                 .dictionaries()
                 .get_dictionary(name)?
-                .or_else(|| db.dictionaries().get_dictionary(&low).ok().flatten())
-                .ok_or_else(|| DbError::NotFound(format!("dictionary '{name}' not found")))?;
-            def.check_owner_access(
-                caller.role_name.as_deref(),
-                caller.is_admin,
-                caller.tenant_scope.as_deref(),
-            )?;
+                .or_else(|| db.dictionaries().get_dictionary(&low).ok().flatten());
+            let Some(def) = dict_opt else {
+                if !caller.is_admin {
+                    return Err(dict_ddl_denied(caller, name));
+                }
+                return Err(DbError::NotFound(format!("dictionary '{name}' not found")));
+            };
+            if def
+                .check_owner_access(
+                    caller.role_name.as_deref(),
+                    caller.is_admin,
+                    caller.tenant_scope.as_deref(),
+                )
+                .is_err()
+            {
+                return Err(dict_ddl_denied(caller, name));
+            }
             let mut cols_sql: Vec<String> = Vec::new();
             for pk in &def.primary_keys {
                 cols_sql.push(format!("    {pk} String"));
@@ -101234,11 +104342,18 @@ fn build_show_create_ddl(
             {
                 return build_show_create_ddl(db, ShowCreateKind::View, name, caller);
             }
-            if db
+            if let Some(def) = db
                 .dictionaries()
                 .get_dictionary(name)?
                 .or_else(|| db.dictionaries().get_dictionary(&low).ok().flatten())
-                .is_some()
+                && (caller.is_admin
+                    || def
+                        .check_owner_access(
+                            caller.role_name.as_deref(),
+                            false,
+                            caller.tenant_scope.as_deref(),
+                        )
+                        .is_ok())
             {
                 return build_show_create_ddl(db, ShowCreateKind::Dictionary, name, caller);
             }
@@ -103360,6 +106475,7 @@ fn ensure_tx_writable_if_mutating(
     db: &TrajectDb,
     session_id: &str,
     stmt: &Statement,
+    active_role: Option<&str>,
 ) -> Result<()> {
     if !db.in_transaction_in(session_id) {
         return Ok(());
@@ -103378,21 +106494,33 @@ fn ensure_tx_writable_if_mutating(
     let is_staged_relational_op = match stmt {
         Statement::CreateTable { name, .. } => !name.eq_ignore_ascii_case("traces"),
         Statement::InsertInto { table, .. } => {
-            let is_dict = db
+            let dict_opt = db
                 .dictionaries()
                 .get_dictionary(table)
                 .ok()
                 .flatten()
-                .is_some()
-                || db
-                    .dictionaries()
-                    .get_dictionary(&table.to_ascii_lowercase())
-                    .ok()
-                    .flatten()
-                    .is_some();
+                .or_else(|| {
+                    db.dictionaries()
+                        .get_dictionary(&table.to_ascii_lowercase())
+                        .ok()
+                        .flatten()
+                });
+            let is_accessible_dict = dict_opt.is_some_and(|dict_def| {
+                active_role.is_none()
+                    || resolve_caller_identity(db, active_role).is_ok_and(|caller| {
+                        caller.is_admin
+                            || dict_def
+                                .check_owner_access(
+                                    caller.role_name.as_deref(),
+                                    false,
+                                    caller.tenant_scope.as_deref(),
+                                )
+                                .is_ok()
+                    })
+            });
             !table.eq_ignore_ascii_case("spans")
                 && resolve_custom_table_name(db, table).is_none()
-                && !is_dict
+                && !is_accessible_dict
         }
         Statement::UpdateTable { table, .. } | Statement::DeleteFrom { table, .. } => {
             !table.eq_ignore_ascii_case("spans")
@@ -107301,6 +110429,284 @@ mod tests {
                 .contains("time_bucket width must be a positive integer in milliseconds"),
             "{err}"
         );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Inside a Multi-Raft entry or migration guard, `TRAJECTORY` reads (both policy-free and
+    /// RLS-scoped) follow the entry's apply level (`LEVEL_TRAJECTORY_PREFILTER_ORDER`), including
+    /// when evaluated on scoped pool helper threads. Below level 2 they keep the earlier segment,
+    /// FST, >64-filter fast-path, and RLS-visibility semantics without changing unrelated level-2
+    /// gates on pool workers; directly or at level 2 they scope `TRAJECTORY` strictly to
+    /// RLS-visible spans, evaluate `TRAJECTORY` before span-level pruning, and fall back from the
+    /// fast path when a query has more than 64 distinct name filters.
+    #[test]
+    fn trajectory_prefilter_order_follows_the_entry_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_TRAJECTORY_PREFILTER_ORDER};
+        use crate::model::span::{Span, SpanKind, SpanStatus};
+
+        let dir = test_temp_dir("apply_level_traj_prefilter");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.query("CREATE ROLE ta").unwrap();
+        db.query("CREATE ROLE tt").unwrap();
+        for role in ["ta", "tt"] {
+            db.query(&format!("GRANT SELECT ON spans TO {role}"))
+                .unwrap();
+            db.query(&format!("GRANT SELECT ON traces TO {role}"))
+                .unwrap();
+        }
+        db.query("CREATE POLICY ta_p ON spans FOR ta USING (project_id = 'A')")
+            .unwrap();
+        db.query("CREATE POLICY tt_p ON spans FOR tt USING (tenant_id = 'A')")
+            .unwrap();
+        db.query("GRANT SELECT ON traj_dml_targets TO tt").unwrap();
+        db.query("GRANT INSERT, DELETE ON * TO tt").unwrap();
+        db.query_as_role(
+            "CREATE TABLE traj_dml_targets (trace_id String) ENGINE=MergeTree ORDER BY trace_id",
+            Some("tt"),
+        )
+        .unwrap();
+
+        let tid = TraceId([0x91; 16]);
+        let base_ns = 1_700_000_000_000_000_000u64;
+        // Segment 1: middle TOOL span with empty model, no "plan" text, and hidden project/tenant 'B'.
+        let mut tool_span = Span {
+            trace_id: tid,
+            span_id: SpanId([2; 8]),
+            step_index: 1,
+            start_ns: base_ns + 10_000_000,
+            end_ns: base_ns + 11_000_000,
+            kind: SpanKind::Tool,
+            name: "payroll-export".into(),
+            tool_name: "payroll-export".into(),
+            status: SpanStatus::Error,
+            ..Default::default()
+        };
+        tool_span
+            .attributes
+            .insert("project_id".into(), JsonValue::String("B".into()));
+        tool_span
+            .attributes
+            .insert("tenant_id".into(), JsonValue::String("B".into()));
+        db.ingest_span(tool_span).unwrap();
+        db.flush().unwrap();
+
+        // Segment 2: outer LLM spans with model='gpt-4', name='plan'/'summarize', and project/tenant 'A'.
+        let mut llm1 = Span {
+            trace_id: tid,
+            span_id: SpanId([1; 8]),
+            step_index: 0,
+            start_ns: base_ns,
+            end_ns: base_ns + 1_000_000,
+            kind: SpanKind::Llm,
+            name: "plan".into(),
+            model: "gpt-4".into(),
+            output_text: "plan-out".into(),
+            status: SpanStatus::Ok,
+            ..Default::default()
+        };
+        llm1.attributes
+            .insert("project_id".into(), JsonValue::String("A".into()));
+        llm1.attributes
+            .insert("tenant_id".into(), JsonValue::String("A".into()));
+        let mut llm2 = Span {
+            trace_id: tid,
+            span_id: SpanId([3; 8]),
+            step_index: 2,
+            start_ns: base_ns + 20_000_000,
+            end_ns: base_ns + 21_000_000,
+            kind: SpanKind::Llm,
+            name: "summarize".into(),
+            model: "gpt-4".into(),
+            output_text: "sum-out".into(),
+            status: SpanStatus::Ok,
+            ..Default::default()
+        };
+        llm2.attributes
+            .insert("project_id".into(), JsonValue::String("A".into()));
+        llm2.attributes
+            .insert("tenant_id".into(), JsonValue::String("A".into()));
+        db.ingest_spans(vec![llm1, llm2]).unwrap();
+        db.flush().unwrap();
+
+        // (1) Fast path (admin): model='gpt-4' prunes Segment 1 at level 1 -> 2 rows; direct/level 2 -> 0.
+        let sql_fast_seg =
+            "SELECT span_id FROM spans WHERE model = 'gpt-4' AND TRAJECTORY 'LLM -> LLM'";
+        // (2) Standard path (admin, output_text projection): FST SEARCH_TEXT('plan') prunes
+        // Segment 1 before trajectory matching at level 1 -> 0 rows; direct/level 2 -> 1 row.
+        let sql_std_fst = "SELECT span_id, output_text FROM spans WHERE SEARCH_TEXT('plan') AND TRAJECTORY 'LLM -> TOOL -> LLM'";
+        // (3) Fast path (admin) with 65 distinct step name filters (>64): at level 1 the spans
+        // fast path skips `fast_traj_fallback` and continues with an unpopulated
+        // `ctx.trajectory_traces` -> 0; directly and at level 2 `fast_traj_fallback` routes into
+        // the deferred matcher which evaluates `LLM(plan)` across the trace -> 3.
+        let mut or_terms = vec!["TRAJECTORY 'LLM(plan)'".to_string()];
+        for i in 1..=64 {
+            or_terms.push(format!("TRAJECTORY 'TOOL(filter_{i})'"));
+        }
+        let sql_many_filters = format!(
+            "SELECT count() FROM spans WHERE {}",
+            or_terms.join(" OR ")
+        );
+        // (4) RLS role `ta` (promoted project_id='A' on `traces`, where `dev` did not inject
+        // `project_id` into `stmt.where_clause`) and `tt` (non-promoted tenant_id='A' on `spans`):
+        // at level 1 replicated apply keeps earlier unfiltered matcher (sees hidden TOOL(payroll)
+        // -> 1 trace for `ta`, 2 spans for `tt`); directly and at level 2 hidden TOOL(payroll) is
+        // masked -> 0 rows for both.
+        let sql_rls_hidden_traces =
+            "SELECT trace_id FROM traces WHERE TRAJECTORY 'TOOL(payroll)'";
+        let sql_rls_hidden_spans =
+            "SELECT span_id FROM spans WHERE TRAJECTORY 'TOOL(payroll)'";
+
+        type TrajSuiteResult = (usize, usize, i64, usize, usize);
+        let eval_suite = || -> TrajSuiteResult {
+            let r1 = db.query(sql_fast_seg).unwrap().rows.len();
+            let r2 = db.query(sql_std_fst).unwrap().rows.len();
+            let r3 = db.query(&sql_many_filters).unwrap().rows[0][0]
+                .as_i64()
+                .unwrap();
+            let r4_ta = db
+                .query_as_role(sql_rls_hidden_traces, Some("ta"))
+                .unwrap()
+                .rows
+                .len();
+            let r5_tt = db
+                .query_as_role(sql_rls_hidden_spans, Some("tt"))
+                .unwrap()
+                .rows
+                .len();
+            (r1, r2, r3, r4_ta, r5_tt)
+        };
+        // Unrelated level-2 gate check (regex adjacent-empty-match skip): pool helper threads must
+        // keep their baseline `dev` behaviour (`["aaa", "", ""]`), proving only the dedicated
+        // PR-#74 trajectory worker flag is forwarded.
+        let direct_regex = vec!["aaa".to_string(), String::new(), String::new()];
+        let eval_on_real_helper = || -> TrajSuiteResult {
+            let helper_ran = std::sync::atomic::AtomicBool::new(false);
+            let helper_result: std::sync::Mutex<Option<TrajSuiteResult>> =
+                std::sync::Mutex::new(None);
+            let _ = crate::query::morsel::run_scoped_map(4, 4, |_| {
+                if crate::query::morsel::in_scoped_pool_worker() {
+                    let res = eval_suite();
+                    assert_eq!(
+                        extract_regex_matches("aaa-b", "(a*)", usize::MAX),
+                        direct_regex,
+                        "unrelated level-2 regex gate must stay unchanged on pool workers"
+                    );
+                    *helper_result.lock().unwrap() = Some(res);
+                    helper_ran.store(true, std::sync::atomic::Ordering::Release);
+                } else {
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while !helper_ran.load(std::sync::atomic::Ordering::Acquire)
+                        && std::time::Instant::now() < deadline
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+            });
+            assert!(
+                helper_ran.load(std::sync::atomic::Ordering::Acquire),
+                "expected at least one real scoped pool helper thread to execute"
+            );
+            helper_result.into_inner().unwrap().unwrap()
+        };
+
+        let modern = (0usize, 1usize, 3i64, 0usize, 0usize);
+        let legacy = (2usize, 0usize, 0i64, 1usize, 2usize);
+
+        // Outside any entry: updated semantics on main thread and real pool helper thread.
+        assert_eq!(eval_suite(), modern, "direct read");
+        assert_eq!(eval_on_real_helper(), modern, "direct read on pool helper");
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 31, || {
+            assert_eq!(eval_suite(), legacy, "unstamped entry keeps level-1 semantics");
+            assert_eq!(
+                eval_on_real_helper(),
+                legacy,
+                "unstamped entry on pool helper keeps level-1 semantics"
+            );
+            {
+                let _l1 = ApplyLevelScope::enter(LEVEL_TRAJECTORY_PREFILTER_ORDER - 1);
+                assert_eq!(eval_suite(), legacy, "level 1 keeps earlier semantics");
+                assert_eq!(
+                    eval_on_real_helper(),
+                    legacy,
+                    "level 1 on pool helper keeps earlier semantics"
+                );
+            }
+            {
+                let _l2 = ApplyLevelScope::enter(LEVEL_TRAJECTORY_PREFILTER_ORDER);
+                assert_eq!(eval_suite(), modern, "level 2 adopts updated semantics");
+                assert_eq!(
+                    eval_on_real_helper(),
+                    modern,
+                    "level 2 on pool helper adopts updated semantics"
+                );
+            }
+        });
+
+        // Migration guard outside Raft also keeps level-1 semantics on main thread and pool helper.
+        {
+            let _migration = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_eq!(eval_suite(), legacy, "migration guard keeps level-1 semantics");
+            assert_eq!(
+                eval_on_real_helper(),
+                legacy,
+                "migration guard on pool helper keeps level-1 semantics"
+            );
+        }
+
+        // End-to-end replicated DML subquery as RLS role `tt`:
+        // Level 1 matches hidden TOOL(payroll) and deletes the target row (identical to dev);
+        // level 2 / direct masks hidden TOOL(payroll) and preserves the target row.
+        let tid_hex = tid.to_hex();
+        let seed_target = || {
+            db.query("DELETE FROM traj_dml_targets WHERE 1 = 1").unwrap();
+            db.query(&format!(
+                "INSERT INTO traj_dml_targets VALUES ('{tid_hex}')"
+            ))
+            .unwrap();
+        };
+        let remaining_targets = || -> usize {
+            db.query("SELECT trace_id FROM traj_dml_targets")
+                .unwrap()
+                .rows
+                .len()
+        };
+        let dml_sql = "DELETE FROM traj_dml_targets WHERE trace_id IN (SELECT trace_id FROM spans WHERE TRAJECTORY 'TOOL(payroll)')";
+
+        seed_target();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 32, || {
+            let _l1 = ApplyLevelScope::enter(LEVEL_TRAJECTORY_PREFILTER_ORDER - 1);
+            db.query_as_role_replicated_apply(dml_sql, Some("tt")).unwrap();
+        });
+        assert_eq!(
+            remaining_targets(),
+            0,
+            "level-1 replicated DML subquery as tt keeps prior visibility semantics"
+        );
+
+        seed_target();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 33, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_TRAJECTORY_PREFILTER_ORDER);
+            db.query_as_role_replicated_apply(dml_sql, Some("tt")).unwrap();
+        });
+        assert_eq!(
+            remaining_targets(),
+            1,
+            "level-2 replicated DML subquery as tt scopes TRAJECTORY to visible spans"
+        );
+
+        seed_target();
+        db.query_as_role(dml_sql, Some("tt")).unwrap();
+        assert_eq!(
+            remaining_targets(),
+            1,
+            "direct DML subquery as tt scopes TRAJECTORY to visible spans"
+        );
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
@@ -107755,6 +111161,7 @@ mod tests {
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
 
     /// TRA-337: the `VecPred` copy of a `MATCHES` / `SIMILAR TO` hit set is charged to the query
     /// memory budget, except while a replicated log entry is applied.
@@ -112336,6 +115743,450 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn totypename_and_tuple_functions_keep_legacy_semantics_under_replicated_apply() {
+        let dir = test_temp_dir("totypename_replicated_apply");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query(
+            "CREATE TABLE type_log (id Int64, t_arr String, t_empty String, t_tup String, \
+             t_concat String, t_zip String, t_jkv String, t_jkv_raw String) \
+             ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+
+        let type_query = "SELECT toTypeName([1, 2]), toTypeName([]), toTypeName(tuple(1, 'x')), \
+            toTypeName(tupleConcat(tuple(1), tuple('x'))), toTypeName(arrayZip([1, 2], [3, 4])), \
+            toTypeName(JSONExtractKeysAndValues('{\"a\":1,\"b\":2}', 'Int64')), \
+            toTypeName(JSONExtractKeysAndValuesRaw('{\"a\":1}')), \
+            toTypeName([-1, 1700000000000000001]), toTypeName(1)";
+
+        // Outside replicated apply: full ClickHouse tuple/array type names apply.
+        let normal = db.query(type_query).unwrap();
+        assert_eq!(
+            normal.rows,
+            vec![vec![
+                JsonValue::String("Array(UInt8)".into()),
+                JsonValue::String("Array(Nothing)".into()),
+                JsonValue::String("Tuple(UInt8, String)".into()),
+                JsonValue::String("Tuple(UInt8, String)".into()),
+                JsonValue::String("Array(Tuple(UInt8, UInt8))".into()),
+                JsonValue::String("Array(Tuple(String, Int64))".into()),
+                JsonValue::String("Array(Tuple(String, String))".into()),
+                JsonValue::String("Array(Int64)".into()),
+                JsonValue::String("UInt8".into()),
+            ]]
+        );
+
+        // Under replicated apply (and on morsel workers inheriting its flag): existing log
+        // entries evaluate with the exact pre-change strings so mixed-version replicas never
+        // diverge on INSERT ... SELECT toTypeName(...).
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            db.query(
+                "INSERT INTO type_log VALUES (1, toTypeName([1, 2]), toTypeName([]), \
+                 toTypeName(tuple(1, 'x')), toTypeName(tupleConcat(tuple(1), tuple('x'))), \
+                 toTypeName(arrayZip([1, 2], [3, 4])), \
+                 toTypeName(JSONExtractKeysAndValues('{\"a\":1,\"b\":2}', 'Int64')), \
+                 toTypeName(JSONExtractKeysAndValuesRaw('{\"a\":1}')))",
+            )
+            .unwrap();
+            let replay_row = db.query(type_query).unwrap();
+            assert_eq!(
+                replay_row.rows,
+                vec![vec![
+                    JsonValue::String("Array(Dynamic)".into()),
+                    JsonValue::String("Array(Dynamic)".into()),
+                    JsonValue::String("Array(Dynamic)".into()),
+                    JsonValue::String("Array(Dynamic)".into()),
+                    JsonValue::String("Array(Dynamic)".into()),
+                    JsonValue::String("Array(Dynamic)".into()),
+                    JsonValue::String("Array(Dynamic)".into()),
+                    JsonValue::String("Array(Dynamic)".into()),
+                    JsonValue::String("UInt8".into()),
+                ]]
+            );
+            // Unequal-length arrayZip in an old log entry keeps legacy truncation during apply.
+            let legacy_zip = db.query("SELECT arrayZip([1, 2], [3])").unwrap();
+            assert_eq!(
+                legacy_zip.rows,
+                vec![vec![JsonValue::Array(vec![JsonValue::Array(vec![
+                    JsonValue::Int(1),
+                    JsonValue::Int(3),
+                ])])]]
+            );
+            // Coordinator merged_type_name also respects replicated apply.
+            let arr_expr = Expr::Function {
+                name: "ARRAY".into(),
+                args: vec![Expr::Literal(Literal::Int(1)), Expr::Literal(Literal::Int(2))],
+            };
+            assert_eq!(
+                merged_type_name(
+                    Some(&arr_expr),
+                    &JsonValue::Array(vec![JsonValue::Int(1), JsonValue::Int(2)]),
+                ),
+                "Array(Dynamic)"
+            );
+        }
+
+        // Scoped worker threads running for an applying thread observe the same legacy rule.
+        let worker_res = crate::storage::custom_tables::with_ct_int_expr_legacy(true, || {
+            db.query("SELECT toTypeName([1, 2]), toTypeName(tupleConcat(tuple(1), tuple('x')))")
+                .unwrap()
+        });
+        assert_eq!(
+            worker_res.rows,
+            vec![vec![
+                JsonValue::String("Array(Dynamic)".into()),
+                JsonValue::String("Array(Dynamic)".into()),
+            ]]
+        );
+
+        let stored = db
+            .query(
+                "SELECT t_arr, t_empty, t_tup, t_concat, t_zip, t_jkv, t_jkv_raw \
+                 FROM type_log WHERE id = 1",
+            )
+            .unwrap();
+        assert_eq!(
+            stored.rows,
+            vec![vec![JsonValue::String("Array(Dynamic)".into()); 7]]
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn totypename_legacy_deep_sum_preserved_under_replicated_apply() {
+        let dir = test_temp_dir("totypename_legacy_deep_sum");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query("CREATE TABLE deep_sum_t (x Int64) ENGINE = MergeTree ORDER BY x")
+            .unwrap();
+        db.query("INSERT INTO deep_sum_t VALUES (1)").unwrap();
+
+        let sum_17 = format!(
+            "x + {}",
+            (0..17).map(|_| "1").collect::<Vec<_>>().join(" + ")
+        );
+        let sql_17 = format!("SELECT toTypeName({sum_17}) FROM deep_sum_t");
+
+        let normal = db.query(&sql_17).unwrap();
+        assert_eq!(normal.rows, vec![vec![JsonValue::String("Int64".into())]]);
+
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            let replay_17 = db.query(&sql_17).unwrap();
+            assert_eq!(
+                replay_17.rows,
+                vec![vec![JsonValue::String("Int64".into())]],
+                "17-term integer sum must keep legacy Int64 under replicated apply"
+            );
+        }
+
+        // Direct AST depth > MAX_EXPR_INFER_DEPTH (128) test (SQL parser rejects depth > 128).
+        let mut deep_expr = Expr::Column("x".to_string());
+        for _ in 0..130 {
+            deep_expr = Expr::Binary {
+                left: Box::new(deep_expr),
+                op: BinOp::Add,
+                right: Box::new(Expr::Literal(Literal::Int(1))),
+            };
+        }
+        let lookup = |name: &str| {
+            if name == "x" {
+                Some("Int64".to_string())
+            } else {
+                None
+            }
+        };
+        assert_eq!(
+            infer_expr_ch_type(&deep_expr, &lookup),
+            None,
+            "normal inference must enforce MAX_EXPR_INFER_DEPTH (128)"
+        );
+        assert_eq!(
+            infer_expr_ch_type_legacy(&deep_expr, &lookup).as_deref(),
+            Some("Int64"),
+            "legacy replicated-apply inference must preserve unbounded Int64 above depth 128"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quoted_tuple_ddl_field_names_gated_by_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_QUOTED_TUPLE_DDL_FIELD_NAMES};
+
+        let quoted_spec = r#"Tuple(`a, b` Int64, "c d" String)"#;
+        let expected = CustomColType::Tuple(vec![CustomColType::Int64, CustomColType::String]);
+
+        // Direct statement accepts quoted Tuple field names.
+        assert_eq!(CustomColType::parse_ch_type(quoted_spec).unwrap(), expected);
+
+        // Below LEVEL_QUOTED_TUPLE_DDL_FIELD_NAMES during replicated apply: keeps legacy refusal.
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert!(CustomColType::parse_ch_type(quoted_spec).is_err());
+        }
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_QUOTED_TUPLE_DDL_FIELD_NAMES - 1);
+            assert!(CustomColType::parse_ch_type(quoted_spec).is_err());
+        }
+        // At LEVEL_QUOTED_TUPLE_DDL_FIELD_NAMES: accepted deterministically.
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_QUOTED_TUPLE_DDL_FIELD_NAMES);
+            assert_eq!(CustomColType::parse_ch_type(quoted_spec).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn dml_numeric_operand_keeps_legacy_coercion_across_replicated_apply() {
+        let dir = test_temp_dir("dml_numeric_operand_legacy");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query("CREATE TABLE t_dml (id Int64, n Int64, label String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO t_dml VALUES (1, 5, 'init'), (2, 0, 'zero')")
+            .unwrap();
+
+        let is_num = |c: &str| c.eq_ignore_ascii_case("n") || c.eq_ignore_ascii_case("id");
+        let multi_if_expr = Expr::Function {
+            name: "MULTIIF".into(),
+            args: vec![
+                Expr::Binary {
+                    left: Box::new(Expr::Column("n".into())),
+                    op: BinOp::Gt,
+                    right: Box::new(Expr::Literal(Literal::Int(0))),
+                },
+                Expr::Column("n".into()),
+                Expr::Literal(Literal::Int(0)),
+            ],
+        };
+        let if_null_expr = Expr::Function {
+            name: "IF".into(),
+            args: vec![
+                Expr::Binary {
+                    left: Box::new(Expr::Column("n".into())),
+                    op: BinOp::Gt,
+                    right: Box::new(Expr::Literal(Literal::Int(0))),
+                },
+                Expr::Column("n".into()),
+                Expr::Literal(Literal::Null),
+            ],
+        };
+
+        // Both outside and inside replicated apply, numeric_operand keeps dev's exact behavior
+        // (`multiIf` is false so `multiIf(...) = 'abc'` does not fail coercion; `if(n>0, n, NULL)`
+        // stays true so `= '5'` coerces '5' to numeric 5).
+        assert!(!numeric_operand(&multi_if_expr, &is_num));
+        assert!(numeric_operand(&if_null_expr, &is_num));
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert!(!numeric_operand(&multi_if_expr, &is_num));
+            assert!(numeric_operand(&if_null_expr, &is_num));
+            db.query(
+                "UPDATE t_dml SET label = 'noop' WHERE id = 999 AND multiIf(n > 0, n, 0) = 'abc'",
+            )
+            .unwrap();
+            db.query("UPDATE t_dml SET label = 'five' WHERE if(n > 0, n, NULL) = '5'")
+                .unwrap();
+        }
+
+        let res = db
+            .query("SELECT id, label FROM t_dml ORDER BY id")
+            .unwrap();
+        assert_eq!(
+            res.rows,
+            vec![
+                vec![JsonValue::Int(1), JsonValue::String("five".into())],
+                vec![JsonValue::Int(2), JsonValue::String("zero".into())],
+            ]
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn derived_subquery_wildcard_merge_keeps_legacy_under_replicated_apply() {
+        let dir = test_temp_dir("derived_subquery_wc_legacy");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query("CREATE TABLE src_wc (id Int64, a Int64, b Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO src_wc VALUES (1, 10, 20)").unwrap();
+        db.query(
+            "CREATE TABLE dst_wc_legacy (id Int64, target_val Int64) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query("INSERT INTO dst_wc_legacy VALUES (1, 20)")
+            .unwrap();
+
+        let q_qual = "SELECT s.* FROM (SELECT a FROM src_wc) AS s";
+        let q_except = "SELECT * EXCEPT(b) FROM (SELECT a, b FROM src_wc) AS s";
+        let q_inner_except = "SELECT b FROM (SELECT * EXCEPT(b) FROM src_wc) AS s";
+        let dml_delete =
+            "ALTER TABLE dst_wc_legacy DELETE WHERE target_val IN (SELECT b FROM (SELECT * EXCEPT(b) FROM src_wc) AS s)";
+
+        // Direct queries keep the derived subquery intact for qualified and EXCEPT wildcards.
+        let direct_qual = db.query(q_qual).unwrap();
+        assert_eq!(direct_qual.columns, vec!["a"]);
+        assert_eq!(direct_qual.rows, vec![vec![JsonValue::Int(10)]]);
+
+        let direct_except = db.query(q_except).unwrap();
+        assert_eq!(direct_except.columns, vec!["a"]);
+        assert_eq!(direct_except.rows, vec![vec![JsonValue::Int(10)]]);
+
+        let direct_inner_except = db.query(q_inner_except).unwrap();
+        assert_eq!(direct_inner_except.columns, vec!["b"]);
+        assert_eq!(direct_inner_except.rows, vec![vec![JsonValue::Null]]);
+
+        // Direct DML with derived EXCEPT sees NULL for excluded `b`, so row 1 (a = 20) stays.
+        db.query(dml_delete).unwrap();
+        assert_eq!(
+            db.query("SELECT id FROM dst_wc_legacy").unwrap().rows,
+            vec![vec![JsonValue::Int(1)]]
+        );
+
+        // Under replicated apply and on scoped worker threads, keep the earlier merge behavior
+        // so replayed DML statements never diverge across mixed-version replicas.
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            let replay_qual = db.query(q_qual).unwrap();
+            assert_eq!(replay_qual.columns, vec!["id", "a", "b"]);
+            assert_eq!(
+                replay_qual.rows,
+                vec![vec![
+                    JsonValue::Int(1),
+                    JsonValue::Int(10),
+                    JsonValue::Int(20),
+                ]]
+            );
+            let replay_except = db.query(q_except).unwrap();
+            assert_eq!(replay_except.columns, vec!["id", "a"]);
+            assert_eq!(
+                replay_except.rows,
+                vec![vec![JsonValue::Int(1), JsonValue::Int(10)]]
+            );
+            let replay_inner_except = db.query(q_inner_except).unwrap();
+            assert_eq!(replay_inner_except.columns, vec!["b"]);
+            assert_eq!(replay_inner_except.rows, vec![vec![JsonValue::Int(20)]]);
+            // Under replicated apply, legacy merge leaks `b = 20`, matching and deleting row 1.
+            db.query(dml_delete).unwrap();
+        }
+
+        let worker_qual = crate::storage::custom_tables::with_ct_int_expr_legacy(true, || {
+            db.query(q_qual).unwrap()
+        });
+        assert_eq!(worker_qual.columns, vec!["id", "a", "b"]);
+
+        let stored = db
+            .query("SELECT id FROM dst_wc_legacy ORDER BY id")
+            .unwrap();
+        assert!(stored.rows.is_empty());
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn totypename_container_inference_avoids_speculative_nullable() {
+        let lower_x = Expr::Function {
+            name: "LOWER".into(),
+            args: vec![Expr::Column("x".into())],
+        };
+        let arr_expr = Expr::Function {
+            name: "ARRAY".into(),
+            args: vec![lower_x.clone()],
+        };
+        let tup_expr = Expr::Function {
+            name: "TUPLE".into(),
+            args: vec![lower_x.clone()],
+        };
+        let map_expr = Expr::Function {
+            name: "ARRAYMAP".into(),
+            args: vec![
+                Expr::Lambda {
+                    params: vec!["y".into()],
+                    body: Box::new(lower_x.clone()),
+                },
+                Expr::Function {
+                    name: "ARRAY".into(),
+                    args: vec![Expr::Literal(Literal::Int(1))],
+                },
+            ],
+        };
+        let arr_with_null = Expr::Function {
+            name: "ARRAY".into(),
+            args: vec![lower_x, Expr::Literal(Literal::Null)],
+        };
+
+        // TypeName mode (and coordinator merged_type_name) must not wrap untyped arguments
+        // inside containers in Nullable(...), while explicit NULL elements stay Nullable(...).
+        assert_eq!(
+            infer_expr_ch_type_for_name(&arr_expr, &|_| None).as_deref(),
+            Some("Array(String)")
+        );
+        assert_eq!(
+            infer_expr_ch_type_for_name(&tup_expr, &|_| None).as_deref(),
+            Some("Tuple(String)")
+        );
+        assert_eq!(
+            infer_expr_ch_type_for_name(&map_expr, &|_| None).as_deref(),
+            Some("Array(String)")
+        );
+        assert_eq!(
+            infer_expr_ch_type_for_name(&arr_with_null, &|_| None).as_deref(),
+            Some("Array(Nullable(String))")
+        );
+        assert_eq!(
+            merged_type_name(Some(&arr_expr), &JsonValue::Array(vec![])),
+            "Array(String)"
+        );
+        assert_eq!(
+            merged_type_name(Some(&tup_expr), &JsonValue::Array(vec![])),
+            "Tuple(String)"
+        );
+        assert_eq!(
+            merged_type_name(Some(&map_expr), &JsonValue::Array(vec![])),
+            "Array(String)"
+        );
+
+        // Hints mode still stays conservative for untyped container elements.
+        assert_eq!(
+            infer_expr_ch_type(&arr_expr, &|_| None).as_deref(),
+            Some("Array(Nullable(String))")
+        );
+        assert_eq!(
+            infer_expr_ch_type(&tup_expr, &|_| None).as_deref(),
+            Some("Tuple(Nullable(String))")
+        );
+        assert_eq!(
+            infer_expr_ch_type(&map_expr, &|_| None).as_deref(),
+            Some("Array(Nullable(String))")
+        );
+
+        // Under replicated apply, coordinator merged_type_name keeps legacy Array(Dynamic).
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_eq!(
+                merged_type_name(Some(&arr_expr), &JsonValue::Array(vec![])),
+                "Array(Dynamic)"
+            );
+            assert_eq!(
+                merged_type_name(Some(&tup_expr), &JsonValue::Array(vec![])),
+                "Array(Dynamic)"
+            );
+        }
     }
 }
 #[cfg(test)]

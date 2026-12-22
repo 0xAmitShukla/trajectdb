@@ -5137,7 +5137,9 @@ impl CustomColType {
             ));
         }
         if let Some(inner) = strip_wrapper(s, "Tuple") {
-            let parts = split_top_level_comma(inner);
+            let allow_quoted_fields =
+                !crate::cluster::apply_level::legacy_quoted_tuple_fields_active();
+            let parts = split_top_level_comma_mode(inner, allow_quoted_fields);
             if parts.is_empty() || (parts.len() == 1 && parts[0].is_empty()) {
                 return Err(DbError::InvalidArgument(format!(
                     "Tuple requires at least 1 element type: '{s}'"
@@ -5150,12 +5152,18 @@ impl CustomColType {
                         "empty Tuple element in '{s}'"
                     )));
                 }
-                // Support both unnamed `Tuple(Int64, String)` and named `Tuple(a Int64, b String)`
+                // Support unnamed `Tuple(Int64, String)` and named `Tuple(a Int64, b String)`
+                // (with quoted field names gated under apply level during replicated apply).
                 match Self::parse_ch_type_depth(part, depth + 1) {
                     Ok(ty) => elems.push(ty),
                     Err(_) => {
-                        if let Some((_name, rest)) = part.split_once(char::is_whitespace) {
-                            elems.push(Self::parse_ch_type_depth(rest.trim(), depth + 1)?);
+                        let rest = if allow_quoted_fields {
+                            strip_named_tuple_field(part)
+                        } else {
+                            part.split_once(char::is_whitespace).map(|(_, r)| r.trim())
+                        };
+                        if let Some(ty_part) = rest {
+                            elems.push(Self::parse_ch_type_depth(ty_part, depth + 1)?);
                         } else {
                             return Err(DbError::InvalidArgument(format!(
                                 "invalid Tuple element '{part}' in '{s}'"
@@ -6145,38 +6153,85 @@ fn strip_wrapper<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
 }
 
 fn split_top_level_comma(s: &str) -> Vec<&str> {
+    split_top_level_comma_mode(s, false)
+}
+
+fn split_top_level_comma_mode(s: &str, allow_ident_quotes: bool) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
     let mut start = 0usize;
-    let mut in_quote = false;
+    let mut quote: Option<u8> = None;
     let bytes = s.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
-        if b == b'\\' && in_quote && i + 1 < bytes.len() {
-            i += 2;
-            continue;
-        }
-        match b {
-            b'\'' => {
-                if in_quote && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                if i + 1 < bytes.len() && bytes[i + 1] == q {
                     i += 2;
                     continue;
                 }
-                in_quote = !in_quote;
+                quote = None;
             }
-            b'(' if !in_quote => depth += 1,
-            b')' if !in_quote => depth = depth.saturating_sub(1),
-            b',' if !in_quote && depth == 0 => {
-                parts.push(s[start..i].trim());
-                start = i + 1;
+        } else {
+            match b {
+                b'\'' => quote = Some(b),
+                b'"' | b'`' if allow_ident_quotes => quote = Some(b),
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    parts.push(s[start..i].trim());
+                    start = i + 1;
+                }
+                _ => {}
             }
-            _ => {}
         }
         i += 1;
     }
     parts.push(s[start..].trim());
     parts
+}
+
+fn strip_named_tuple_field(part: &str) -> Option<&str> {
+    let s = part.trim();
+    let bytes = s.as_bytes();
+    if let Some(&first) = bytes.first()
+        && (first == b'`' || first == b'"')
+    {
+        let mut i = 1usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == first {
+                if i + 1 < bytes.len() && bytes[i + 1] == first {
+                    i += 2;
+                    continue;
+                }
+                let rest = s[i + 1..].trim();
+                return (!rest.is_empty() && !rest.starts_with('(') && !rest.starts_with('='))
+                    .then_some(rest);
+            }
+            i += 1;
+        }
+        return None;
+    }
+    let (lead, rest) = s.split_once(char::is_whitespace)?;
+    let rest = rest.trim();
+    (!lead.is_empty()
+        && !lead.contains('(')
+        && !lead.contains(')')
+        && !lead.contains('\'')
+        && !lead.contains(',')
+        && !rest.is_empty()
+        && !rest.starts_with('(')
+        && !rest.starts_with('='))
+    .then_some(rest)
 }
 
 /// Evaluate a dynamic per-row `DEFAULT` expression (such as `now()`, `now64(6)`,
@@ -13251,6 +13306,36 @@ impl CustomTableStore {
         let mut out: Vec<CustomTableSchema> =
             guard.values().map(|s| s.schema.clone()).collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    /// Snapshot ownership and column metadata for every custom table, keyed by lowercased table
+    /// name. Used to authorize dictionary reads (source-table ownership and `ON spans` RLS
+    /// column applicability) without re-entering registry locks during DML row mutation.
+    pub fn source_table_meta_snapshot(
+        &self,
+    ) -> Result<HashMap<String, crate::storage::dictionaries::SourceTableMeta>> {
+        let guard = self.tables.read()?;
+        let mut out = HashMap::with_capacity(guard.len());
+        for (name, snap) in guard {
+            let declared_columns_lower = snap
+                .schema
+                .columns
+                .iter()
+                .map(|c| c.name.to_ascii_lowercase())
+                .collect();
+            out.insert(
+                name.to_ascii_lowercase(),
+                crate::storage::dictionaries::SourceTableMeta {
+                    owner_role: snap.schema.owner_role.clone(),
+                    tenant_scope: snap.schema.tenant_scope.clone(),
+                    declared_columns_lower,
+                    allow_extra_columns: snap.schema.allow_extra_columns,
+                    table_uuid: snap.schema.table_uuid.clone(),
+                    created_ns: snap.schema.created_ns,
+                },
+            );
+        }
         Ok(out)
     }
 
@@ -29826,10 +29911,23 @@ impl CustomTableStore {
     /// Hydrate custom tables from bytes produced by [`Self::export_state_bytes`],
     /// writing rows directly into compressed `.ctseg` segments on disk.
     pub fn import_state_bytes(&self, bytes: &[u8]) -> Result<()> {
+        let _ = self.import_state_bytes_with_id_remap(bytes)?;
+        Ok(())
+    }
+
+    /// Hydrate custom tables from bytes produced by [`Self::export_state_bytes`], returning a map
+    /// from each imported table's previous source identity (`table_uuid` or `legacy:<created_ns>`)
+    /// to its newly assigned `table_uuid` so dictionary source bindings stay valid across snapshot
+    /// installs without weakening `DROP TABLE` + `CREATE TABLE` invalidation.
+    pub fn import_state_bytes_with_id_remap(
+        &self,
+        bytes: &[u8],
+    ) -> Result<HashMap<String, String>> {
         let text = std::str::from_utf8(bytes).map_err(|e| DbError::Corruption(e.to_string()))?;
         let parsed = json::parse(text)?;
         type ImportedTableState = (CustomTableSchema, u64, Vec<StoredRow>, Vec<(String, usize)>);
         let mut imported: Vec<ImportedTableState> = Vec::new();
+        let mut id_remap: HashMap<String, String> = HashMap::new();
         if let Some(arr) = parsed.get("tables").and_then(|x| x.as_array()) {
             for item in arr {
                 let schema_val = item
@@ -29838,8 +29936,18 @@ impl CustomTableStore {
                 let mut schema = CustomTableSchema::from_json(schema_val)?;
                 validate_identifier(&schema.name)?;
                 schema.ensure_col_ids();
+                let old_id = if !schema.table_uuid.is_empty() {
+                    Some(schema.table_uuid.clone())
+                } else if schema.created_ns > 0 {
+                    Some(format!("legacy:{}", schema.created_ns))
+                } else {
+                    None
+                };
                 // Fresh UUID on snapshot import since imported segments start at seg_id = 1.
                 schema.table_uuid = generate_table_uuid();
+                if let Some(old) = old_id {
+                    id_remap.insert(old, schema.table_uuid.clone());
+                }
                 let mut next_seq = item.get("next_seq").and_then(|x| x.as_u64()).unwrap_or(1);
                 let mut rows = Vec::new();
                 if let Some(rarr) = item.get("rows").and_then(|x| x.as_array()) {
@@ -29916,7 +30024,7 @@ impl CustomTableStore {
         *guard = new_tables;
         self.block_cache.clear();
         self.persist_catalog_locked(&guard)?;
-        Ok(())
+        Ok(id_remap)
     }
 
     /// Stream the custom-table store as JSON chunks for Multi-Raft Snapshot v2, so the leader
@@ -30156,12 +30264,23 @@ impl CustomTableStore {
     /// Incrementally import a single bounded custom-table snapshot chunk produced by
     /// [`Self::stream_snapshot_chunks`] without holding the full table store in RAM.
     pub fn import_snapshot_chunk_bytes(&self, bytes: &[u8]) -> Result<()> {
+        let _ = self.import_snapshot_chunk_bytes_with_id_remap(bytes)?;
+        Ok(())
+    }
+
+    /// Variant of [`Self::import_snapshot_chunk_bytes`] that returns the
+    /// `old_identity -> new_table_uuid` map when the chunk is a reset chunk carrying schemas.
+    pub fn import_snapshot_chunk_bytes_with_id_remap(
+        &self,
+        bytes: &[u8],
+    ) -> Result<Option<HashMap<String, String>>> {
         let text = std::str::from_utf8(bytes).map_err(|e| DbError::Corruption(e.to_string()))?;
         let parsed = json::parse(text)?;
         let is_reset = parsed
             .get("reset")
             .and_then(|x| x.as_bool())
             .unwrap_or(false);
+        let mut id_remap: Option<HashMap<String, String>> = None;
         // Only a reset chunk replaces every table, so only it may clear the holds that guard a
         // missing directory (`clear_missing_dir_holds_for_reset`). Any other chunk is refused
         // while a table is held.
@@ -30188,6 +30307,7 @@ impl CustomTableStore {
                 .ok_or_else(|| {
                     DbError::Corruption("snapshot reset chunk missing schemas array".into())
                 })?;
+            let mut remap = HashMap::new();
             for item in arr {
                 let schema_val = item.get("schema").ok_or_else(|| {
                     DbError::Corruption("snapshot chunk schema entry missing schema".into())
@@ -30195,7 +30315,17 @@ impl CustomTableStore {
                 let mut schema = CustomTableSchema::from_json(schema_val)?;
                 validate_identifier(&schema.name)?;
                 schema.ensure_col_ids();
+                let old_id = if !schema.table_uuid.is_empty() {
+                    Some(schema.table_uuid.clone())
+                } else if schema.created_ns > 0 {
+                    Some(format!("legacy:{}", schema.created_ns))
+                } else {
+                    None
+                };
                 schema.table_uuid = generate_table_uuid();
+                if let Some(old) = old_id {
+                    remap.insert(old, schema.table_uuid.clone());
+                }
                 let next_seq = item
                     .get("next_seq")
                     .and_then(|x| x.as_u64())
@@ -30204,6 +30334,7 @@ impl CustomTableStore {
                 let applied_op_ids = Self::decode_applied_op_ids_json(item);
                 new_schemas.push((schema, next_seq, applied_op_ids));
             }
+            id_remap = Some(remap);
             let mut guard = self
                 .tables
                 .write()
@@ -30336,7 +30467,7 @@ impl CustomTableStore {
             state.clean_deduped = clean_snap;
             self.block_cache.clear();
         }
-        Ok(())
+        Ok(id_remap)
     }
 
     // -------------------------------------------------------------------------
