@@ -973,7 +973,14 @@ pub fn handle_request_with_principal(
         }
         let resp = handle_mcp_rpc(db, req, &principal);
         if let Some(ref ck) = mcp_idemp {
-            if (200..300).contains(&resp.status) && resp.stream.is_none() {
+            // Do not cache JSON-RPC HTTP 200 geo-residency refusals in the idempotency store:
+            // cached replies omit `extra_headers`, which would drop `X-TrajectDB-Error-Class:
+            // geo_residency_violation` on replay and prevent a stricter follower from halting.
+            let is_geo_refusal = resp.extra_headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("X-TrajectDB-Error-Class")
+                    && v == "geo_residency_violation"
+            });
+            if (200..300).contains(&resp.status) && resp.stream.is_none() && !is_geo_refusal {
                 db.finish_idempotency(
                     ck,
                     Some(CachedIdempResponse {
@@ -3704,15 +3711,526 @@ fn authorize_existing_media_track(
     }
 }
 
+fn pre_check_memory_json_geo_residency(
+    db: &TrajectDb,
+    val: &JsonValue,
+    principal: &AuthenticatedPrincipal,
+) -> crate::error::Result<()> {
+    let Ok(preds) = resolve_ingest_rls_predicates(db, principal, "memories") else {
+        return Ok(());
+    };
+    if validate_raw_json_rls_fields(val, &preds, "memories").is_err() {
+        return Ok(());
+    }
+    let Ok(mut mem) = MemoryRecord::from_json(val) else {
+        return Ok(());
+    };
+    if !principal.is_superuser {
+        if validate_and_stamp_memory_rls(principal, std::slice::from_mut(&mut mem)).is_err() {
+            return Ok(());
+        }
+        if validate_and_stamp_attrs_rls(
+            &mut mem.attributes,
+            Some(&mut mem.user_id),
+            Some(&mut mem.agent_name),
+            &preds,
+            "memories",
+        )
+        .is_err()
+        {
+            return Ok(());
+        }
+    }
+    db.enforce_geo_residency_for_memory_with_cache(&mem, false)?;
+    if let Some(old_id) = val.get("supersedes").and_then(|x| x.as_str())
+        && let Ok(guard) = db.inner.read()
+        && let Ok(Some(existing_old)) = guard.eval_lsm.get_memory(old_id)
+    {
+        if !principal.is_superuser
+            && !preds.is_empty()
+            && !memory_matches_principal_rls(&existing_old, principal, &preds)
+        {
+            return Ok(());
+        }
+        db.enforce_geo_residency_for_memory_with_cache(&existing_old, false)?;
+    }
+    Ok(())
+}
+
+/// Leader pre-proposal geo-residency check for replicated `ApplyLocalHttpWrite` write routes at
+/// apply level 2+. Structured routes use the same cache-free deterministic tenant extraction as
+/// level-2 replicated apply, while `/api/v1/edge/sync` push memories consult in-batch span hints
+/// and `trace_tenant_cache` matching `put_memory`, so disallowed writes are refused before
+/// entering the Raft log without weakening fail-closed follower halt semantics on policy drift.
+pub(crate) fn pre_check_local_http_write_geo_residency(
+    db: &TrajectDb,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    principal: &AuthenticatedPrincipal,
+) -> crate::error::Result<()> {
+    if !method.eq_ignore_ascii_case("POST")
+        || !db.geo_route_gate_enabled()
+        || !db.geo_residency_enforcement_active()
+    {
+        return Ok(());
+    }
+    let trimmed_path = path.trim_end_matches('/');
+    // Handle `POST /api/v1/media/tracks/<track_id>/chunks`
+    let segs: Vec<&str> = trimmed_path.trim_start_matches('/').split('/').collect();
+    if segs.len() == 6
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "media"
+        && segs[3] == "tracks"
+        && segs[5] == "chunks"
+    {
+        let Ok(preds) = resolve_ingest_rls_predicates(db, principal, "media_tracks") else {
+            return Ok(());
+        };
+        let track_id = path_segment_decode(segs[4]);
+        // Authorize ownership BEFORE checking the stored track's residency so a cross-tenant
+        // writer cannot learn another tenant's name/policy or record deny audits under it.
+        if let Ok(Some(track)) = authorize_existing_media_track(
+            db,
+            principal,
+            &preds,
+            &track_id,
+            "media_tracks",
+            true,
+        ) {
+            db.enforce_geo_residency_for_record_with_cache(
+                &track.attributes,
+                &track.user_id,
+                Some(&track.trace_id),
+                false,
+            )?;
+        }
+        return Ok(());
+    }
+
+    let Ok(s) = std::str::from_utf8(body) else {
+        return Ok(());
+    };
+    let Ok(val) = json::parse(s) else {
+        return Ok(());
+    };
+
+    match trimmed_path {
+        "/api/v1/computer-use" => {
+            let Ok(preds) = resolve_ingest_rls_predicates(db, principal, "computer_actions") else {
+                return Ok(());
+            };
+            if validate_raw_json_rls_fields(&val, &preds, "computer_actions").is_err() {
+                return Ok(());
+            }
+            let Ok(mut action) = ComputerAction::from_json(&val) else {
+                return Ok(());
+            };
+            if validate_and_stamp_attrs_rls(
+                &mut action.attributes,
+                Some(&mut action.user_id),
+                None,
+                &preds,
+                "computer_actions",
+            )
+            .is_err()
+            {
+                return Ok(());
+            }
+            db.enforce_geo_residency_for_record_with_cache(
+                &action.attributes,
+                &action.user_id,
+                Some(&action.trace_id),
+                false,
+            )?;
+        }
+        "/api/v1/voice/sessions" => {
+            let Ok(preds) = resolve_ingest_rls_predicates(db, principal, "voice_sessions") else {
+                return Ok(());
+            };
+            if validate_raw_json_rls_fields(&val, &preds, "voice_sessions").is_err() {
+                return Ok(());
+            }
+            let Ok(mut sess) = VoiceSession::from_json(&val) else {
+                return Ok(());
+            };
+            if validate_and_stamp_attrs_rls(
+                &mut sess.attributes,
+                Some(&mut sess.user_id),
+                None,
+                &preds,
+                "voice_sessions",
+            )
+            .is_err()
+            {
+                return Ok(());
+            }
+            db.enforce_geo_residency_for_record_with_cache(
+                &sess.attributes,
+                &sess.user_id,
+                Some(&sess.trace_id),
+                false,
+            )?;
+        }
+        "/api/v1/voice/turns" => {
+            let Ok(preds) = resolve_ingest_rls_predicates(db, principal, "voice_turns") else {
+                return Ok(());
+            };
+            let items: Vec<&JsonValue> = match val.as_array() {
+                Some(arr) => arr.iter().collect(),
+                None => vec![&val],
+            };
+            let mut turns = Vec::with_capacity(items.len());
+            for item in items {
+                if validate_raw_json_rls_fields(item, &preds, "voice_turns").is_err() {
+                    return Ok(());
+                }
+                let Ok(mut turn) = VoiceTurn::from_json(item) else {
+                    return Ok(());
+                };
+                if validate_and_stamp_attrs_rls(
+                    &mut turn.attributes,
+                    Some(&mut turn.user_id),
+                    None,
+                    &preds,
+                    "voice_turns",
+                )
+                .is_err()
+                {
+                    return Ok(());
+                }
+                turns.push(turn);
+            }
+            for turn in &turns {
+                db.enforce_geo_residency_for_record_with_cache(
+                    &turn.attributes,
+                    &turn.user_id,
+                    Some(&turn.trace_id),
+                    false,
+                )?;
+            }
+        }
+        "/api/v1/media/tracks" => {
+            let Ok(preds) = resolve_ingest_rls_predicates(db, principal, "media_tracks") else {
+                return Ok(());
+            };
+            if validate_raw_json_rls_fields(&val, &preds, "media_tracks").is_err() {
+                return Ok(());
+            }
+            let Ok(mut track) = MediaTrack::from_json(&val) else {
+                return Ok(());
+            };
+            if validate_and_stamp_attrs_rls(
+                &mut track.attributes,
+                Some(&mut track.user_id),
+                None,
+                &preds,
+                "media_tracks",
+            )
+            .is_err()
+            {
+                return Ok(());
+            }
+            // Authorize ownership BEFORE merging the stored track header so a cross-tenant writer
+            // cannot disclose another tenant's name/residency policy or plant deny audits under it.
+            match authorize_existing_media_track(
+                db,
+                principal,
+                &preds,
+                &track.track_id,
+                "media_tracks",
+                false,
+            ) {
+                Ok(Some(existing)) => {
+                    track = crate::engine::merge_media_track_update(existing, track, &val);
+                }
+                Ok(None) => {}
+                Err(_) => return Ok(()),
+            }
+            db.enforce_geo_residency_for_record_with_cache(
+                &track.attributes,
+                &track.user_id,
+                Some(&track.trace_id),
+                false,
+            )?;
+        }
+        "/api/v1/robotics/frames" => {
+            let Ok(preds) = resolve_ingest_rls_predicates(db, principal, "sensor_frames") else {
+                return Ok(());
+            };
+            if validate_raw_json_rls_fields(&val, &preds, "sensor_frames").is_err() {
+                return Ok(());
+            }
+            let Ok(mut frame) = SensorFrame::from_json(&val) else {
+                return Ok(());
+            };
+            if validate_and_stamp_attrs_rls(
+                &mut frame.attributes,
+                None,
+                None,
+                &preds,
+                "sensor_frames",
+            )
+            .is_err()
+            {
+                return Ok(());
+            }
+            db.enforce_geo_residency_for_record_with_cache(
+                &frame.attributes,
+                "",
+                Some(&frame.trace_id),
+                false,
+            )?;
+        }
+        "/api/v1/robotics/plans" => {
+            let Ok(preds) = resolve_ingest_rls_predicates(db, principal, "plan_graphs") else {
+                return Ok(());
+            };
+            if validate_raw_json_rls_fields(&val, &preds, "plan_graphs").is_err() {
+                return Ok(());
+            }
+            if PlanGraph::from_json(&val).is_err() {
+                return Ok(());
+            }
+            let mut plan_tenants: Vec<String> = ["tenant_id", "project_id", "org_id", "workspace_id"]
+                .iter()
+                .filter_map(|k| {
+                    preds
+                        .iter()
+                        .find(|(col, _)| col == k)
+                        .map(|(_, v)| v.clone())
+                })
+                .collect();
+            if principal.is_superuser {
+                for key in ["tenant", "tenant_id", "project_id", "org_id", "workspace_id"] {
+                    if let Some(JsonValue::String(s)) = val.get(key) {
+                        let t = s.trim();
+                        if !t.is_empty() && !plan_tenants.iter().any(|x| x.eq_ignore_ascii_case(t))
+                        {
+                            plan_tenants.push(t.to_string());
+                        }
+                    }
+                }
+                if let Some(attrs) = val.get("attributes").and_then(|v| v.as_object()) {
+                    for (k, v) in attrs {
+                        let kl = k.trim().to_ascii_lowercase();
+                        if matches!(
+                            kl.as_str(),
+                            "tenant" | "tenant_id" | "project_id" | "org_id" | "workspace_id"
+                        ) && let JsonValue::String(s) = v
+                        {
+                            let t = s.trim();
+                            if !t.is_empty()
+                                && !plan_tenants.iter().any(|x| x.eq_ignore_ascii_case(t))
+                            {
+                                plan_tenants.push(t.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            if !plan_tenants.is_empty() {
+                db.enforce_geo_residency_for_tenants(&plan_tenants)?;
+            }
+        }
+        "/api/v1/edge/sync" => {
+            if !val
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .is_some_and(|m| m.eq_ignore_ascii_case("push"))
+            {
+                return Ok(());
+            }
+            let mut spans: Vec<Span> = Vec::new();
+            if let Some(arr) = val.get("spans").and_then(|v| v.as_array()) {
+                if arr.len() > MAX_EDGE_SYNC_SPANS {
+                    return Ok(());
+                }
+                if !arr.is_empty()
+                    && db
+                        .check_span_write_rbac(principal.resolved_role.as_deref())
+                        .is_err()
+                {
+                    return Ok(());
+                }
+                for item in arr {
+                    let norm = normalize_edge_sync_span_json(item);
+                    let Ok(mut sp) = Span::from_json(&norm) else {
+                        return Ok(());
+                    };
+                    apply_span_builtin_extensions(db, &norm, &mut sp);
+                    spans.push(sp);
+                }
+                if check_span_write_rls_scope(db, principal, &mut spans).is_err() {
+                    return Ok(());
+                }
+            }
+            let mut memories: Vec<MemoryRecord> = Vec::new();
+            if let Some(arr) = val.get("memories").and_then(|v| v.as_array()) {
+                if arr.len() > MAX_EDGE_SYNC_MEMORIES {
+                    return Ok(());
+                }
+                if !arr.is_empty()
+                    && !matches!(principal_can_access_memories_table(db, principal), Ok(true) if principal_can_write_table(db, principal, "memories"))
+                {
+                    return Ok(());
+                }
+                for item in arr {
+                    let norm = normalize_edge_sync_memory_json(item);
+                    let Ok(mem) = MemoryRecord::from_json(&norm) else {
+                        return Ok(());
+                    };
+                    memories.push(mem);
+                }
+                if validate_and_stamp_memory_rls(principal, &mut memories).is_err() {
+                    return Ok(());
+                }
+            }
+            if !spans.is_empty() {
+                db.enforce_geo_residency_for_spans(&spans)?;
+            }
+            if principal.is_admin && !memories.is_empty() {
+                db.enforce_geo_residency_for_edge_sync_memories(&memories, &spans)?;
+            }
+        }
+        "/api/v1/memories" => {
+            pre_check_memory_json_geo_residency(db, &val, principal)?;
+        }
+        "/mcp" => {
+            if principal.can_write
+                && val.get("method").and_then(|v| v.as_str()) == Some("tools/call")
+                && let Some(params) = val.get("params")
+                && params.get("name").and_then(|v| v.as_str()) == Some("trajectdb_store_memory")
+            {
+                let args = params.get("arguments").cloned().unwrap_or(JsonValue::Null);
+                pre_check_memory_json_geo_residency(db, &args, principal)?;
+            }
+        }
+        "/api/v1/rl/signals" => {
+            let Ok(preds) = resolve_ingest_rls_predicates(db, principal, "rl_signals") else {
+                return Ok(());
+            };
+            if validate_raw_json_rls_fields(&val, &preds, "rl_signals").is_err() {
+                return Ok(());
+            }
+            if RlSignal::from_json(&val).is_err() {
+                return Ok(());
+            }
+            let body_tenants: Vec<String> = if principal.is_superuser {
+                let mut ts = Vec::new();
+                let mut push_val = |v: &JsonValue| match v {
+                    JsonValue::String(s) => {
+                        let t = s.trim();
+                        if !t.is_empty() && !ts.iter().any(|x: &String| x.eq_ignore_ascii_case(t)) {
+                            ts.push(t.to_string());
+                        }
+                    }
+                    JsonValue::Int(i) => {
+                        let t = i.to_string();
+                        if !ts.iter().any(|x: &String| x.eq_ignore_ascii_case(&t)) {
+                            ts.push(t);
+                        }
+                    }
+                    _ => {}
+                };
+                for key in ["tenant", "tenant_id", "project_id", "org_id", "workspace_id"] {
+                    if let Some(v) = val.get(key) {
+                        push_val(v);
+                    }
+                }
+                if let Some(attrs) = val.get("attributes").and_then(|v| v.as_object()) {
+                    for (k, v) in attrs {
+                        let kl = k.trim().to_ascii_lowercase();
+                        if matches!(
+                            kl.as_str(),
+                            "tenant" | "tenant_id" | "project_id" | "org_id" | "workspace_id"
+                        ) {
+                            push_val(v);
+                        }
+                    }
+                }
+                ts
+            } else {
+                Vec::new()
+            };
+            if body_tenants.len() > 1 {
+                db.enforce_geo_residency_for_tenants(&body_tenants)?;
+            }
+            let explicit_tenant = if principal.is_superuser {
+                body_tenants.into_iter().next()
+            } else {
+                ["tenant_id", "project_id", "org_id", "workspace_id"]
+                    .iter()
+                    .find_map(|k| {
+                        preds
+                            .iter()
+                            .find(|(col, _)| col == k)
+                            .map(|(_, v)| v.clone())
+                    })
+                    .or_else(|| {
+                        let scopes = extract_principal_tenant_scopes(principal, None);
+                        if scopes.len() == 1 {
+                            scopes.into_iter().next()
+                        } else {
+                            None
+                        }
+                    })
+            };
+            if let Some(tenant) = explicit_tenant {
+                db.enforce_geo_residency_for_tenants(&[tenant])?;
+            } else {
+                db.enforce_geo_residency_for_tenants(&[String::new()])?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+struct StoreMemoryErr {
+    status: u16,
+    msg: String,
+    is_geo_residency_violation: bool,
+}
+
+impl From<(u16, String)> for StoreMemoryErr {
+    fn from((status, msg): (u16, String)) -> Self {
+        Self {
+            status,
+            msg,
+            is_geo_residency_violation: false,
+        }
+    }
+}
+
+impl StoreMemoryErr {
+    fn from_db_err(e: crate::error::DbError) -> Self {
+        Self {
+            status: e.http_status(),
+            msg: e.to_string(),
+            is_geo_residency_violation: false,
+        }
+    }
+
+    fn geo_violation(e: crate::error::DbError) -> Self {
+        Self {
+            status: e.http_status(),
+            msg: e.to_string(),
+            is_geo_residency_violation: true,
+        }
+    }
+}
+
 fn store_memory_authorized(
     db: &TrajectDb,
     principal: &AuthenticatedPrincipal,
     raw_json: &JsonValue,
     mut mem: MemoryRecord,
     supersedes: Option<&str>,
-) -> std::result::Result<MemoryRecord, (u16, String)> {
+) -> std::result::Result<MemoryRecord, StoreMemoryErr> {
     if !principal.can_write {
-        return Err((403, "forbidden: role lacks write privileges".into()));
+        return Err((403, "forbidden: role lacks write privileges".into()).into());
     }
     let preds = resolve_ingest_rls_predicates(db, principal, "memories")?;
     validate_raw_json_rls_fields(raw_json, &preds, "memories")?;
@@ -3721,7 +4239,7 @@ fn store_memory_authorized(
     }
     if !principal.is_superuser {
         if let Err(msg) = validate_and_stamp_memory_rls(principal, std::slice::from_mut(&mut mem)) {
-            return Err((403, msg));
+            return Err((403, msg).into());
         }
         validate_and_stamp_attrs_rls(
             &mut mem.attributes,
@@ -3731,16 +4249,21 @@ fn store_memory_authorized(
             "memories",
         )?;
     }
+    if db.geo_route_gate_enabled() {
+        db.ensure_writable().map_err(StoreMemoryErr::from_db_err)?;
+        db.enforce_geo_residency_for_memory(&mem)
+            .map_err(StoreMemoryErr::geo_violation)?;
+    }
 
     let mut guard = db
         .inner
         .write()
-        .map_err(|_| (500, "database lock poisoned".to_string()))?;
+        .map_err(|_| StoreMemoryErr::from((500, "database lock poisoned".to_string())))?;
     if !principal.is_superuser && !preds.is_empty() {
         if let Some(existing) = guard
             .eval_lsm
             .get_memory(&mem.memory_id)
-            .map_err(|e| (e.http_status(), e.to_string()))?
+            .map_err(StoreMemoryErr::from_db_err)?
             && !memory_matches_principal_rls(&existing, principal, &preds)
         {
             return Err((
@@ -3749,13 +4272,14 @@ fn store_memory_authorized(
                     "cross-tenant memory overwrite rejected: memory_id '{}' belongs to another tenant",
                     mem.memory_id
                 ),
-            ));
+            )
+                .into());
         }
         if let Some(old_id) = supersedes
             && let Some(old) = guard
                 .eval_lsm
                 .get_memory(old_id)
-                .map_err(|e| (e.http_status(), e.to_string()))?
+                .map_err(StoreMemoryErr::from_db_err)?
             && !memory_matches_principal_rls(&old, principal, &preds)
         {
             return Err((
@@ -3763,36 +4287,47 @@ fn store_memory_authorized(
                 format!(
                     "cross-tenant memory supersede rejected: memory_id '{old_id}' belongs to another tenant"
                 ),
-            ));
+            )
+                .into());
         }
     }
-    guard.data_generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if let Some(old_id) = supersedes
-        && let Some(mut old) = guard
+    let old_to_supersede = if let Some(old_id) = supersedes {
+        let old = guard
             .eval_lsm
             .get_memory(old_id)
-            .map_err(|e| (e.http_status(), e.to_string()))?
-    {
+            .map_err(StoreMemoryErr::from_db_err)?;
+        if db.geo_route_gate_enabled()
+            && let Some(ref existing_old) = old
+        {
+            db.enforce_geo_residency_for_memory(existing_old)
+                .map_err(StoreMemoryErr::geo_violation)?;
+        }
+        old
+    } else {
+        None
+    };
+    guard.data_generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Some(mut old) = old_to_supersede {
         old.valid_until_ns = Some(mem.valid_from_ns);
         old.superseded_by = Some(mem.memory_id.clone());
         old.recorded_ns = crate::model::ids::now_unix_nanos().max(old.recorded_ns + 1);
         guard
             .wal
             .append(crate::storage::wal::WalRecordType::Memory, &old.encode_bin())
-            .map_err(|e| (e.http_status(), e.to_string()))?;
+            .map_err(StoreMemoryErr::from_db_err)?;
         guard
             .eval_lsm
             .put_memory(&old)
-            .map_err(|e| (e.http_status(), e.to_string()))?;
+            .map_err(StoreMemoryErr::from_db_err)?;
     }
     guard
         .wal
         .append(crate::storage::wal::WalRecordType::Memory, &mem.encode_bin())
-        .map_err(|e| (e.http_status(), e.to_string()))?;
+        .map_err(StoreMemoryErr::from_db_err)?;
     guard
         .eval_lsm
         .put_memory(&mem)
-        .map_err(|e| (e.http_status(), e.to_string()))?;
+        .map_err(StoreMemoryErr::from_db_err)?;
     Ok(mem)
 }
 
@@ -3844,6 +4379,7 @@ fn handle_put_computer_action(
             let _ = db.record_media_owner_for_principal(&acl_key, principal);
             HttpResponse::json(201, body)
         }
+        Err(e) if db.geo_route_gate_enabled() => db_err_to_http_resp(e),
         Err(e) => HttpResponse::error_json(500, &e.to_string()),
     }
 }
@@ -3924,28 +4460,93 @@ fn handle_put_rl_signal(
     if let Err((st, msg)) = check_acl_owner_for_overwrite(db, principal, &acl_key, "RL signal") {
         return HttpResponse::error_json(st, &msg);
     }
-    let explicit_tenant = ["tenant_id", "project_id", "org_id", "workspace_id"]
-        .iter()
-        .find_map(|k| {
-            preds
+    let explicit_tenant = if db.geo_route_gate_enabled() {
+        let body_tenants: Vec<String> = if principal.is_superuser {
+            let mut ts = Vec::new();
+            let mut push_val = |v: &JsonValue| match v {
+                JsonValue::String(s) => {
+                    let t = s.trim();
+                    if !t.is_empty() && !ts.iter().any(|x: &String| x.eq_ignore_ascii_case(t)) {
+                        ts.push(t.to_string());
+                    }
+                }
+                JsonValue::Int(i) => {
+                    let t = i.to_string();
+                    if !ts.iter().any(|x: &String| x.eq_ignore_ascii_case(&t)) {
+                        ts.push(t);
+                    }
+                }
+                _ => {}
+            };
+            for key in ["tenant", "tenant_id", "project_id", "org_id", "workspace_id"] {
+                if let Some(v) = val.get(key) {
+                    push_val(v);
+                }
+            }
+            if let Some(attrs) = val.get("attributes").and_then(|v| v.as_object()) {
+                for (k, v) in attrs {
+                    let kl = k.trim().to_ascii_lowercase();
+                    if matches!(
+                        kl.as_str(),
+                        "tenant" | "tenant_id" | "project_id" | "org_id" | "workspace_id"
+                    ) {
+                        push_val(v);
+                    }
+                }
+            }
+            ts
+        } else {
+            Vec::new()
+        };
+        if body_tenants.len() > 1
+            && let Err(e) = db.enforce_geo_residency_for_tenants(&body_tenants)
+        {
+            return db_err_to_http_resp(e);
+        }
+        if principal.is_superuser {
+            body_tenants.into_iter().next()
+        } else {
+            ["tenant_id", "project_id", "org_id", "workspace_id"]
                 .iter()
-                .find(|(col, _)| col == k)
-                .map(|(_, v)| v.clone())
-        })
-        .or_else(|| {
-            if principal.tenant_scopes.len() == 1 {
-                principal.tenant_scopes.first().cloned()
-            } else {
-                None
-            }
-        })
-        .or_else(|| {
-            if principal.is_superuser {
-                json_opt_tenant(&val).ok().flatten()
-            } else {
-                None
-            }
-        });
+                .find_map(|k| {
+                    preds
+                        .iter()
+                        .find(|(col, _)| col == k)
+                        .map(|(_, v)| v.clone())
+                })
+                .or_else(|| {
+                    let scopes = extract_principal_tenant_scopes(principal, None);
+                    if scopes.len() == 1 {
+                        scopes.into_iter().next()
+                    } else {
+                        None
+                    }
+                })
+        }
+    } else {
+        ["tenant_id", "project_id", "org_id", "workspace_id"]
+            .iter()
+            .find_map(|k| {
+                preds
+                    .iter()
+                    .find(|(col, _)| col == k)
+                    .map(|(_, v)| v.clone())
+            })
+            .or_else(|| {
+                if principal.tenant_scopes.len() == 1 {
+                    principal.tenant_scopes.first().cloned()
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                if principal.is_superuser {
+                    json_opt_tenant(&val).ok().flatten()
+                } else {
+                    None
+                }
+            })
+    };
     let body = sig.to_json().to_canonical_string();
     let put_res = if let Some(ref tenant) = explicit_tenant {
         db.put_rl_signal_for_tenant(tenant, sig)
@@ -4017,7 +4618,20 @@ fn handle_put_memory(
     let supersedes = val.get("supersedes").and_then(|x| x.as_str());
     match store_memory_authorized(db, principal, &val, mem, supersedes) {
         Ok(saved) => HttpResponse::json(201, saved.to_json().to_canonical_string()),
-        Err((st, msg)) => HttpResponse::error_json(st, &msg),
+        Err(err) => {
+            let mut resp = HttpResponse::error_json(err.status, &err.msg);
+            if err.is_geo_residency_violation
+                && crate::cluster::apply_level::apply_semantics_at_least(
+                    crate::cluster::apply_level::LEVEL_GEO_RESIDENCY_ENFORCEMENT,
+                )
+            {
+                resp.extra_headers.push((
+                    "X-TrajectDB-Error-Class".into(),
+                    "geo_residency_violation".into(),
+                ));
+            }
+            resp
+        }
     }
 }
 
@@ -4108,6 +4722,7 @@ fn handle_put_sensor_frame(
             let _ = db.record_media_owner_for_principal(&acl_key, principal);
             HttpResponse::json(201, body)
         }
+        Err(e) if db.geo_route_gate_enabled() => db_err_to_http_resp(e),
         Err(e) => HttpResponse::error_json(500, &e.to_string()),
     }
 }
@@ -4164,6 +4779,48 @@ fn handle_put_plan(
     {
         return HttpResponse::error_json(st, &msg);
     }
+    if db.geo_route_gate_enabled() {
+        let mut plan_tenants: Vec<String> = ["tenant_id", "project_id", "org_id", "workspace_id"]
+            .iter()
+            .filter_map(|k| {
+                preds
+                    .iter()
+                    .find(|(col, _)| col == k)
+                    .map(|(_, v)| v.clone())
+            })
+            .collect();
+        if principal.is_superuser {
+            for key in ["tenant", "tenant_id", "project_id", "org_id", "workspace_id"] {
+                if let Some(JsonValue::String(s)) = val.get(key) {
+                    let t = s.trim();
+                    if !t.is_empty() && !plan_tenants.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                        plan_tenants.push(t.to_string());
+                    }
+                }
+            }
+            if let Some(attrs) = val.get("attributes").and_then(|v| v.as_object()) {
+                for (k, v) in attrs {
+                    let kl = k.trim().to_ascii_lowercase();
+                    if matches!(
+                        kl.as_str(),
+                        "tenant" | "tenant_id" | "project_id" | "org_id" | "workspace_id"
+                    ) && let JsonValue::String(s) = v
+                    {
+                        let t = s.trim();
+                        if !t.is_empty() && !plan_tenants.iter().any(|x| x.eq_ignore_ascii_case(t))
+                        {
+                            plan_tenants.push(t.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if !plan_tenants.is_empty()
+            && let Err(e) = db.enforce_geo_residency_for_tenants(&plan_tenants)
+        {
+            return db_err_to_http_resp(e);
+        }
+    }
     let body = plan.to_json().to_canonical_string();
     match db.put_plan(plan) {
         Ok(()) => {
@@ -4171,6 +4828,7 @@ fn handle_put_plan(
             let _ = db.record_media_owner_for_principal(&plan_id_acl_key, principal);
             HttpResponse::json(201, body)
         }
+        Err(e) if db.geo_route_gate_enabled() => db_err_to_http_resp(e),
         Err(e) => HttpResponse::error_json(500, &e.to_string()),
     }
 }
@@ -5606,6 +6264,7 @@ fn handle_put_voice_session(
             let _ = db.record_media_owner_for_principal(&acl_key, principal);
             HttpResponse::json(201, saved.to_json().to_canonical_string())
         }
+        Err(e) if db.geo_route_gate_enabled() => db_err_to_http_resp(e),
         Err(e) => HttpResponse::error_json(500, &e.to_string()),
     }
 }
@@ -5663,6 +6322,17 @@ fn handle_put_voice_turn(
                 Err((st, msg)) => return HttpResponse::error_json(st, &msg),
             }
         }
+        if db.geo_route_gate_enabled() {
+            for turn in &validated {
+                if let Err(e) = db.enforce_geo_residency_for_record(
+                    &turn.attributes,
+                    &turn.user_id,
+                    Some(&turn.trace_id),
+                ) {
+                    return db_err_to_http_resp(e);
+                }
+            }
+        }
         let mut saved = Vec::with_capacity(validated.len());
         for turn in validated {
             match db.put_voice_turn(turn) {
@@ -5671,6 +6341,7 @@ fn handle_put_voice_turn(
                     let _ = db.record_media_owner_for_principal(&turn_acl_key, principal);
                     saved.push(t.to_json());
                 }
+                Err(e) if db.geo_route_gate_enabled() => return db_err_to_http_resp(e),
                 Err(e) => return HttpResponse::error_json(500, &e.to_string()),
             }
         }
@@ -5686,6 +6357,7 @@ fn handle_put_voice_turn(
             let _ = db.record_media_owner_for_principal(&turn_acl_key, principal);
             HttpResponse::json(201, saved.to_json().to_canonical_string())
         }
+        Err(e) if db.geo_route_gate_enabled() => db_err_to_http_resp(e),
         Err(e) => HttpResponse::error_json(500, &e.to_string()),
     }
 }
@@ -5805,6 +6477,7 @@ fn handle_create_media_track(
         Err(e @ crate::error::DbError::Conflict(_)) => {
             HttpResponse::error_json(409, &e.to_string())
         }
+        Err(e) if db.geo_route_gate_enabled() => db_err_to_http_resp(e),
         Err(e) => HttpResponse::error_json(500, &e.to_string()),
     }
 }
@@ -13282,7 +13955,20 @@ fn handle_mcp_rpc(
                     let supersedes = args.get("supersedes").and_then(|x| x.as_str());
                     match store_memory_authorized(db, principal, &args, mem, supersedes) {
                         Ok(saved) => mcp_tool_result(id, saved.to_json().to_canonical_string(), false),
-                        Err((_, msg)) => mcp_tool_result(id, msg, true),
+                        Err(err) => {
+                            let mut resp = mcp_tool_result(id, err.msg, true);
+                            if err.is_geo_residency_violation
+                                && crate::cluster::apply_level::apply_semantics_at_least(
+                                    crate::cluster::apply_level::LEVEL_GEO_RESIDENCY_ENFORCEMENT,
+                                )
+                            {
+                                resp.extra_headers.push((
+                                    "X-TrajectDB-Error-Class".into(),
+                                    "geo_residency_violation".into(),
+                                ));
+                            }
+                            resp
+                        }
                     }
                 }
                 "trajectdb_mcp_tool_analytics" => {
@@ -15860,10 +16546,26 @@ fn parse_http_json_object_or_empty(req: &HttpRequest) -> std::result::Result<Jso
 }
 
 fn db_err_json_resp(e: &crate::error::DbError) -> HttpResponse {
-    HttpResponse::json(e.http_status(), e.to_json().to_canonical_string())
+    let mut resp = HttpResponse::json(e.http_status(), e.to_json().to_canonical_string());
+    if matches!(
+        e,
+        crate::error::DbError::PermissionDenied(m) if m.starts_with("geo_residency_violation:")
+    ) && crate::cluster::apply_level::apply_semantics_at_least(
+        crate::cluster::apply_level::LEVEL_GEO_RESIDENCY_ENFORCEMENT,
+    ) {
+        resp.extra_headers.push((
+            "X-TrajectDB-Error-Class".into(),
+            "geo_residency_violation".into(),
+        ));
+    }
+    resp
 }
 
 fn db_err_to_http_resp(e: crate::error::DbError) -> HttpResponse {
+    let is_geo_violation = matches!(
+        &e,
+        crate::error::DbError::PermissionDenied(m) if m.starts_with("geo_residency_violation:")
+    );
     let status = match &e {
         crate::error::DbError::InvalidArgument(msg)
             if msg.to_ascii_lowercase().contains("permission denied") =>
@@ -15872,7 +16574,18 @@ fn db_err_to_http_resp(e: crate::error::DbError) -> HttpResponse {
         }
         other => other.http_status(),
     };
-    HttpResponse::error_json(status, &e.to_string())
+    let mut resp = HttpResponse::error_json(status, &e.to_string());
+    if is_geo_violation
+        && crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_GEO_RESIDENCY_ENFORCEMENT,
+        )
+    {
+        resp.extra_headers.push((
+            "X-TrajectDB-Error-Class".into(),
+            "geo_residency_violation".into(),
+        ));
+    }
+    resp
 }
 
 fn json_opt_tenant(val: &JsonValue) -> crate::error::Result<Option<String>> {

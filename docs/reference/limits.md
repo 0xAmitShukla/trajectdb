@@ -21,8 +21,8 @@ These defaults apply to this checkout. Each layer checks its own budget. A trans
 | HTTP decoded body | 64 MiB | Decompression stops at the limit. | [server/http.rs:71](https://github.com/future-agi/trajectdb/blob/main/src/server/http.rs#L71) |
 | JSON ingest request | 10,000 spans | Split the batch before retry. | [server/routes.rs:5368](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs#L5368) |
 | OTLP decoder | 1,000,000 spans | The decoder rejects an oversized request. | [ingest/otlp.rs:34](https://github.com/future-agi/trajectdb/blob/main/src/ingest/otlp.rs#L34) |
-| HTTP blob upload | 32 MiB | Decoded upload rejected. | [server/routes.rs:2565](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs#L2565) |
-| HTTP image | 16,777,216 pixels | Resize before upload. | [server/routes.rs:2568](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs#L2568) |
+| HTTP blob upload | 32 MiB | Decoded upload rejected. | [server/routes.rs:2572](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs#L2572) |
+| HTTP image | 16,777,216 pixels | Resize before upload. | [server/routes.rs:2575](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs#L2575) |
 | gRPC message | 32 MiB | Message rejected. | [server/grpc.rs:102](https://github.com/future-agi/trajectdb/blob/main/src/server/grpc.rs#L102) |
 | gRPC decoded data | 64 MiB | Reduce the uncompressed batch. | [server/grpc.rs:103](https://github.com/future-agi/trajectdb/blob/main/src/server/grpc.rs#L103) |
 | Flight result | 500,000 rows | Limit or partition the query. | [server/grpc.rs:105](https://github.com/future-agi/trajectdb/blob/main/src/server/grpc.rs#L105) |
