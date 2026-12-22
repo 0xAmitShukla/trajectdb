@@ -492,6 +492,7 @@ where
     // caller, so they inherit the caller's dedicated replicated-apply compatibility flags (without
     // forwarding the full apply context) and any active query budget.
     let legacy = crate::storage::custom_tables::ct_int_expr_legacy();
+    let join_legacy = crate::query::executor::join_exact_int_agg_legacy();
     let traj_legacy = crate::query::executor::trajectory_prefilter_legacy();
     let apply_state = crate::cluster::apply_level::capture_worker_apply_level_state();
     let legacy_range = crate::cluster::apply_level::legacy_range_truncate_active();
@@ -507,9 +508,14 @@ where
                         crate::query::lexer::with_backtick_quoted_ident_legacy(
                             backtick_legacy,
                             || {
-                                crate::query::executor::with_trajectory_prefilter_legacy(
-                                    traj_legacy,
-                                    || f(idx),
+                                crate::query::executor::with_join_exact_int_agg_legacy(
+                                    join_legacy,
+                                    || {
+                                        crate::query::executor::with_trajectory_prefilter_legacy(
+                                            traj_legacy,
+                                            || f(idx),
+                                        )
+                                    },
                                 )
                             },
                         )
@@ -531,6 +537,7 @@ where
 {
     // Same inheritance as `run_scoped`.
     let legacy = crate::storage::custom_tables::ct_int_expr_legacy();
+    let join_legacy = crate::query::executor::join_exact_int_agg_legacy();
     let traj_legacy = crate::query::executor::trajectory_prefilter_legacy();
     let apply_state = crate::cluster::apply_level::capture_worker_apply_level_state();
     let legacy_range = crate::cluster::apply_level::legacy_range_truncate_active();
@@ -546,9 +553,14 @@ where
                         crate::query::lexer::with_backtick_quoted_ident_legacy(
                             backtick_legacy,
                             || {
-                                crate::query::executor::with_trajectory_prefilter_legacy(
-                                    traj_legacy,
-                                    || f(idx),
+                                crate::query::executor::with_join_exact_int_agg_legacy(
+                                    join_legacy,
+                                    || {
+                                        crate::query::executor::with_trajectory_prefilter_legacy(
+                                            traj_legacy,
+                                            || f(idx),
+                                        )
+                                    },
                                 )
                             },
                         )
