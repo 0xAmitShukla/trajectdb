@@ -193,3 +193,5 @@ mod tra287_mv_ingest;
 mod e2e_lww_mixed_fast_count;
 #[path = "tra287_mv_work_stats.rs"]
 mod tra287_mv_work_stats;
+#[path = "e2e_regex_deadline_explain_and_guardrails.rs"]
+mod e2e_regex_deadline_explain_and_guardrails;

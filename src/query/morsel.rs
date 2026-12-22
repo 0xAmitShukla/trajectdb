@@ -324,6 +324,21 @@ impl ScopedWorkerPool {
         let cap = crate::storage::custom_tables::ct_worker_cap_to_pin();
         let apply_ctx = crate::cluster::apply_level::capture_apply_context();
         let qcheck_opt = crate::query::executor::active_query_check_to_pin();
+        let regex_hook = crate::query::regex::current_abort_hook();
+        if cap.is_none() && !apply_ctx.is_active() && qcheck_opt.is_none() && regex_hook.is_none() {
+            return self.dispatch_to_helpers(eff_workers, num_tasks, f);
+        }
+        let wrapped = |task_idx: usize| {
+            let _regex_guard = regex_hook.as_ref().map(|(dl, cancel, tripped)| {
+                crate::query::regex::install_abort_shared(
+                    *dl,
+                    Arc::clone(cancel),
+                    Arc::clone(tripped),
+                )
+            });
+            f(task_idx)
+        };
+        let f = &wrapped;
         match (cap, apply_ctx.is_active(), qcheck_opt) {
             (None, false, None) => self.dispatch_to_helpers(eff_workers, num_tasks, f),
             (Some(cap), false, None) => {

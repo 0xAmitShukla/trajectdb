@@ -7306,19 +7306,13 @@ pub(crate) fn format_safe_stmt_for_audit(
 ) -> String {
     match stmt {
         crate::query::ast::Statement::Explain(inner) => {
-            format!("EXPLAIN {}", format_safe_stmt_for_audit(inner, raw_sql))
+            crate::engine::explain_wrapped_log_text("EXPLAIN ", inner, raw_sql, format_safe_stmt_for_audit(inner, raw_sql))
         }
         crate::query::ast::Statement::ExplainAnalyze(inner) => {
-            format!(
-                "EXPLAIN ANALYZE {}",
-                format_safe_stmt_for_audit(inner, raw_sql)
-            )
+            crate::engine::explain_wrapped_log_text("EXPLAIN ANALYZE ", inner, raw_sql, format_safe_stmt_for_audit(inner, raw_sql))
         }
         crate::query::ast::Statement::ExplainEstimate(inner) => {
-            format!(
-                "EXPLAIN ESTIMATE {}",
-                format_safe_stmt_for_audit(inner, raw_sql)
-            )
+            crate::engine::explain_wrapped_log_text("EXPLAIN ESTIMATE ", inner, raw_sql, format_safe_stmt_for_audit(inner, raw_sql))
         }
         crate::query::ast::Statement::CreateContinuousAlert {
             name,
