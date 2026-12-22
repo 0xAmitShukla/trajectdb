@@ -67,12 +67,14 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `enable_query_cache` | `true` |
 | `query_cache_capacity` | `128` |
 | `api_keys` | `Vec::new()` |
+| `cli_bare_admin_keys` | `Vec::new()` |
 | `max_query_ms` | `Some(30_000)` |
 | `max_query_memory_bytes` | `256 * 1024 * 1024` |
 | `query_spill_threshold_bytes` | `None` |
 | `encryption_key` | `None` |
 | `key_ring` | `None` |
 | `copy_allowed_dir` | `None` |
+| `dictionary_allowed_file_dirs` | `Vec::new()` |
 | `cold_store` | `None` |
 | `object_store_primary` | `false` |
 | `object_store_prefix` | `"trajectdb".to_string()` |
@@ -130,6 +132,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--cors-allowed-origins` | value | `TRAJECTDB_CORS_ALLOWED_ORIGINS` | Unset |
 | `--data` | value | `TRAJECTDB_DATA_DIR` | ./trajectdb_data |
 | `--data-dir` | value | `TRAJECTDB_DATA_DIR` | Unset |
+| `--dictionary-allowed-file-dirs` | repeatable | `TRAJECTDB_DICTIONARY_ALLOWED_FILE_DIRS` | Unset (standalone servers only; refused with Multi-Raft; new FILE dictionary creation disabled when unset) |
 | `--disable-query-cache` | switch | `TRAJECTDB_DISABLE_QUERY_CACHE` | Off |
 | `--drain-secs` | value | `TRAJECTDB_DRAIN_SECS` | 2 s |
 | `--exit-on-storage-fault` | switch | `TRAJECTDB_EXIT_ON_STORAGE_FAULT` | On for Multi-Raft replicas, otherwise off. `TRAJECTDB_EXIT_ON_STORAGE_FAULT=0` turns it off |
@@ -141,7 +144,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--grpc-bind` | value | `TRAJECTDB_GRPC_BIND` | Unset |
 | `--health-bind` | value | `TRAJECTDB_HEALTH_BIND` | Unset |
 | `--help` | switch | — | Off |
-| `--http-max-connections` | value | `TRAJECTDB_HTTP_MAX_CONNECTIONS` | RAM / 64 KiB, clamped to 4,096–65,536, at most 3/4 of the open-file limit (RAM is host memory, or a quarter of a lower cgroup memory limit) |
+| `--http-max-connections` | value | `TRAJECTDB_HTTP_MAX_CONNECTIONS` | RAM / 64 KiB, clamped to 64–65,536, at most 3/4 of the open-file limit (RAM is host memory, or a quarter of a lower cgroup memory limit) |
 | `--http-max-pending-per-ip` | value | `TRAJECTDB_HTTP_MAX_PENDING_PER_IP` | 0 (no cap). Applies on Unix only; other targets accept it and apply no cap |
 | `--http-max-queue` | value | `TRAJECTDB_HTTP_MAX_QUEUE` | RAM / 128 KiB, clamped to 4,096–32,768, at most 3/4 of the open-file limit, the serving share of the connection descriptor budget and RAM / 16 KiB (RAM is host memory, or a quarter of a lower cgroup memory limit) |
 | `--iceberg-refresh-interval-secs` | value | `TRAJECTDB_ICEBERG_REFRESH_INTERVAL_SECS` | Unset (scheduled refresh off) |
@@ -265,7 +268,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--gcs-use-gcloud-auth` | switch | `GCS_USE_GCLOUD_AUTH` | Off |
 | `--health-bind` | value | `TRAJECTDB_HEALTH_BIND` | Unset |
 | `--help` | switch | — | Off |
-| `--http-max-connections` | value | `TRAJECTDB_HTTP_MAX_CONNECTIONS` | RAM / 64 KiB, clamped to 4,096–65,536, at most 3/4 of the open-file limit (RAM is host memory, or a quarter of a lower cgroup memory limit) |
+| `--http-max-connections` | value | `TRAJECTDB_HTTP_MAX_CONNECTIONS` | RAM / 64 KiB, clamped to 64–65,536, at most 3/4 of the open-file limit (RAM is host memory, or a quarter of a lower cgroup memory limit) |
 | `--http-max-pending-per-ip` | value | `TRAJECTDB_HTTP_MAX_PENDING_PER_IP` | 0 (no cap). Applies on Unix only; other targets accept it and apply no cap |
 | `--http-max-queue` | value | `TRAJECTDB_HTTP_MAX_QUEUE` | RAM / 128 KiB, clamped to 4,096–32,768, at most 3/4 of the open-file limit, the serving share of the connection descriptor budget and RAM / 16 KiB (RAM is host memory, or a quarter of a lower cgroup memory limit) |
 | `--kms-ca-cert` | value | `TRAJECTDB_KMS_CA_CERT` | Unset |
@@ -321,6 +324,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--s3-region` | value | `TRAJECTDB_S3_REGION` | Unset |
 | `--s3-secret-key-env` | value | — | Variable name `AWS_SECRET_ACCESS_KEY` |
 | `--s3-session-token-env` | value | — | Variable name `AWS_SESSION_TOKEN` |
+| `--stateless-s3` | switch | `TRAJECTDB_STATELESS_S3` | Off |
 | `--sync-interval-secs` | value | `TRAJECTDB_SYNC_INTERVAL_SECS` | Unset |
 | `--tls-cert` | value | `TRAJECTDB_TLS_CERT` | Unset |
 | `--tls-client-ca` | value | `TRAJECTDB_TLS_CLIENT_CA` | Unset |
@@ -948,7 +952,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `TRAJECTDB_HEDGE_MIN_MS`, `TRAJECTDB_HEDGE_MAX_MS` | [`HedgeConfig::from_env`](https://github.com/future-agi/trajectdb/blob/main/src/storage/object_store.rs) defaults to 180 and 1,500 ms. The minimum is at least 1 ms and the maximum cannot fall below it. |
 | `TRAJECTDB_HEDGE_MAX_RATIO_PCT` | Default 15 percent concurrent hedge budget, capped at 100 percent. |
 | `TRAJECTDB_DISABLE_IO_URING` | Set to `1` to disable [Linux io_uring](https://github.com/future-agi/trajectdb/blob/main/src/storage/io_uring_io.rs). |
-| `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` | Set to `1` or `true` on every shard node to keep Multi-Raft leaders from activating [replicated-entry features](../operations/upgrades.md#replicated-entry-features) or adopting higher [Multi-Raft apply levels](../operations/upgrades.md#order), so shard groups stay at apply level 1 and keep writing entries that the previous release applies the same way. Also keeps custom-table flushes, compactions, and publishes in canonical `v1.12.0`-compatible V1 dictionary encoding without Compact V2 blocks or `CTS1` directory trailers. It does not undo an activation or adoption. |
+| `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` | Set to `1` or `true` on every shard node to keep Multi-Raft leaders from activating [replicated-entry features](../operations/upgrades.md#replicated-entry-features) or adopting higher [Multi-Raft apply levels](../operations/upgrades.md#order), so shard groups stay at apply level 1 and keep writing entries that the previous release applies the same way, and to keep legacy plaintext or fresh empty Multi-Raft shard directories without `raft_tde.marker` or `raft_tde_migrating.marker` running with plaintext Raft state files (`raft_log.bin`, `raft_snapshot.bin`, snapshot stream chunks, `owned_traces.state`, and `owned_keys.state`) even when `--kms-key-file` is set, until the setting is removed and the node restarts. Also keeps custom-table flushes, compactions, and publishes in canonical `v1.12.0`-compatible V1 encoding without Compact V2 dictionary blocks, `INT64_BP128` pow10 scale flags, tiled string `0x08` flags, or `CTS1` directory trailers. It does not undo an activation, an adoption, or an already started or completed Raft encryption migration. |
 
 ## Other environment inputs {#environment}
 
@@ -968,6 +972,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 - `TRAJECTDB_COMPACTOR_STALL_SECS`
 - `TRAJECTDB_COORD_QUERY_CACHE`
 - `TRAJECTDB_DATA_DIR`
+- `TRAJECTDB_DICTIONARY_ALLOWED_FILE_DIRS`
 - `TRAJECTDB_EXIT_ON_STORAGE_FAULT`
 - `TRAJECTDB_GC_GRACE_SECS`
 - `TRAJECTDB_KMS_AWS_ACCESS_KEY`

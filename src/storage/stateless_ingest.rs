@@ -38,7 +38,7 @@ use crate::codec::json::{self, JsonValue};
 use crate::crypto::aead::KeyRing;
 use crate::error::{DbError, Result};
 use crate::model::ids::{now_unix_nanos, Rng64, SpanId, TraceId};
-use crate::model::span::{lww_winner_replaces, Span, SpanLwwKey};
+use crate::model::span::{Span, SpanLwwKey, SpanLwwMerger};
 use crate::storage::bloom::BloomFilter;
 use crate::storage::columnar_seg::{ColumnarSegment, SegmentZoneMap};
 use crate::storage::deletion_vec::RoaringBitmap32;
@@ -296,6 +296,16 @@ pub fn stateless_current_key(prefix: &str) -> String {
     join_prefix(prefix, "stateless_manifests/CURRENT")
 }
 
+/// Canonical object key for the explicit rollback fence marker (`stateless_manifests/ROLLBACK_PIN`).
+///
+/// When present, this object pins manifest discovery to its target version (or to the version
+/// stored in `stateless_manifests/CURRENT` when its body is `CURRENT`) and fences all writers,
+/// compaction, GC, and `stateless_state/*` mutations until superseded manifests above the pinned
+/// version are removed and `ROLLBACK_PIN` is deleted.
+pub fn stateless_rollback_pin_key(prefix: &str) -> String {
+    join_prefix(prefix, "stateless_manifests/ROLLBACK_PIN")
+}
+
 /// Canonical prefix for stateless S3 micro-segments (`stateless_segments/`), strictly isolated
 /// from `compactor.rs`'s `segments/` namespace for safe orphan GC.
 pub fn stateless_segments_prefix(prefix: &str) -> String {
@@ -385,7 +395,7 @@ fn dedup_lww_spans(ranked_spans: Vec<(usize, Span)>, retain_tombstones: bool) ->
     if ranked_spans.is_empty() {
         return (Vec::new(), 0);
     }
-    let mut winners: HashMap<SpanLwwKey, (u64, bool, usize, Span)> =
+    let mut winners: HashMap<SpanLwwKey, SpanLwwMerger> =
         HashMap::with_capacity(ranked_spans.len().min(65_536));
     let mut key_order: Vec<SpanLwwKey> = Vec::with_capacity(ranked_spans.len().min(65_536));
 
@@ -394,14 +404,12 @@ fn dedup_lww_spans(ranked_spans: Vec<(usize, Span)>, retain_tombstones: bool) ->
         let ver = span.lww_version();
         let del = span.is_lww_deleted();
         match winners.get_mut(&key) {
-            Some(entry) => {
-                if lww_winner_replaces(entry.0, entry.1, entry.2, ver, del, rank) {
-                    *entry = (ver, del, rank, span);
-                }
+            Some(merger) => {
+                merger.push(ver, del, rank as u128, span);
             }
             None => {
                 key_order.push(key.clone());
-                winners.insert(key, (ver, del, rank, span));
+                winners.insert(key, SpanLwwMerger::new(ver, del, rank as u128, span));
             }
         }
     }
@@ -409,7 +417,8 @@ fn dedup_lww_spans(ranked_spans: Vec<(usize, Span)>, retain_tombstones: bool) ->
     let mut out = Vec::with_capacity(winners.len());
     let mut tombstones_retained = 0usize;
     for key in key_order {
-        if let Some((_, del, _, span)) = winners.remove(&key) {
+        if let Some(merger) = winners.remove(&key) {
+            let (_, del, _, span) = merger.finalize();
             if del {
                 if retain_tombstones {
                     tombstones_retained += 1;
@@ -1190,21 +1199,170 @@ fn probe_manifest_tail(store: &dyn ObjectStore, prefix: &str, start: u64) -> Res
     Ok(best)
 }
 
-/// Linearizable discovery of the highest committed manifest version number (plus the current
-/// advisory `CURRENT` hint) using O(log gap) exponential + binary `exists` probes, falling back
-/// to `list` under `stateless_manifests/` only on cold start when `CURRENT` is absent and `v1`
-/// does not exist.
+/// Read `<prefix>/stateless_manifests/ROLLBACK_PIN` if present.
+///
+/// Accepts either a positive manifest version number (e.g. `"4"`) or `"CURRENT"` (case-insensitive,
+/// resolving to the version currently stored in `<prefix>/stateless_manifests/CURRENT`). Fails
+/// closed with `DbError::Corruption` if `ROLLBACK_PIN` is unparseable or references a missing
+/// manifest, and propagates non-`NotFound` object-store errors so transient GET failures cannot
+/// bypass an active rollback fence.
+pub fn read_stateless_rollback_pin(store: &dyn ObjectStore, prefix: &str) -> Result<Option<u64>> {
+    let pin_key = stateless_rollback_pin_key(prefix);
+    let raw = match store.get(&pin_key) {
+        Ok(b) => b,
+        Err(DbError::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let text = std::str::from_utf8(&raw).map_err(|_| {
+        DbError::Corruption(format!(
+            "stateless rollback pin '{pin_key}' is not valid UTF-8"
+        ))
+    })?;
+    let trimmed = text.trim();
+    let pin_ver = if trimmed.eq_ignore_ascii_case("CURRENT") {
+        let current_key = stateless_current_key(prefix);
+        let cur_raw = store.get(&current_key).map_err(|e| {
+            DbError::Corruption(format!(
+                "stateless rollback pin '{pin_key}' references CURRENT ('{current_key}'), which could not be read: {e}"
+            ))
+        })?;
+        let cur_text = std::str::from_utf8(&cur_raw).map_err(|_| {
+            DbError::Corruption(format!(
+                "stateless rollback pin '{pin_key}' references non-UTF-8 CURRENT ('{current_key}')"
+            ))
+        })?;
+        cur_text
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&v| v >= 1)
+            .ok_or_else(|| {
+                DbError::Corruption(format!(
+                    "stateless rollback pin '{pin_key}' references invalid CURRENT version '{}'",
+                    cur_text.trim()
+                ))
+            })?
+    } else {
+        trimmed
+            .parse::<u64>()
+            .ok()
+            .filter(|&v| v >= 1)
+            .ok_or_else(|| {
+                DbError::Corruption(format!(
+                    "stateless rollback pin '{pin_key}' has invalid version '{trimmed}' (expected positive integer or CURRENT)"
+                ))
+            })?
+    };
+    if !store.exists(&stateless_manifest_key(prefix, pin_ver))? {
+        return Err(DbError::Corruption(format!(
+            "stateless rollback pin '{pin_key}' references missing manifest v{pin_ver}"
+        )));
+    }
+    Ok(Some(pin_ver))
+}
+
+pub(crate) fn ensure_stateless_not_rollback_pinned(
+    store: &dyn ObjectStore,
+    prefix: &str,
+) -> Result<()> {
+    if let Some(pin_ver) = read_stateless_rollback_pin(store, prefix)? {
+        return Err(DbError::PermissionDenied(format!(
+            "stateless rollback fence active at manifest v{pin_ver} (read-only): remove superseded manifests above v{pin_ver} and delete '{}' before resuming writes, compaction, or GC",
+            stateless_rollback_pin_key(prefix)
+        )));
+    }
+    Ok(())
+}
+
+/// Pin a stateless S3 prefix to `version` for point-in-time rollback recovery.
+///
+/// Validates that `v{version:010}.json` exists, writes `stateless_manifests/ROLLBACK_PIN`, and
+/// sets `stateless_manifests/CURRENT` to `version`. While pinned, pods serve `version` read-only
+/// and writers, compaction, GC, and `stateless_state/*` mutations fail closed.
+pub fn pin_stateless_rollback(store: &dyn ObjectStore, prefix: &str, version: u64) -> Result<()> {
+    if version == 0 || !store.exists(&stateless_manifest_key(prefix, version))? {
+        return Err(DbError::NotFound(format!(
+            "cannot pin stateless rollback to missing manifest v{version}"
+        )));
+    }
+    let ver_str = version.to_string();
+    store.put(&stateless_rollback_pin_key(prefix), ver_str.as_bytes())?;
+    store.put(&stateless_current_key(prefix), ver_str.as_bytes())?;
+    Ok(())
+}
+
+/// Clear `stateless_manifests/ROLLBACK_PIN` to resume writes after rollback verification.
+///
+/// When `prune_superseded_manifests` is `true`, deletes every manifest object numbered strictly
+/// above the pinned version first so later commits cannot collide with or jump onto the
+/// superseded timeline. When `false`, refuses to unpin if any manifest numbered above the pinned
+/// version still exists.
+pub fn unpin_stateless_rollback(
+    store: &dyn ObjectStore,
+    prefix: &str,
+    prune_superseded_manifests: bool,
+) -> Result<usize> {
+    let Some(pin_ver) = read_stateless_rollback_pin(store, prefix)? else {
+        return Ok(0);
+    };
+    let list_prefix = join_prefix(prefix, "stateless_manifests/");
+    let keys = store.list(&list_prefix)?;
+    let mut superseded: Vec<(u64, String)> = keys
+        .into_iter()
+        .filter_map(|k| parse_manifest_version_from_key(&k).map(|v| (v, k)))
+        .filter(|(v, _)| *v > pin_ver)
+        .collect();
+    superseded.sort_by_key(|(v, _)| *v);
+    if !superseded.is_empty() && !prune_superseded_manifests {
+        return Err(DbError::Conflict(format!(
+            "cannot unpin stateless rollback at v{pin_ver}: {} superseded manifest(s) above v{pin_ver} still exist; prune them first",
+            superseded.len()
+        )));
+    }
+    let pruned = superseded.len();
+    for (_, key) in superseded {
+        match store.delete(&key) {
+            Ok(()) | Err(DbError::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    store.put(&stateless_current_key(prefix), pin_ver.to_string().as_bytes())?;
+    match store.delete(&stateless_rollback_pin_key(prefix)) {
+        Ok(()) | Err(DbError::NotFound(_)) => {}
+        Err(e) => return Err(e),
+    }
+    Ok(pruned)
+}
+
+/// Linearizable discovery of the active committed manifest version number (plus the `CURRENT`
+/// advisory hint value).
+///
+/// When `stateless_manifests/ROLLBACK_PIN` is present, discovery is strictly fenced to the pinned
+/// rollback version and never probes past it or rewrites `CURRENT` forward.
+///
+/// In normal operation (no `ROLLBACK_PIN`), `CURRENT` is an advisory hint: discovery always
+/// probes the manifest tail forward using O(log gap) exponential + binary `exists` probes (falling
+/// back to `list` under `stateless_manifests/` only on cold start when `CURRENT` is absent and
+/// `v1` does not exist), so a lagging best-effort `CURRENT` never hides committed manifests or
+/// causes GC to delete live segments.
 fn discover_latest_manifest_version(
     store: &dyn ObjectStore,
     prefix: &str,
     known_min_version: u64,
 ) -> Result<Option<(u64, u64)>> {
+    if let Some(pin_ver) = read_stateless_rollback_pin(store, prefix)? {
+        return Ok(Some((pin_ver, pin_ver)));
+    }
+
     let current_key = stateless_current_key(prefix);
-    let hint_version = store
-        .get(&current_key)
-        .ok()
-        .and_then(|b| std::str::from_utf8(&b).ok().and_then(|s| s.trim().parse::<u64>().ok()))
-        .unwrap_or(0);
+    let hint_version = match store.get(&current_key) {
+        Ok(b) => std::str::from_utf8(&b)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0),
+        Err(DbError::NotFound(_)) => 0,
+        Err(e) => return Err(e),
+    };
 
     let mut start = hint_version.max(known_min_version);
     if start == 0 && store.exists(&stateless_manifest_key(prefix, 1))? {
@@ -1452,6 +1610,7 @@ fn gc_orphan_segments_checked<F>(
 where
     F: Fn(&str) -> Result<Option<u64>>,
 {
+    ensure_stateless_not_rollback_pinned(store, prefix)?;
     let mut effective_grace_secs = grace_period_secs.max(MIN_STATELESS_GC_GRACE_SECS);
     let seg_prefix = stateless_segments_prefix(prefix);
     let listed_keys = store.list(&seg_prefix)?;
@@ -1763,11 +1922,15 @@ fn commit_retired_queue_change(
     prefix: &str,
     expired: &HashSet<(u64, u64)>,
 ) -> Result<Option<(u64, RetiredQueueChange)>> {
+    ensure_stateless_not_rollback_pinned(store, prefix)?;
     let pod_id = format!("gc-{}", SpanId::new_random().to_hex());
     let mut rng = Rng64::from_entropy();
     let mut cached: Option<ResolvedManifestState> = None;
+    let mut known_min = 0u64;
     for attempt in 0..DEFAULT_MAX_CAS_RETRIES {
-        let Some(base) = load_latest_stateless_manifest_incremental(store, prefix, cached.as_ref(), 0)?
+        ensure_stateless_not_rollback_pinned(store, prefix)?;
+        let Some(base) =
+            load_latest_stateless_manifest_incremental(store, prefix, cached.as_ref(), known_min)?
         else {
             return Ok(None);
         };
@@ -1807,6 +1970,7 @@ fn commit_retired_queue_change(
             let _ = store.put(&stateless_current_key(prefix), version.to_string().as_bytes());
             return Ok(Some((version, change)));
         }
+        known_min = known_min.max(version);
         cached = Some(base);
         if attempt + 1 < DEFAULT_MAX_CAS_RETRIES {
             let cap_ms = (1u64 << attempt.min(5)).min(32);
@@ -1857,6 +2021,7 @@ pub fn gc_orphan_segments(
     prefix: &str,
     grace_period_secs: u64,
 ) -> Result<GcStats> {
+    ensure_stateless_not_rollback_pinned(store, prefix)?;
     let local_now = now_unix_secs();
     let now_secs = if latest_manifest_is_queued(store, prefix)? {
         stateless_gc_now_secs(store, prefix, local_now)
@@ -2569,6 +2734,7 @@ impl StatelessIngestorCore {
         &self,
         batch: &[Span],
     ) -> Result<(StatelessManifestSegment, u64, u64, Instant)> {
+        ensure_stateless_not_rollback_pinned(self.store.as_ref(), &self.config.prefix)?;
         let seg_id = generate_unique_segment_id();
         let scratch_base = if self.config.local_cache_dir.as_os_str().is_empty() {
             std::env::temp_dir()
@@ -2937,7 +3103,7 @@ impl StatelessIngestorCore {
         is_rollback: bool,
         retire_mode: RetireMode,
     ) -> Result<Option<(u64, u32)>> {
-        let known_min = self.last_manifest_version.load(Ordering::Acquire);
+        let mut known_min = self.last_manifest_version.load(Ordering::Acquire);
         let mut retry_base: Option<ResolvedManifestState> = None;
         let mut confirmed_losses_only = true;
         let mut conflicts = 0u32;
@@ -2946,6 +3112,9 @@ impl StatelessIngestorCore {
         let retired_set: HashSet<u64> = retired_ids.iter().copied().collect();
 
         for attempt in 0..self.config.max_cas_retries.max(1) {
+            if !is_rollback {
+                ensure_stateless_not_rollback_pinned(self.store.as_ref(), &self.config.prefix)?;
+            }
             let base_state = if let Some(base) = retry_base.take() {
                 let tail = probe_manifest_tail(
                     self.store.as_ref(),
@@ -3295,6 +3464,10 @@ impl StatelessIngestorCore {
                         )),
                     };
                     if let Err(reason) = post_check {
+                        let current_key = stateless_current_key(&self.config.prefix);
+                        let _ = self
+                            .store
+                            .put(&current_key, next_version.to_string().as_bytes());
                         self.last_manifest_version
                             .fetch_max(next_version, Ordering::AcqRel);
                         return Err(self.attempt_safe_rollback(
@@ -3358,6 +3531,10 @@ impl StatelessIngestorCore {
                     confirmed_losses_only = false;
                 }
                 retry_base = Some(next);
+            } else {
+                // Nonce read-back failed after a conflict or ambiguous create at `next_version`;
+                // advance the local CAS retry floor so the next attempt probes past `CURRENT`.
+                known_min = known_min.max(next_version);
             }
             if attempt + 1 < self.config.max_cas_retries.max(1) {
                 let cap_ms = (1u64 << attempt.min(5)).min(32);
@@ -4046,6 +4223,7 @@ impl StatelessS3Ingestor {
     ///
     /// Returns `Ok(None)` if fewer than `min_segments.max(2)` segments are currently active.
     pub fn compact_segments(&self, min_segments: usize) -> Result<Option<StatelessCompactStats>> {
+        ensure_stateless_not_rollback_pinned(self.core.store.as_ref(), &self.core.config.prefix)?;
         let threshold = min_segments.max(2);
         let cached = self
             .core
@@ -5434,6 +5612,8 @@ impl StatelessS3Reader {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?
             .clone();
         let known_min = cached.as_ref().map(|c| c.manifest.version).unwrap_or(0);
+        let rollback_pinned =
+            read_stateless_rollback_pin(self.store.as_ref(), &self.config.prefix)?.is_some();
         let latest = load_latest_stateless_manifest_incremental(
             self.store.as_ref(),
             &self.config.prefix,
@@ -5448,8 +5628,9 @@ impl StatelessS3Reader {
                 .manifest_state
                 .write()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            if w.as_ref()
-                .is_none_or(|cur| resolved.manifest.version >= cur.manifest.version)
+            if rollback_pinned
+                || w.as_ref()
+                    .is_none_or(|cur| resolved.manifest.version >= cur.manifest.version)
             {
                 let prev = w.replace(resolved.clone());
                 if prev
@@ -5780,12 +5961,25 @@ impl StatelessS3Reader {
     /// for skipped segments!), then reading only the matching trace's row group via `read_trace_spans`
     /// and applying cross-segment `SpanLwwKey` LWW deduplication + tombstone suppression!
     pub fn read_trace_spans_remote(&self, trace_id: TraceId) -> Result<Vec<Span>> {
+        self.read_trace_spans_remote_with_ctx(trace_id, None, false)
+    }
+
+    pub(crate) fn read_trace_spans_remote_with_ctx(
+        &self,
+        trace_id: TraceId,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+        include_legacy_rows: bool,
+    ) -> Result<Vec<Span>> {
+        if let Some(ctx) = qctx {
+            ctx.check()?;
+        }
         let Some(manifest) = self.refresh_manifest_if_stale()? else {
             return Ok(Vec::new());
         };
         let mut seen_keys = HashSet::with_capacity(manifest.segments.len());
         let mut ranked: Vec<(usize, Span)> = Vec::new();
         let mut next_rank = 0usize;
+        let mut retained = qctx.map(crate::query::executor::QueryScratch::new);
 
         for seg_meta in &manifest.segments {
             if !seen_keys.insert(seg_meta.object_key.as_str()) {
@@ -5795,9 +5989,20 @@ impl StatelessS3Reader {
             if !seg_meta.may_contain_trace(&trace_id) {
                 continue;
             }
+            if let Some(ctx) = qctx {
+                ctx.check()?;
+            }
             let remote_seg = self.open_remote_segment(seg_meta)?;
-            let spans = remote_seg.read_trace_spans(&trace_id)?;
+            let spans = if include_legacy_rows {
+                remote_seg.read_trace_spans_for_proof(&trace_id)?
+            } else {
+                remote_seg.read_trace_spans(&trace_id)?
+            };
             for sp in spans {
+                if let Some(ref mut scratch) = retained {
+                    let bytes = span_memory_bytes(&sp);
+                    scratch.reserve(bytes.saturating_add(160))?;
+                }
                 ranked.push((next_rank, sp));
                 next_rank = next_rank.saturating_add(1);
             }
@@ -5930,8 +6135,9 @@ impl StatelessS3Reader {
 
         // Pre-seed LWW winners with any tombstone-bearing segments so deletes in newer segments
         // suppress older live spans before we count toward `max_rows`!
-        let mut winners: HashMap<SpanLwwKey, (u64, bool, usize, Option<Span>)> = HashMap::new();
+        let mut winners: HashMap<SpanLwwKey, SpanLwwMerger> = HashMap::new();
         let mut live_count = 0usize;
+        let mut incomplete_partial_count = 0usize;
         let mut seen_keys = HashSet::with_capacity(manifest.segments.len());
 
         // Assign each segment a strictly monotonic commit-order rank base (`seg_idx * 1_000_000`).
@@ -5954,37 +6160,35 @@ impl StatelessS3Reader {
                 }
                 let key = span.lww_key();
                 let ver = span.lww_version();
-                let rank = base_rank.saturating_add(row_i);
+                let rank = base_rank.saturating_add(row_i) as u128;
                 match winners.get_mut(&key) {
-                    Some(existing) => {
-                        if lww_winner_replaces(
-                            existing.0, existing.1, existing.2, ver, true, rank,
-                        ) {
-                            *existing = (ver, true, rank, None);
-                        }
+                    Some(merger) => {
+                        merger.push(ver, true, rank, span);
                     }
                     None => {
-                        winners.insert(key, (ver, true, rank, None));
+                        winners.insert(key, SpanLwwMerger::new(ver, true, rank, span));
                     }
                 }
             }
         }
 
-        // Scan overlapping segments newest-first (`max_ts DESC`) and early-stop once we hold
-        // `max_rows` unique live spans!
+        // Scan overlapping segments newest-first (`max_ts DESC`) and early-stop ONLY once we hold
+        // `max_rows` unique live spans AND zero winning live spans still have an incomplete
+        // partial mask needing older segments!
         indexed_segs.sort_by(|a, b| {
             b.1.max_ts
                 .cmp(&a.1.max_ts)
                 .then_with(|| b.0.cmp(&a.0))
         });
 
+        let has_any_lww_segment = indexed_segs.iter().any(|(_, m)| m.has_lww || m.has_tombstones);
         for (seg_idx, seg_meta) in indexed_segs {
-            if live_count >= max_rows {
+            if live_count >= max_rows && incomplete_partial_count == 0 {
                 break;
             }
             let overlaps_time = min_u64.is_none_or(|lo| seg_meta.max_ts >= lo)
                 && max_u64.is_none_or(|hi| seg_meta.min_ts <= hi);
-            if !overlaps_time {
+            if !overlaps_time && incomplete_partial_count == 0 && !seg_meta.has_lww {
                 continue;
             }
             if seg_meta.file_size_bytes > 0
@@ -5999,52 +6203,84 @@ impl StatelessS3Reader {
             let remote_seg = self.open_remote_segment(seg_meta)?;
             let base_rank = seg_idx.saturating_mul(1_000_000);
             let mut row_i = 0usize;
-            remote_seg.for_each_row_group(min_u64, max_u64, |batch| {
+            let rg_min = if incomplete_partial_count > 0 || has_any_lww_segment {
+                None
+            } else {
+                min_u64
+            };
+            let rg_max = if incomplete_partial_count > 0 || has_any_lww_segment {
+                None
+            } else {
+                max_u64
+            };
+            remote_seg.for_each_row_group(rg_min, rg_max, |batch| {
                 for span in batch {
-                    let rank = base_rank.saturating_add(row_i);
+                    let rank = base_rank.saturating_add(row_i) as u128;
                     row_i = row_i.saturating_add(1);
                     let in_window = min_u64.is_none_or(|lo| span.start_ns >= lo)
                         && max_u64.is_none_or(|hi| span.start_ns <= hi);
                     let del = span.is_lww_deleted();
-                    if !in_window && !del {
-                        continue;
-                    }
+                    let is_lww_or_partial =
+                        span.has_incomplete_partial_mask() || span.has_lww_attrs();
                     let key = span.lww_key();
                     let ver = span.lww_version();
+                    let needed_for_partial = winners
+                        .get(&key)
+                        .is_some_and(SpanLwwMerger::needs_older_backfill);
+                    if !in_window && !del && !needed_for_partial && !is_lww_or_partial {
+                        continue;
+                    }
+                    let best_in_window = |m: &SpanLwwMerger| {
+                        !m.best_deleted()
+                            && min_u64.is_none_or(|lo| m.best_span().start_ns >= lo)
+                            && max_u64.is_none_or(|hi| m.best_span().start_ns <= hi)
+                    };
                     match winners.get_mut(&key) {
-                        Some(existing) => {
-                            if lww_winner_replaces(
-                                existing.0, existing.1, existing.2, ver, del, rank,
-                            ) {
-                                let was_live = !existing.1 && existing.3.is_some();
-                                let now_live = !del && in_window;
-                                if was_live && !now_live {
-                                    live_count = live_count.saturating_sub(1);
-                                } else if !was_live && now_live {
-                                    live_count += 1;
-                                }
-                                *existing = (ver, del, rank, if now_live { Some(span) } else { None });
+                        Some(merger) => {
+                            let was_live = best_in_window(merger);
+                            let was_partial = merger.needs_older_backfill();
+                            merger.push(ver, del, rank, span);
+                            let now_live = best_in_window(merger);
+                            let now_partial = merger.needs_older_backfill();
+                            if was_live && !now_live {
+                                live_count = live_count.saturating_sub(1);
+                            } else if !was_live && now_live {
+                                live_count += 1;
+                            }
+                            if was_partial && !now_partial {
+                                incomplete_partial_count =
+                                    incomplete_partial_count.saturating_sub(1);
+                            } else if !was_partial && now_partial {
+                                incomplete_partial_count += 1;
                             }
                         }
                         None => {
-                            let now_live = !del && in_window;
-                            if now_live {
+                            let merger = SpanLwwMerger::new(ver, del, rank, span);
+                            if best_in_window(&merger) {
                                 live_count += 1;
                             }
-                            winners.insert(
-                                key,
-                                (ver, del, rank, if now_live { Some(span) } else { None }),
-                            );
+                            if merger.needs_older_backfill() {
+                                incomplete_partial_count += 1;
+                            }
+                            winners.insert(key, merger);
                         }
                     }
                 }
-                Ok(live_count < max_rows)
+                Ok(live_count < max_rows || incomplete_partial_count > 0)
             })?;
         }
 
         let mut out: Vec<Span> = winners
             .into_values()
-            .filter_map(|(_, del, _, sp)| if del { None } else { sp })
+            .filter_map(|merger| {
+                let (_, del, _, sp) = merger.finalize();
+                if del {
+                    return None;
+                }
+                let in_window = min_u64.is_none_or(|lo| sp.start_ns >= lo)
+                    && max_u64.is_none_or(|hi| sp.start_ns <= hi);
+                in_window.then_some(sp)
+            })
             .collect();
         out.sort_by(|a, b| {
             Reverse(a.start_ns)
@@ -6598,6 +6834,7 @@ impl StatelessS3ServerEngine {
     /// `<prefix>/stateless_state/{name}` (e.g. KMS `envelopes.json`, roles/RLS, scores, MVs,
     /// dictionaries, and custom-table metadata shared across stateless pods).
     pub fn put_state_object(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        ensure_stateless_not_rollback_pinned(self.store.as_ref(), &self.config.prefix)?;
         let key = stateless_state_key(&self.config.prefix, name)?;
         self.store.put(&key, bytes).inspect_err(|_| {
             self.ingestor.core.s3_errors_total.fetch_add(1, Ordering::Relaxed);
@@ -6606,9 +6843,11 @@ impl StatelessS3ServerEngine {
 
     /// Load a named control-plane/catalog state blob from `<prefix>/stateless_state/{name}`,
     /// returning `Ok(None)` cleanly if the object does not yet exist.
+    /// Reads through `uncached_store` because state blobs (such as `rbac_state.json` and
+    /// `scores_state.json`) are mutable keys overwritten in place by writers.
     pub fn get_state_object(&self, name: &str) -> Result<Option<Vec<u8>>> {
         let key = stateless_state_key(&self.config.prefix, name)?;
-        match self.store.get(&key) {
+        match self.uncached_store.get(&key) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(DbError::NotFound(_)) => Ok(None),
             Err(e) => Err(e),
@@ -6617,6 +6856,7 @@ impl StatelessS3ServerEngine {
 
     /// Delete a named state blob under `<prefix>/stateless_state/{name}` (idempotent on 404).
     pub fn delete_state_object(&self, name: &str) -> Result<()> {
+        ensure_stateless_not_rollback_pinned(self.store.as_ref(), &self.config.prefix)?;
         let key = stateless_state_key(&self.config.prefix, name)?;
         match self.store.delete(&key) {
             Ok(()) | Err(DbError::NotFound(_)) => Ok(()),
@@ -6650,6 +6890,15 @@ impl StatelessS3ServerEngine {
     /// `SpanLwwKey` LWW deduplication + tombstone suppression (ZERO full S3 scan!).
     pub fn read_trace_spans(&self, trace_id: TraceId) -> Result<Vec<Span>> {
         self.reader.read_trace_spans_remote(trace_id)
+    }
+
+    pub(crate) fn read_trace_spans_for_proof_with_ctx(
+        &self,
+        trace_id: TraceId,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+    ) -> Result<Vec<Span>> {
+        self.reader
+            .read_trace_spans_remote_with_ctx(trace_id, qctx, true)
     }
 
     /// Bounded, zone-map pruned span query returning at most `max_rows` live spans directly across
@@ -6977,8 +7226,9 @@ impl StatelessS3ServerEngine {
         for (i, seg) in segments.iter().enumerate().rev() {
             qctx.check()?;
             if !seen.insert(&seg.object_key)
-                || min.is_some_and(|n| seg.max_ts < n)
-                || max.is_some_and(|n| seg.min_ts > n)
+                || (!seg.has_lww
+                    && (min.is_some_and(|n| seg.max_ts < n)
+                        || max.is_some_and(|n| seg.min_ts > n)))
             {
                 continue;
             }
@@ -6996,10 +7246,15 @@ impl StatelessS3ServerEngine {
             } else {
                 None
             };
-            let more = source.visit_query_rows(qctx, (min, max), None, |row, mut sp| {
-                if sp.is_lww_deleted()
-                    || min.is_some_and(|n| sp.start_ns < n)
-                    || max.is_some_and(|n| sp.start_ns > n)
+            let rg_time = if seg.has_lww { (None, None) } else { (min, max) };
+            let more = source.visit_query_rows(qctx, rg_time, None, |row, mut sp| {
+                if sp.is_lww_deleted() {
+                    return Ok(true);
+                }
+                let is_partial = sp.has_incomplete_partial_mask();
+                if !is_partial
+                    && (min.is_some_and(|n| sp.start_ns < n)
+                        || max.is_some_and(|n| sp.start_ns > n))
                 {
                     return Ok(true);
                 }
@@ -7091,6 +7346,70 @@ impl StatelessS3ServerEngine {
                         .is_some_and(|rank| *rank > (sp.lww_version(), false, i, row))
                 {
                     return Ok(true);
+                }
+                if is_partial {
+                    let target_key = sp.lww_key();
+                    let win_rank = (i as u128)
+                        .saturating_mul(1_000_000)
+                        .saturating_add(row as u128);
+                    let mut merger = SpanLwwMerger::new(sp.lww_version(), false, win_rank, sp);
+                    for (j, other) in segments.iter().enumerate() {
+                        if j != i && blooms[j].as_ref().is_some_and(|bf| !bf.may_contain(&tid.0)) {
+                            continue;
+                        }
+                        qctx.check()?;
+                        let (probe, index) = if j == i {
+                            (source.clone(), own_index.clone())
+                        } else {
+                            let probe = self.reader.open_remote_segment(other)?;
+                            qctx.check()?;
+                            if !probe.legacy_crc_pending()
+                                && !probe.zonemap.may_match_trace(&tid)
+                            {
+                                continue;
+                            }
+                            let index = if probe.has_trace_index() {
+                                Some(probe.read_trace_index_cached()?)
+                            } else {
+                                None
+                            };
+                            (probe, index)
+                        };
+                        let range = if let Some(index) = index {
+                            let Ok(n) = index.binary_search_by_key(&tid.0, |e| e.0) else {
+                                continue;
+                            };
+                            let (_, start, count) = index[n];
+                            Some(start as usize..(start as usize).saturating_add(count as usize))
+                        } else {
+                            None
+                        };
+                        probe.visit_query_rows(qctx, (None, None), range, |other_row, cand| {
+                            if (j != i || other_row != row)
+                                && cand.trace_id == tid
+                                && cand.lww_key() == target_key
+                            {
+                                let cand_rank = (j as u128)
+                                    .saturating_mul(1_000_000)
+                                    .saturating_add(other_row as u128);
+                                merger.push(
+                                    cand.lww_version(),
+                                    cand.is_lww_deleted(),
+                                    cand_rank,
+                                    cand,
+                                );
+                            }
+                            Ok(true)
+                        })?;
+                    }
+                    let (_, del, _, merged_sp) = merger.finalize();
+                    if del
+                        || min.is_some_and(|n| merged_sp.start_ns < n)
+                        || max.is_some_and(|n| merged_sp.start_ns > n)
+                    {
+                        return Ok(true);
+                    }
+                    sp = merged_sp;
                 }
                 let before = span_memory_bytes(&sp);
                 crate::engine::restore_stateless_inline_payloads(&mut sp);

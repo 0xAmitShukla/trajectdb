@@ -232,28 +232,236 @@ impl PgCdcCompatColumns {
     }
 }
 
+/// Resolved per-table CDC metadata column names (`version`, `is_deleted`, `synced_at`).
+///
+/// Defaults to the active [`PgCdcCompatColumns`] convention (`_peerdb_*` or
+/// `_version`/`is_deleted`/`_synced_at`). When a PostgreSQL source table defines any column
+/// colliding with the mode's default metadata names, non-colliding internal names
+/// (`__trajectdb_cdc_version`, `__trajectdb_cdc_is_deleted`, `__trajectdb_cdc_synced_at`,
+/// suffixed `_1`, `_2`, ... iteratively if needed) are selected automatically so source columns
+/// and CDC metadata are stored side-by-side without collision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgCdcTableMetadataCols {
+    pub version_col: String,
+    pub is_deleted_col: String,
+    pub synced_at_col: String,
+}
+
+const INTERNAL_CDC_VERSION_COL_BASE: &str = "__trajectdb_cdc_version";
+const INTERNAL_CDC_IS_DELETED_COL_BASE: &str = "__trajectdb_cdc_is_deleted";
+const INTERNAL_CDC_SYNCED_AT_COL_BASE: &str = "__trajectdb_cdc_synced_at";
+
+impl PgCdcTableMetadataCols {
+    pub fn for_compat(compat: PgCdcCompatColumns) -> Self {
+        Self {
+            version_col: compat.version_col().to_string(),
+            is_deleted_col: compat.is_deleted_col().to_string(),
+            synced_at_col: compat.synced_at_col().to_string(),
+        }
+    }
+
+    pub fn is_default_for(&self, compat: PgCdcCompatColumns) -> bool {
+        self.version_col == compat.version_col()
+            && self.is_deleted_col == compat.is_deleted_col()
+            && self.synced_at_col == compat.synced_at_col()
+    }
+
+    pub fn names(&self) -> [&str; 3] {
+        [
+            self.version_col.as_str(),
+            self.is_deleted_col.as_str(),
+            self.synced_at_col.as_str(),
+        ]
+    }
+
+    pub fn collides_with_name(&self, name: &str) -> bool {
+        self.names().contains(&name)
+    }
+
+    fn uses_internal_prefix(&self) -> bool {
+        self.version_col.starts_with(INTERNAL_CDC_VERSION_COL_BASE)
+            || self.is_deleted_col.starts_with(INTERNAL_CDC_IS_DELETED_COL_BASE)
+            || self.synced_at_col.starts_with(INTERNAL_CDC_SYNCED_AT_COL_BASE)
+    }
+
+    fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "version_col".into(),
+            JsonValue::String(self.version_col.clone()),
+        );
+        m.insert(
+            "is_deleted_col".into(),
+            JsonValue::String(self.is_deleted_col.clone()),
+        );
+        m.insert(
+            "synced_at_col".into(),
+            JsonValue::String(self.synced_at_col.clone()),
+        );
+        JsonValue::Object(m)
+    }
+
+    fn from_json(v: &JsonValue) -> Result<Self> {
+        let version_col = v
+            .get("version_col")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| {
+                DbError::Corruption("checkpoint table_metadata_cols missing version_col".into())
+            })?
+            .to_string();
+        let is_deleted_col = v
+            .get("is_deleted_col")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| {
+                DbError::Corruption("checkpoint table_metadata_cols missing is_deleted_col".into())
+            })?
+            .to_string();
+        let synced_at_col = v
+            .get("synced_at_col")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| {
+                DbError::Corruption("checkpoint table_metadata_cols missing synced_at_col".into())
+            })?
+            .to_string();
+        validate_pg_ident(&version_col, "metadata version_col")?;
+        validate_pg_ident(&is_deleted_col, "metadata is_deleted_col")?;
+        validate_pg_ident(&synced_at_col, "metadata synced_at_col")?;
+        if version_col == is_deleted_col
+            || version_col == synced_at_col
+            || is_deleted_col == synced_at_col
+        {
+            return Err(DbError::Corruption(
+                "checkpoint table_metadata_cols must have three distinct column names".into(),
+            ));
+        }
+        Ok(Self {
+            version_col,
+            is_deleted_col,
+            synced_at_col,
+        })
+    }
+}
+
+fn pick_non_colliding_metadata_col(base: &str, occupied: &mut HashSet<String>) -> String {
+    if !occupied.contains(base) {
+        occupied.insert(base.to_string());
+        return base.to_string();
+    }
+    let mut suffix = 1u64;
+    loop {
+        let candidate = format!("{base}_{suffix}");
+        if !occupied.contains(&candidate) {
+            occupied.insert(candidate.clone());
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+/// Resolve per-table CDC metadata column names so they never collide with any source column name
+/// (exact-case, matching TrajectDB's custom-table column identity so case variants such as
+/// `IS_DELETED` or `_PEERDB_IS_DELETED` remain distinct columns without relocating existing
+/// mirrors).
+///
+/// When `existing` is `Some(prev)` and none of `prev`'s metadata names collide with `columns`,
+/// `prev` is preserved unchanged so re-copies keep writing to the target table's existing
+/// `ReplacingMergeTree` control columns. Otherwise, non-colliding `__trajectdb_cdc_*` names are
+/// picked iteratively (`_1`, `_2`, ...) disjoint from `columns`, from `prev` (when relocating an
+/// existing table), and from each other.
+pub fn resolve_pg_cdc_metadata_cols<'a>(
+    columns: impl IntoIterator<Item = &'a str>,
+    compat: PgCdcCompatColumns,
+    existing: Option<&PgCdcTableMetadataCols>,
+) -> PgCdcTableMetadataCols {
+    let mut source_names: HashSet<String> = HashSet::new();
+    for c in columns {
+        source_names.insert(c.to_string());
+    }
+    let current = existing
+        .cloned()
+        .unwrap_or_else(|| PgCdcTableMetadataCols::for_compat(compat));
+    if !current.names().iter().any(|m| source_names.contains(*m)) {
+        return current;
+    }
+    let mut occupied = source_names.clone();
+    if existing.is_some() {
+        for m in current.names() {
+            occupied.insert(m.to_string());
+        }
+    }
+    if existing.is_some() && current.uses_internal_prefix() {
+        let version_col = if source_names.contains(&current.version_col) {
+            pick_non_colliding_metadata_col(INTERNAL_CDC_VERSION_COL_BASE, &mut occupied)
+        } else {
+            current.version_col
+        };
+        let is_deleted_col = if source_names.contains(&current.is_deleted_col) {
+            pick_non_colliding_metadata_col(INTERNAL_CDC_IS_DELETED_COL_BASE, &mut occupied)
+        } else {
+            current.is_deleted_col
+        };
+        let synced_at_col = if source_names.contains(&current.synced_at_col) {
+            pick_non_colliding_metadata_col(INTERNAL_CDC_SYNCED_AT_COL_BASE, &mut occupied)
+        } else {
+            current.synced_at_col
+        };
+        PgCdcTableMetadataCols {
+            version_col,
+            is_deleted_col,
+            synced_at_col,
+        }
+    } else {
+        let version_col =
+            pick_non_colliding_metadata_col(INTERNAL_CDC_VERSION_COL_BASE, &mut occupied);
+        let is_deleted_col =
+            pick_non_colliding_metadata_col(INTERNAL_CDC_IS_DELETED_COL_BASE, &mut occupied);
+        let synced_at_col =
+            pick_non_colliding_metadata_col(INTERNAL_CDC_SYNCED_AT_COL_BASE, &mut occupied);
+        PgCdcTableMetadataCols {
+            version_col,
+            is_deleted_col,
+            synced_at_col,
+        }
+    }
+}
+
+fn validate_pg_cdc_metadata_names_against<'a>(
+    schema: &str,
+    pg_table: &str,
+    columns: impl IntoIterator<Item = &'a str>,
+    meta_cols: &PgCdcTableMetadataCols,
+    compat: PgCdcCompatColumns,
+) -> Result<()> {
+    if let Some(name) = columns
+        .into_iter()
+        .find(|name| meta_cols.collides_with_name(name))
+    {
+        let mode = match compat {
+            PgCdcCompatColumns::PeerDb => "PeerDB",
+            PgCdcCompatColumns::Native => "native",
+        };
+        return Err(DbError::InvalidArgument(format!(
+            "PostgreSQL table '{schema}.{pg_table}' has source column '{name}', which collides with active {mode} pg-mirror metadata column layout ({:?}); rename the source column and restart, leave the table out with --tables, or rebuild the mirror into a clean destination (see the PostgreSQL CDC guide)",
+            meta_cols.names()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn validate_pg_cdc_metadata_names<'a>(
     schema: &str,
     pg_table: &str,
     columns: impl IntoIterator<Item = &'a str>,
     compat: PgCdcCompatColumns,
 ) -> Result<()> {
-    let reserved = [compat.version_col(), compat.is_deleted_col(), compat.synced_at_col()];
-    if let Some(name) = columns.into_iter().find(|name| reserved.contains(name)) {
-        let mode = match compat {
-            PgCdcCompatColumns::PeerDb => "PeerDB",
-            PgCdcCompatColumns::Native => "native",
-        };
-        return Err(DbError::InvalidArgument(format!(
-            "PostgreSQL table '{schema}.{pg_table}' has source column '{name}', which is reserved for {mode} pg-mirror metadata; rename the source column and restart; if it was added after the table was copied, also leave the table out with --tables or rebuild the mirror into a clean destination (see the PostgreSQL CDC guide)"
-        )));
-    }
-    Ok(())
+    let defaults = PgCdcTableMetadataCols::for_compat(compat);
+    validate_pg_cdc_metadata_names_against(schema, pg_table, columns, &defaults, compat)
 }
 
 /// Restrict catalog queries to real, non-dropped attributes without excluding generated columns.
-/// Generated source columns still occupy names in the snapshot target and must be checked against
-/// the CDC metadata names before any writes begin.
+/// Generated source columns must be checked against the CDC metadata names and evaluated against
+/// publication support before any writes begin.
 fn pg_cdc_attribute_predicate(schema: &str, pg_table: &str) -> String {
     format!(
         "n.nspname = '{schema}' AND c.relname = '{pg_table}' AND a.attnum > 0 AND NOT a.attisdropped",
@@ -267,6 +475,32 @@ fn pg_cdc_attribute_query(schema: &str, pg_table: &str, projection: &str) -> Str
         "SELECT {projection} FROM pg_attribute a JOIN pg_class c ON a.attrelid = c.oid JOIN pg_namespace n ON c.relnamespace = n.oid WHERE {predicate} ORDER BY a.attnum",
         projection = projection,
         predicate = pg_cdc_attribute_predicate(schema, pg_table),
+    )
+}
+
+fn pg_cdc_live_attnums_query(
+    schema: &str,
+    pg_table: &str,
+    include_stored_generated: bool,
+) -> String {
+    let generated_filter = if include_stored_generated {
+        "a.attgenerated IN ('', 's')"
+    } else {
+        "a.attgenerated = ''"
+    };
+    format!(
+        concat!(
+            "SELECT a.attname, a.attnum::bigint ",
+            "FROM pg_attribute a ",
+            "JOIN pg_class c ON a.attrelid = c.oid ",
+            "JOIN pg_namespace n ON c.relnamespace = n.oid ",
+            "WHERE n.nspname = '{schema}' AND c.relname = '{pg_table}' ",
+            "  AND a.attnum > 0 AND NOT a.attisdropped AND {generated_filter} ",
+            "ORDER BY a.attnum"
+        ),
+        schema = schema,
+        pg_table = pg_table,
+        generated_filter = generated_filter,
     )
 }
 
@@ -3692,6 +3926,10 @@ pub struct PgTableColumnDdlState {
     /// Historical pre-rename column name -> current target column name so crash/replay of a
     /// pre-rename `Relation` message translates tuples instead of dropping the renamed column.
     pub rename_aliases: BTreeMap<String, String>,
+    /// Column name -> whether the PostgreSQL column was nullable (`NOT attnotnull`) at last known
+    /// schema. Used so DELETE tombstones substitute a placeholder only for non-Nullable float
+    /// columns and leave Nullable float columns as `NULL`.
+    pub nullable_columns: BTreeMap<String, bool>,
 }
 
 impl PgTableColumnDdlState {
@@ -3700,6 +3938,7 @@ impl PgTableColumnDdlState {
             && self.attnums.is_empty()
             && self.retired_columns.is_empty()
             && self.rename_aliases.is_empty()
+            && self.nullable_columns.is_empty()
     }
 
     fn to_json(&self) -> JsonValue {
@@ -3732,6 +3971,13 @@ impl PgTableColumnDdlState {
             }
             m.insert("rename_aliases".into(), JsonValue::Object(ra));
         }
+        if !self.nullable_columns.is_empty() {
+            let mut nc = BTreeMap::new();
+            for (k, v) in &self.nullable_columns {
+                nc.insert(k.clone(), JsonValue::Bool(*v));
+            }
+            m.insert("nullable_columns".into(), JsonValue::Object(nc));
+        }
         JsonValue::Object(m)
     }
 
@@ -3762,6 +4008,13 @@ impl PgTableColumnDdlState {
             for (k, val) in obj {
                 if let Some(s) = val.as_str() {
                     out.rename_aliases.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        if let Some(obj) = v.get("nullable_columns").and_then(|x| x.as_object()) {
+            for (k, val) in obj {
+                if let Some(b) = val.as_bool() {
+                    out.nullable_columns.insert(k.clone(), b);
                 }
             }
         }
@@ -3829,6 +4082,11 @@ pub struct PgMirrorCheckpoint {
     pub pub_membership_ids: BTreeMap<String, String>,
     /// Per-table column DDL identity state (`type_mods`, `attnums`, `retired_columns`).
     pub table_column_ddl: BTreeMap<String, PgTableColumnDdlState>,
+    /// Per-table non-default CDC metadata column names keyed by `"schema.table"`.
+    /// Populated when a source table defines columns colliding with the configured
+    /// `PgCdcCompatColumns` defaults so both snapshot and WAL paths use the same non-colliding
+    /// internal metadata columns across restarts.
+    pub table_metadata_cols: BTreeMap<String, PgCdcTableMetadataCols>,
     /// Pre-reset column lists keyed by `"schema.table"` for non-shared destinations whose
     /// mid-snapshot crash reset cleared `tables` before dropped-column reconciliation finished in
     /// `run_initial_snapshot`. Persisted across crashes and retries until every table's
@@ -3908,6 +4166,13 @@ impl PgMirrorCheckpoint {
             if !ddl_map.is_empty() {
                 m.insert("table_column_ddl".into(), JsonValue::Object(ddl_map));
             }
+        }
+        if !self.table_metadata_cols.is_empty() {
+            let mut mc_map = BTreeMap::new();
+            for (k, v) in &self.table_metadata_cols {
+                mc_map.insert(k.clone(), v.to_json());
+            }
+            m.insert("table_metadata_cols".into(), JsonValue::Object(mc_map));
         }
         if !self.pending_drop_reconcile.is_empty() {
             let mut pending = BTreeMap::new();
@@ -4012,6 +4277,12 @@ impl PgMirrorCheckpoint {
                 table_column_ddl.insert(k.clone(), PgTableColumnDdlState::from_json(dv));
             }
         }
+        let mut table_metadata_cols = BTreeMap::new();
+        if let Some(obj) = v.get("table_metadata_cols").and_then(|x| x.as_object()) {
+            for (k, mv) in obj {
+                table_metadata_cols.insert(k.clone(), PgCdcTableMetadataCols::from_json(mv)?);
+            }
+        }
         let mut pending_drop_reconcile = BTreeMap::new();
         if let Some(obj) = v.get("pending_drop_reconcile").and_then(|x| x.as_object()) {
             for (k, arr) in obj {
@@ -4042,8 +4313,94 @@ impl PgMirrorCheckpoint {
             backfill_snapshots,
             pub_membership_ids,
             table_column_ddl,
+            table_metadata_cols,
             pending_drop_reconcile,
         })
+    }
+
+    /// Return the resolved CDC metadata columns for `"schema.table"`, falling back to the
+    /// configured compatibility mode defaults when no collision override is recorded.
+    pub fn metadata_cols_for(
+        &self,
+        key: &str,
+        compat: PgCdcCompatColumns,
+    ) -> PgCdcTableMetadataCols {
+        self.table_metadata_cols
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| PgCdcTableMetadataCols::for_compat(compat))
+    }
+
+    /// Return the resolved CDC metadata columns for destination table `target_table`.
+    pub fn metadata_cols_for_target(
+        &self,
+        target_table: &str,
+        compat: PgCdcCompatColumns,
+    ) -> PgCdcTableMetadataCols {
+        for (src_key, meta) in &self.tables {
+            if meta.target_table == target_table
+                && let Some(mc) = self.table_metadata_cols.get(src_key)
+            {
+                return mc.clone();
+            }
+        }
+        PgCdcTableMetadataCols::for_compat(compat)
+    }
+
+    /// Zero-allocation O(1) fast-path lookup of `(version_col, is_deleted_col, synced_at_col)` for
+    /// a CDC row operation on the hot WAL flush / truncate / heal paths.
+    fn metadata_col_names_for<'a>(
+        &'a self,
+        source_key: Option<&str>,
+        target_table: &str,
+        compat: PgCdcCompatColumns,
+    ) -> (&'a str, &'a str, &'a str) {
+        if self.table_metadata_cols.is_empty() {
+            return (
+                compat.version_col(),
+                compat.is_deleted_col(),
+                compat.synced_at_col(),
+            );
+        }
+        if let Some(sk) = source_key
+            && let Some(mc) = self.table_metadata_cols.get(sk)
+        {
+            return (
+                mc.version_col.as_str(),
+                mc.is_deleted_col.as_str(),
+                mc.synced_at_col.as_str(),
+            );
+        }
+        for (sk, meta) in &self.tables {
+            if meta.target_table == target_table
+                && let Some(mc) = self.table_metadata_cols.get(sk)
+            {
+                return (
+                    mc.version_col.as_str(),
+                    mc.is_deleted_col.as_str(),
+                    mc.synced_at_col.as_str(),
+                );
+            }
+        }
+        (
+            compat.version_col(),
+            compat.is_deleted_col(),
+            compat.synced_at_col(),
+        )
+    }
+
+    /// Record resolved metadata column names for `key`, omitting entries equal to mode defaults.
+    pub fn set_table_metadata_cols(
+        &mut self,
+        key: &str,
+        cols: PgCdcTableMetadataCols,
+        compat: PgCdcCompatColumns,
+    ) {
+        if cols.is_default_for(compat) {
+            self.table_metadata_cols.remove(key);
+        } else {
+            self.table_metadata_cols.insert(key.to_string(), cols);
+        }
     }
 
     /// Persist atomically with `0600` + fsync + optional KMS encryption (and optional GCS/S3 mirror).
@@ -4188,6 +4545,12 @@ pub trait PgCdcSink: Send + Sync {
         let _ = (target_table, version_col, above, at_most);
         Ok(None)
     }
+
+    /// Return whether `column_name` in `target_table` is declared `Nullable(...)` in the
+    /// destination schema, if the sink can inspect destination metadata.
+    fn column_is_nullable(&self, _target_table: &str, _column_name: &str) -> Option<bool> {
+        None
+    }
 }
 
 /// Parse the `COUNT(*)` cell of a local [`LocalTrajectDbSink`] `count_live_rows` query
@@ -4239,6 +4602,15 @@ impl LocalTrajectDbSink {
 }
 
 impl PgCdcSink for LocalTrajectDbSink {
+    fn column_is_nullable(&self, target_table: &str, column_name: &str) -> Option<bool> {
+        let schema = self.db.custom_tables().describe_table(target_table).ok()?;
+        schema
+            .columns
+            .iter()
+            .find(|c| c.name == column_name)
+            .map(|c| c.col_type.is_nullable())
+    }
+
     fn execute_ddl(&self, sql: &str) -> Result<()> {
         let _ = self.db.query(sql)?;
         Ok(())
@@ -4396,6 +4768,9 @@ pub struct RemoteHttpTrajectDbSink {
     pub timeout: Duration,
     pub max_retries: usize,
     keepalive_conn: Arc<Mutex<Option<MaybeTlsStream>>>,
+    /// Cached destination column nullability (`target_table -> (column_name -> is_nullable)`),
+    /// populated lazily via `DESCRIBE TABLE` and invalidated on DDL or write failures.
+    schema_nullable_cache: Arc<Mutex<HashMap<String, HashMap<String, bool>>>>,
 }
 
 impl RemoteHttpTrajectDbSink {
@@ -4435,6 +4810,7 @@ impl RemoteHttpTrajectDbSink {
             timeout: Duration::from_secs(30),
             max_retries: 4,
             keepalive_conn: Arc::new(Mutex::new(None)),
+            schema_nullable_cache: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -4981,8 +5357,57 @@ fn url_encode_query(s: &str) -> String {
 }
 
 impl PgCdcSink for RemoteHttpTrajectDbSink {
+    fn column_is_nullable(&self, target_table: &str, column_name: &str) -> Option<bool> {
+        if let Ok(cache) = self.schema_nullable_cache.lock()
+            && let Some(nullable) = cache
+                .get(target_table)
+                .and_then(|cols| cols.get(column_name))
+                .copied()
+        {
+            return Some(nullable);
+        }
+        if validate_pg_ident(target_table, "target_table").is_err() {
+            return Some(false);
+        }
+        let sql = format!("DESCRIBE TABLE `{target_table}` FORMAT JSONEachRow");
+        let Ok((_, body)) = self.http_post("/", sql.as_bytes(), false, None, true) else {
+            // Fail closed to non-nullable (`0.0` tombstone placeholder) when the remote
+            // destination schema cannot be fetched so DELETE tombstones never stall the mirror.
+            return Some(false);
+        };
+        let mut cols: HashMap<String, bool> = HashMap::new();
+        for line in body.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(v) = json::parse(trimmed)
+                && let (Some(name), Some(ty)) = (
+                    v.get("name").and_then(|x| x.as_str()),
+                    v.get("type").and_then(|x| x.as_str()),
+                )
+            {
+                let nullable = crate::storage::custom_tables::CustomColType::parse_ch_type(ty)
+                    .map(|ct| ct.is_nullable())
+                    .unwrap_or(false);
+                cols.insert(name.to_string(), nullable);
+            }
+        }
+        if cols.is_empty() {
+            return Some(false);
+        }
+        let res = cols.get(column_name).copied().unwrap_or(false);
+        if let Ok(mut cache) = self.schema_nullable_cache.lock() {
+            cache.insert(target_table.to_string(), cols);
+        }
+        Some(res)
+    }
+
     fn execute_ddl(&self, sql: &str) -> Result<()> {
         let _ = self.http_post("/", sql.as_bytes(), false, None, false)?;
+        if let Ok(mut cache) = self.schema_nullable_cache.lock() {
+            cache.clear();
+        }
         Ok(())
     }
 
@@ -5021,7 +5446,12 @@ impl PgCdcSink for RemoteHttpTrajectDbSink {
                 } else {
                     format!("{idempotency_key}-c{chunk_idx}")
                 };
-                let _ = self.http_post(&path, ndjson.as_bytes(), true, Some(&ik), false)?;
+                if let Err(err) = self.http_post(&path, ndjson.as_bytes(), true, Some(&ik), false) {
+                    if let Ok(mut cache) = self.schema_nullable_cache.lock() {
+                        cache.remove(target_table);
+                    }
+                    return Err(err);
+                }
                 ndjson.clear();
                 chunk_idx += 1;
             }
@@ -5034,7 +5464,12 @@ impl PgCdcSink for RemoteHttpTrajectDbSink {
             } else {
                 format!("{idempotency_key}-c{chunk_idx}")
             };
-            let _ = self.http_post(&path, ndjson.as_bytes(), true, Some(&ik), false)?;
+            if let Err(err) = self.http_post(&path, ndjson.as_bytes(), true, Some(&ik), false) {
+                if let Ok(mut cache) = self.schema_nullable_cache.lock() {
+                    cache.remove(target_table);
+                }
+                return Err(err);
+            }
         }
         Ok(count)
     }
@@ -5052,7 +5487,13 @@ impl PgCdcSink for RemoteHttpTrajectDbSink {
         let sql = format!(
             "SELECT * FROM `{target_table}` FINAL WHERE {where_clause} LIMIT 1 FORMAT JSONEachRow"
         );
-        let (_, body) = self.http_post("/", sql.as_bytes(), false, None, true)?;
+        let (_, body) = self.http_post(
+            "/?output_format_json_quote_64bit_integers=0",
+            sql.as_bytes(),
+            false,
+            None,
+            true,
+        )?;
         for line in body.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -5072,7 +5513,13 @@ impl PgCdcSink for RemoteHttpTrajectDbSink {
         let sql = format!(
             "SELECT COUNT(*) AS cnt FROM `{target_table}` FINAL WHERE `{is_deleted_col}` = 0 FORMAT JSONEachRow"
         );
-        let (_, body) = self.http_post("/", sql.as_bytes(), false, None, true)?;
+        let (_, body) = self.http_post(
+            "/?output_format_json_quote_64bit_integers=0",
+            sql.as_bytes(),
+            false,
+            None,
+            true,
+        )?;
         for line in body.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -5120,7 +5567,13 @@ impl PgCdcSink for RemoteHttpTrajectDbSink {
             let sql = format!(
                 "SELECT {col_list} FROM `{target_table}` FINAL WHERE `{is_deleted_col}` = 0{order_clause} LIMIT {page_size} OFFSET {offset} FORMAT JSONEachRow"
             );
-            let body = match self.http_post("/", sql.as_bytes(), false, None, true) {
+            let body = match self.http_post(
+                "/?output_format_json_quote_64bit_integers=0",
+                sql.as_bytes(),
+                false,
+                None,
+                true,
+            ) {
                 Ok((_, b)) => b,
                 Err(DbError::PayloadTooLarge(_)) if page_size > 1 => {
                     page_size = (page_size / 2).max(1);
@@ -7416,6 +7869,12 @@ struct PgPublicationTableFilter {
     /// `Some(set)` when PostgreSQL 15+ `pg_publication_tables.attnames` lists published columns.
     /// `None` on PostgreSQL < 15, minimal mock servers, or when any publication entry is unfiltered.
     published_columns: Option<BTreeSet<String>>,
+    /// `true` only when every matching publication entry for this table declared an explicit
+    /// PostgreSQL 15+ column list (`pg_publication_rel.prattrs IS NOT NULL`). When `false`,
+    /// `pg_publication_tables.attnames` still omits generated columns on PostgreSQL 15–17 even
+    /// though the user published the whole table (`FOR TABLE t` / `FOR ALL TABLES`), so
+    /// unpublished generated columns must still fail closed.
+    has_explicit_column_list: bool,
     /// `Some(expr)` when PostgreSQL 15+ `pg_publication_tables.rowfilter` restricts published rows.
     /// Multiple non-null filters for the same table are combined with `OR`; if any publication entry
     /// has a `NULL` row filter, all rows are published (`None`).
@@ -7424,7 +7883,35 @@ struct PgPublicationTableFilter {
 
 fn is_missing_pg15_pub_filter_col_error(err: &DbError) -> bool {
     let msg = err.to_string();
-    msg.contains("attnames") || msg.contains("rowfilter")
+    msg.contains("attnames")
+        || msg.contains("rowfilter")
+        || msg.contains("prattrs")
+        || msg.contains("prqual")
+        || msg.contains("pg_publication_namespace")
+}
+
+/// Detect whether `publication_name` publishes stored generated columns (`pg_publication.pubgencols = 's'`).
+/// PostgreSQL 17 and earlier never publish generated columns over `pgoutput`.
+fn fetch_publication_publishes_stored_generated_on_conn(
+    sql_conn: &mut PgWireClient,
+    publication_name: &str,
+) -> bool {
+    if sql_conn.server_version_num() < 180_000 {
+        return false;
+    }
+    let escaped = publication_name.replace('\'', "''");
+    let q = format!("SELECT pubgencols::text FROM pg_publication WHERE pubname = '{escaped}'");
+    match sql_conn.simple_query(&q) {
+        Ok(res) => {
+            res.first()
+                .and_then(|r| r.rows.first())
+                .and_then(|row| row.first())
+                .and_then(|v| v.as_deref())
+                .map(str::trim)
+                == Some("s")
+        }
+        Err(_) => false,
+    }
 }
 
 fn parse_pg_pub_attnames(raw: &str) -> Result<BTreeSet<String>> {
@@ -7450,32 +7937,42 @@ fn parse_pg_pub_attnames(raw: &str) -> Result<BTreeSet<String>> {
     Ok(cols)
 }
 
+type PgPublicationTableRow = (String, String, Option<String>, Option<String>, Option<bool>);
+
 fn merge_pg_publication_table_rows(
-    rows: &[(String, String, Option<String>, Option<String>)],
+    rows: &[PgPublicationTableRow],
 ) -> Result<BTreeMap<String, PgPublicationTableFilter>> {
-    type PubRuleSpecs<'a> = Vec<(&'a Option<String>, &'a Option<String>)>;
+    type PubRuleSpecs<'a> = Vec<(&'a Option<String>, &'a Option<String>, Option<bool>)>;
     let mut grouped: BTreeMap<String, PubRuleSpecs<'_>> = BTreeMap::new();
-    for (schema, table, attnames, rowfilter) in rows {
+    for (schema, table, attnames, rowfilter, explicit_col_list) in rows {
         grouped
             .entry(format!("{schema}.{table}"))
             .or_default()
-            .push((attnames, rowfilter));
+            .push((attnames, rowfilter, *explicit_col_list));
     }
     let mut out = BTreeMap::new();
     for (key, entries) in grouped {
         let mut published_columns: Option<BTreeSet<String>> = Some(BTreeSet::new());
+        let mut has_explicit_column_list = true;
         let mut saw_unfiltered_rows = false;
         let mut row_filters: Vec<String> = Vec::new();
-        for (attnames_opt, rowfilter_opt) in entries {
+        for (attnames_opt, rowfilter_opt, explicit_opt) in entries {
             match attnames_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(raw) => {
                     let parsed = parse_pg_pub_attnames(raw)?;
                     if let Some(ref mut acc) = published_columns {
                         acc.extend(parsed);
                     }
+                    // When the server reported `prattrs IS NOT NULL`, honor it directly; when
+                    // absent (e.g. legacy 4-column mock rows), treat a supplied `attnames` list
+                    // as explicit so existing unit tests stay unchanged.
+                    if explicit_opt == Some(false) {
+                        has_explicit_column_list = false;
+                    }
                 }
                 None => {
                     published_columns = None;
+                    has_explicit_column_list = false;
                 }
             }
             match rowfilter_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -7506,6 +8003,7 @@ fn merge_pg_publication_table_rows(
             key,
             PgPublicationTableFilter {
                 published_columns,
+                has_explicit_column_list,
                 row_filter,
             },
         );
@@ -7568,6 +8066,12 @@ pub struct PgMirrorRunner {
     pub_filters_supported: AtomicBool,
     /// Cached PostgreSQL 15+ publication column lists and row filters keyed by `"schema.table"`.
     pub_table_filters: Mutex<BTreeMap<String, PgPublicationTableFilter>>,
+    /// True when the connected PostgreSQL 18+ publication publishes stored generated columns
+    /// (`pg_publication.pubgencols = 's'`).
+    pub_publishes_stored_generated: AtomicBool,
+    /// True once `pub_publishes_stored_generated` has been queried for the active connection /
+    /// publication so repeated table introspections and live attnum lookups reuse the cached value.
+    pub_publishes_stored_generated_checked: AtomicBool,
     /// Tracks whether the DLQ table has already been created lazily.
     dlq_initialized: AtomicBool,
     /// True when the connected PostgreSQL server exposes full `pg_publication.oid` catalog columns
@@ -7696,6 +8200,8 @@ impl PgMirrorRunner {
             introspected_ddl_cache: Mutex::new(BTreeMap::new()),
             pub_filters_supported: AtomicBool::new(true),
             pub_table_filters: Mutex::new(BTreeMap::new()),
+            pub_publishes_stored_generated: AtomicBool::new(false),
+            pub_publishes_stored_generated_checked: AtomicBool::new(false),
             dlq_initialized: AtomicBool::new(false),
             pg_catalog_available: AtomicBool::new(false),
             checkpoint_loaded: AtomicBool::new(checkpoint_loaded),
@@ -8432,6 +8938,7 @@ impl PgMirrorRunner {
                 ck.backfill_snapshots.clear();
                 ck.pub_membership_ids.clear();
                 ck.table_column_ddl.clear();
+                ck.table_metadata_cols.clear();
                 ck.snapshot_consistent_lsn = 0;
                 ck.confirmed_flush_lsn = 0;
                 ck.applied_end_lsn = 0;
@@ -8591,6 +9098,7 @@ impl PgMirrorRunner {
                     }
                 }
                 ck.table_column_ddl.remove(&stale_k);
+                ck.table_metadata_cols.remove(&stale_k);
                 membership_pruned_or_updated = true;
             }
 
@@ -9221,6 +9729,11 @@ impl PgMirrorRunner {
 
     /// Fetch the publication membership token for a single `(schema, pg_table)`.
     /// Returns `Ok(Some(token))` if currently published, `Ok(None)` if absent from the publication.
+    ///
+    /// Queries `pg_publication`, `pg_publication_rel`, and `pg_publication_namespace` directly
+    /// instead of `pg_publication_tables`, because PostgreSQL's `pg_get_publication_tables()` view
+    /// helper opens every table in the publication with `AccessShareLock` and would block on an
+    /// unrelated table locked by a concurrent DDL or prepared 2PC transaction.
     fn fetch_table_pub_membership(
         &self,
         sql_conn: &mut PgWireClient,
@@ -9245,10 +9758,26 @@ impl PgMirrorRunner {
                 "  'unknown'",
                 ") ",
                 "FROM pg_publication p ",
-                "JOIN pg_publication_tables pt ON pt.pubname = p.pubname ",
-                "JOIN pg_namespace n ON n.nspname = pt.schemaname ",
-                "JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = pt.tablename ",
-                "WHERE p.pubname = '{pub_name}' AND n.nspname = '{schema}' AND c.relname = '{pg_table}'"
+                "JOIN pg_namespace n ON n.nspname = '{schema}' ",
+                "JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = '{pg_table}' ",
+                "WHERE p.pubname = '{pub_name}' ",
+                "  AND (",
+                "    EXISTS (",
+                "      SELECT 1 FROM pg_publication_rel pr ",
+                "      WHERE pr.prpubid = p.oid ",
+                "        AND (pr.prrelid = c.oid OR pr.prrelid IN (SELECT relid FROM pg_partition_ancestors(c.oid)))",
+                "    ) ",
+                "    OR (",
+                "      c.relkind IN ('r', 'p') AND c.relpersistence = 'p' ",
+                "      AND (",
+                "        (p.puballtables AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%') ",
+                "        OR EXISTS (",
+                "          SELECT 1 FROM pg_publication_namespace pn ",
+                "          WHERE pn.pnpubid = p.oid AND pn.pnnspid = n.oid",
+                "        )",
+                "      )",
+                "    )",
+                "  )"
             ),
             pub_name = pub_name,
             schema = schema,
@@ -9268,10 +9797,17 @@ impl PgMirrorRunner {
                         "  CASE WHEN p.puballtables THEN 'all' ELSE 'pub' END",
                         ") ",
                         "FROM pg_publication p ",
-                        "JOIN pg_publication_tables pt ON pt.pubname = p.pubname ",
-                        "JOIN pg_namespace n ON n.nspname = pt.schemaname ",
-                        "JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = pt.tablename ",
-                        "WHERE p.pubname = '{pub_name}' AND n.nspname = '{schema}' AND c.relname = '{pg_table}'"
+                        "JOIN pg_namespace n ON n.nspname = '{schema}' ",
+                        "JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = '{pg_table}' ",
+                        "WHERE p.pubname = '{pub_name}' ",
+                        "  AND (",
+                        "    EXISTS (",
+                        "      SELECT 1 FROM pg_publication_rel pr ",
+                        "      WHERE pr.prpubid = p.oid ",
+                        "        AND (pr.prrelid = c.oid OR pr.prrelid IN (SELECT relid FROM pg_partition_ancestors(c.oid)))",
+                        "    ) ",
+                        "    OR (c.relkind IN ('r', 'p') AND c.relpersistence = 'p' AND p.puballtables AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%')",
+                        "  )"
                     ),
                     pub_name = pub_name,
                     schema = schema,
@@ -9287,6 +9823,103 @@ impl PgMirrorRunner {
             .and_then(|row| row.first())
             .and_then(|v| v.clone())
             .filter(|s| !s.is_empty()))
+    }
+
+    /// Refresh PostgreSQL 15+ publication column list and row filter for a single
+    /// `(schema, pg_table)` without invoking `pg_publication_tables` (which locks every relation
+    /// in the publication via `pg_get_publication_tables()`).
+    fn fetch_publication_table_filter_for_table(
+        &self,
+        sql_conn: &mut PgWireClient,
+        schema: &str,
+        pg_table: &str,
+    ) -> Result<Option<PgPublicationTableFilter>> {
+        if !self.pg_catalog_available.load(Ordering::Acquire)
+            || !self.pub_filters_supported.load(Ordering::Acquire)
+        {
+            return Ok(None);
+        }
+        validate_pg_ident(schema, "schema")?;
+        validate_pg_ident(pg_table, "pg_table")?;
+        let pub_name = &self.cfg.publication_name;
+        let q = format!(
+            concat!(
+                "SELECT n.nspname, c.relname, ",
+                "CASE WHEN pr.prattrs IS NULL THEN NULL ",
+                "     ELSE (SELECT array_to_json(array_agg(a.attname ORDER BY a.attnum))::text ",
+                "           FROM pg_attribute a ",
+                "           WHERE a.attrelid = pr.prrelid ",
+                "             AND a.attnum > 0 AND NOT a.attisdropped ",
+                "             AND a.attnum = ANY(pr.prattrs::smallint[])) ",
+                "END AS attnames, ",
+                "pg_get_expr(pr.prqual, pr.prrelid) AS rowfilter, ",
+                "(pr.prattrs IS NOT NULL)::text AS has_explicit_col_list ",
+                "FROM pg_publication p ",
+                "JOIN pg_namespace n ON n.nspname = '{schema}' ",
+                "JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = '{pg_table}' ",
+                "JOIN pg_publication_rel pr ON pr.prpubid = p.oid ",
+                "  AND (pr.prrelid = c.oid OR pr.prrelid IN (SELECT relid FROM pg_partition_ancestors(c.oid))) ",
+                "WHERE p.pubname = '{pub_name}' ",
+                "UNION ALL ",
+                "SELECT n.nspname, c.relname, NULL::text AS attnames, NULL::text AS rowfilter, 'f'::text AS has_explicit_col_list ",
+                "FROM pg_publication p ",
+                "JOIN pg_namespace n ON n.nspname = '{schema}' ",
+                "JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = '{pg_table}' ",
+                "WHERE p.pubname = '{pub_name}' ",
+                "  AND c.relkind IN ('r', 'p') AND c.relpersistence = 'p' ",
+                "  AND (",
+                "    (p.puballtables AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%') ",
+                "    OR EXISTS (",
+                "      SELECT 1 FROM pg_publication_namespace pn ",
+                "      WHERE pn.pnpubid = p.oid AND pn.pnnspid = n.oid",
+                "    )",
+                "  )"
+            ),
+            pub_name = pub_name,
+            schema = schema,
+            pg_table = pg_table
+        );
+        let res = match sql_conn.simple_query(&q) {
+            Ok(r) => r,
+            Err(e) if is_missing_pg15_pub_filter_col_error(&e) => {
+                self.pub_filters_supported.store(false, Ordering::Release);
+                if let Ok(mut g) = self.pub_table_filters.lock() {
+                    g.clear();
+                }
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        let mut raw_rows: Vec<PgPublicationTableRow> = Vec::new();
+        if let Some(first) = res.first() {
+            for row in &first.rows {
+                if row.len() >= 4
+                    && let (Some(Some(s)), Some(Some(t))) = (row.first(), row.get(1))
+                {
+                    let attnames = row.get(2).and_then(|v| v.clone());
+                    let rowfilter = row.get(3).and_then(|v| v.clone());
+                    let explicit_col_list = row
+                        .get(4)
+                        .and_then(|v| v.as_deref())
+                        .map(|raw| matches!(raw.trim(), "t" | "true" | "1"));
+                    raw_rows.push((s.clone(), t.clone(), attnames, rowfilter, explicit_col_list));
+                }
+            }
+        }
+        let merged = merge_pg_publication_table_rows(&raw_rows)?;
+        let key = format!("{schema}.{pg_table}");
+        let filter = merged.get(&key).cloned();
+        if let Ok(mut g) = self.pub_table_filters.lock() {
+            match &filter {
+                Some(f) => {
+                    g.insert(key, f.clone());
+                }
+                None => {
+                    g.remove(&key);
+                }
+            }
+        }
+        Ok(filter)
     }
 
     fn cached_pub_table_filter(&self, key: &str) -> Option<PgPublicationTableFilter> {
@@ -9310,8 +9943,14 @@ impl PgMirrorRunner {
             return Ok(BTreeMap::new());
         }
         let q = format!(
-            "SELECT schemaname, tablename, array_to_json(attnames)::text, rowfilter \
-             FROM pg_publication_tables WHERE pubname = '{}' ORDER BY schemaname, tablename",
+            "SELECT pt.schemaname, pt.tablename, array_to_json(pt.attnames)::text, pt.rowfilter, \
+             EXISTS (SELECT 1 FROM pg_publication p \
+                     JOIN pg_publication_rel pr ON pr.prpubid = p.oid \
+                     JOIN pg_class c ON (pr.prrelid = c.oid OR pr.prrelid IN (SELECT relid FROM pg_partition_ancestors(c.oid))) \
+                     JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE p.pubname = pt.pubname AND n.nspname = pt.schemaname \
+                       AND c.relname = pt.tablename AND pr.prattrs IS NOT NULL)::text \
+             FROM pg_publication_tables pt WHERE pt.pubname = '{}' ORDER BY pt.schemaname, pt.tablename",
             self.cfg.publication_name
         );
         let res = match sql_conn.simple_query(&q) {
@@ -9325,7 +9964,7 @@ impl PgMirrorRunner {
             }
             Err(e) => return Err(e),
         };
-        let mut raw_rows: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
+        let mut raw_rows: Vec<PgPublicationTableRow> = Vec::new();
         if let Some(first) = res.first() {
             for row in &first.rows {
                 if let (Some(Some(s)), Some(Some(t))) = (row.first(), row.get(1)) {
@@ -9339,7 +9978,11 @@ impl PgMirrorRunner {
                     } else {
                         None
                     };
-                    raw_rows.push((s.clone(), t.clone(), attnames, rowfilter));
+                    let explicit_col_list = row
+                        .get(4)
+                        .and_then(|v| v.as_deref())
+                        .map(|raw| matches!(raw.trim(), "t" | "true" | "1"));
+                    raw_rows.push((s.clone(), t.clone(), attnames, rowfilter, explicit_col_list));
                 }
             }
         }
@@ -9350,21 +9993,21 @@ impl PgMirrorRunner {
         Ok(merged)
     }
 
-    fn validate_pg_cdc_metadata_columns_on_conn(
+    fn resolve_pg_cdc_metadata_cols_on_conn(
         &self,
         sql_conn: &mut PgWireClient,
         schema: &str,
         pg_table: &str,
-    ) -> Result<()> {
+    ) -> Result<PgCdcTableMetadataCols> {
         if !self.pg_catalog_available.load(Ordering::Acquire) {
-            return Ok(());
+            return Ok(PgCdcTableMetadataCols::for_compat(self.cfg.compat_columns));
         }
         validate_pg_ident(schema, "schema")?;
         validate_pg_ident(pg_table, "pg_table")?;
         let q = pg_cdc_attribute_query(schema, pg_table, "a.attname");
         let columns = sql_conn.simple_query(&q)?;
         let Some(first) = columns.first() else {
-            return Ok(());
+            return Ok(PgCdcTableMetadataCols::for_compat(self.cfg.compat_columns));
         };
         let key = format!("{schema}.{pg_table}");
         let published_cols = self
@@ -9379,7 +10022,73 @@ impl PgMirrorRunner {
                     .as_ref()
                     .is_none_or(|allowed| allowed.contains(*name))
             });
-        validate_pg_cdc_metadata_names(schema, pg_table, names, self.cfg.compat_columns)
+        Ok(resolve_pg_cdc_metadata_cols(
+            names,
+            self.cfg.compat_columns,
+            None,
+        ))
+    }
+
+    fn rename_target_metadata_cols(
+        &self,
+        target_table: &str,
+        old: &PgCdcTableMetadataCols,
+        new: &PgCdcTableMetadataCols,
+        ignore_missing_table: bool,
+    ) -> Result<()> {
+        validate_pg_ident(target_table, "target_table")?;
+        for (old_c, new_c) in [
+            (&old.version_col, &new.version_col),
+            (&old.is_deleted_col, &new.is_deleted_col),
+            (&old.synced_at_col, &new.synced_at_col),
+        ] {
+            if old_c == new_c {
+                continue;
+            }
+            validate_pg_ident(old_c, "metadata_column")?;
+            validate_pg_ident(new_c, "metadata_column")?;
+            let sql = format!(
+                "ALTER TABLE `{target_table}` RENAME COLUMN IF EXISTS `{old_c}` TO `{new_c}`"
+            );
+            match self.sink.execute_ddl(&sql) {
+                Ok(()) => {}
+                Err(DbError::NotFound(_)) if ignore_missing_table => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn refresh_publishes_stored_generated_on_conn(&self, sql_conn: &mut PgWireClient) -> bool {
+        if sql_conn.server_version_num() < 180_000 {
+            self.pub_publishes_stored_generated
+                .store(false, Ordering::Release);
+            self.pub_publishes_stored_generated_checked
+                .store(true, Ordering::Release);
+            return false;
+        }
+        if !self.pg_catalog_available.load(Ordering::Acquire) {
+            return self.pub_publishes_stored_generated.load(Ordering::Acquire);
+        }
+        let publishes = fetch_publication_publishes_stored_generated_on_conn(
+            sql_conn,
+            &self.cfg.publication_name,
+        );
+        self.pub_publishes_stored_generated
+            .store(publishes, Ordering::Release);
+        self.pub_publishes_stored_generated_checked
+            .store(true, Ordering::Release);
+        publishes
+    }
+
+    fn ensure_publishes_stored_generated_on_conn(&self, sql_conn: &mut PgWireClient) -> bool {
+        if self
+            .pub_publishes_stored_generated_checked
+            .load(Ordering::Acquire)
+        {
+            return self.pub_publishes_stored_generated.load(Ordering::Acquire);
+        }
+        self.refresh_publishes_stored_generated_on_conn(sql_conn)
     }
 
     fn ensure_publication_and_resolve_tables(
@@ -9441,6 +10150,8 @@ impl PgMirrorRunner {
             }
         }
 
+        self.refresh_publishes_stored_generated_on_conn(sql_conn);
+
         let out = if !self.cfg.tables.is_empty() {
             let mut out = Vec::with_capacity(self.cfg.tables.len());
             for spec in &self.cfg.tables {
@@ -9450,8 +10161,14 @@ impl PgMirrorRunner {
             out
         } else {
             let pg15_query = format!(
-                "SELECT schemaname, tablename, array_to_json(attnames)::text, rowfilter \
-                 FROM pg_publication_tables WHERE pubname = '{}' ORDER BY schemaname, tablename",
+                "SELECT pt.schemaname, pt.tablename, array_to_json(pt.attnames)::text, pt.rowfilter, \
+                 EXISTS (SELECT 1 FROM pg_publication p \
+                         JOIN pg_publication_rel pr ON pr.prpubid = p.oid \
+                         JOIN pg_class c ON (pr.prrelid = c.oid OR pr.prrelid IN (SELECT relid FROM pg_partition_ancestors(c.oid))) \
+                         JOIN pg_namespace n ON n.oid = c.relnamespace \
+                         WHERE p.pubname = pt.pubname AND n.nspname = pt.schemaname \
+                           AND c.relname = pt.tablename AND pr.prattrs IS NOT NULL)::text \
+                 FROM pg_publication_tables pt WHERE pt.pubname = '{}' ORDER BY pt.schemaname, pt.tablename",
                 self.cfg.publication_name
             );
             let pg14_query = format!(
@@ -9477,7 +10194,7 @@ impl PgMirrorRunner {
             };
             let mut out = Vec::new();
             let mut seen_tables: BTreeSet<(String, String)> = BTreeSet::new();
-            let mut filter_rows: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
+            let mut filter_rows: Vec<PgPublicationTableRow> = Vec::new();
             if let Some(first) = res.first() {
                 for row in &first.rows {
                     if let (Some(Some(s)), Some(Some(t))) = (row.first(), row.get(1)) {
@@ -9487,11 +10204,16 @@ impl PgMirrorRunner {
                             out.push((s.clone(), t.clone()));
                         }
                         if row.len() >= 4 {
+                            let explicit_col_list = row
+                                .get(4)
+                                .and_then(|v| v.as_deref())
+                                .map(|raw| matches!(raw.trim(), "t" | "true" | "1"));
                             filter_rows.push((
                                 s.clone(),
                                 t.clone(),
                                 row.get(2).and_then(|v| v.clone()),
                                 row.get(3).and_then(|v| v.clone()),
+                                explicit_col_list,
                             ));
                         }
                     }
@@ -9505,13 +10227,6 @@ impl PgMirrorRunner {
             }
             out
         };
-
-        // Validate every published source schema before the snapshot can create a destination or
-        // write rows. This keeps a later table's reserved metadata column from being discovered
-        // only after an earlier table has already been copied.
-        for (schema, pg_table) in &out {
-            self.validate_pg_cdc_metadata_columns_on_conn(sql_conn, schema, pg_table)?;
-        }
 
         // Fail closed on accidental cross-schema destination table name collisions (e.g.
         // `app.users` vs `auth.users`). Explicit `table_route_overrides` entries are permitted to
@@ -9661,9 +10376,11 @@ impl PgMirrorRunner {
         sql_conn: &mut PgWireClient,
         schema: &str,
         pg_table: &str,
-    ) -> Result<(PgMirroredTableMeta, PgTableColumnDdlState)> {
+        prior_meta_cols: Option<&PgCdcTableMetadataCols>,
+    ) -> Result<(PgMirroredTableMeta, PgTableColumnDdlState, PgCdcTableMetadataCols)> {
         validate_pg_ident(schema, "schema")?;
         validate_pg_ident(pg_table, "pg_table")?;
+        let publishes_stored_generated = self.ensure_publishes_stored_generated_on_conn(sql_conn);
         let cols_q = pg_cdc_attribute_query(
             schema,
             pg_table,
@@ -9671,11 +10388,14 @@ impl PgMirrorRunner {
         );
         let cols_res = sql_conn.simple_query(&cols_q)?;
         let key = format!("{schema}.{pg_table}");
-        let published_cols = self
-            .cached_pub_table_filter(&key)
-            .and_then(|f| f.published_columns);
+        let pub_filter = self.cached_pub_table_filter(&key);
+        let published_cols = pub_filter.as_ref().and_then(|f| f.published_columns.clone());
+        let has_explicit_col_list = pub_filter
+            .as_ref()
+            .is_some_and(|f| f.has_explicit_column_list);
         let mut columns = Vec::new();
         let mut attribute_names = Vec::new();
+        let mut unsupported_generated_cols = Vec::new();
         let mut ddl_state = PgTableColumnDdlState::default();
         if let Some(first) = cols_res.first() {
             for row in &first.rows {
@@ -9683,21 +10403,32 @@ impl PgMirrorRunner {
                     .first()
                     .and_then(|x| x.as_deref())
                     .ok_or_else(|| DbError::Storage("missing attname in pg_attribute".into()))?;
-                if let Some(ref allowed_cols) = published_cols
-                    && !allowed_cols.contains(name)
-                {
-                    continue;
-                }
-                attribute_names.push(name.to_string());
-                // Generated attributes must participate in the reserved-name check, but remain
-                // excluded from the mirrored schema until generated-column replication is handled.
-                // They are skipped before identifier validation, as they were before this check.
-                let is_generated = row
+                let attgenerated = row
                     .get(5)
                     .and_then(|x| x.as_deref())
-                    .is_some_and(|value| !value.is_empty());
-                if is_generated {
-                    continue;
+                    .map(str::trim)
+                    .unwrap_or("");
+                let excluded_by_pub = published_cols
+                    .as_ref()
+                    .is_some_and(|allowed_cols| !allowed_cols.contains(name));
+                if !attgenerated.is_empty() {
+                    // On PostgreSQL 15–17, `pg_publication_tables.attnames` always omits generated
+                    // columns even when the publication has no column list (`FOR TABLE t` /
+                    // `FOR ALL TABLES`). Only skip a generated column when the publication
+                    // explicitly declared a column list (`prattrs IS NOT NULL`) that omits it.
+                    if has_explicit_col_list && excluded_by_pub {
+                        continue;
+                    }
+                    attribute_names.push(name.to_string());
+                    if !(attgenerated == "s" && publishes_stored_generated) {
+                        unsupported_generated_cols.push(name.to_string());
+                        continue;
+                    }
+                } else {
+                    if excluded_by_pub {
+                        continue;
+                    }
+                    attribute_names.push(name.to_string());
                 }
                 validate_pg_ident(name, "column")?;
                 let oid: u32 = row
@@ -9710,6 +10441,7 @@ impl PgMirrorRunner {
                     .and_then(|x| x.as_deref())
                     .map(|s| s == "t" || s == "true")
                     .unwrap_or(true);
+                ddl_state.nullable_columns.insert(name.to_string(), nullable);
                 if let Some(tm) = row
                     .get(3)
                     .and_then(|x| x.as_deref())
@@ -9727,12 +10459,17 @@ impl PgMirrorRunner {
                 columns.push((name.to_string(), oid, nullable));
             }
         }
-        validate_pg_cdc_metadata_names(
-            schema,
-            pg_table,
+        let meta_cols = resolve_pg_cdc_metadata_cols(
             attribute_names.iter().map(String::as_str),
             self.cfg.compat_columns,
-        )?;
+            prior_meta_cols,
+        );
+        if !unsupported_generated_cols.is_empty() {
+            let cols_display = unsupported_generated_cols.join(", ");
+            return Err(DbError::InvalidArgument(format!(
+                "PostgreSQL table '{schema}.{pg_table}' has unpublished generated column(s) [{cols_display}] that PostgreSQL logical replication does not publish on this server/publication; exclude them with a PostgreSQL 15+ publication column list (for example, FOR TABLE {schema}.{pg_table} (<regular columns>)), enable publish_generated_columns = stored on PostgreSQL 18+ for stored generated columns, or materialize them as regular columns"
+            )));
+        }
         if columns.is_empty() {
             return Err(DbError::NotFound(format!(
                 "PostgreSQL table '{schema}.{pg_table}' not found or has 0 non-generated columns"
@@ -9843,6 +10580,7 @@ impl PgMirrorRunner {
                 snapshot_rows: 0,
             },
             ddl_state,
+            meta_cols,
         ))
     }
 
@@ -9851,8 +10589,9 @@ impl PgMirrorRunner {
         sql_conn: &mut PgWireClient,
         schema: &str,
         pg_table: &str,
-    ) -> Result<PgMirroredTableMeta> {
-        self.introspect_and_create_table_opts(sql_conn, schema, pg_table, true)
+        prior_meta_cols: Option<&PgCdcTableMetadataCols>,
+    ) -> Result<(PgMirroredTableMeta, PgCdcTableMetadataCols)> {
+        self.introspect_and_create_table_opts(sql_conn, schema, pg_table, true, prior_meta_cols)
     }
 
     fn introspect_and_create_table_opts(
@@ -9861,18 +10600,25 @@ impl PgMirrorRunner {
         schema: &str,
         pg_table: &str,
         add_missing_columns: bool,
-    ) -> Result<PgMirroredTableMeta> {
-        let (meta, ddl_state) = self.introspect_table_schema(sql_conn, schema, pg_table)?;
+        prior_meta_cols: Option<&PgCdcTableMetadataCols>,
+    ) -> Result<(PgMirroredTableMeta, PgCdcTableMetadataCols)> {
+        let (meta, ddl_state, meta_cols) =
+            self.introspect_table_schema(sql_conn, schema, pg_table, prior_meta_cols)?;
         if !ddl_state.is_empty()
             && let Ok(mut cache) = self.introspected_ddl_cache.lock()
         {
             cache.insert(format!("{schema}.{pg_table}"), ddl_state);
         }
+        if let Some(prev_cols) = prior_meta_cols
+            && *prev_cols != meta_cols
+        {
+            self.rename_target_metadata_cols(&meta.target_table, prev_cols, &meta_cols, true)?;
+        }
         let ddl = build_create_mirror_table_ddl(
             &meta.target_table,
             &meta.columns,
             &meta.pk_columns,
-            self.cfg.compat_columns,
+            &meta_cols,
         )?;
         self.sink.execute_ddl(&ddl)?;
         if add_missing_columns {
@@ -9893,7 +10639,7 @@ impl PgMirrorRunner {
                 ))?;
             }
         }
-        Ok(meta)
+        Ok((meta, meta_cols))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9923,9 +10669,6 @@ impl PgMirrorRunner {
             return Err(e);
         }
 
-        let ver_col = self.cfg.compat_columns.version_col();
-        let del_col = self.cfg.compat_columns.is_deleted_col();
-        let sync_col = self.cfg.compat_columns.synced_at_col();
         let snap_version = snapshot_cdc_version(consistent_lsn);
         let attempt_nonce = format!("{consistent_lsn:x}-{:x}", now_unix_nanos());
         let attempt_nonce_ref = attempt_nonce.as_str();
@@ -9948,7 +10691,11 @@ impl PgMirrorRunner {
                     return Ok(());
                 }
                 let key = format!("{schema}.{pg_table}");
-                let mut meta = self.introspect_and_create_table(sql_conn, schema, pg_table)?;
+                let (mut meta, meta_cols) =
+                    self.introspect_and_create_table(sql_conn, schema, pg_table, None)?;
+                let ver_col = meta_cols.version_col.as_str();
+                let del_col = meta_cols.is_deleted_col.as_str();
+                let sync_col = meta_cols.synced_at_col.as_str();
                 let shared_target = self.check_shared_destination_compat(ck, &key, &meta)?;
                 // Reconcile any persisted pre-reset columns dropped during the outage before
                 // recording `meta` in `ck.tables`. Errors are propagated so `pending_drop_reconcile`
@@ -9977,8 +10724,10 @@ impl PgMirrorRunner {
                 if had_pending_drop {
                     ck.pending_drop_reconcile.remove(&key);
                 }
-                // Record table in checkpoint immediately so a mid-table crash knows to truncate it on reset!
+                // Record table and its resolved metadata columns in checkpoint immediately so a
+                // mid-table crash knows both its target and its metadata layout on reset/resume!
                 ck.tables.insert(key.clone(), meta.clone());
+                ck.set_table_metadata_cols(&key, meta_cols.clone(), self.cfg.compat_columns);
                 self.save_checkpoint_opts(ck, false)?;
 
                 let col_list: Vec<String> = meta
@@ -10387,14 +11136,23 @@ impl PgMirrorRunner {
             &key,
             &self.cfg.destination_table_name(schema, pg_table),
         )?;
-        let _ = self.fetch_publication_table_filters(sql_conn)?;
+        let _ = self.fetch_publication_table_filter_for_table(sql_conn, schema, pg_table)?;
         let prior_meta = ck.tables.get(&key).cloned();
         let prior_ddl_state = ck.table_column_ddl.get(&key).cloned().unwrap_or_default();
-        let mut pre_meta = match self.introspect_and_create_table_opts(
+        let target_name = self.cfg.destination_table_name(schema, pg_table);
+        let prior_meta_cols = if ck.tables.contains_key(&key) {
+            Some(ck.metadata_cols_for(&key, self.cfg.compat_columns))
+        } else if ck.tables.values().any(|m| m.target_table == target_name) {
+            Some(ck.metadata_cols_for_target(&target_name, self.cfg.compat_columns))
+        } else {
+            None
+        };
+        let (mut pre_meta, pre_meta_cols) = match self.introspect_and_create_table_opts(
             sql_conn,
             schema,
             pg_table,
             !inflight_spill_holds_target,
+            prior_meta_cols.as_ref(),
         ) {
             Ok(m) => m,
             Err(DbError::NotFound(msg)) => {
@@ -10427,6 +11185,18 @@ impl PgMirrorRunner {
         in_progress_meta.snapshot_completed = false;
         in_progress_meta.snapshot_rows = 0;
         ck.tables.insert(key.clone(), in_progress_meta);
+        ck.set_table_metadata_cols(&key, pre_meta_cols.clone(), self.cfg.compat_columns);
+        if shared_target {
+            for sib in self.shared_destination_siblings(ck, &key, &pre_meta.target_table) {
+                if ck.tables.contains_key(&sib) {
+                    ck.set_table_metadata_cols(
+                        &sib,
+                        pre_meta_cols.clone(),
+                        self.cfg.compat_columns,
+                    );
+                }
+            }
+        }
         ck.backfill_snapshots.remove(&key);
         if !reused_prior_meta
             && let Ok(cache) = self.introspected_ddl_cache.lock()
@@ -10473,9 +11243,6 @@ impl PgMirrorRunner {
             });
         }
 
-        let ver_col = self.cfg.compat_columns.version_col();
-        let del_col = self.cfg.compat_columns.is_deleted_col();
-        let sync_col = self.cfg.compat_columns.synced_at_col();
         let synced_at = format_unix_ms_iso(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -10537,8 +11304,17 @@ impl PgMirrorRunner {
         // ADD/DROP/ALTER COLUMN that committed before snapshot acquisition is reflected in the
         // target DDL, COPY column list, checkpoint metadata, and DDL cache.
         let mut reconciled_drops: Vec<(String, u32)> = Vec::new();
-        let (mut meta, snap_ddl_state) = match (|| -> Result<(PgMirroredTableMeta, PgTableColumnDdlState)> {
-            let (snap_meta, snap_ddl_state) = match self.introspect_table_schema(sql_conn, schema, pg_table) {
+        let (mut meta, snap_ddl_state, snap_meta_cols) = match (|| -> Result<(
+            PgMirroredTableMeta,
+            PgTableColumnDdlState,
+            PgCdcTableMetadataCols,
+        )> {
+            let (snap_meta, snap_ddl_state, snap_meta_cols) = match self.introspect_table_schema(
+                sql_conn,
+                schema,
+                pg_table,
+                Some(&pre_meta_cols),
+            ) {
                 Ok(res) => res,
                 Err(DbError::NotFound(msg)) => {
                     return Err(DbError::InvalidArgument(format!(
@@ -10547,6 +11323,14 @@ impl PgMirrorRunner {
                 }
                 Err(e) => return Err(e),
             };
+            if snap_meta_cols != pre_meta_cols {
+                self.rename_target_metadata_cols(
+                    &snap_meta.target_table,
+                    &pre_meta_cols,
+                    &snap_meta_cols,
+                    false,
+                )?;
+            }
             if snap_meta.pk_columns != pre_meta.pk_columns {
                 return Err(DbError::InvalidArgument(format!(
                     "primary key / replica identity on PostgreSQL table '{key}' changed concurrently during backfill ({:?} -> {:?}); retry or re-bootstrap required",
@@ -10652,7 +11436,7 @@ impl PgMirrorRunner {
                     }
                 }
             }
-            Ok((snap_meta, snap_ddl_state))
+            Ok((snap_meta, snap_ddl_state, snap_meta_cols))
         })() {
             Ok(res) => res,
             Err(e) => {
@@ -10660,6 +11444,26 @@ impl PgMirrorRunner {
                 return Err(e);
             }
         };
+
+        if snap_meta_cols != pre_meta_cols {
+            ck.set_table_metadata_cols(&key, snap_meta_cols.clone(), self.cfg.compat_columns);
+            if shared_target {
+                for sib in self.shared_destination_siblings(ck, &key, &meta.target_table) {
+                    if ck.tables.contains_key(&sib) {
+                        ck.set_table_metadata_cols(
+                            &sib,
+                            snap_meta_cols.clone(),
+                            self.cfg.compat_columns,
+                        );
+                    }
+                }
+            }
+            self.save_checkpoint_opts(ck, true)?;
+        }
+
+        let ver_col = snap_meta_cols.version_col.as_str();
+        let del_col = snap_meta_cols.is_deleted_col.as_str();
+        let sync_col = snap_meta_cols.synced_at_col.as_str();
 
         let col_list: Vec<String> = meta
             .columns
@@ -10898,12 +11702,13 @@ impl PgMirrorRunner {
     }
 
     /// Cache a Relation for decoding. An uncovered Relation of a mirrored table was already
-    /// checked for reserved metadata column names on the schema path. A Relation decoded inside
-    /// a transaction that a copy covers skips that path and may describe a historic layout the
-    /// copy supersedes, so it is not refused here: a mirrored table's layout that uses a
-    /// reserved name is marked instead, and the first uncovered change that would decode rows
-    /// with it stops the mirror (see `check_cached_relation_layout`). A published table that is
-    /// not mirrored is cached unmarked: its changes are skipped anyway.
+    /// reconciled on the schema path (including relocating CDC metadata columns if a source column
+    /// collided). A Relation decoded inside a transaction that a copy covers skips that path and
+    /// may describe a historic layout the copy supersedes, so it is not refused here: a mirrored
+    /// table's layout that collides with the table's active metadata columns is marked instead,
+    /// and the first uncovered change that would decode rows with it stops the mirror. A published
+    /// table that is not mirrored is cached unmarked: its changes are skipped anyway.
+    #[cfg(test)]
     fn cache_relation(
         &self,
         relations: &mut HashMap<u32, PgRelation>,
@@ -10911,7 +11716,22 @@ impl PgMirrorRunner {
         rel: PgRelation,
         mirrored: bool,
     ) {
-        let reserved = mirrored && self.check_cached_relation_layout(&rel).is_err();
+        let active_meta = PgCdcTableMetadataCols::for_compat(self.cfg.compat_columns);
+        self.cache_relation_for_meta(relations, reserved_layouts, rel, mirrored, &active_meta);
+    }
+
+    fn cache_relation_for_meta(
+        &self,
+        relations: &mut HashMap<u32, PgRelation>,
+        reserved_layouts: &mut HashSet<u32>,
+        rel: PgRelation,
+        mirrored: bool,
+        active_meta: &PgCdcTableMetadataCols,
+    ) {
+        let reserved = mirrored
+            && self
+                .check_cached_relation_layout_for_meta(&rel, active_meta)
+                .is_err();
         if reserved {
             reserved_layouts.insert(rel.rel_id);
         } else {
@@ -10920,13 +11740,24 @@ impl PgMirrorRunner {
         relations.insert(rel.rel_id, rel);
     }
 
-    /// Refuse to decode a change with a cached layout whose columns use the mirror's reserved
-    /// metadata names, so a source value is never overwritten by mirror metadata.
+    /// Refuse to decode a change with a cached layout whose columns collide with the table's
+    /// active CDC metadata columns, so a source value is never overwritten by mirror metadata.
+    #[cfg(test)]
     fn check_cached_relation_layout(&self, rel: &PgRelation) -> Result<()> {
-        validate_pg_cdc_metadata_names(
+        let active_meta = PgCdcTableMetadataCols::for_compat(self.cfg.compat_columns);
+        self.check_cached_relation_layout_for_meta(rel, &active_meta)
+    }
+
+    fn check_cached_relation_layout_for_meta(
+        &self,
+        rel: &PgRelation,
+        active_meta: &PgCdcTableMetadataCols,
+    ) -> Result<()> {
+        validate_pg_cdc_metadata_names_against(
             &rel.namespace,
             &rel.name,
             rel.columns.iter().map(|column| column.name.as_str()),
+            active_meta,
             self.cfg.compat_columns,
         )
     }
@@ -11218,8 +12049,6 @@ impl PgMirrorRunner {
                                     let defer_uncommitted_ddl = already_deferred_rel
                                         || self.relation_has_uncommitted_ddl(&rel, ck, &full_key)?;
                                     if defer_uncommitted_ddl {
-                                        let reserved =
-                                            self.check_cached_relation_layout(&rel).is_err();
                                         let tx_target = if let Some(sx) = active_stream_xid {
                                             streaming_txs
                                                 .entry(sx)
@@ -11237,11 +12066,10 @@ impl PgMirrorRunner {
                                         tx_target
                                             .tx_relations
                                             .insert(rel_id, (stream_subxid, rel));
-                                        if reserved {
-                                            tx_target.tx_reserved_layouts.insert(rel_id);
-                                        } else {
-                                            tx_target.tx_reserved_layouts.remove(&rel_id);
-                                        }
+                                        // Non-covered deferred Relations run `ensure_relation_schema_inner`
+                                        // at commit time (Step A), relocating any colliding metadata
+                                        // columns before rows are flushed.
+                                        tx_target.tx_reserved_layouts.remove(&rel_id);
                                         continue;
                                     }
                                     let tx_target = if let Some(sx) = active_stream_xid {
@@ -11290,8 +12118,8 @@ impl PgMirrorRunner {
                                 let hold = min_prepare_hold(&prepared_txs);
                                 let ack_lsn = safe_ack_lsn(ck.confirmed_flush_lsn, hold, last_acked_lsn);
                                 last_acked_lsn = last_acked_lsn.max(ack_lsn);
-                                let (backfilled, renamed, effective_rel, cleared) = self
-                                    .ensure_relation_schema_with_shutdown(
+                                let (backfilled, renamed, effective_rel, cleared, meta_relocated) =
+                                    self.ensure_relation_schema_inner(
                                         &rel,
                                         ck,
                                         shutdown,
@@ -11313,6 +12141,9 @@ impl PgMirrorRunner {
                                         &mut prepared_txs,
                                     )?;
                                 } else {
+                                    if meta_relocated {
+                                        toast_cache.invalidate_table(&target_tbl);
+                                    }
                                     for (old_c, new_c) in &renamed {
                                         toast_cache.rename_column(&target_tbl, old_c, new_c);
                                     }
@@ -11366,6 +12197,7 @@ impl PgMirrorRunner {
                             if mirrored && rel_has_toastable_cols(&rel) {
                                 toastable_targets.insert(target_table.clone());
                             }
+                            let active_meta = ck.metadata_cols_for(&full_key, self.cfg.compat_columns);
                             rel_infos.insert(
                                 rel_id,
                                 CachedRelInfo {
@@ -11374,11 +12206,12 @@ impl PgMirrorRunner {
                                     mirrored,
                                 },
                             );
-                            self.cache_relation(
+                            self.cache_relation_for_meta(
                                 &mut relations,
                                 &mut reserved_layouts,
                                 rel,
                                 mirrored,
+                                &active_meta,
                             );
                         }
                         PgOutputMessage::Insert { rel_id, tuple } => {
@@ -11446,7 +12279,9 @@ impl PgMirrorRunner {
                                 continue;
                             }
                             if is_reserved {
-                                self.check_cached_relation_layout(rel)?;
+                                let active_meta =
+                                    ck.metadata_cols_for(full_key, self.cfg.compat_columns);
+                                self.check_cached_relation_layout_for_meta(rel, &active_meta)?;
                             }
                             let target = rel_info.target_table.as_str();
                             let op_res = (|| -> Result<BufferedTxOp> {
@@ -11558,7 +12393,9 @@ impl PgMirrorRunner {
                                 continue;
                             }
                             if is_reserved {
-                                self.check_cached_relation_layout(rel)?;
+                                let active_meta =
+                                    ck.metadata_cols_for(full_key, self.cfg.compat_columns);
+                                self.check_cached_relation_layout_for_meta(rel, &active_meta)?;
                             }
                             let target = rel_info.target_table.as_str();
                             let tx_target = if let Some(sx) = active_stream_xid {
@@ -11731,7 +12568,9 @@ impl PgMirrorRunner {
                                 continue;
                             }
                             if is_reserved {
-                                self.check_cached_relation_layout(rel)?;
+                                let active_meta =
+                                    ck.metadata_cols_for(full_key, self.cfg.compat_columns);
+                                self.check_cached_relation_layout_for_meta(rel, &active_meta)?;
                             }
                             let target = rel_info.target_table.as_str();
                             let tx_target = if let Some(sx) = active_stream_xid {
@@ -12623,9 +13462,6 @@ impl PgMirrorRunner {
         if pending.is_empty() {
             return Ok(());
         }
-        let ver_col = self.cfg.compat_columns.version_col();
-        let del_col = self.cfg.compat_columns.is_deleted_col();
-        let sync_col = self.cfg.compat_columns.synced_at_col();
 
         let batches = std::mem::take(pending);
         let mut max_end_lsn = ck.confirmed_flush_lsn;
@@ -12687,8 +13523,14 @@ impl PgMirrorRunner {
                         target_table,
                         mut row,
                         is_insert,
+                        source_key,
                         ..
                     } => {
+                        let (ver_col, del_col, sync_col) = ck.metadata_col_names_for(
+                            source_key.as_deref(),
+                            &target_table,
+                            self.cfg.compat_columns,
+                        );
                         let row_est = row.iter().fold(64usize, |acc, (k, v)| {
                             acc.saturating_add(k.len())
                                 .saturating_add(estimate_json_value_bytes(v))
@@ -12706,8 +13548,14 @@ impl PgMirrorRunner {
                     BufferedTxOp::Delete {
                         target_table,
                         mut row,
+                        source_key,
                         ..
                     } => {
+                        let (ver_col, del_col, sync_col) = ck.metadata_col_names_for(
+                            source_key.as_deref(),
+                            &target_table,
+                            self.cfg.compat_columns,
+                        );
                         let row_est = row.iter().fold(64usize, |acc, (k, v)| {
                             acc.saturating_add(k.len())
                                 .saturating_add(estimate_json_value_bytes(v))
@@ -12829,9 +13677,6 @@ impl PgMirrorRunner {
         toast_cache: &mut ToastRowCache,
         toastable_targets: &HashSet<String>,
     ) -> Result<()> {
-        let ver_col = self.cfg.compat_columns.version_col();
-        let del_col = self.cfg.compat_columns.is_deleted_col();
-        let sync_col = self.cfg.compat_columns.synced_at_col();
         let synced_str = format_unix_ms_iso(commit_ms);
         let version = deterministic_cdc_version(end_lsn);
         let max_chunk_rows = self.cfg.snapshot_batch_rows.max(1);
@@ -12965,8 +13810,14 @@ impl PgMirrorRunner {
                         target_table,
                         mut row,
                         is_insert,
+                        source_key,
                         ..
                     } => {
+                        let (ver_col, del_col, sync_col) = ck.metadata_col_names_for(
+                            source_key.as_deref(),
+                            &target_table,
+                            self.cfg.compat_columns,
+                        );
                         let row_est = row.iter().fold(64usize, |acc, (k, v)| {
                             acc.saturating_add(k.len())
                                 .saturating_add(estimate_json_value_bytes(v))
@@ -12984,8 +13835,14 @@ impl PgMirrorRunner {
                     BufferedTxOp::Delete {
                         target_table,
                         mut row,
+                        source_key,
                         ..
                     } => {
+                        let (ver_col, del_col, sync_col) = ck.metadata_col_names_for(
+                            source_key.as_deref(),
+                            &target_table,
+                            self.cfg.compat_columns,
+                        );
                         let row_est = row.iter().fold(64usize, |acc, (k, v)| {
                             acc.saturating_add(k.len())
                                 .saturating_add(estimate_json_value_bytes(v))
@@ -13224,9 +14081,8 @@ impl PgMirrorRunner {
             )));
         }
         let pk_cols = &meta.pk_columns;
-        let ver_col = self.cfg.compat_columns.version_col();
-        let del_col = self.cfg.compat_columns.is_deleted_col();
-        let sync_col = self.cfg.compat_columns.synced_at_col();
+        let (ver_col, del_col, sync_col) =
+            ck.metadata_col_names_for(source_key, target_table, self.cfg.compat_columns);
         let tdb_rows = self
             .sink
             .fetch_live_rows_for_parity(target_table, pk_cols, del_col)?;
@@ -13379,19 +14235,8 @@ impl PgMirrorRunner {
     ) -> Result<BTreeMap<String, i16>> {
         validate_pg_ident(schema, "schema")?;
         validate_pg_ident(pg_table, "pg_table")?;
-        let q = format!(
-            concat!(
-                "SELECT a.attname, a.attnum::bigint ",
-                "FROM pg_attribute a ",
-                "JOIN pg_class c ON a.attrelid = c.oid ",
-                "JOIN pg_namespace n ON c.relnamespace = n.oid ",
-                "WHERE n.nspname = '{schema}' AND c.relname = '{pg_table}' ",
-                "  AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = '' ",
-                "ORDER BY a.attnum"
-            ),
-            schema = schema,
-            pg_table = pg_table
-        );
+        let publishes_stored_generated = self.ensure_publishes_stored_generated_on_conn(sql_conn);
+        let q = pg_cdc_live_attnums_query(schema, pg_table, publishes_stored_generated);
         let sets = sql_conn.simple_query(&q)?;
         let mut out = BTreeMap::new();
         if let Some(first) = sets.first() {
@@ -13433,6 +14278,7 @@ impl PgMirrorRunner {
     ) -> Result<Vec<(String, u32, Option<i32>, Option<i16>)>> {
         validate_pg_ident(schema, "schema")?;
         validate_pg_ident(pg_table, "pg_table")?;
+        let publishes_stored_generated = self.ensure_publishes_stored_generated_on_conn(sql_conn);
         let cols_q = pg_cdc_attribute_query(
             schema,
             pg_table,
@@ -13445,11 +14291,13 @@ impl PgMirrorRunner {
                 let Some(name) = row.first().and_then(|x| x.as_deref()) else {
                     continue;
                 };
-                let is_generated = row
+                let attgenerated = row
                     .get(5)
                     .and_then(|x| x.as_deref())
-                    .is_some_and(|v| !v.is_empty());
-                if is_generated {
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !attgenerated.is_empty() && !(publishes_stored_generated && attgenerated == "s")
+                {
                     continue;
                 }
                 let oid: u32 = row
@@ -13677,8 +14525,8 @@ impl PgMirrorRunner {
                     *last_acked_lsn,
                 );
                 *last_acked_lsn = (*last_acked_lsn).max(ack_lsn);
-                let (backfilled, renamed, effective_rel, cleared) = self
-                    .ensure_relation_schema_with_shutdown(
+                let (backfilled, renamed, effective_rel, cleared, meta_relocated) = self
+                    .ensure_relation_schema_inner(
                         &rel,
                         ck,
                         shutdown,
@@ -13705,6 +14553,9 @@ impl PgMirrorRunner {
                         prepared_txs,
                     )?;
                 } else {
+                    if meta_relocated {
+                        toast_cache.invalidate_table(&target_tbl);
+                    }
                     for (old_c, new_c) in &renamed {
                         toast_cache.rename_column(&target_tbl, old_c, new_c);
                     }
@@ -13741,7 +14592,8 @@ impl PgMirrorRunner {
                     }
                 }
             }
-            self.cache_relation(relations, reserved_layouts, rel, true);
+            let active_meta = ck.metadata_cols_for(&full_key, self.cfg.compat_columns);
+            self.cache_relation_for_meta(relations, reserved_layouts, rel, true, &active_meta);
         }
 
         // Step B: Check live pg_attribute for every mirrored table this transaction touched.
@@ -14048,24 +14900,39 @@ impl PgMirrorRunner {
     /// buffered value needs stripping, and spilled ops of those transactions are filtered when
     /// they are decoded again.
     #[allow(clippy::type_complexity)]
+    #[cfg_attr(not(test), allow(dead_code))]
     fn ensure_relation_schema_with_shutdown(
+        &self,
+        rel: &PgRelation,
+        ck: &mut PgMirrorCheckpoint,
+        shutdown: &AtomicBool,
+        repl_keepalive: Option<(&mut PgWireClient, u64)>,
+        inflight_spill_holds_target: bool,
+    ) -> Result<(bool, Vec<(String, String)>, PgRelation, Vec<String>)> {
+        let (backfilled, renamed, eff_rel, cleared, _meta_relocated) = self
+            .ensure_relation_schema_inner(
+                rel,
+                ck,
+                shutdown,
+                repl_keepalive,
+                inflight_spill_holds_target,
+            )?;
+        Ok((backfilled, renamed, eff_rel, cleared))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn ensure_relation_schema_inner(
         &self,
         rel: &PgRelation,
         ck: &mut PgMirrorCheckpoint,
         shutdown: &AtomicBool,
         mut repl_keepalive: Option<(&mut PgWireClient, u64)>,
         inflight_spill_holds_target: bool,
-    ) -> Result<(bool, Vec<(String, String)>, PgRelation, Vec<String>)> {
+    ) -> Result<(bool, Vec<(String, String)>, PgRelation, Vec<String>, bool)> {
         validate_pg_ident(&rel.namespace, "schema")?;
         validate_pg_ident(&rel.name, "table")?;
         let key = format!("{}.{}", rel.namespace, rel.name);
         let target_table = self.cfg.destination_table_name(&rel.namespace, &rel.name);
-        validate_pg_cdc_metadata_names(
-            &rel.namespace,
-            &rel.name,
-            rel.columns.iter().map(|column| column.name.as_str()),
-            self.cfg.compat_columns,
-        )?;
 
         let mut needs_backfill = ck
             .tables
@@ -14175,7 +15042,7 @@ impl PgMirrorRunner {
                 .map(|_| ());
             sql_conn.terminate();
             if shutdown.load(Ordering::Acquire) {
-                return Ok((false, Vec::new(), rel.clone(), Vec::new()));
+                return Ok((false, Vec::new(), rel.clone(), Vec::new(), false));
             }
             backfill_res?;
         }
@@ -14183,6 +15050,7 @@ impl PgMirrorRunner {
         if ck.tables.contains_key(&key) {
             self.merge_introspected_ddl_into_checkpoint(ck);
             let mut ddl_state = ck.table_column_ddl.get(&key).cloned().unwrap_or_default();
+            let mut meta_relocated = false;
 
             // Rewrite historical pre-rename column names in replayed `Relation` messages to their
             // already-applied current target names so crash/replay after a rename never drops the
@@ -14249,6 +15117,66 @@ impl PgMirrorRunner {
                 }
                 _ => None,
             };
+
+            // 00. Relocate active CDC metadata columns on the destination table BEFORE any
+            //     source-column RENAME/ADD DDL whenever an incoming Relation introduces a new
+            //     source column whose exact name collides with the table's current metadata columns.
+            //     Only columns not already tracked in `ck.tables[key].columns` trigger relocation
+            //     so a legacy checkpoint is never renamed away without a matching `ADD COLUMN`.
+            {
+                let cur_meta = ck.metadata_cols_for(&key, self.cfg.compat_columns);
+                let tracked_names: HashSet<&str> = ck
+                    .tables
+                    .get(&key)
+                    .map(|ex| ex.columns.iter().map(|(c, _, _)| c.as_str()).collect())
+                    .unwrap_or_default();
+                let collides = effective_rel.columns.iter().any(|c| {
+                    !tracked_names.contains(c.name.as_str())
+                        && cur_meta.collides_with_name(&c.name)
+                });
+                if collides {
+                    let mut all_names: Vec<String> = Vec::new();
+                    if let Some(ex_ref) = ck.tables.get(&key) {
+                        for (c, _, _) in &ex_ref.columns {
+                            all_names.push(c.clone());
+                        }
+                    }
+                    for c in &effective_rel.columns {
+                        all_names.push(c.name.clone());
+                    }
+                    for retired in ddl_state.retired_columns.keys() {
+                        all_names.push(retired.clone());
+                    }
+                    let siblings = self.shared_destination_siblings(ck, &key, &target_table);
+                    for sib_key in &siblings {
+                        if let Some(sib_meta) = ck.tables.get(sib_key) {
+                            for (c, _, _) in &sib_meta.columns {
+                                all_names.push(c.clone());
+                            }
+                        }
+                    }
+                    let new_meta = resolve_pg_cdc_metadata_cols(
+                        all_names.iter().map(String::as_str),
+                        self.cfg.compat_columns,
+                        Some(&cur_meta),
+                    );
+                    if new_meta != cur_meta {
+                        self.rename_target_metadata_cols(&target_table, &cur_meta, &new_meta, false)?;
+                        ck.set_table_metadata_cols(&key, new_meta.clone(), self.cfg.compat_columns);
+                        for sib_key in &siblings {
+                            if ck.tables.contains_key(sib_key) {
+                                ck.set_table_metadata_cols(
+                                    sib_key,
+                                    new_meta.clone(),
+                                    self.cfg.compat_columns,
+                                );
+                            }
+                        }
+                        self.save_checkpoint_opts(ck, true)?;
+                        meta_relocated = true;
+                    }
+                }
+            }
 
             let existing = ck.tables.get_mut(&key).unwrap();
             let mut known_oids: HashMap<String, u32> = existing
@@ -14464,7 +15392,7 @@ impl PgMirrorRunner {
                     })();
                     sql_conn.terminate();
                     if shutdown.load(Ordering::Acquire) {
-                        return Ok((false, renamed_columns, effective_rel, Vec::new()));
+                        return Ok((false, renamed_columns, effective_rel, Vec::new(), meta_relocated));
                     }
                     resnap_res?;
                     if let Some(entry) = ck.table_column_ddl.get_mut(&key) {
@@ -14486,7 +15414,7 @@ impl PgMirrorRunner {
                     // the dropped columns; the caller strips them, as for a DROP COLUMN.
                     let cleared: Vec<String> =
                         snap_drops.into_iter().map(|(name, _)| name).collect();
-                    return Ok((true, renamed_columns, effective_rel, cleared));
+                    return Ok((true, renamed_columns, effective_rel, cleared, meta_relocated));
                 }
             }
 
@@ -14676,8 +15604,9 @@ impl PgMirrorRunner {
                     sql_conn.simple_query(
                         "SET TimeZone = 'UTC'; SET DateStyle = 'ISO, MDY'; SET bytea_output = 'hex';",
                     )?;
-                    self.sink
-                        .execute_ddl(&format!("TRUNCATE TABLE IF EXISTS `{target_table}`"))?;
+                    // Defer `TRUNCATE TABLE` to `backfill_table_consistent_inner` (after schema &
+                    // generated-column introspection succeeds) so a validation refusal never
+                    // empties the destination table.
                     let (copied, inner_drops) = self.backfill_table_consistent_inner(
                         &mut sql_conn,
                         &effective_rel.namespace,
@@ -14693,7 +15622,7 @@ impl PgMirrorRunner {
                 })();
                 sql_conn.terminate();
                 if shutdown.load(Ordering::Acquire) {
-                    return Ok((false, renamed_columns, effective_rel, cleared_columns));
+                    return Ok((false, renamed_columns, effective_rel, cleared_columns, meta_relocated));
                 }
                 let _resnap_copied = resnap_res.map_err(|e| {
                     map_type_change_resnapshot_error(e, |other| {
@@ -14794,7 +15723,13 @@ impl PgMirrorRunner {
             if evolved {
                 self.save_checkpoint_opts(ck, true)?;
             }
-            return Ok((needs_backfill, renamed_columns, effective_rel, cleared_columns));
+            return Ok((
+                needs_backfill,
+                renamed_columns,
+                effective_rel,
+                cleared_columns,
+                meta_relocated,
+            ));
         }
 
         // Unreachable when backfill above succeeded cleanly; fail closed rather than creating an empty table.
@@ -14979,6 +15914,74 @@ impl PgMirrorRunner {
         Ok(fetched)
     }
 
+    /// Return whether `col_name` in the destination table for `rel` is declared `Nullable(...)`.
+    ///
+    /// Checks the destination sink's actual table schema first (`LocalTrajectDbSink` via
+    /// `describe_table`, `RemoteHttpTrajectDbSink` via cached `DESCRIBE TABLE`) so shared
+    /// destinations (`table_route_overrides`), pre-existing tables, and PG nullability drift
+    /// always match what destination validation enforces. When a custom sink does not expose
+    /// schema metadata (`None`), falls back to PostgreSQL catalog/checkpoint metadata across
+    /// `rel` and every sibling source routed to the same destination table, returning `false`
+    /// whenever any source for that destination has a non-nullable or unknown column so a
+    /// DELETE tombstone never stalls on a non-Nullable destination column.
+    fn tombstone_float_column_is_nullable(&self, rel: &PgRelation, col_name: &str) -> bool {
+        let target = self.cfg.destination_table_name(&rel.namespace, &rel.name);
+        if let Some(nullable) = self.sink.column_is_nullable(&target, col_name) {
+            return nullable;
+        }
+        let full_key = format!("{}.{}", rel.namespace, rel.name);
+        let cache_guard = self.introspected_ddl_cache.lock().ok();
+        let ck_guard = self.checkpoint.lock().ok();
+        let lookup_source_nullable = |src_key: &str| -> Option<bool> {
+            if let Some(nullable) = cache_guard
+                .as_ref()
+                .and_then(|cache| cache.get(src_key))
+                .and_then(|st| st.nullable_columns.get(col_name))
+                .copied()
+            {
+                return Some(nullable);
+            }
+            if let Some(nullable) = ck_guard
+                .as_ref()
+                .and_then(|ck| ck.table_column_ddl.get(src_key))
+                .and_then(|st| st.nullable_columns.get(col_name))
+                .copied()
+            {
+                return Some(nullable);
+            }
+            ck_guard
+                .as_ref()
+                .and_then(|ck| ck.tables.get(src_key))
+                .and_then(|meta| {
+                    meta.columns
+                        .iter()
+                        .find(|(n, _, _)| n == col_name)
+                        .map(|(_, _, nullable)| {
+                            *nullable && !meta.pk_columns.iter().any(|p| p == col_name)
+                        })
+                })
+        };
+        if lookup_source_nullable(&full_key) != Some(true) {
+            return false;
+        }
+        let mut siblings: BTreeSet<String> = BTreeSet::new();
+        for (src, dst) in &self.cfg.table_route_overrides {
+            if src != &full_key && dst == &target {
+                siblings.insert(src.clone());
+            }
+        }
+        if let Some(ck) = ck_guard.as_ref() {
+            for (src, meta) in &ck.tables {
+                if src != &full_key && meta.target_table == target {
+                    siblings.insert(src.clone());
+                }
+            }
+        }
+        siblings
+            .iter()
+            .all(|sib| lookup_source_nullable(sib) == Some(true))
+    }
+
     fn build_row_from_tuple(
         &self,
         rel: &PgRelation,
@@ -14998,11 +16001,26 @@ impl PgMirrorRunner {
         let mut row: CustomRow = BTreeMap::new();
         for (col, val) in rel.columns.iter().zip(tuple.iter()) {
             let jv = match val {
-                PgTupleCol::Null => JsonValue::Null,
+                PgTupleCol::Null => {
+                    if is_tombstone
+                        && matches!(col.type_oid, 700 | 701)
+                        && !self.tombstone_float_column_is_nullable(rel, &col.name)
+                    {
+                        JsonValue::Float(0.0)
+                    } else {
+                        JsonValue::Null
+                    }
+                }
                 PgTupleCol::Text(s) => pg_text_value_to_json(col.type_oid, s),
                 PgTupleCol::UnchangedToast => {
                     if is_tombstone {
-                        JsonValue::Null
+                        if matches!(col.type_oid, 700 | 701)
+                            && !self.tombstone_float_column_is_nullable(rel, &col.name)
+                        {
+                            JsonValue::Float(0.0)
+                        } else {
+                            JsonValue::Null
+                        }
                     } else if let Some(existing) = prev_row
                         .and_then(|p| p.get(&col.name))
                         .filter(|v| !matches!(v, JsonValue::Null))
@@ -15034,13 +16052,21 @@ impl PgMirrorRunner {
     pub fn verify_parity(&self) -> Result<Vec<PgTableParityReport>> {
         let mut sql_conn = PgWireClient::connect(&self.cfg, false)?;
         let table_specs = self.ensure_publication_and_resolve_tables(&mut sql_conn, false)?;
-        let del_col = self.cfg.compat_columns.is_deleted_col();
-        let mut pg_counts: Vec<(String, String, String, u64)> =
+        let ck = self.reload_checkpoint_from_disk()?;
+        let mut pg_counts: Vec<(String, String, String, u64, String)> =
             Vec::with_capacity(table_specs.len());
         let mut target_pg_totals: HashMap<String, u64> = HashMap::new();
         let mut target_sources_count: HashMap<String, usize> = HashMap::new();
         for (schema, pg_table) in table_specs {
             let key = format!("{schema}.{pg_table}");
+            let del_col = if ck.tables.contains_key(&key) || ck.table_metadata_cols.contains_key(&key)
+            {
+                ck.metadata_cols_for(&key, self.cfg.compat_columns)
+                    .is_deleted_col
+            } else {
+                self.resolve_pg_cdc_metadata_cols_on_conn(&mut sql_conn, &schema, &pg_table)?
+                    .is_deleted_col
+            };
             let row_filter = self
                 .cached_pub_table_filter(&key)
                 .and_then(|f| f.row_filter);
@@ -15055,16 +16081,16 @@ impl PgMirrorRunner {
             let target = self.cfg.destination_table_name(&schema, &pg_table);
             *target_pg_totals.entry(target.clone()).or_insert(0) += pg_cnt;
             *target_sources_count.entry(target.clone()).or_insert(0) += 1;
-            pg_counts.push((schema, pg_table, target, pg_cnt));
+            pg_counts.push((schema, pg_table, target, pg_cnt, del_col));
         }
         sql_conn.terminate();
         let mut tdb_counts: HashMap<String, u64> = HashMap::new();
         let mut reports = Vec::with_capacity(pg_counts.len());
-        for (schema, pg_table, target, pg_cnt) in pg_counts {
+        for (schema, pg_table, target, pg_cnt, del_col) in pg_counts {
             let tdb_cnt = if let Some(&c) = tdb_counts.get(&target) {
                 c
             } else {
-                let c = self.sink.count_live_rows(&target, del_col)?;
+                let c = self.sink.count_live_rows(&target, &del_col)?;
                 tdb_counts.insert(target.clone(), c);
                 c
             };
@@ -15098,7 +16124,6 @@ impl PgMirrorRunner {
         let mut sql_conn = PgWireClient::connect(&self.cfg, false)?;
         let table_specs = self.ensure_publication_and_resolve_tables(&mut sql_conn, false)?;
         let mut ck = self.reload_checkpoint_from_disk()?;
-        let del_col = self.cfg.compat_columns.is_deleted_col();
 
         // Pre-resolve table metadata before starting the read-only snapshot transaction.
         let mut table_metas = Vec::with_capacity(table_specs.len());
@@ -15106,12 +16131,12 @@ impl PgMirrorRunner {
         for (schema, pg_table) in table_specs {
             let key = format!("{schema}.{pg_table}");
             requested_keys.insert(key.clone());
-            let meta = if let Some(m) = ck.tables.get(&key) {
-                m.clone()
+            let (meta, meta_cols) = if let Some(m) = ck.tables.get(&key) {
+                (m.clone(), ck.metadata_cols_for(&key, self.cfg.compat_columns))
             } else {
-                self.introspect_and_create_table(&mut sql_conn, &schema, &pg_table)?
+                self.introspect_and_create_table(&mut sql_conn, &schema, &pg_table, None)?
             };
-            table_metas.push((schema, pg_table, key, meta));
+            table_metas.push((schema, pg_table, key, meta, meta_cols));
         }
 
         // Identify any sibling source tables sharing a destination with a requested table that
@@ -15120,7 +16145,7 @@ impl PgMirrorRunner {
         let mut extra_sibling_metas: Vec<(String, String, String, PgMirroredTableMeta)> =
             Vec::new();
         let mut seen_extra_sibs: HashSet<String> = HashSet::new();
-        for (_, _, key, meta) in &table_metas {
+        for (_, _, key, meta, _) in &table_metas {
             for sib_key in self.shared_destination_siblings(&ck, key, &meta.target_table) {
                 if !requested_keys.contains(&sib_key)
                     && seen_extra_sibs.insert(sib_key.clone())
@@ -15129,7 +16154,8 @@ impl PgMirrorRunner {
                     let sib_meta = if let Some(m) = ck.tables.get(&sib_key) {
                         m.clone()
                     } else {
-                        self.introspect_and_create_table(&mut sql_conn, sib_schema, sib_table)?
+                        self.introspect_and_create_table(&mut sql_conn, sib_schema, sib_table, None)?
+                            .0
                     };
                     extra_sibling_metas.push((
                         sib_schema.to_string(),
@@ -15162,7 +16188,7 @@ impl PgMirrorRunner {
                 .unwrap_or(0);
 
             let mut pg_snapshots = Vec::with_capacity(table_metas.len());
-            for (schema, pg_table, key, meta) in table_metas {
+            for (schema, pg_table, key, meta, meta_cols) in table_metas {
                 let col_names: Vec<String> =
                     meta.columns.iter().map(|(c, _, _)| c.clone()).collect();
                 let pg_cols_sql: Vec<String> =
@@ -15208,7 +16234,7 @@ impl PgMirrorRunner {
                 .map_err(|e| {
                     annotate_copy_table_error(&schema, &pg_table, e, self.cfg.max_copy_row_bytes)
                 })?;
-                pg_snapshots.push((schema, pg_table, meta, col_names, pg_digest, pg_rows));
+                pg_snapshots.push((schema, pg_table, key, meta, meta_cols, col_names, pg_digest, pg_rows));
             }
             let mut extra_sibling_pks: HashMap<String, HashSet<String>> = HashMap::new();
             for (sib_schema, sib_table, sib_key, sib_meta) in extra_sibling_metas {
@@ -15283,7 +16309,7 @@ impl PgMirrorRunner {
         // Build per-shared-destination union PK sets so sibling source partitions sharing one
         // destination table are never misclassified as `extra_in_trajectdb`.
         let mut target_source_count: HashMap<String, usize> = HashMap::new();
-        for (_, _, meta, _, _, _) in &pg_snapshots {
+        for (_, _, _, meta, _, _, _, _) in &pg_snapshots {
             *target_source_count
                 .entry(meta.target_table.clone())
                 .or_insert(0) += 1;
@@ -15292,7 +16318,7 @@ impl PgMirrorRunner {
             *target_source_count.entry(tgt.clone()).or_insert(0) += 1;
         }
         let mut shared_target_pks: HashMap<String, HashSet<String>> = HashMap::new();
-        for (_, _, meta, _, _, pg_rows) in &pg_snapshots {
+        for (_, _, _, meta, _, _, _, pg_rows) in &pg_snapshots {
             if target_source_count.get(&meta.target_table).copied().unwrap_or(0) > 1 {
                 let set = shared_target_pks
                     .entry(meta.target_table.clone())
@@ -15352,10 +16378,20 @@ impl PgMirrorRunner {
 
         // 3. Fetch TrajectDB live rows and compare digests + exact PK diffs.
         let mut reports = Vec::with_capacity(pg_snapshots.len());
-        for (schema, pg_table, meta, col_names, pg_digest, pg_rows) in pg_snapshots {
-            let tdb_raw =
-                self.sink
-                    .fetch_live_rows_for_parity(&meta.target_table, &col_names, del_col)?;
+        for (schema, pg_table, key, meta, fallback_meta_cols, col_names, pg_digest, pg_rows) in
+            pg_snapshots
+        {
+            let table_del_col = if ck.table_metadata_cols.contains_key(&key) {
+                ck.metadata_cols_for(&key, self.cfg.compat_columns)
+                    .is_deleted_col
+            } else {
+                fallback_meta_cols.is_deleted_col
+            };
+            let tdb_raw = self.sink.fetch_live_rows_for_parity(
+                &meta.target_table,
+                &col_names,
+                &table_del_col,
+            )?;
             let mut tdb_digest = PgRowSetDigest::default();
             let mut tdb_rows: BTreeMap<String, String> = BTreeMap::new();
             for row in tdb_raw {
@@ -15500,9 +16536,11 @@ impl PgMirrorRunner {
             .iter()
             .map(String::as_str)
             .collect();
-        let ver_col = self.cfg.compat_columns.version_col();
-        let del_col = self.cfg.compat_columns.is_deleted_col();
-        let sync_col = self.cfg.compat_columns.synced_at_col();
+        let (ver_col, del_col, sync_col) = ck.metadata_col_names_for(
+            Some(&key),
+            &meta.target_table,
+            self.cfg.compat_columns,
+        );
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
@@ -15514,7 +16552,11 @@ impl PgMirrorRunner {
         let siblings = self.shared_destination_siblings(&ck, &key, &meta.target_table);
         if !need_upsert.is_empty() || !extra_candidates.is_empty() {
             let mut sql_conn = PgWireClient::connect(&self.cfg, false)?;
-            let _ = self.fetch_publication_table_filters(&mut sql_conn)?;
+            let _ = self.fetch_publication_table_filter_for_table(
+                &mut sql_conn,
+                &report.schema,
+                &report.pg_table,
+            )?;
             let _ = sql_conn.simple_query(
                 "SET TimeZone = 'UTC'; SET DateStyle = 'ISO, MDY'; SET bytea_output = 'hex';",
             );
@@ -15782,6 +16824,10 @@ fn hash_json_value_blake3(h: &mut Blake3Hasher, v: &JsonValue) {
             h.update(&[2u8]);
             h.update(&i.to_be_bytes());
         }
+        JsonValue::UInt(u) => {
+            h.update(&[7u8]);
+            h.update(&u.to_be_bytes());
+        }
         JsonValue::Float(f) => {
             h.update(&[3u8]);
             h.update(&f.to_bits().to_be_bytes());
@@ -15982,7 +17028,7 @@ fn strip_buffered_op_columns(
 fn estimate_json_value_bytes(v: &JsonValue) -> usize {
     match v {
         JsonValue::Null | JsonValue::Bool(_) => 4,
-        JsonValue::Int(_) | JsonValue::Float(_) => 12,
+        JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_) => 12,
         JsonValue::String(s) => s.len().saturating_add(8),
         JsonValue::Array(arr) => arr
             .iter()
@@ -16542,21 +17588,30 @@ fn build_create_mirror_table_ddl(
     target_table: &str,
     columns: &[(String, u32, bool)],
     pk_columns: &[String],
-    compat: PgCdcCompatColumns,
+    meta_cols: &PgCdcTableMetadataCols,
 ) -> Result<String> {
     validate_pg_ident(target_table, "target_table")?;
+    let ver_col = meta_cols.version_col.as_str();
+    let del_col = meta_cols.is_deleted_col.as_str();
+    let sync_col = meta_cols.synced_at_col.as_str();
+    validate_pg_ident(ver_col, "metadata version_col")?;
+    validate_pg_ident(del_col, "metadata is_deleted_col")?;
+    validate_pg_ident(sync_col, "metadata synced_at_col")?;
     let mut col_defs = Vec::with_capacity(columns.len() + 3);
     let mut seen = BTreeSet::new();
     for (name, oid, nullable) in columns {
         validate_pg_ident(name, "column")?;
+        if meta_cols.collides_with_name(name) {
+            return Err(DbError::InvalidArgument(format!(
+                "mirror destination '{target_table}' source column '{name}' collides with resolved CDC metadata columns {:?}",
+                meta_cols.names()
+            )));
+        }
         let is_pk = pk_columns.contains(name);
         let tdb_ty = pg_oid_to_trajectdb_type(*oid, *nullable && !is_pk);
         col_defs.push(format!("`{name}` {tdb_ty}"));
-        seen.insert(name.clone());
+        seen.insert(name.as_str());
     }
-    let ver_col = compat.version_col();
-    let del_col = compat.is_deleted_col();
-    let sync_col = compat.synced_at_col();
     if !seen.contains(ver_col) {
         col_defs.push(format!("`{ver_col}` Int64 DEFAULT 0"));
     }
@@ -16797,9 +17852,9 @@ mod tests {
     }
 
     #[test]
-    fn test_pg_cdc_relation_reserved_column_stops_before_sink_writes() {
+    fn test_pg_cdc_relation_colliding_column_relocates_metadata_before_add_column() {
         let dir = std::env::temp_dir().join(format!(
-            "tdb_pg_cdc_relation_reserved_{}_{}",
+            "tdb_pg_cdc_relation_relocate_{}_{}",
             std::process::id(),
             now_unix_nanos()
         ));
@@ -16811,11 +17866,29 @@ mod tests {
             "postgres",
             "u",
             "p",
-            "slot_reserved",
-            "pub_reserved",
+            "slot_relocate",
+            "pub_relocate",
             dir.join("ck.pgcd"),
         );
         let runner = PgMirrorRunner::new(cfg, sink.clone()).unwrap();
+        let mut ck = PgMirrorCheckpoint {
+            slot_name: "slot_relocate".into(),
+            publication_name: "pub_relocate".into(),
+            snapshot_complete: true,
+            ..PgMirrorCheckpoint::default()
+        };
+        ck.tables.insert(
+            "public.events".into(),
+            PgMirroredTableMeta {
+                schema: "public".into(),
+                pg_table: "events".into(),
+                target_table: "events".into(),
+                pk_columns: vec!["id".into()],
+                columns: vec![("id".into(), 20, false), ("payload".into(), 25, true)],
+                snapshot_completed: true,
+                snapshot_rows: 1,
+            },
+        );
         let rel = PgRelation {
             rel_id: 11,
             namespace: "public".into(),
@@ -16830,21 +17903,164 @@ mod tests {
                 },
                 PgRelationColumn {
                     is_key: false,
+                    name: "payload".into(),
+                    type_oid: 25,
+                    type_mod: -1,
+                },
+                PgRelationColumn {
+                    is_key: false,
                     name: "_peerdb_version".into(),
                     type_oid: 20,
                     type_mod: -1,
                 },
             ],
         };
-        let err = runner
-            .ensure_relation_schema(&rel, &mut PgMirrorCheckpoint::default())
-            .expect_err("a reserved source column must stop Relation handling");
-        assert!(matches!(err, DbError::InvalidArgument(_)), "got {err:?}");
-        assert!(err.to_string().contains("public.events"));
-        assert!(err.to_string().contains("_peerdb_version"));
-        assert!(sink.ddl.lock().unwrap().is_empty(), "no destination DDL before rejection");
-        assert!(sink.rows.lock().unwrap().is_empty(), "no source row before rejection");
+        runner
+            .ensure_relation_schema(&rel, &mut ck)
+            .expect("adding a colliding source column must relocate metadata columns cleanly");
+
+        let ddls = sink.ddl.lock().unwrap().clone();
+        assert_eq!(
+            ddls,
+            vec![
+                "ALTER TABLE `events` RENAME COLUMN IF EXISTS `_peerdb_version` TO `__trajectdb_cdc_version`",
+                "ALTER TABLE `events` RENAME COLUMN IF EXISTS `_peerdb_is_deleted` TO `__trajectdb_cdc_is_deleted`",
+                "ALTER TABLE `events` RENAME COLUMN IF EXISTS `_peerdb_synced_at` TO `__trajectdb_cdc_synced_at`",
+                "ALTER TABLE `events` ADD COLUMN IF NOT EXISTS `_peerdb_version` Nullable(Int64)",
+            ],
+            "metadata columns must be renamed out of the way BEFORE adding the source column"
+        );
+        assert!(sink.rows.lock().unwrap().is_empty());
+        let resolved = ck.metadata_cols_for("public.events", PgCdcCompatColumns::PeerDb);
+        assert_eq!(resolved.version_col, "__trajectdb_cdc_version");
+        assert_eq!(resolved.is_deleted_col, "__trajectdb_cdc_is_deleted");
+        assert_eq!(resolved.synced_at_col, "__trajectdb_cdc_synced_at");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_pg_cdc_metadata_cols_and_ddl_collision_avoidance() {
+        // Non-colliding tables preserve exact compatibility mode defaults.
+        assert_eq!(
+            resolve_pg_cdc_metadata_cols(["id", "payload"], PgCdcCompatColumns::PeerDb, None),
+            PgCdcTableMetadataCols::for_compat(PgCdcCompatColumns::PeerDb)
+        );
+        assert_eq!(
+            resolve_pg_cdc_metadata_cols(["id", "payload"], PgCdcCompatColumns::Native, None),
+            PgCdcTableMetadataCols::for_compat(PgCdcCompatColumns::Native)
+        );
+
+        // PeerDB collision selects internal non-colliding columns.
+        let peerdb_cols = resolve_pg_cdc_metadata_cols(
+            [
+                "_peerdb_version",
+                "_peerdb_is_deleted",
+                "_peerdb_synced_at",
+                "payload",
+            ],
+            PgCdcCompatColumns::PeerDb,
+            None,
+        );
+        assert_eq!(peerdb_cols.version_col, "__trajectdb_cdc_version");
+        assert_eq!(peerdb_cols.is_deleted_col, "__trajectdb_cdc_is_deleted");
+        assert_eq!(peerdb_cols.synced_at_col, "__trajectdb_cdc_synced_at");
+
+        // Exact-case Native collision selects internal non-colliding columns, while uppercase case
+        // variants stay separate columns so existing mirrors never silently relocate.
+        let native_cols = resolve_pg_cdc_metadata_cols(
+            ["id", "is_deleted"],
+            PgCdcCompatColumns::Native,
+            None,
+        );
+        assert_eq!(native_cols.version_col, "__trajectdb_cdc_version");
+        assert_eq!(native_cols.is_deleted_col, "__trajectdb_cdc_is_deleted");
+        assert_eq!(native_cols.synced_at_col, "__trajectdb_cdc_synced_at");
+        assert_eq!(
+            resolve_pg_cdc_metadata_cols(["id", "IS_DELETED"], PgCdcCompatColumns::Native, None),
+            PgCdcTableMetadataCols::for_compat(PgCdcCompatColumns::Native)
+        );
+        assert_eq!(
+            resolve_pg_cdc_metadata_cols(
+                ["id", "_PEERDB_IS_DELETED"],
+                PgCdcCompatColumns::PeerDb,
+                None
+            ),
+            PgCdcTableMetadataCols::for_compat(PgCdcCompatColumns::PeerDb)
+        );
+
+        // Iterative suffixing when the source table ALSO defines __trajectdb_cdc_* columns.
+        let iterative = resolve_pg_cdc_metadata_cols(
+            [
+                "_peerdb_version",
+                "__trajectdb_cdc_version",
+                "__trajectdb_cdc_version_1",
+                "__trajectdb_cdc_is_deleted",
+                "__trajectdb_cdc_synced_at",
+            ],
+            PgCdcCompatColumns::PeerDb,
+            None,
+        );
+        assert_eq!(iterative.version_col, "__trajectdb_cdc_version_2");
+        assert_eq!(iterative.is_deleted_col, "__trajectdb_cdc_is_deleted_1");
+        assert_eq!(iterative.synced_at_col, "__trajectdb_cdc_synced_at_1");
+
+        // Preserves existing non-colliding metadata layout across re-copies.
+        let preserved = resolve_pg_cdc_metadata_cols(
+            ["id", "payload"],
+            PgCdcCompatColumns::PeerDb,
+            Some(&peerdb_cols),
+        );
+        assert_eq!(preserved, peerdb_cols);
+
+        // DDL configures ReplacingMergeTree with the resolved internal metadata columns while
+        // keeping user source columns (including PK `_peerdb_version`) intact.
+        let cols = vec![
+            ("_peerdb_version".to_string(), 20u32, false),
+            ("_peerdb_is_deleted".to_string(), 20u32, true),
+            ("_peerdb_synced_at".to_string(), 25u32, true),
+            ("payload".to_string(), 25u32, true),
+        ];
+        let pks = vec!["_peerdb_version".to_string()];
+        let ddl = build_create_mirror_table_ddl("t", &cols, &pks, &peerdb_cols).unwrap();
+        assert!(
+            ddl.contains("ENGINE = ReplacingMergeTree(`__trajectdb_cdc_version`, `__trajectdb_cdc_is_deleted`) ORDER BY (`_peerdb_version`)"),
+            "unexpected DDL: {ddl}"
+        );
+        assert!(ddl.contains("`_peerdb_version` Int64"), "missing PK col: {ddl}");
+        assert!(
+            ddl.contains("`_peerdb_is_deleted` Nullable(Int64)"),
+            "missing source _peerdb_is_deleted col: {ddl}"
+        );
+        assert!(
+            ddl.contains("`_peerdb_synced_at` Nullable(String)"),
+            "missing source _peerdb_synced_at col: {ddl}"
+        );
+        assert!(
+            ddl.contains("`__trajectdb_cdc_synced_at` String DEFAULT ''"),
+            "missing internal synced_at col: {ddl}"
+        );
+
+        // Checkpoint JSON roundtrip preserves per-table metadata overrides and validates corrupt input.
+        let mut ck = PgMirrorCheckpoint::default();
+        ck.set_table_metadata_cols("public.t", peerdb_cols.clone(), PgCdcCompatColumns::PeerDb);
+        ck.set_table_metadata_cols(
+            "public.control",
+            PgCdcTableMetadataCols::for_compat(PgCdcCompatColumns::PeerDb),
+            PgCdcCompatColumns::PeerDb,
+        );
+        assert!(!ck.table_metadata_cols.contains_key("public.control"));
+        let bytes = ck.to_json_bytes();
+        let loaded = PgMirrorCheckpoint::from_json_bytes(&bytes).unwrap();
+        assert_eq!(
+            loaded.metadata_cols_for("public.t", PgCdcCompatColumns::PeerDb),
+            peerdb_cols
+        );
+        assert_eq!(
+            loaded.metadata_cols_for("public.control", PgCdcCompatColumns::PeerDb),
+            PgCdcTableMetadataCols::for_compat(PgCdcCompatColumns::PeerDb)
+        );
+        let corrupt = br#"{"table_metadata_cols":{"public.t":{"version_col":"dup","is_deleted_col":"dup","synced_at_col":"s"}}}"#;
+        assert!(PgMirrorCheckpoint::from_json_bytes(corrupt).is_err());
     }
 
     #[test]
@@ -17266,8 +18482,16 @@ mod tests {
         }
         assert!(
             introspection.contains("a.attgenerated"),
-            "introspection must identify generated attributes so it can validate then skip them"
+            "introspection must identify generated attributes to validate publication support"
         );
+
+        let attnums_regular = pg_cdc_live_attnums_query("public", "events", false);
+        assert!(attnums_regular.contains("AND a.attgenerated = ''"));
+        assert!(!attnums_regular.contains("IN ('', 's')"));
+
+        let attnums_with_stored = pg_cdc_live_attnums_query("public", "events", true);
+        assert!(attnums_with_stored.contains("AND a.attgenerated IN ('', 's')"));
+        assert!(!attnums_with_stored.contains("a.attgenerated = ''"));
     }
 
     #[test]
@@ -20118,7 +21342,13 @@ mod tests {
         let cnt_cols: [(String, u32, bool); 2] =
             [("id".to_string(), 20, false), ("v".to_string(), 25, true)];
         let cnt_pks: [String; 1] = ["id".to_string()];
-        let ddl = build_create_mirror_table_ddl("cnt_ok", &cnt_cols, &cnt_pks, compat).unwrap();
+        let ddl = build_create_mirror_table_ddl(
+            "cnt_ok",
+            &cnt_cols,
+            &cnt_pks,
+            &PgCdcTableMetadataCols::for_compat(compat),
+        )
+        .unwrap();
         sink.execute_ddl(&ddl).unwrap();
         let rows: Vec<CustomRow> = [(1i64, 0i64), (2, 0), (3, 1)]
             .into_iter()
@@ -21256,6 +22486,40 @@ mod tests {
         s.flush().unwrap();
     }
 
+    /// Gracefully terminate a mock PG logical-replication `CopyBoth` stream after sending
+    /// `CopyDone` (`b'c'`). Half-closes the write side and keeps draining client standby-status
+    /// and `Terminate` bytes until the peer closes the socket (or `stop` is signaled), preventing
+    /// Windows loopback from delivering `WSAECONNABORTED` (10053) due to dropping a socket with
+    /// unread data while the client is still reconciling DDL on another connection.
+    fn finish_test_pg_copy_stream(s: &mut std::net::TcpStream, stop: &AtomicBool) {
+        use std::io::{Read, Write};
+        write_test_pg_msg(s, b'c', &[]);
+        let _ = s.flush();
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut drain = [0u8; 256];
+        while Instant::now() < deadline {
+            match s.read(&mut drain) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(ref e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
     fn send_test_pg_rows(
         s: &mut std::net::TcpStream,
         cols: &[&str],
@@ -22046,6 +23310,7 @@ mod tests {
                         let s_2pc_pre_w = Arc::clone(&s_2pc_pre_bg);
                         let abort_pre_w = Arc::clone(&abort_pre_bg);
                         let lock_before_w = Arc::clone(&lock_before_bg);
+                        let stop_w = Arc::clone(&stop_bg);
                         workers.push(std::thread::spawn(move || {
                             let mut len_buf = [0u8; 4];
                             if s.read_exact(&mut len_buf).is_err() {
@@ -22241,16 +23506,7 @@ mod tests {
                                     );
                                     write_test_pg_msg(&mut s, b'd', &test_pg_keepalive(0x1350, true));
                                     std::thread::sleep(Duration::from_millis(150));
-                                    write_test_pg_msg(&mut s, b'c', &[]);
-                                    let _ = s.flush();
-                                    let _ = s.shutdown(std::net::Shutdown::Write);
-                                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-                                    let mut drain = [0u8; 256];
-                                    while let Ok(n) = s.read(&mut drain) {
-                                        if n == 0 {
-                                            break;
-                                        }
-                                    }
+                                    finish_test_pg_copy_stream(&mut s, &stop_w);
                                     break;
                                 } else if sql.starts_with("LOCK TABLE ") {
                                     if sql.contains("s_stream") && cur_phase < 1 {
@@ -22605,6 +23861,7 @@ mod tests {
                         let committed_w = Arc::clone(&committed_bg);
                         let checks_w = Arc::clone(&checks_bg);
                         let lock_before_w = Arc::clone(&lock_before_bg);
+                        let stop_w = Arc::clone(&stop_bg);
                         workers.push(std::thread::spawn(move || {
                             let mut len_buf = [0u8; 4];
                             if s.read_exact(&mut len_buf).is_err() {
@@ -22715,16 +23972,7 @@ mod tests {
                                     );
                                     write_test_pg_msg(&mut s, b'd', &test_pg_keepalive(0x2180, true));
                                     std::thread::sleep(Duration::from_millis(150));
-                                    write_test_pg_msg(&mut s, b'c', &[]);
-                                    let _ = s.flush();
-                                    let _ = s.shutdown(std::net::Shutdown::Write);
-                                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-                                    let mut drain = [0u8; 256];
-                                    while let Ok(n) = s.read(&mut drain) {
-                                        if n == 0 {
-                                            break;
-                                        }
-                                    }
+                                    finish_test_pg_copy_stream(&mut s, &stop_w);
                                     break;
                                 } else if sql.starts_with("LOCK TABLE ") {
                                     if !is_committed {
@@ -22963,6 +24211,7 @@ mod tests {
                     Ok((mut s, _)) => {
                         let _ = s.set_nonblocking(false);
                         let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+                        let stop_w = Arc::clone(&stop_bg);
                         workers.push(std::thread::spawn(move || {
                             let mut len_buf = [0u8; 4];
                             if s.read_exact(&mut len_buf).is_err() {
@@ -23153,16 +24402,7 @@ mod tests {
 
                                     write_test_pg_msg(&mut s, b'd', &test_pg_keepalive(0x3230, true));
                                     std::thread::sleep(Duration::from_millis(150));
-                                    write_test_pg_msg(&mut s, b'c', &[]);
-                                    let _ = s.flush();
-                                    let _ = s.shutdown(std::net::Shutdown::Write);
-                                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-                                    let mut drain = [0u8; 256];
-                                    while let Ok(n) = s.read(&mut drain) {
-                                        if n == 0 {
-                                            break;
-                                        }
-                                    }
+                                    finish_test_pg_copy_stream(&mut s, &stop_w);
                                     break;
                                 } else if sql.contains("FROM pg_attribute") {
                                     // Live catalog is ALREADY ahead of the WAL decode position:
@@ -23960,6 +25200,7 @@ mod tests {
                             let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
                             let dc = Arc::clone(&deferred_checked_bg);
                             let cm = Arc::clone(&committed_bg);
+                            let stop_w = Arc::clone(&stop_bg);
                             workers.push(std::thread::spawn(move || {
                                 let mut len_buf = [0u8; 4];
                                 if s.read_exact(&mut len_buf).is_err() {
@@ -24110,10 +25351,7 @@ mod tests {
                                                 &test_enc_commit(0x5220, 0x5230),
                                             ),
                                         );
-                                        write_test_pg_msg(&mut s, b'c', &[]);
-                                        let _ = s.shutdown(std::net::Shutdown::Write);
-                                        let mut sink_buf = [0u8; 256];
-                                        while s.read(&mut sink_buf).unwrap_or(0) > 0 {}
+                                        finish_test_pg_copy_stream(&mut s, &stop_w);
                                         break;
                                     } else if sql.contains("FROM pg_attribute") {
                                         let is_full_attrs = sql.contains("atttypid");
@@ -24326,6 +25564,731 @@ mod tests {
     }
 
     #[test]
+    fn pg_mirror_delete_tombstone_succeeds_on_not_null_float_table() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_pg_mirror_not_null_float_del_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(TrajectDb::open(crate::DbConfig::new(dir.join("db"))).unwrap());
+        let ddl = build_create_mirror_table_ddl(
+            "pg_nf_del",
+            &[
+                ("id".into(), 20, false),
+                ("score".into(), 701, false),
+                ("weight".into(), 700, false),
+                ("opt_score".into(), 701, true),
+                ("opt_weight".into(), 700, true),
+            ],
+            &["id".into()],
+            &PgCdcTableMetadataCols::for_compat(PgCdcCompatColumns::default()),
+        )
+        .unwrap();
+        db.query(&ddl).unwrap();
+
+        // Direct NULL into non-Nullable float columns is refused with InvalidArgument while
+        // Nullable float columns accept NULL.
+        let null_err = db
+            .query(
+                "INSERT INTO pg_nf_del (id, score, weight, opt_score, opt_weight) \
+                 VALUES (99, NULL, 1.0, NULL, NULL)",
+            )
+            .expect_err("NULL into non-Nullable mirrored Float64 column must be refused");
+        assert!(
+            matches!(null_err, DbError::InvalidArgument(_))
+                && null_err.to_string().contains("non-Nullable")
+                && null_err.to_string().contains("score"),
+            "expected InvalidArgument naming non-Nullable column 'score', got: {null_err:?}"
+        );
+
+        let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(db.clone()));
+        let mut cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            1,
+            "postgres",
+            "u",
+            "p",
+            "slot_nf_del",
+            "pub_nf_del",
+            dir.join("ck.pgcd"),
+        );
+        cfg.network_policy = NetworkEndpointPolicy {
+            allow_private_endpoints_for_test: true,
+        };
+        let runner = PgMirrorRunner::new(cfg, sink).unwrap();
+
+        let rel = PgRelation {
+            rel_id: 3001,
+            namespace: "public".into(),
+            name: "pg_nf_del".into(),
+            replica_identity: b'd',
+            columns: vec![
+                PgRelationColumn {
+                    is_key: true,
+                    name: "id".into(),
+                    type_oid: 20,
+                    type_mod: -1,
+                },
+                PgRelationColumn {
+                    is_key: false,
+                    name: "score".into(),
+                    type_oid: 701,
+                    type_mod: -1,
+                },
+                PgRelationColumn {
+                    is_key: false,
+                    name: "weight".into(),
+                    type_oid: 700,
+                    type_mod: -1,
+                },
+                PgRelationColumn {
+                    is_key: false,
+                    name: "opt_score".into(),
+                    type_oid: 701,
+                    type_mod: -1,
+                },
+                PgRelationColumn {
+                    is_key: false,
+                    name: "opt_weight".into(),
+                    type_oid: 700,
+                    type_mod: -1,
+                },
+            ],
+        };
+
+        let mut live_row = runner
+            .build_row_from_tuple(
+                &rel,
+                &[
+                    PgTupleCol::Text("1".into()),
+                    PgTupleCol::Text("3.5".into()),
+                    PgTupleCol::Text("1.25".into()),
+                    PgTupleCol::Text("2.5".into()),
+                    PgTupleCol::Null,
+                ],
+                None,
+                false,
+            )
+            .unwrap();
+        live_row.insert(
+            PgCdcCompatColumns::default().version_col().into(),
+            JsonValue::Int(1),
+        );
+        live_row.insert(
+            PgCdcCompatColumns::default().is_deleted_col().into(),
+            JsonValue::Int(0),
+        );
+        db.custom_tables()
+            .insert_rows("pg_nf_del", vec![live_row])
+            .unwrap();
+        assert_eq!(
+            db.query("SELECT count() FROM pg_nf_del").unwrap().rows,
+            vec![vec![JsonValue::Int(1)]]
+        );
+
+        // Key-only DELETE old_tuple: non-Nullable OID 700/701 columns receive 0.0 placeholder so
+        // the tombstone passes non-Nullable validation, while Nullable OID 700/701 columns keep
+        // JsonValue::Null (never overwritten with 0.0).
+        let mut tomb = runner
+            .build_tombstone_from_tuple(
+                &rel,
+                &[
+                    PgTupleCol::Text("1".into()),
+                    PgTupleCol::Null,
+                    PgTupleCol::UnchangedToast,
+                    PgTupleCol::Null,
+                    PgTupleCol::UnchangedToast,
+                ],
+            )
+            .unwrap();
+        assert_eq!(tomb.get("score"), Some(&JsonValue::Float(0.0)));
+        assert_eq!(tomb.get("weight"), Some(&JsonValue::Float(0.0)));
+        assert_eq!(
+            tomb.get("opt_score"),
+            Some(&JsonValue::Null),
+            "Nullable OID 701 column must stay NULL in DELETE tombstone"
+        );
+        assert_eq!(
+            tomb.get("opt_weight"),
+            Some(&JsonValue::Null),
+            "Nullable OID 700 column must stay NULL in DELETE tombstone"
+        );
+        tomb.insert(
+            PgCdcCompatColumns::default().version_col().into(),
+            JsonValue::Int(2),
+        );
+        tomb.insert(
+            PgCdcCompatColumns::default().is_deleted_col().into(),
+            JsonValue::Int(1),
+        );
+        db.custom_tables()
+            .insert_rows("pg_nf_del", vec![tomb])
+            .expect("DELETE tombstone on NOT NULL float table must succeed");
+        assert_eq!(
+            db.query("SELECT count() FROM pg_nf_del FINAL").unwrap().rows,
+            vec![vec![JsonValue::Int(0)]],
+            "tombstoned row must disappear under ReplacingMergeTree FINAL"
+        );
+        let del_col = PgCdcCompatColumns::default().is_deleted_col();
+        // SQL SELECT on ReplacingMergeTree automatically applies FINAL LWW suppression, so read
+        // raw stored rows (`apply_final = false`) to verify the persisted tombstone row itself.
+        let raw_rows = db.custom_tables().scan_rows("pg_nf_del", false).unwrap();
+        let stored_tombstones: Vec<_> = raw_rows
+            .iter()
+            .filter(|r| r.get(del_col) == Some(&JsonValue::Int(1)))
+            .collect();
+        assert_eq!(
+            stored_tombstones.len(),
+            1,
+            "raw table scan must retain exactly one stored DELETE tombstone row"
+        );
+        assert_eq!(
+            stored_tombstones[0].get("score"),
+            Some(&JsonValue::Float(0.0)),
+            "stored tombstone row must keep 0.0 placeholder for non-Nullable Float64"
+        );
+        assert_eq!(
+            stored_tombstones[0].get("weight"),
+            Some(&JsonValue::Float(0.0)),
+            "stored tombstone row must keep 0.0 placeholder for non-Nullable Float32"
+        );
+        assert_eq!(
+            stored_tombstones[0].get("opt_score"),
+            Some(&JsonValue::Null),
+            "stored tombstone row must keep Nullable Float64 column as NULL"
+        );
+        assert_eq!(
+            stored_tombstones[0].get("opt_weight"),
+            Some(&JsonValue::Null),
+            "stored tombstone row must keep Nullable Float32 column as NULL"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pg_mirror_shared_destination_delete_tombstone_follows_destination_schema() {
+        /// Wrapper sink simulating a custom `PgCdcSink` whose `column_is_nullable` returns `None`.
+        struct OpaqueSchemaSink(LocalTrajectDbSink);
+        impl PgCdcSink for OpaqueSchemaSink {
+            fn execute_ddl(&self, sql: &str) -> Result<()> {
+                self.0.execute_ddl(sql)
+            }
+            fn insert_rows(
+                &self,
+                target_table: &str,
+                rows: Vec<CustomRow>,
+                idempotency_key: &str,
+            ) -> Result<usize> {
+                self.0.insert_rows(target_table, rows, idempotency_key)
+            }
+            fn fetch_latest_row_by_pk(
+                &self,
+                target_table: &str,
+                pk_filters: &[(String, JsonValue)],
+            ) -> Result<Option<CustomRow>> {
+                self.0.fetch_latest_row_by_pk(target_table, pk_filters)
+            }
+            fn count_live_rows(&self, target_table: &str, is_deleted_col: &str) -> Result<u64> {
+                self.0.count_live_rows(target_table, is_deleted_col)
+            }
+            fn fetch_live_rows_for_parity(
+                &self,
+                target_table: &str,
+                columns: &[String],
+                is_deleted_col: &str,
+            ) -> Result<Vec<CustomRow>> {
+                self.0
+                    .fetch_live_rows_for_parity(target_table, columns, is_deleted_col)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_pg_mirror_shared_dest_nf_del_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(TrajectDb::open(crate::DbConfig::new(dir.join("db"))).unwrap());
+
+        // Case 1: `a.orders` (score/weight NOT NULL) creates shared destination `shared_orders`,
+        // while `b.orders` declares score/weight NULL in PostgreSQL.
+        let ddl_non_null = build_create_mirror_table_ddl(
+            "shared_orders",
+            &[
+                ("id".into(), 20, false),
+                ("score".into(), 701, false),
+                ("weight".into(), 700, false),
+            ],
+            &["id".into()],
+            &PgCdcTableMetadataCols::for_compat(PgCdcCompatColumns::default()),
+        )
+        .unwrap();
+        db.query(&ddl_non_null).unwrap();
+
+        let make_cfg = |slot: &str, ck_name: &str, target: &str| {
+            let mut cfg = PgMirrorConfig::new(
+                "127.0.0.1",
+                1,
+                "postgres",
+                "u",
+                "p",
+                slot,
+                "pub_shared",
+                dir.join(ck_name),
+            );
+            cfg.network_policy = NetworkEndpointPolicy {
+                allow_private_endpoints_for_test: true,
+            };
+            cfg.table_route_overrides
+                .insert("a.orders".into(), target.into());
+            cfg.table_route_overrides
+                .insert("b.orders".into(), target.into());
+            cfg
+        };
+
+        let make_rel = |ns: &str| PgRelation {
+            rel_id: if ns == "a" { 4001 } else { 4002 },
+            namespace: ns.into(),
+            name: "orders".into(),
+            replica_identity: b'd',
+            columns: vec![
+                PgRelationColumn {
+                    is_key: true,
+                    name: "id".into(),
+                    type_oid: 20,
+                    type_mod: -1,
+                },
+                PgRelationColumn {
+                    is_key: false,
+                    name: "score".into(),
+                    type_oid: 701,
+                    type_mod: -1,
+                },
+                PgRelationColumn {
+                    is_key: false,
+                    name: "weight".into(),
+                    type_oid: 700,
+                    type_mod: -1,
+                },
+            ],
+        };
+
+        let seed_pg_catalog = |runner: &PgMirrorRunner| {
+            let mut a_state = PgTableColumnDdlState::default();
+            a_state.nullable_columns.insert("score".into(), false);
+            a_state.nullable_columns.insert("weight".into(), false);
+            let mut b_state = PgTableColumnDdlState::default();
+            b_state.nullable_columns.insert("score".into(), true);
+            b_state.nullable_columns.insert("weight".into(), true);
+            {
+                let mut cache = runner.introspected_ddl_cache.lock().unwrap();
+                cache.insert("a.orders".into(), a_state.clone());
+                cache.insert("b.orders".into(), b_state.clone());
+            }
+            {
+                let mut ck = runner.checkpoint.lock().unwrap();
+                ck.table_column_ddl.insert("a.orders".into(), a_state);
+                ck.table_column_ddl.insert("b.orders".into(), b_state);
+            }
+        };
+
+        // 1a. LocalTrajectDbSink: consults destination schema first -> b.orders DELETE uses 0.0
+        //     even though b.orders' PG catalog & checkpoint say score/weight are nullable.
+        let local_runner = PgMirrorRunner::new(
+            make_cfg("slot_shared_local", "ck_local.pgcd", "shared_orders"),
+            Arc::new(LocalTrajectDbSink::new(db.clone())),
+        )
+        .unwrap();
+        seed_pg_catalog(&local_runner);
+        let rel_b = make_rel("b");
+
+        let mut live = local_runner
+            .build_row_from_tuple(
+                &rel_b,
+                &[
+                    PgTupleCol::Text("10".into()),
+                    PgTupleCol::Text("9.5".into()),
+                    PgTupleCol::Text("2.25".into()),
+                ],
+                None,
+                false,
+            )
+            .unwrap();
+        live.insert(
+            PgCdcCompatColumns::default().version_col().into(),
+            JsonValue::Int(1),
+        );
+        live.insert(
+            PgCdcCompatColumns::default().is_deleted_col().into(),
+            JsonValue::Int(0),
+        );
+        db.custom_tables()
+            .insert_rows("shared_orders", vec![live])
+            .unwrap();
+
+        let mut tomb_local = local_runner
+            .build_tombstone_from_tuple(
+                &rel_b,
+                &[
+                    PgTupleCol::Text("10".into()),
+                    PgTupleCol::Null,
+                    PgTupleCol::UnchangedToast,
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            tomb_local.get("score"),
+            Some(&JsonValue::Float(0.0)),
+            "shared non-Nullable destination must override nullable source PG catalog"
+        );
+        assert_eq!(
+            tomb_local.get("weight"),
+            Some(&JsonValue::Float(0.0)),
+            "shared non-Nullable destination must override nullable source PG catalog"
+        );
+        tomb_local.insert(
+            PgCdcCompatColumns::default().version_col().into(),
+            JsonValue::Int(2),
+        );
+        tomb_local.insert(
+            PgCdcCompatColumns::default().is_deleted_col().into(),
+            JsonValue::Int(1),
+        );
+        db.custom_tables()
+            .insert_rows("shared_orders", vec![tomb_local])
+            .expect("shared-destination DELETE from nullable source b.orders must succeed");
+        assert_eq!(
+            db.query("SELECT count() FROM shared_orders FINAL")
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::Int(0)]],
+            "tombstoned shared-destination row must disappear under FINAL"
+        );
+
+        // 1b. OpaqueSchemaSink (custom sink where column_is_nullable returns None):
+        //     sibling a.orders is non-nullable so b.orders DELETE still emits 0.0 safely.
+        let remote_runner = PgMirrorRunner::new(
+            make_cfg("slot_shared_remote", "ck_remote.pgcd", "shared_orders"),
+            Arc::new(OpaqueSchemaSink(LocalTrajectDbSink::new(db.clone()))),
+        )
+        .unwrap();
+        seed_pg_catalog(&remote_runner);
+        let mut tomb_remote = remote_runner
+            .build_tombstone_from_tuple(
+                &rel_b,
+                &[
+                    PgTupleCol::Text("11".into()),
+                    PgTupleCol::Null,
+                    PgTupleCol::UnchangedToast,
+                ],
+            )
+            .unwrap();
+        assert_eq!(tomb_remote.get("score"), Some(&JsonValue::Float(0.0)));
+        assert_eq!(tomb_remote.get("weight"), Some(&JsonValue::Float(0.0)));
+        tomb_remote.insert(
+            PgCdcCompatColumns::default().version_col().into(),
+            JsonValue::Int(3),
+        );
+        tomb_remote.insert(
+            PgCdcCompatColumns::default().is_deleted_col().into(),
+            JsonValue::Int(1),
+        );
+        db.custom_tables()
+            .insert_rows("shared_orders", vec![tomb_remote])
+            .expect("opaque-sink shared-destination DELETE from nullable source must succeed");
+
+        // Case 2: Reverse order — `b.orders` (NULL) creates `shared_orders_nullable` with
+        // Nullable(Float64)/Nullable(Float32). On LocalTrajectDbSink, a DELETE on `a.orders`
+        // (NOT NULL in PG) follows the destination schema and keeps NULL.
+        let ddl_nullable = build_create_mirror_table_ddl(
+            "shared_orders_nullable",
+            &[
+                ("id".into(), 20, false),
+                ("score".into(), 701, true),
+                ("weight".into(), 700, true),
+            ],
+            &["id".into()],
+            &PgCdcTableMetadataCols::for_compat(PgCdcCompatColumns::default()),
+        )
+        .unwrap();
+        db.query(&ddl_nullable).unwrap();
+        let rev_runner = PgMirrorRunner::new(
+            make_cfg("slot_shared_rev", "ck_rev.pgcd", "shared_orders_nullable"),
+            Arc::new(LocalTrajectDbSink::new(db.clone())),
+        )
+        .unwrap();
+        seed_pg_catalog(&rev_runner);
+        let rel_a = make_rel("a");
+        let mut tomb_rev = rev_runner
+            .build_tombstone_from_tuple(
+                &rel_a,
+                &[
+                    PgTupleCol::Text("20".into()),
+                    PgTupleCol::Null,
+                    PgTupleCol::UnchangedToast,
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            tomb_rev.get("score"),
+            Some(&JsonValue::Null),
+            "Nullable destination column must stay NULL in DELETE tombstone"
+        );
+        assert_eq!(
+            tomb_rev.get("weight"),
+            Some(&JsonValue::Null),
+            "Nullable destination column must stay NULL in DELETE tombstone"
+        );
+        tomb_rev.insert(
+            PgCdcCompatColumns::default().version_col().into(),
+            JsonValue::Int(1),
+        );
+        tomb_rev.insert(
+            PgCdcCompatColumns::default().is_deleted_col().into(),
+            JsonValue::Int(1),
+        );
+        db.custom_tables()
+            .insert_rows("shared_orders_nullable", vec![tomb_rev])
+            .expect("DELETE tombstone into Nullable shared destination must succeed");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pg_mirror_remote_http_sink_delete_tombstone_follows_destination_schema() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_pg_mirror_remote_http_nf_del_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = TrajectDb::open(crate::DbConfig::new(dir.join("db"))).unwrap();
+
+        // Pre-existing destination table with non-Nullable `score`/`weight` and Nullable
+        // `opt_score`/`opt_weight`, while PostgreSQL metadata reports ALL four as nullable
+        // (matching either a pre-existing destination table or PG `DROP NOT NULL` drift).
+        let ddl = build_create_mirror_table_ddl(
+            "preexisting_orders",
+            &[
+                ("id".into(), 20, false),
+                ("score".into(), 701, false),
+                ("weight".into(), 700, false),
+                ("opt_score".into(), 701, true),
+                ("opt_weight".into(), 700, true),
+            ],
+            &["id".into()],
+            &PgCdcTableMetadataCols::for_compat(PgCdcCompatColumns::default()),
+        )
+        .unwrap();
+        db.query(&ddl).unwrap();
+
+        let srv = crate::server::http::spawn_server(db, "127.0.0.1:0", 2)
+            .expect("spawn TrajectDB HTTP server for RemoteHttpTrajectDbSink test");
+        let allow_private = NetworkEndpointPolicy {
+            allow_private_endpoints_for_test: true,
+        };
+        let remote_sink = Arc::new(
+            RemoteHttpTrajectDbSink::from_url(
+                &format!("http://{}", srv.addr),
+                None,
+                None,
+                None,
+                allow_private,
+            )
+            .unwrap(),
+        );
+
+        let mut cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            1,
+            "postgres",
+            "u",
+            "p",
+            "slot_remote_nf",
+            "pub_remote_nf",
+            dir.join("ck_remote_http.pgcd"),
+        );
+        cfg.network_policy = allow_private;
+        let runner = PgMirrorRunner::new(cfg, remote_sink.clone()).unwrap();
+
+        // Seed PG introspected cache + checkpoint with all four float columns marked nullable.
+        let mut pg_state = PgTableColumnDdlState::default();
+        pg_state.nullable_columns.insert("score".into(), true);
+        pg_state.nullable_columns.insert("weight".into(), true);
+        pg_state.nullable_columns.insert("opt_score".into(), true);
+        pg_state.nullable_columns.insert("opt_weight".into(), true);
+        {
+            let mut cache = runner.introspected_ddl_cache.lock().unwrap();
+            cache.insert("public.preexisting_orders".into(), pg_state.clone());
+        }
+        {
+            let mut ck = runner.checkpoint.lock().unwrap();
+            ck.table_column_ddl
+                .insert("public.preexisting_orders".into(), pg_state);
+        }
+
+        let rel = PgRelation {
+            rel_id: 5001,
+            namespace: "public".into(),
+            name: "preexisting_orders".into(),
+            replica_identity: b'd',
+            columns: vec![
+                PgRelationColumn {
+                    is_key: true,
+                    name: "id".into(),
+                    type_oid: 20,
+                    type_mod: -1,
+                },
+                PgRelationColumn {
+                    is_key: false,
+                    name: "score".into(),
+                    type_oid: 701,
+                    type_mod: -1,
+                },
+                PgRelationColumn {
+                    is_key: false,
+                    name: "weight".into(),
+                    type_oid: 700,
+                    type_mod: -1,
+                },
+                PgRelationColumn {
+                    is_key: false,
+                    name: "opt_score".into(),
+                    type_oid: 701,
+                    type_mod: -1,
+                },
+                PgRelationColumn {
+                    is_key: false,
+                    name: "opt_weight".into(),
+                    type_oid: 700,
+                    type_mod: -1,
+                },
+            ],
+        };
+
+        let ver_col = PgCdcCompatColumns::default().version_col();
+        let del_col = PgCdcCompatColumns::default().is_deleted_col();
+        let mut live = runner
+            .build_row_from_tuple(
+                &rel,
+                &[
+                    PgTupleCol::Text("1".into()),
+                    PgTupleCol::Text("7.5".into()),
+                    PgTupleCol::Text("2.5".into()),
+                    PgTupleCol::Text("1.25".into()),
+                    PgTupleCol::Null,
+                ],
+                None,
+                false,
+            )
+            .unwrap();
+        live.insert(ver_col.into(), JsonValue::Int(1));
+        live.insert(del_col.into(), JsonValue::Int(0));
+        remote_sink
+            .insert_rows("preexisting_orders", vec![live], "ins-1")
+            .expect("live insert over RemoteHttpTrajectDbSink");
+        assert_eq!(
+            remote_sink
+                .count_live_rows("preexisting_orders", del_col)
+                .unwrap(),
+            1
+        );
+
+        // Key-only DELETE tombstone: RemoteHttpTrajectDbSink queries live DESCRIBE TABLE,
+        // so non-Nullable `score`/`weight` emit 0.0 despite PG metadata saying nullable, while
+        // Nullable `opt_score`/`opt_weight` keep NULL.
+        let mut tomb = runner
+            .build_tombstone_from_tuple(
+                &rel,
+                &[
+                    PgTupleCol::Text("1".into()),
+                    PgTupleCol::Null,
+                    PgTupleCol::UnchangedToast,
+                    PgTupleCol::Null,
+                    PgTupleCol::UnchangedToast,
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            tomb.get("score"),
+            Some(&JsonValue::Float(0.0)),
+            "RemoteHttpTrajectDbSink must emit 0.0 for non-Nullable destination Float64 even when PG metadata says nullable"
+        );
+        assert_eq!(
+            tomb.get("weight"),
+            Some(&JsonValue::Float(0.0)),
+            "RemoteHttpTrajectDbSink must emit 0.0 for non-Nullable destination Float32 even when PG metadata says nullable"
+        );
+        assert_eq!(
+            tomb.get("opt_score"),
+            Some(&JsonValue::Null),
+            "RemoteHttpTrajectDbSink must keep NULL for Nullable destination Float64"
+        );
+        assert_eq!(
+            tomb.get("opt_weight"),
+            Some(&JsonValue::Null),
+            "RemoteHttpTrajectDbSink must keep NULL for Nullable destination Float32"
+        );
+        tomb.insert(ver_col.into(), JsonValue::Int(2));
+        tomb.insert(del_col.into(), JsonValue::Int(1));
+        remote_sink
+            .insert_rows("preexisting_orders", vec![tomb], "del-1")
+            .expect("DELETE tombstone over RemoteHttpTrajectDbSink must succeed");
+        assert_eq!(
+            remote_sink
+                .count_live_rows("preexisting_orders", del_col)
+                .unwrap(),
+            0,
+            "tombstoned row must disappear under FINAL over RemoteHttpTrajectDbSink"
+        );
+
+        // DDL invalidates the cached remote schema: after replacing the table with Nullable
+        // `score`, `column_is_nullable` refreshes and reports `Some(true)`.
+        remote_sink
+            .execute_ddl("DROP TABLE preexisting_orders")
+            .unwrap();
+        let ddl_nullable = build_create_mirror_table_ddl(
+            "preexisting_orders",
+            &[
+                ("id".into(), 20, false),
+                ("score".into(), 701, true),
+                ("weight".into(), 700, true),
+            ],
+            &["id".into()],
+            &PgCdcTableMetadataCols::for_compat(PgCdcCompatColumns::default()),
+        )
+        .unwrap();
+        remote_sink.execute_ddl(&ddl_nullable).unwrap();
+        assert_eq!(
+            remote_sink.column_is_nullable("preexisting_orders", "score"),
+            Some(true),
+            "execute_ddl must invalidate schema_nullable_cache so refreshed Nullable schema is observed"
+        );
+
+        // Fail-closed when the remote destination cannot be described (stopped server).
+        let stopped_addr = srv.addr.clone();
+        srv.stop();
+        let mut unreachable_sink = RemoteHttpTrajectDbSink::from_url(
+            &format!("http://{stopped_addr}"),
+            None,
+            None,
+            None,
+            allow_private,
+        )
+        .unwrap();
+        unreachable_sink.max_retries = 0;
+        assert_eq!(
+            unreachable_sink.column_is_nullable("preexisting_orders", "score"),
+            Some(false),
+            "unreachable remote sink must fail closed to non-nullable (0.0 placeholder)"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn per_table_row_stager_coalesces_interleaved_tables_and_preserves_order() {
         let mut stager = PerTableRowStager::new(100, 1024 * 1024);
         let mut flushed: Vec<(String, Vec<i64>)> = Vec::new();
@@ -24467,12 +26430,14 @@ mod tests {
                 "cl".to_string(),
                 Some("[\"id\",\"a\"]".to_string()),
                 None,
+                Some(true),
             ),
             (
                 "public".to_string(),
                 "rf".to_string(),
                 Some("[\"id\",\"region\",\"v\"]".to_string()),
                 Some("(region = 'eu'::text)".to_string()),
+                Some(true),
             ),
             // Multi-publication union: two distinct row filters combine with OR and column lists union.
             (
@@ -24480,12 +26445,14 @@ mod tests {
                 "multi_or".to_string(),
                 Some("[\"id\",\"a\"]".to_string()),
                 Some("(region = 'eu'::text)".to_string()),
+                Some(true),
             ),
             (
                 "public".to_string(),
                 "multi_or".to_string(),
                 Some("[\"id\",\"b\"]".to_string()),
                 Some("(region = 'apac'::text)".to_string()),
+                Some(true),
             ),
             // Multi-publication where one entry has NULL rowfilter: effective row_filter is None.
             (
@@ -24493,15 +26460,17 @@ mod tests {
                 "multi_unfiltered".to_string(),
                 Some("[\"id\",\"a\"]".to_string()),
                 Some("(region = 'eu'::text)".to_string()),
+                Some(true),
             ),
             (
                 "public".to_string(),
                 "multi_unfiltered".to_string(),
                 None,
                 None,
+                Some(false),
             ),
             // PG < 15 / mock fallback: both None.
-            ("public".to_string(), "pg14".to_string(), None, None),
+            ("public".to_string(), "pg14".to_string(), None, None, None),
         ];
 
         let merged = merge_pg_publication_table_rows(&rows).unwrap();
@@ -24602,5 +26571,891 @@ mod tests {
             build_pg_count_sql("public", "t", Some("(region = 'eu'::text)")),
             "SELECT COUNT(*) FROM \"public\".\"t\" WHERE ((region = 'eu'::text))"
         );
+    }
+
+    enum MockSqlReply {
+        Rows(Vec<Vec<Option<String>>>),
+        CopyOut(Vec<String>),
+        Error(&'static str, &'static str),
+        CommandOk,
+    }
+
+    fn write_mock_pg_frame(stream: &mut std::net::TcpStream, tag: u8, payload: &[u8]) {
+        let len = (payload.len() + 4) as u32;
+        stream.write_all(&[tag]).unwrap();
+        stream.write_all(&len.to_be_bytes()).unwrap();
+        stream.write_all(payload).unwrap();
+    }
+
+    fn spawn_mock_pg_sql_client<F>(
+        server_version_num: u32,
+        mut handler: F,
+    ) -> (PgWireClient, std::thread::JoinHandle<()>)
+    where
+        F: FnMut(&str) -> MockSqlReply + Send + 'static,
+    {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut srv, _) = listener.accept().unwrap();
+            srv.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut hdr = [0u8; 5];
+            while srv.read_exact(&mut hdr).is_ok() {
+                let tag = hdr[0];
+                let total_len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                let body_len = total_len.saturating_sub(4);
+                let mut body = vec![0u8; body_len];
+                if body_len > 0 && srv.read_exact(&mut body).is_err() {
+                    break;
+                }
+                if tag == b'X' {
+                    break;
+                }
+                if tag != b'Q' {
+                    continue;
+                }
+                let sql =
+                    String::from_utf8_lossy(body.strip_suffix(&[0]).unwrap_or(&body)).into_owned();
+                match handler(&sql) {
+                    MockSqlReply::Rows(rows) => {
+                        for row in rows {
+                            let mut payload = Vec::new();
+                            payload.extend_from_slice(&(row.len() as u16).to_be_bytes());
+                            for cell in row {
+                                match cell {
+                                    Some(val) => {
+                                        payload
+                                            .extend_from_slice(&(val.len() as i32).to_be_bytes());
+                                        payload.extend_from_slice(val.as_bytes());
+                                    }
+                                    None => {
+                                        payload.extend_from_slice(&(-1i32).to_be_bytes());
+                                    }
+                                }
+                            }
+                            write_mock_pg_frame(&mut srv, b'D', &payload);
+                        }
+                        write_mock_pg_frame(&mut srv, b'C', b"SELECT 0\0");
+                        write_mock_pg_frame(&mut srv, b'Z', b"I");
+                    }
+                    MockSqlReply::CopyOut(lines) => {
+                        write_mock_pg_frame(&mut srv, b'H', &[0, 0, 0]);
+                        for line in lines {
+                            let mut data = line.into_bytes();
+                            data.push(b'\n');
+                            write_mock_pg_frame(&mut srv, b'd', &data);
+                        }
+                        write_mock_pg_frame(&mut srv, b'c', &[]);
+                        write_mock_pg_frame(&mut srv, b'C', b"COPY 1\0");
+                        write_mock_pg_frame(&mut srv, b'Z', b"I");
+                    }
+                    MockSqlReply::Error(code, msg) => {
+                        let mut payload = Vec::new();
+                        payload.push(b'S');
+                        payload.extend_from_slice(b"ERROR\0");
+                        payload.push(b'C');
+                        payload.extend_from_slice(code.as_bytes());
+                        payload.push(0);
+                        payload.push(b'M');
+                        payload.extend_from_slice(msg.as_bytes());
+                        payload.push(0);
+                        payload.push(0);
+                        write_mock_pg_frame(&mut srv, b'E', &payload);
+                        write_mock_pg_frame(&mut srv, b'Z', b"I");
+                    }
+                    MockSqlReply::CommandOk => {
+                        write_mock_pg_frame(&mut srv, b'C', b"OK\0");
+                        write_mock_pg_frame(&mut srv, b'Z', b"I");
+                    }
+                }
+                srv.flush().unwrap();
+            }
+        });
+        let client_tcp = std::net::TcpStream::connect(addr).unwrap();
+        let client = PgWireClient {
+            stream: Some(MaybeTlsStream::Plain(client_tcp)),
+            timeout: Duration::from_secs(5),
+            cur_read_timeout: None,
+            read_buf: vec![0u8; 64 * 1024],
+            read_pos: 0,
+            read_end: 0,
+            backend_key: None,
+            server_version_num,
+            copy_out_aborted: false,
+            max_message_bytes: MAX_PG_WIRE_FRAME_BYTES,
+            max_copy_row_bytes: MAX_PG_COPY_LINE_BYTES,
+        };
+        (client, handle)
+    }
+
+    fn pg_attr_row(
+        name: &str,
+        oid: &str,
+        nullable: &str,
+        typmod: &str,
+        attnum: &str,
+        attgenerated: &str,
+    ) -> Vec<Option<String>> {
+        vec![
+            Some(name.to_string()),
+            Some(oid.to_string()),
+            Some(nullable.to_string()),
+            Some(typmod.to_string()),
+            Some(attnum.to_string()),
+            Some(attgenerated.to_string()),
+        ]
+    }
+
+    #[test]
+    fn test_fetch_publication_publishes_stored_generated_on_conn() {
+        // PostgreSQL 17 and earlier never publish generated columns and issue no catalog query.
+        let pg17_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+        let pg17_q = Arc::clone(&pg17_queries);
+        let (mut conn17, srv17) = spawn_mock_pg_sql_client(170_000, move |sql| {
+            pg17_q.lock().unwrap().push(sql.to_string());
+            MockSqlReply::Rows(vec![vec![Some("s".to_string())]])
+        });
+        assert!(!fetch_publication_publishes_stored_generated_on_conn(
+            &mut conn17,
+            "pub_gen"
+        ));
+        conn17.terminate();
+        srv17.join().unwrap();
+        assert!(pg17_queries.lock().unwrap().is_empty());
+
+        // PostgreSQL 18 with pubgencols = 's' returns true.
+        let pg18_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+        let pg18_q = Arc::clone(&pg18_queries);
+        let (mut conn18_s, srv18_s) = spawn_mock_pg_sql_client(180_000, move |sql| {
+            pg18_q.lock().unwrap().push(sql.to_string());
+            MockSqlReply::Rows(vec![vec![Some("s".to_string())]])
+        });
+        assert!(fetch_publication_publishes_stored_generated_on_conn(
+            &mut conn18_s,
+            "pub_gen"
+        ));
+        conn18_s.terminate();
+        srv18_s.join().unwrap();
+        assert_eq!(
+            pg18_queries.lock().unwrap().as_slice(),
+            ["SELECT pubgencols::text FROM pg_publication WHERE pubname = 'pub_gen'"]
+        );
+
+        // PostgreSQL 18 with pubgencols = 'n', absent row, or query error returns false.
+        let (mut conn18_n, srv18_n) = spawn_mock_pg_sql_client(180_000, |_| {
+            MockSqlReply::Rows(vec![vec![Some("n".to_string())]])
+        });
+        assert!(!fetch_publication_publishes_stored_generated_on_conn(
+            &mut conn18_n,
+            "pub_gen"
+        ));
+        conn18_n.terminate();
+        srv18_n.join().unwrap();
+
+        let (mut conn18_empty, srv18_empty) =
+            spawn_mock_pg_sql_client(180_000, |_| MockSqlReply::Rows(Vec::new()));
+        assert!(!fetch_publication_publishes_stored_generated_on_conn(
+            &mut conn18_empty,
+            "pub_gen"
+        ));
+        conn18_empty.terminate();
+        srv18_empty.join().unwrap();
+
+        let (mut conn18_err, srv18_err) = spawn_mock_pg_sql_client(180_000, |_| {
+            MockSqlReply::Error("42703", "column \"pubgencols\" does not exist")
+        });
+        assert!(!fetch_publication_publishes_stored_generated_on_conn(
+            &mut conn18_err,
+            "pub_gen"
+        ));
+        conn18_err.terminate();
+        srv18_err.join().unwrap();
+    }
+
+    #[test]
+    fn test_generated_columns_fail_closed_when_unpublished_and_allow_column_list() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_pg_cdc_gencols_unpub_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. PostgreSQL 17 table with stored generated column `b` fails closed with no DDL.
+        let sink17 = Arc::new(DdlRecordingSink::default());
+        let cfg17 = PgMirrorConfig::new(
+            "127.0.0.1",
+            5432,
+            "postgres",
+            "u",
+            "p",
+            "slot_gen17",
+            "pub_gen17",
+            dir.join("ck17.pgcd"),
+        );
+        let runner17 = PgMirrorRunner::new(cfg17, sink17.clone()).unwrap();
+        let (mut conn17, srv17) = spawn_mock_pg_sql_client(170_000, |sql| {
+            if sql.contains("FROM pg_attribute") {
+                MockSqlReply::Rows(vec![
+                    pg_attr_row("id", "20", "f", "-1", "1", ""),
+                    pg_attr_row("a", "20", "f", "-1", "2", ""),
+                    pg_attr_row("b", "20", "t", "-1", "3", "s"),
+                ])
+            } else {
+                MockSqlReply::Rows(Vec::new())
+            }
+        });
+        let err17 = runner17
+            .introspect_and_create_table(&mut conn17, "public", "orders", None)
+            .expect_err("PG 17 stored generated column must fail closed");
+        conn17.terminate();
+        srv17.join().unwrap();
+        assert!(matches!(err17, DbError::InvalidArgument(_)), "got {err17:?}");
+        assert!(is_fatal_cdc_error(&err17));
+        let msg17 = err17.to_string();
+        assert!(msg17.contains("public.orders"), "{msg17}");
+        assert!(msg17.contains("b"), "{msg17}");
+        assert!(msg17.contains("publication column list"), "{msg17}");
+        assert!(msg17.contains("publish_generated_columns = stored"), "{msg17}");
+        assert!(
+            sink17.ddl.lock().unwrap().is_empty(),
+            "failed introspection must not create target table"
+        );
+
+        // 2. PostgreSQL 18 with pubgencols = 'n' also fails closed with no DDL.
+        let sink18_n = Arc::new(DdlRecordingSink::default());
+        let cfg18_n = PgMirrorConfig::new(
+            "127.0.0.1",
+            5432,
+            "postgres",
+            "u",
+            "p",
+            "slot_gen18n",
+            "pub_gen18n",
+            dir.join("ck18n.pgcd"),
+        );
+        let runner18_n = PgMirrorRunner::new(cfg18_n, sink18_n.clone()).unwrap();
+        runner18_n.pg_catalog_available.store(true, Ordering::Release);
+        let (mut conn18_n, srv18_n) = spawn_mock_pg_sql_client(180_000, |sql| {
+            if sql.contains("pubgencols") {
+                MockSqlReply::Rows(vec![vec![Some("n".to_string())]])
+            } else if sql.contains("FROM pg_attribute") {
+                MockSqlReply::Rows(vec![
+                    pg_attr_row("id", "20", "f", "-1", "1", ""),
+                    pg_attr_row("a", "20", "f", "-1", "2", ""),
+                    pg_attr_row("b", "20", "t", "-1", "3", "s"),
+                ])
+            } else {
+                MockSqlReply::Rows(Vec::new())
+            }
+        });
+        let err18_n = runner18_n
+            .introspect_and_create_table(&mut conn18_n, "public", "orders", None)
+            .expect_err("PG 18 pubgencols='n' generated column must fail closed");
+        conn18_n.terminate();
+        srv18_n.join().unwrap();
+        assert!(
+            matches!(err18_n, DbError::InvalidArgument(_)),
+            "got {err18_n:?}"
+        );
+        let msg18_n = err18_n.to_string();
+        assert!(msg18_n.contains("public.orders") && msg18_n.contains("b"), "{msg18_n}");
+        assert!(sink18_n.ddl.lock().unwrap().is_empty());
+
+        // 3. PG 15+ publication column list excluding generated column `b` succeeds cleanly.
+        let sink_cl = Arc::new(DdlRecordingSink::default());
+        let cfg_cl = PgMirrorConfig::new(
+            "127.0.0.1",
+            5432,
+            "postgres",
+            "u",
+            "p",
+            "slot_gen_cl",
+            "pub_gen_cl",
+            dir.join("ck_cl.pgcd"),
+        );
+        let runner_cl = PgMirrorRunner::new(cfg_cl, sink_cl.clone()).unwrap();
+        runner_cl.pub_table_filters.lock().unwrap().insert(
+            "public.orders".to_string(),
+            PgPublicationTableFilter {
+                published_columns: Some(BTreeSet::from(["id".to_string(), "a".to_string()])),
+                has_explicit_column_list: true,
+                row_filter: None,
+            },
+        );
+        let (mut conn_cl, srv_cl) = spawn_mock_pg_sql_client(170_000, |sql| {
+            if sql.contains("FROM pg_attribute") {
+                MockSqlReply::Rows(vec![
+                    pg_attr_row("id", "20", "f", "-1", "1", ""),
+                    pg_attr_row("a", "20", "f", "-1", "2", ""),
+                    pg_attr_row("b", "20", "t", "-1", "3", "s"),
+                ])
+            } else if sql.contains("relreplident") {
+                MockSqlReply::Rows(vec![vec![Some("d".to_string())]])
+            } else if sql.contains("indisprimary") {
+                MockSqlReply::Rows(vec![vec![Some("id".to_string())]])
+            } else {
+                MockSqlReply::Rows(Vec::new())
+            }
+        });
+        let (meta_cl, _) = runner_cl
+            .introspect_and_create_table(&mut conn_cl, "public", "orders", None)
+            .expect("publication column list omitting generated column must succeed");
+        conn_cl.terminate();
+        srv_cl.join().unwrap();
+        assert_eq!(
+            meta_cl.columns,
+            vec![("id".to_string(), 20, false), ("a".to_string(), 20, false)]
+        );
+        let ddl_cl = sink_cl.ddl.lock().unwrap();
+        assert!(!ddl_cl.is_empty());
+        assert!(ddl_cl[0].contains("`id`") && ddl_cl[0].contains("`a`"));
+        assert!(!ddl_cl[0].contains("`b`"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_generated_columns_pg18_stored_included_virtual_rejected_and_attnums_tracked() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_pg_cdc_gencols_pg18_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. PG 18 with pubgencols = 's' mirrors stored generated column `b` in DDL,
+        //    meta.columns, snapshot COPY column list, copied rows, and live attnum tracking.
+        let sink = Arc::new(DdlRecordingSink::default());
+        let cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            5432,
+            "postgres",
+            "u",
+            "p",
+            "slot_gen18s",
+            "pub_gen18s",
+            dir.join("ck18s.pgcd"),
+        );
+        let runner = PgMirrorRunner::new(cfg, sink.clone()).unwrap();
+        runner.pg_catalog_available.store(true, Ordering::Release);
+
+        let seen_sql = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_sql_srv = Arc::clone(&seen_sql);
+        let (mut conn, srv) = spawn_mock_pg_sql_client(180_000, move |sql| {
+            seen_sql_srv.lock().unwrap().push(sql.to_string());
+            if sql.contains("pubgencols") {
+                MockSqlReply::Rows(vec![vec![Some("s".to_string())]])
+            } else if sql.contains("a.attgenerated") && sql.contains("a.atttypid") {
+                MockSqlReply::Rows(vec![
+                    pg_attr_row("id", "20", "f", "-1", "1", ""),
+                    pg_attr_row("a", "20", "f", "-1", "2", ""),
+                    pg_attr_row("b", "20", "t", "-1", "3", "s"),
+                ])
+            } else if sql.contains("a.attgenerated IN ('', 's')") {
+                MockSqlReply::Rows(vec![
+                    vec![Some("id".to_string()), Some("1".to_string())],
+                    vec![Some("a".to_string()), Some("2".to_string())],
+                    vec![Some("b".to_string()), Some("3".to_string())],
+                ])
+            } else if sql.contains("relreplident") {
+                MockSqlReply::Rows(vec![vec![Some("d".to_string())]])
+            } else if sql.contains("indisprimary") {
+                MockSqlReply::Rows(vec![vec![Some("id".to_string())]])
+            } else if sql.starts_with("COPY ") {
+                MockSqlReply::CopyOut(vec!["1\t5\t10".to_string()])
+            } else {
+                MockSqlReply::CommandOk
+            }
+        });
+
+        let mut ck = PgMirrorCheckpoint {
+            slot_name: "slot_gen18s".into(),
+            publication_name: "pub_gen18s".into(),
+            ..PgMirrorCheckpoint::default()
+        };
+        let shutdown = AtomicBool::new(false);
+        runner
+            .run_initial_snapshot(
+                &mut conn,
+                &[("public".to_string(), "orders".to_string())],
+                0x2000,
+                "snap_1",
+                &mut ck,
+                &shutdown,
+            )
+            .expect("PG 18 pubgencols='s' snapshot with stored generated column must succeed");
+
+        let live_attnums = runner
+            .fetch_live_pg_column_attnums_on_conn(&mut conn, "public", "orders")
+            .expect("live attnums query must succeed");
+        let live_attrs = runner
+            .fetch_live_pg_table_attributes_on_conn(&mut conn, "public", "orders")
+            .expect("live attributes query must include stored generated column `b` on PG 18 pubgencols='s'");
+        assert!(
+            live_attrs.iter().any(|(name, _, _, an)| name == "b" && *an == Some(3)),
+            "fetch_live_pg_table_attributes_on_conn must include PG 18 stored generated column `b` with attnum 3, got: {live_attrs:?}"
+        );
+        conn.terminate();
+        srv.join().unwrap();
+
+        // Also verify `relation_has_uncommitted_ddl` defers an uncommitted streamed/prepared
+        // `DROP COLUMN b` on PG 18 when `b` (stored generated, attnum=3) is still live in `pg_attribute`.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_port = listener.local_addr().unwrap().port();
+        let mock_srv = std::thread::spawn(move || {
+            use std::io::Read;
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut len_buf = [0u8; 4];
+            s.read_exact(&mut len_buf).unwrap();
+            let startup_len = u32::from_be_bytes(len_buf) as usize;
+            let mut startup_body = vec![0u8; startup_len.saturating_sub(4)];
+            s.read_exact(&mut startup_body).unwrap();
+            // AuthOk + server_version_num 180000 + ReadyForQuery
+            write_mock_pg_frame(&mut s, b'R', &0u32.to_be_bytes());
+            write_mock_pg_frame(&mut s, b'S', b"server_version_num\x00180000\x00");
+            write_mock_pg_frame(&mut s, b'Z', b"I");
+            let mut hdr = [0u8; 5];
+            while s.read_exact(&mut hdr).is_ok() {
+                let tag = hdr[0];
+                let total_len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                let body_len = total_len.saturating_sub(4);
+                let mut body = vec![0u8; body_len];
+                if body_len > 0 && s.read_exact(&mut body).is_err() {
+                    break;
+                }
+                if tag == b'X' {
+                    break;
+                }
+                if tag != b'Q' {
+                    continue;
+                }
+                let sql =
+                    String::from_utf8_lossy(body.strip_suffix(&[0]).unwrap_or(&body)).into_owned();
+                let rows: Vec<Vec<Option<String>>> = if sql.contains("pubgencols") {
+                    vec![vec![Some("s".to_string())]]
+                } else if sql.contains("a.attgenerated") && sql.contains("a.atttypid") {
+                    vec![
+                        pg_attr_row("id", "20", "f", "-1", "1", ""),
+                        pg_attr_row("a", "20", "f", "-1", "2", ""),
+                        pg_attr_row("b", "20", "t", "-1", "3", "s"),
+                    ]
+                } else {
+                    Vec::new()
+                };
+                for row in rows {
+                    let mut payload = Vec::new();
+                    payload.extend_from_slice(&(row.len() as u16).to_be_bytes());
+                    for cell in row {
+                        match cell {
+                            Some(val) => {
+                                payload.extend_from_slice(&(val.len() as i32).to_be_bytes());
+                                payload.extend_from_slice(val.as_bytes());
+                            }
+                            None => payload.extend_from_slice(&(-1i32).to_be_bytes()),
+                        }
+                    }
+                    write_mock_pg_frame(&mut s, b'D', &payload);
+                }
+                write_mock_pg_frame(&mut s, b'C', b"SELECT 0\0");
+                write_mock_pg_frame(&mut s, b'Z', b"I");
+            }
+        });
+        let mut defer_cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            mock_port,
+            "postgres",
+            "u",
+            "p",
+            "slot_gen18s",
+            "pub_gen18s",
+            dir.join("ck18s_defer.pgcd"),
+        );
+        defer_cfg.network_policy = NetworkEndpointPolicy {
+            allow_private_endpoints_for_test: true,
+        };
+        defer_cfg.pg_tls_mode = PgTlsMode::Disable;
+        let defer_runner = PgMirrorRunner::new(defer_cfg, sink.clone()).unwrap();
+        defer_runner.pg_catalog_available.store(true, Ordering::Release);
+        let mut defer_ck = ck.clone();
+        defer_runner.merge_introspected_ddl_into_checkpoint(&mut defer_ck);
+        defer_ck
+            .table_column_ddl
+            .entry("public.orders".to_string())
+            .or_default()
+            .attnums
+            .insert("b".to_string(), 3);
+        let rel_without_b = PgRelation {
+            rel_id: 1001,
+            namespace: "public".into(),
+            name: "orders".into(),
+            replica_identity: b'd',
+            columns: vec![
+                PgRelationColumn {
+                    is_key: true,
+                    name: "id".into(),
+                    type_oid: 20,
+                    type_mod: -1,
+                },
+                PgRelationColumn {
+                    is_key: false,
+                    name: "a".into(),
+                    type_oid: 20,
+                    type_mod: -1,
+                },
+            ],
+        };
+        let deferred = defer_runner
+            .relation_has_uncommitted_ddl(&rel_without_b, &defer_ck, "public.orders")
+            .expect("relation_has_uncommitted_ddl must succeed");
+        mock_srv.join().unwrap();
+        assert!(
+            deferred,
+            "uncommitted streamed/prepared DROP of PG 18 stored generated column `b` must be deferred while `b` is still live in pg_attribute"
+        );
+
+        let meta = ck.tables.get("public.orders").expect("table in checkpoint");
+        assert_eq!(
+            meta.columns,
+            vec![
+                ("id".to_string(), 20, false),
+                ("a".to_string(), 20, false),
+                ("b".to_string(), 20, true),
+            ]
+        );
+        let ddl = sink.ddl.lock().unwrap();
+        assert!(
+            ddl[0].contains("`b` Nullable(Int64)"),
+            "target CREATE TABLE DDL must include stored generated column: {}",
+            ddl[0]
+        );
+        let queries = seen_sql.lock().unwrap();
+        assert!(
+            queries.iter().any(|q| {
+                q == "COPY (SELECT \"id\", \"a\", \"b\" FROM \"public\".\"orders\") TO STDOUT (FORMAT text)"
+            }),
+            "snapshot COPY must include stored generated column `b`, got: {queries:?}"
+        );
+        assert!(
+            queries
+                .iter()
+                .any(|q| q.contains("AND a.attgenerated IN ('', 's')")),
+            "live attnum lookup must include stored generated columns on PG 18 pubgencols='s'"
+        );
+        let written = sink.rows.lock().unwrap();
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].1.len(), 1);
+        assert_eq!(written[0].1[0].get("id"), Some(&JsonValue::Int(1)));
+        assert_eq!(written[0].1[0].get("a"), Some(&JsonValue::Int(5)));
+        assert_eq!(written[0].1[0].get("b"), Some(&JsonValue::Int(10)));
+        assert_eq!(live_attnums.get("b"), Some(&3));
+        assert_eq!(
+            runner
+                .introspected_ddl_cache
+                .lock()
+                .unwrap()
+                .get("public.orders")
+                .and_then(|st| st.attnums.get("b")),
+            Some(&3)
+        );
+
+        // 2. PG 18 with pubgencols = 's' still fails closed on virtual ('v') generated columns.
+        let sink_v = Arc::new(DdlRecordingSink::default());
+        let cfg_v = PgMirrorConfig::new(
+            "127.0.0.1",
+            5432,
+            "postgres",
+            "u",
+            "p",
+            "slot_gen18v",
+            "pub_gen18v",
+            dir.join("ck18v.pgcd"),
+        );
+        let runner_v = PgMirrorRunner::new(cfg_v, sink_v.clone()).unwrap();
+        runner_v.pg_catalog_available.store(true, Ordering::Release);
+        let (mut conn_v, srv_v) = spawn_mock_pg_sql_client(180_000, |sql| {
+            if sql.contains("pubgencols") {
+                MockSqlReply::Rows(vec![vec![Some("s".to_string())]])
+            } else if sql.contains("FROM pg_attribute") {
+                MockSqlReply::Rows(vec![
+                    pg_attr_row("id", "20", "f", "-1", "1", ""),
+                    pg_attr_row("a", "20", "f", "-1", "2", ""),
+                    pg_attr_row("b", "20", "t", "-1", "3", "s"),
+                    pg_attr_row("v", "20", "t", "-1", "4", "v"),
+                ])
+            } else {
+                MockSqlReply::Rows(Vec::new())
+            }
+        });
+        let err_v = runner_v
+            .introspect_and_create_table(&mut conn_v, "public", "orders", None)
+            .expect_err("PG 18 virtual generated column must fail closed");
+        conn_v.terminate();
+        srv_v.join().unwrap();
+        assert!(matches!(err_v, DbError::InvalidArgument(_)), "got {err_v:?}");
+        let msg_v = err_v.to_string();
+        assert!(msg_v.contains("public.orders") && msg_v.contains("[v]"), "{msg_v}");
+        assert!(sink_v.ddl.lock().unwrap().is_empty());
+
+        // 3. Unknown non-empty attgenerated values are conservatively rejected as unsupported.
+        let sink_u = Arc::new(DdlRecordingSink::default());
+        let cfg_u = PgMirrorConfig::new(
+            "127.0.0.1",
+            5432,
+            "postgres",
+            "u",
+            "p",
+            "slot_gen18u",
+            "pub_gen18u",
+            dir.join("ck18u.pgcd"),
+        );
+        let runner_u = PgMirrorRunner::new(cfg_u, sink_u.clone()).unwrap();
+        runner_u.pg_catalog_available.store(true, Ordering::Release);
+        let (mut conn_u, srv_u) = spawn_mock_pg_sql_client(180_000, |sql| {
+            if sql.contains("pubgencols") {
+                MockSqlReply::Rows(vec![vec![Some("s".to_string())]])
+            } else if sql.contains("FROM pg_attribute") {
+                MockSqlReply::Rows(vec![
+                    pg_attr_row("id", "20", "f", "-1", "1", ""),
+                    pg_attr_row("u", "20", "t", "-1", "2", "x"),
+                ])
+            } else {
+                MockSqlReply::Rows(Vec::new())
+            }
+        });
+        let err_u = runner_u
+            .introspect_and_create_table(&mut conn_u, "public", "orders", None)
+            .expect_err("unknown attgenerated value must fail closed");
+        conn_u.terminate();
+        srv_u.join().unwrap();
+        assert!(matches!(err_u, DbError::InvalidArgument(_)), "got {err_u:?}");
+        assert!(err_u.to_string().contains("[u]"), "{err_u}");
+        assert!(sink_u.ddl.lock().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_generated_columns_reserved_metadata_names_still_rejected_first() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_pg_cdc_gencols_reserved_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for (label, version, catalog_available) in [
+            ("pg17", 170_000u32, false),
+            ("pg18_stored", 180_000u32, true),
+        ] {
+            let sink = Arc::new(DdlRecordingSink::default());
+            let cfg = PgMirrorConfig::new(
+                "127.0.0.1",
+                5432,
+                "postgres",
+                "u",
+                "p",
+                format!("slot_{label}"),
+                format!("pub_{label}"),
+                dir.join(format!("ck_{label}.pgcd")),
+            );
+            let runner = PgMirrorRunner::new(cfg, sink.clone()).unwrap();
+            runner
+                .pg_catalog_available
+                .store(catalog_available, Ordering::Release);
+            let (mut conn, srv) = spawn_mock_pg_sql_client(version, |sql| {
+                if sql.contains("pubgencols") {
+                    MockSqlReply::Rows(vec![vec![Some("s".to_string())]])
+                } else if sql.contains("FROM pg_attribute") {
+                    MockSqlReply::Rows(vec![
+                        pg_attr_row("id", "20", "f", "-1", "1", ""),
+                        pg_attr_row("_peerdb_version", "20", "t", "-1", "2", "s"),
+                    ])
+                } else {
+                    MockSqlReply::Rows(Vec::new())
+                }
+            });
+            let err = runner
+                .introspect_and_create_table(&mut conn, "public", "orders", None)
+                .expect_err("reserved metadata name on generated column must be rejected");
+            conn.terminate();
+            srv.join().unwrap();
+            assert!(
+                matches!(err, DbError::InvalidArgument(_)),
+                "{label}: got {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains("public.orders")
+                    && msg.contains("_peerdb_version")
+                    && msg.contains("reserved for PeerDB pg-mirror metadata"),
+                "{label}: expected reserved-name error first, got: {msg}"
+            );
+            assert!(sink.ddl.lock().unwrap().is_empty(), "{label}: no DDL");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_pg17_unlisted_publication_attnames_still_rejects_stored_generated_column_and_caches_pubgencols()
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_pg_cdc_pg17_attnames_gen_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Real PG 15-17 behavior: `CREATE PUBLICATION p FOR TABLE public.t` (no column list,
+        // so `prattrs IS NOT NULL` is 'f') returns `attnames = ["id","a"]` omitting stored
+        // generated column `b`. Bootstrap MUST still fail closed naming `b`!
+        let sink = Arc::new(DdlRecordingSink::default());
+        let mut cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            5432,
+            "postgres",
+            "u",
+            "p",
+            "slot_pg17_gen",
+            "pub_pg17_gen",
+            dir.join("ck17_gen.pgcd"),
+        );
+        cfg.tables = vec!["public.t".to_string()];
+        let runner = PgMirrorRunner::new(cfg, sink.clone()).unwrap();
+        runner.pg_catalog_available.store(true, Ordering::Release);
+        let (mut conn, srv) = spawn_mock_pg_sql_client(170_000, |sql| {
+            if sql.contains("FROM pg_publication_tables") {
+                MockSqlReply::Rows(vec![vec![
+                    Some("public".to_string()),
+                    Some("t".to_string()),
+                    Some("[\"id\",\"a\"]".to_string()),
+                    None,
+                    Some("f".to_string()),
+                ]])
+            } else if sql.contains("FROM pg_attribute") {
+                MockSqlReply::Rows(vec![
+                    pg_attr_row("id", "23", "f", "-1", "1", ""),
+                    pg_attr_row("a", "23", "t", "-1", "2", ""),
+                    pg_attr_row("b", "23", "t", "-1", "3", "s"),
+                ])
+            } else {
+                MockSqlReply::Rows(Vec::new())
+            }
+        });
+        let _ = runner.fetch_publication_table_filters(&mut conn).unwrap();
+        let err = runner
+            .introspect_and_create_table(&mut conn, "public", "t", None)
+            .expect_err("PG 17 FOR TABLE public.t with stored generated column b must fail closed even though attnames omits b");
+        conn.terminate();
+        srv.join().unwrap();
+        assert!(matches!(err, DbError::InvalidArgument(_)), "got {err:?}");
+        assert!(err.to_string().contains("[b]"), "{err}");
+        assert!(sink.ddl.lock().unwrap().is_empty());
+
+        // 2. Explicit PG 15-17 column list (`FOR TABLE public.t (id, a)`, `prattrs IS NOT NULL` = 't')
+        // intentionally excludes `b` and succeeds cleanly without `b`.
+        let sink_ex = Arc::new(DdlRecordingSink::default());
+        let mut cfg_ex = PgMirrorConfig::new(
+            "127.0.0.1",
+            5432,
+            "postgres",
+            "u",
+            "p",
+            "slot_pg17_ex",
+            "pub_pg17_ex",
+            dir.join("ck17_ex.pgcd"),
+        );
+        cfg_ex.tables = vec!["public.t".to_string()];
+        let runner_ex = PgMirrorRunner::new(cfg_ex, sink_ex.clone()).unwrap();
+        runner_ex.pg_catalog_available.store(true, Ordering::Release);
+        let (mut conn_ex, srv_ex) = spawn_mock_pg_sql_client(170_000, |sql| {
+            if sql.contains("FROM pg_publication_tables") {
+                MockSqlReply::Rows(vec![vec![
+                    Some("public".to_string()),
+                    Some("t".to_string()),
+                    Some("[\"id\",\"a\"]".to_string()),
+                    None,
+                    Some("t".to_string()),
+                ]])
+            } else if sql.contains("FROM pg_attribute") {
+                MockSqlReply::Rows(vec![
+                    pg_attr_row("id", "23", "f", "-1", "1", ""),
+                    pg_attr_row("a", "23", "t", "-1", "2", ""),
+                    pg_attr_row("b", "23", "t", "-1", "3", "s"),
+                ])
+            } else if sql.contains("indisprimary") {
+                MockSqlReply::Rows(vec![vec![Some("id".to_string())]])
+            } else {
+                MockSqlReply::Rows(Vec::new())
+            }
+        });
+        let _ = runner_ex.fetch_publication_table_filters(&mut conn_ex).unwrap();
+        let (meta, _) = runner_ex
+            .introspect_and_create_table(&mut conn_ex, "public", "t", None)
+            .expect("explicit column list excluding generated column b must succeed");
+        conn_ex.terminate();
+        srv_ex.join().unwrap();
+        assert_eq!(
+            meta.columns.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(),
+            vec!["id", "a"]
+        );
+
+        // 3. Verify `pubgencols` is queried once per connection/publication and cached across
+        // repeated introspections and live attnum lookups on PG 18.
+        let sink_18 = Arc::new(DdlRecordingSink::default());
+        let cfg_18 = PgMirrorConfig::new(
+            "127.0.0.1",
+            5432,
+            "postgres",
+            "u",
+            "p",
+            "slot_pg18_cache",
+            "pub_pg18_cache",
+            dir.join("ck18_cache.pgcd"),
+        );
+        let runner_18 = PgMirrorRunner::new(cfg_18, sink_18.clone()).unwrap();
+        runner_18.pg_catalog_available.store(true, Ordering::Release);
+        let pubgencols_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let q_cnt = Arc::clone(&pubgencols_queries);
+        let (mut conn_18, srv_18) = spawn_mock_pg_sql_client(180_000, move |sql| {
+            if sql.contains("pubgencols") {
+                q_cnt.fetch_add(1, Ordering::SeqCst);
+                MockSqlReply::Rows(vec![vec![Some("s".to_string())]])
+            } else if sql.contains("SELECT a.attname, a.attnum::bigint") {
+                MockSqlReply::Rows(vec![
+                    vec![Some("id".to_string()), Some("1".to_string())],
+                    vec![Some("b".to_string()), Some("2".to_string())],
+                ])
+            } else if sql.contains("FROM pg_attribute") {
+                MockSqlReply::Rows(vec![
+                    pg_attr_row("id", "23", "f", "-1", "1", ""),
+                    pg_attr_row("b", "23", "t", "-1", "2", "s"),
+                ])
+            } else if sql.contains("indisprimary") {
+                MockSqlReply::Rows(vec![vec![Some("id".to_string())]])
+            } else {
+                MockSqlReply::Rows(Vec::new())
+            }
+        });
+        let _ = runner_18
+            .introspect_and_create_table(&mut conn_18, "public", "t1", None)
+            .unwrap();
+        let _ = runner_18
+            .introspect_and_create_table(&mut conn_18, "public", "t2", None)
+            .unwrap();
+        let _ = runner_18
+            .fetch_live_pg_column_attnums_on_conn(&mut conn_18, "public", "t1")
+            .unwrap();
+        conn_18.terminate();
+        srv_18.join().unwrap();
+        assert_eq!(
+            pubgencols_queries.load(Ordering::SeqCst),
+            1,
+            "pubgencols must be queried once per connection/publication and cached across calls"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

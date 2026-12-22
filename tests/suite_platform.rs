@@ -15,11 +15,20 @@ mod ci_required_gate;
 mod concurrency_stress;
 #[path = "e2e_alerts_cdc_atql_pgwire_pricing.rs"]
 mod e2e_alerts_cdc_atql_pgwire_pricing;
+#[path = "e2e_edge_sql_recall_and_sync_blobs.rs"]
+mod e2e_edge_sql_recall_and_sync_blobs;
 #[cfg(unix)]
 #[path = "e2e_http_scale_admission.rs"]
 mod e2e_http_scale_admission;
+#[path = "e2e_stateless_reader_sql_insert_promote_and_ui.rs"]
+mod e2e_stateless_reader_sql_insert_promote_and_ui;
 #[path = "e2e_branch_writes_lake_refresh_retention.rs"]
 mod e2e_branch_writes_lake_refresh_retention;
+#[path = "e2e_mcap_robotics_pgwire_experiments_geo.rs"]
+mod e2e_mcap_robotics_pgwire_experiments_geo;
+#[cfg(feature = "full")]
+#[path = "e2e_wire_flight_otlp_sdk_compat.rs"]
+mod e2e_wire_flight_otlp_sdk_compat;
 #[path = "e2e_streaming_kafka_compressed_and_nats_checkpoints.rs"]
 mod e2e_streaming_kafka_compressed_and_nats_checkpoints;
 #[path = "e2e_sdk_idempotency_routes.rs"]
@@ -275,6 +284,8 @@ mod e2e_v127_wave3a_urgent_remediation;
 mod e2e_v128_wave3b1_urgent_remediation;
 #[path = "e2e_v130_24of24_dominance.rs"]
 mod e2e_v130_24of24_dominance;
+#[path = "e2e_iceberg_rest_catalog_and_deflate.rs"]
+mod e2e_iceberg_rest_catalog_and_deflate;
 #[path = "e2e_v140_simd_cbo_rlvr_iceberg.rs"]
 mod e2e_v140_simd_cbo_rlvr_iceberg;
 #[path = "e2e_v170_analytics_engine.rs"]
@@ -374,7 +385,11 @@ mod tra77_report;
 mod tra99_named_catalog;
 #[path = "voice_and_multimodal_streams.rs"]
 mod voice_and_multimodal_streams;
+#[path = "e2e_wire_exports_shutdown_tidx_webui_otlp.rs"]
+mod e2e_wire_exports_shutdown_tidx_webui_otlp;
 #[path = "e2e_wire_native_params_int128_pgwire_types_and_414.rs"]
 mod e2e_wire_native_params_int128_pgwire_types_and_414;
+#[path = "e2e_mcp_ch_http_csv_params_and_correlated_subqueries.rs"]
+mod e2e_mcp_ch_http_csv_params_and_correlated_subqueries;
 #[path = "wide_attrs_and_multilevel.rs"]
 mod wide_attrs_and_multilevel;

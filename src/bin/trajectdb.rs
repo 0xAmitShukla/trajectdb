@@ -152,7 +152,7 @@ fn main() {
         "unpack" => cmd_unpack(&args[2..]),
         "embedded-recover" => cmd_embedded_recover(&args[2..]),
         #[cfg(unix)]
-        "embedded-open" | "embedded-pack" => cmd_embedded_bundle(&args[1..]),
+        "embedded-open" | "embedded-pack" | "embedded-retire" => cmd_embedded_bundle(&args[1..]),
         "embedded-session" => cmd_embedded_session(&args[2..]),
         "scrub" | "verify" => cmd_scrub(&args[2..]),
         "-h" | "--help" | "help" => {
@@ -236,7 +236,7 @@ fn usage_text() -> String {
                                  [--api-keys-file PATH] [--kms-key-file PATH | --kms-key-env VAR]\n\
                                  [--kms-provider local|vault|aws|gcp --kms-key-id ID [--kms-endpoint URL]]\n\
                                  [--oidc-issuer URL --oidc-audience AUD [--oidc-jwks-file PATH | --oidc-jwks-uri URL]]\n\
-                                 [--audit-log-path PATH] [--audit-on-failure fail-operation|continue|shutdown] [--copy-allowed-dir DIR]\n\
+                                 [--audit-log-path PATH] [--audit-on-failure fail-operation|continue|shutdown] [--copy-allowed-dir DIR] [--dictionary-allowed-file-dirs DIRS]\n\
                                  [--object-store URI | --object-store-dir DIR] [--object-store-primary] [--object-store-prefix P]\n\
                                  [--stateless-s3 [--stateless-s3-durability sync|async] [--stateless-s3-snapshot-every N] [--gc-grace-secs N]]\n\
                                  [--clickhouse-tcp-port PORT] [--wal-fsync-every N]\n\
@@ -469,6 +469,32 @@ fn parse_cors_allow_origins(parsed: &ParsedArgs) -> Result<Vec<String>> {
     Ok(validated)
 }
 
+fn parse_dictionary_allowed_file_dirs(parsed: &ParsedArgs) -> Result<Vec<PathBuf>> {
+    let mut raw_entries = parsed.vals("--dictionary-allowed-file-dirs");
+    if raw_entries.is_empty()
+        && let Ok(val) = env::var("TRAJECTDB_DICTIONARY_ALLOWED_FILE_DIRS")
+        && !val.trim().is_empty()
+    {
+        raw_entries.push(val);
+    }
+    let mut dirs = Vec::new();
+    for raw in raw_entries {
+        for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let p = PathBuf::from(part);
+            if !p.is_dir() {
+                return Err(DbError::InvalidArgument(format!(
+                    "--dictionary-allowed-file-dirs requires an existing directory, got '{part}'"
+                )));
+            }
+            let canon = fs::canonicalize(&p).unwrap_or(p);
+            if !dirs.contains(&canon) {
+                dirs.push(canon);
+            }
+        }
+    }
+    Ok(dirs)
+}
+
 /// Only the process that reads the data may grant access. Do not inherit
 /// cold-store credentials or settings as authorization to query external data.
 /// The S3 and GCS CA files are the one shared input: they only choose which HTTPS
@@ -531,13 +557,15 @@ fn lake_policy(parsed: &ParsedArgs) -> Result<ExternalAccessPolicy> {
 }
 
 fn open_local_sql(parsed: &ParsedArgs, data_dir: &Path) -> Result<TrajectDb> {
-    let db =
-        TrajectDb::open(DbConfig::new(data_dir).with_external_access_policy(lake_policy(parsed)?))?;
+    let mut cfg = DbConfig::new(data_dir).with_external_access_policy(lake_policy(parsed)?);
+    cfg.wal_sync_mode = trajectdb::storage::wal::SyncMode::Always;
+    let db = TrajectDb::open(cfg)?;
     // Statements run here (including migration files) on one node only. On a Multi-Raft
     // replica's directory, custom-table compaction therefore merges and sorts segments without
     // applying TTL or dropping delete rows, so this node keeps the rows its peers keep.
     if data_dir_is_multi_raft_member(data_dir) {
         db.custom_tables().set_multi_raft_member(true);
+        db.dictionaries().set_multi_raft_member(true);
     }
     Ok(db)
 }
@@ -1251,7 +1279,7 @@ fn build_object_store(parsed: &ParsedArgs) -> Result<Option<(Arc<dyn ObjectStore
         access_key,
         secret_key,
         session_token,
-        timeout_secs: 30,
+        timeout_secs: S3HttpConfig::timeout_secs_from_env(),
         use_tls,
         tls_config,
     });
@@ -1556,7 +1584,7 @@ fn print_serve_usage() {
            --pg-bind HOST:PORT                  PostgreSQL Wire Protocol v3.0 bind address\n\
            --grpc-bind HOST:PORT                Native HTTP/2 gRPC OTLP/Flight bind address\n\
            --clickhouse-tcp-port PORT           ClickHouse Native TCP protocol port, 0=disabled (env: TRAJECTDB_CLICKHOUSE_TCP_PORT)\n\
-           --workers N                          HTTP/gRPC worker pool size (env: TRAJECTDB_WORKERS)\n--http-max-queue N                   Ready HTTP requests queued for workers before 503; default RAM/128 KiB clamped to 4096..32768, at most 3/4 of the open-file limit, the descriptor budget's serving share and RAM/16 KiB (env: TRAJECTDB_HTTP_MAX_QUEUE)\n--http-max-connections N             Open HTTP connections (new + idle keep-alive) before 503; default RAM/64 KiB clamped to 4096..65536, at most 3/4 of the open-file limit (env: TRAJECTDB_HTTP_MAX_CONNECTIONS)\n--http-max-pending-per-ip N          Connections from one IP waiting for their first request bytes before 503; default 0 (no cap) (env: TRAJECTDB_HTTP_MAX_PENDING_PER_IP)\n\
+           --workers N                          HTTP/gRPC worker pool size (env: TRAJECTDB_WORKERS)\n--http-max-queue N                   Ready HTTP requests queued for workers before 503; default RAM/128 KiB clamped to 4096..32768, at most 3/4 of the open-file limit, the descriptor budget's serving share and RAM/16 KiB (env: TRAJECTDB_HTTP_MAX_QUEUE)\n--http-max-connections N             Open HTTP connections (new + idle keep-alive) before 503; default RAM/64 KiB clamped to 64..65536, at most 3/4 of the open-file limit (env: TRAJECTDB_HTTP_MAX_CONNECTIONS)\n--http-max-pending-per-ip N          Connections from one IP waiting for their first request bytes before 503; default 0 (no cap) (env: TRAJECTDB_HTTP_MAX_PENDING_PER_IP)\n\
            --wal-fsync-every N                  WAL fsync cadence: 1=always (default), 0=buffered, N=every N (env: TRAJECTDB_WAL_FSYNC_EVERY)\n\
            --compression-profile PROFILE        Segment compression profile: fast | balanced (default) | max_ratio (env: TRAJECTDB_COMPRESSION_PROFILE)\n\
            --stateless-s3                       Write spans to object-store micro-segments; the WAL and evaluation store use a fresh per-process scratch directory, so memories, sensor frames, plans and voice turns are lost on restart (env: TRAJECTDB_STATELESS_S3)\n\
@@ -1607,6 +1635,7 @@ fn print_serve_usage() {
            --wan-poll-ms N                      Background WAN replicator poll interval in ms (default: 100, env: TRAJECTDB_WAN_POLL_MS)\n\
            --wan-max-retained-bytes N           Outbound WAN log bytes kept for one peer; a peer further behind is marked needs_resync and must be rebuilt from a full copy (default: 1073741824, 0 = no cap; env: TRAJECTDB_WAN_MAX_RETAINED_BYTES)\n\
            --copy-allowed-dir DIR               Server root for backup/tape/PITR (default: <data_dir>/backups), COPY/Iceberg (default: <data_dir>/exports) and DLPack rings (default: <data_dir>/dlpack; e.g. /dev/shm for shared-memory rings). Overrides TRAJECTDB_COPY_ALLOWED_DIR on this start.\n\
+           --dictionary-allowed-file-dirs DIRS  Allowlist directories for admin FILE(...) dictionaries on standalone (non-Multi-Raft) servers (repeatable or comma-separated; unset disables new FILE dictionary creation; refused when Multi-Raft is enabled because file paths are node-local; env: TRAJECTDB_DICTIONARY_ALLOWED_FILE_DIRS)\n\
            --cors-allow-origin ORIGIN           Explicit CORS allowlist origin(s) (repeatable or comma-separated, '*' forbidden; env: TRAJECTDB_CORS_ALLOW_ORIGINS)\n\
            --run-crypto-post                    Run FIPS 140-3 style 11-engine Crypto POST on startup (env: TRAJECTDB_RUN_CRYPTO_POST)\n\
            --disable-query-cache                Disable the SQL query result cache (env: TRAJECTDB_DISABLE_QUERY_CACHE)\n\
@@ -1640,11 +1669,12 @@ fn print_reader_usage() {
            --pg-bind HOST:PORT                  PostgreSQL Wire Protocol v3.0 bind address (env: TRAJECTDB_PG_BIND)\n\
            --pg-max-conns N                     Maximum concurrent PGwire sessions (env: TRAJECTDB_PG_MAX_CONNS)\n\
            --pg-require-password                Always require PGwire password challenge (env: TRAJECTDB_PG_REQUIRE_PASSWORD)\n\
-           --workers N                          HTTP query worker pool size (env: TRAJECTDB_WORKERS)\n--http-max-queue N                   Ready HTTP requests queued for workers before 503; default RAM/128 KiB clamped to 4096..32768, at most 3/4 of the open-file limit, the descriptor budget's serving share and RAM/16 KiB (env: TRAJECTDB_HTTP_MAX_QUEUE)\n--http-max-connections N             Open HTTP connections (new + idle keep-alive) before 503; default RAM/64 KiB clamped to 4096..65536, at most 3/4 of the open-file limit (env: TRAJECTDB_HTTP_MAX_CONNECTIONS)\n--http-max-pending-per-ip N          Connections from one IP waiting for their first request bytes before 503; default 0 (no cap) (env: TRAJECTDB_HTTP_MAX_PENDING_PER_IP)\n\
+           --workers N                          HTTP query worker pool size (env: TRAJECTDB_WORKERS)\n--http-max-queue N                   Ready HTTP requests queued for workers before 503; default RAM/128 KiB clamped to 4096..32768, at most 3/4 of the open-file limit, the descriptor budget's serving share and RAM/16 KiB (env: TRAJECTDB_HTTP_MAX_QUEUE)\n--http-max-connections N             Open HTTP connections (new + idle keep-alive) before 503; default RAM/64 KiB clamped to 64..65536, at most 3/4 of the open-file limit (env: TRAJECTDB_HTTP_MAX_CONNECTIONS)\n--http-max-pending-per-ip N          Connections from one IP waiting for their first request bytes before 503; default 0 (no cap) (env: TRAJECTDB_HTTP_MAX_PENDING_PER_IP)\n\
            --object-store URI                   Object store URI (gs://bucket/prefix, s3://bucket/prefix, or file:///path) (env: TRAJECTDB_OBJECT_STORE)\n\
            --object-store-dir DIR               Local filesystem object store directory (env: TRAJECTDB_OBJECT_STORE_DIR)\n\
            --object-store-prefix PREFIX         Object store prefix (env: TRAJECTDB_OBJECT_STORE_PREFIX)\n\
            --object-store-prefixes LIST         P0,P1,... or ID=PREFIX,... (repeat ID for Raft replicas; env: TRAJECTDB_OBJECT_STORE_PREFIXES)\n\
+           --stateless-s3                       Read stateless-S3 manifests (auto-detected when classic manifests are absent; env: TRAJECTDB_STATELESS_S3)\n\
            --s3-endpoint URL                    Custom S3 endpoint URL (env: TRAJECTDB_S3_ENDPOINT)\n\
            --s3-bucket BUCKET                   S3 bucket name (env: TRAJECTDB_S3_BUCKET)\n\
            --s3-region REGION                   S3 region (env: TRAJECTDB_S3_REGION)\n\
@@ -1739,6 +1769,34 @@ fn print_coordinator_usage() {
            --allow-insecure-bind                Allow non-loopback plaintext bind (local dev only)\n",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+fn resolve_serve_multi_raft_peers_and_shared_db(
+    mr_peers_raw: Option<&str>,
+    mr_shards_raw: Option<&str>,
+    mr_shard_id: u32,
+    mr_node_id: u64,
+) -> Result<(HashMap<u64, String>, bool)> {
+    // `trajectdb serve` attaches exactly one shard group to its database, so shared-DB mode must
+    // stay `false` even when a node ID is reused across shard specs (node IDs are unique per shard
+    // only). When `--multi-raft-peers` is supplied explicitly, do not parse `--multi-raft-shards`.
+    let peers = if let Some(spec) = mr_peers_raw {
+        parse_raft_peers(spec, mr_node_id)?
+    } else if let Some(shards_spec_mr) = mr_shards_raw {
+        let map = parse_multi_raft_shards_spec(shards_spec_mr)?;
+        let mut peers = HashMap::new();
+        if let Some(reps) = map.get(&mr_shard_id) {
+            for ep in reps {
+                if ep.node_id != mr_node_id {
+                    peers.insert(ep.node_id, ep.raft_addr.clone());
+                }
+            }
+        }
+        peers
+    } else {
+        HashMap::new()
+    };
+    Ok((peers, false))
 }
 
 fn parse_raft_peers(spec: &str, self_id: u64) -> Result<HashMap<u64, String>> {
@@ -2563,6 +2621,7 @@ fn coordinator_oidc_apply_hook(
     directory: Option<PathBuf>,
     startup: Option<OidcConfig>,
     ring: Option<KeyRing>,
+    has_raft_control_plane: bool,
 ) -> trajectdb::cluster::coordinator::CoordinatorOidcApply {
     Arc::new(move |next: Option<OidcConfig>| {
         let applied = TrajectDb::apply_coordinator_oidc_settings(
@@ -2572,10 +2631,10 @@ fn coordinator_oidc_apply_hook(
             next,
             ring.as_ref(),
         );
-        // Warn only about a change that actually applied.
-        if applied.is_ok() && directory.is_none() {
+        // Warn only about a change that actually applied in memory only.
+        if applied.is_ok() && directory.is_none() && !has_raft_control_plane {
             eprintln!(
-                "[trajectdb-coord] warning: OIDC settings posted through this coordinator apply to its ClickHouse TCP and PGwire listeners in memory only; pass --state-dir / TRAJECTDB_STATE_DIR (or --raft-dir) to keep them across a restart"
+                "[trajectdb-coord] warning: OIDC settings posted through this coordinator apply to its HTTP, ClickHouse TCP and PGwire listeners in memory only; pass --state-dir / TRAJECTDB_STATE_DIR (or --raft-dir / --raft-endpoints) to keep them across a restart"
             );
         }
         applied
@@ -3142,6 +3201,11 @@ fn handle_coordinator_pg_session(
         let _ = stream.flush();
         return;
     }
+    if let Err(msg) = trajectdb::server::pgwire::validate_pg_startup_no_role_change(&startup_gucs) {
+        let _ = pg_write_error(&mut stream, "0A000", msg);
+        let _ = stream.flush();
+        return;
+    }
 
     if pg_write_msg(&mut stream, b'R', &0u32.to_be_bytes()).is_err()
         || pg_write_param_status(&mut stream, "server_version", "16.0 (TrajectDB Coordinator)").is_err()
@@ -3154,6 +3218,11 @@ fn handle_coordinator_pg_session(
     {
         return;
     }
+
+    // Once a role or session-authorization change is refused on this coordinator PGwire
+    // connection, lock the session fail-closed so subsequent statements on the same connection
+    // never execute under the original login credentials.
+    let mut session_role_locked = false;
 
     // Once `draining` is set, allow any in-flight query to complete cleanly and stop accepting
     // any subsequent queries (`[RT2-P1-14]`).
@@ -3244,59 +3313,89 @@ fn handle_coordinator_pg_session(
                     .to_string();
                 if sql.is_empty() {
                     let _ = pg_write_msg(&mut stream, b'I', &[]);
-                } else if let Some(setting) =
-                    trajectdb::server::pgwire::coordinator_driver_setting(&sql)
-                {
-                    match setting {
-                        Ok(()) => {
-                            let _ = pg_write_msg(&mut stream, b'C', b"SET\0");
-                        }
-                        Err((code, message)) => {
-                            let _ = pg_write_error(&mut stream, code, message);
-                        }
-                    }
                 } else {
-                    match handler.execute_query(&sql, &principal) {
-                        Ok(res) => {
-                            let mut rd = Vec::new();
-                            rd.extend_from_slice(&(res.columns.len() as u16).to_be_bytes());
-                            for col in &res.columns {
-                                rd.extend_from_slice(col.as_bytes());
-                                rd.push(0);
-                                rd.extend_from_slice(&0u32.to_be_bytes()); // table oid
-                                rd.extend_from_slice(&0u16.to_be_bytes()); // attr num
-                                rd.extend_from_slice(&25u32.to_be_bytes()); // TEXT OID
-                                rd.extend_from_slice(&(-1i16).to_be_bytes()); // typlen
-                                rd.extend_from_slice(&(-1i32).to_be_bytes()); // typmod
-                                rd.extend_from_slice(&0u16.to_be_bytes()); // text format
+                    let setting =
+                        trajectdb::server::pgwire::classify_coordinator_driver_setting(&sql);
+                    if session_role_locked {
+                        match setting {
+                            Some(
+                                trajectdb::server::pgwire::CoordinatorDriverSettingOutcome::Refuse {
+                                    code,
+                                    message,
+                                    ..
+                                },
+                            ) => {
+                                let _ = pg_write_error(&mut stream, code, message);
                             }
-                            if pg_write_msg(&mut stream, b'T', &rd).is_err() {
-                                break;
+                            _ => {
+                                let _ = pg_write_error(
+                                    &mut stream,
+                                    "42501",
+                                    "session cannot execute statements after an unsupported role or authorization change; reconnect with a credential bound to the target role",
+                                );
                             }
-                            for row in &res.rows {
-                                let mut dr = Vec::new();
-                                dr.extend_from_slice(&(row.len() as u16).to_be_bytes());
-                                for cell in row {
-                                    match pg_format_cell(cell) {
-                                        None => dr.extend_from_slice(&(-1i32).to_be_bytes()),
-                                        Some(s) => {
-                                            dr.extend_from_slice(&(s.len() as i32).to_be_bytes());
-                                            dr.extend_from_slice(s.as_bytes());
+                        }
+                    } else if let Some(outcome) = setting {
+                        match outcome {
+                            trajectdb::server::pgwire::CoordinatorDriverSettingOutcome::Acknowledge => {
+                                let _ = pg_write_msg(&mut stream, b'C', b"SET\0");
+                            }
+                            trajectdb::server::pgwire::CoordinatorDriverSettingOutcome::Refuse {
+                                code,
+                                message,
+                                lock_session,
+                            } => {
+                                if lock_session {
+                                    session_role_locked = true;
+                                }
+                                let _ = pg_write_error(&mut stream, code, message);
+                            }
+                        }
+                    } else {
+                        match handler.execute_query(&sql, &principal) {
+                            Ok(res) => {
+                                let mut rd = Vec::new();
+                                rd.extend_from_slice(&(res.columns.len() as u16).to_be_bytes());
+                                for col in &res.columns {
+                                    rd.extend_from_slice(col.as_bytes());
+                                    rd.push(0);
+                                    rd.extend_from_slice(&0u32.to_be_bytes()); // table oid
+                                    rd.extend_from_slice(&0u16.to_be_bytes()); // attr num
+                                    rd.extend_from_slice(&25u32.to_be_bytes()); // TEXT OID
+                                    rd.extend_from_slice(&(-1i16).to_be_bytes()); // typlen
+                                    rd.extend_from_slice(&(-1i32).to_be_bytes()); // typmod
+                                    rd.extend_from_slice(&0u16.to_be_bytes()); // text format
+                                }
+                                if pg_write_msg(&mut stream, b'T', &rd).is_err() {
+                                    break;
+                                }
+                                for row in &res.rows {
+                                    let mut dr = Vec::new();
+                                    dr.extend_from_slice(&(row.len() as u16).to_be_bytes());
+                                    for cell in row {
+                                        match pg_format_cell(cell) {
+                                            None => dr.extend_from_slice(&(-1i32).to_be_bytes()),
+                                            Some(s) => {
+                                                dr.extend_from_slice(
+                                                    &(s.len() as i32).to_be_bytes(),
+                                                );
+                                                dr.extend_from_slice(s.as_bytes());
+                                            }
                                         }
                                     }
+                                    if pg_write_msg(&mut stream, b'D', &dr).is_err() {
+                                        return;
+                                    }
                                 }
-                                if pg_write_msg(&mut stream, b'D', &dr).is_err() {
-                                    return;
+                                let cmd_tag = format!("SELECT {}\0", res.rows.len());
+                                if pg_write_msg(&mut stream, b'C', cmd_tag.as_bytes()).is_err() {
+                                    break;
                                 }
                             }
-                            let cmd_tag = format!("SELECT {}\0", res.rows.len());
-                            if pg_write_msg(&mut stream, b'C', cmd_tag.as_bytes()).is_err() {
-                                break;
+                            Err(e) => {
+                                let code = trajectdb::server::pgwire::pg_sqlstate(&e, false);
+                                let _ = pg_write_error(&mut stream, code, &e.to_string());
                             }
-                        }
-                        Err(e) => {
-                            let code = trajectdb::server::pgwire::pg_sqlstate(&e, false);
-                            let _ = pg_write_error(&mut stream, code, &e.to_string());
                         }
                     }
                 }
@@ -3673,6 +3772,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
             "--wan-poll-ms",
             "--wan-max-retained-bytes",
             "--copy-allowed-dir",
+            "--dictionary-allowed-file-dirs",
             "--iceberg-refresh-interval-secs",
             "--iceberg-refresh-target",
             "--iceberg-refresh-table",
@@ -3748,6 +3848,11 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         || mr_node_id_raw.is_some()
         || mr_bind_opt.is_some()
         || mr_peers_raw.is_some();
+    if stateless_s3 && multi_raft_enabled {
+        return Err(DbError::InvalidArgument(
+            "--stateless-s3 cannot be combined with Multi-Raft (--multi-raft-*): Multi-Raft replicas require durable local storage".into(),
+        ));
+    }
     let exit_on_storage_fault = resolve_exit_on_storage_fault(
         parsed.bools.contains("--exit-on-storage-fault"),
         env::var("TRAJECTDB_EXIT_ON_STORAGE_FAULT").ok().as_deref(),
@@ -3931,22 +4036,12 @@ fn cmd_serve(args: &[String]) -> Result<()> {
                 }
             }
         };
-        let mr_peers = if let Some(ref spec) = mr_peers_raw {
-            parse_raft_peers(spec, mr_node_id)?
-        } else if let Some(ref shards_spec_mr) = mr_shards_raw {
-            let map = parse_multi_raft_shards_spec(shards_spec_mr)?;
-            let mut peers = HashMap::new();
-            if let Some(reps) = map.get(&mr_shard_id) {
-                for ep in reps {
-                    if ep.node_id != mr_node_id {
-                        peers.insert(ep.node_id, ep.raft_addr.clone());
-                    }
-                }
-            }
-            peers
-        } else {
-            HashMap::new()
-        };
+        let (mr_peers, mr_shared_db) = resolve_serve_multi_raft_peers_and_shared_db(
+            mr_peers_raw.as_deref(),
+            mr_shards_raw.as_deref(),
+            mr_shard_id,
+            mr_node_id,
+        )?;
         let explicit_mr_cli_tls = load_client_tls_from_flags(
             parsed.val_or_env("--multi-raft-ca", "TRAJECTDB_MULTI_RAFT_CA"),
             parsed.val_or_env(
@@ -3987,6 +4082,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
             mr_node_id,
             mr_bind,
             mr_peers,
+            mr_shared_db,
             mr_cli_tls,
             mr_sni,
             mr_heartbeat_ms,
@@ -4095,12 +4191,11 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         cfg.audit_log_path = Some(PathBuf::from(audit_p));
     }
     let audit_on_failure = audit_failure_policy(&parsed)?;
-    // Only the first unnamed bare key (`idx == 0`, mapped to superuser role `admin`) is placed
-    // in `cfg.api_keys` for PGwire superuser-alias SCRAM fallback. Subsequent bare keys
-    // (`user_1`, `user_2`, ...) and all named `role:key` entries are non-admin unless named
-    // `admin`/`superuser`/`root` and are governed strictly by their least-privilege RBAC `RoleDef`s
-    // across HTTP, ClickHouse TCP, and PGwire (`TRA-58`).
-    cfg.api_keys = api_keys
+    // Only the first unnamed bare key (`idx == 0`, mapped to superuser role `admin`) is recorded
+    // in `cfg.cli_bare_admin_keys` for PGwire superuser-alias SCRAM authentication while the
+    // `admin` role remains active. Keeping it out of static `cfg.api_keys` ensures runtime
+    // `DROP ROLE admin` revokes the credential immediately across every protocol.
+    cfg.cli_bare_admin_keys = api_keys
         .iter()
         .filter(|(role_opt, _)| role_opt.is_none())
         .take(1)
@@ -4172,6 +4267,27 @@ fn cmd_serve(args: &[String]) -> Result<()> {
             cfg.copy_allowed_dir = Some(PathBuf::from(trimmed));
         }
     }
+    let dict_file_dirs_configured = {
+        let vals = parsed.vals("--dictionary-allowed-file-dirs");
+        if !vals.is_empty() {
+            vals.iter()
+                .flat_map(|s| s.split(','))
+                .any(|p| !p.trim().is_empty())
+        } else {
+            env::var("TRAJECTDB_DICTIONARY_ALLOWED_FILE_DIRS")
+                .ok()
+                .is_some_and(|v| v.split(',').any(|p| !p.trim().is_empty()))
+        }
+    };
+    if dict_file_dirs_configured
+        && (multi_raft_enabled || data_dir_is_multi_raft_member(&data_dir))
+    {
+        return Err(DbError::InvalidArgument(
+            "--dictionary-allowed-file-dirs (and TRAJECTDB_DICTIONARY_ALLOWED_FILE_DIRS) is only supported on standalone (non-Multi-Raft) servers because FILE dictionary paths are node-local"
+                .into(),
+        ));
+    }
+    cfg.dictionary_allowed_file_dirs = parse_dictionary_allowed_file_dirs(&parsed)?;
     if parsed.bool_or_env("--run-crypto-post", "TRAJECTDB_RUN_CRYPTO_POST") {
         cfg = cfg.with_run_crypto_post_on_open(true);
     }
@@ -4318,7 +4434,27 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         None => None,
     };
 
-    let db = match TrajectDb::open(cfg) {
+    let canonical_mv_non_finite_on_open = if let Some((mr_shard_id, ..)) = &multi_raft_setup {
+        match trajectdb::cluster::multi_raft::shard_requires_canonical_mv_non_finite_on_open(
+            &data_dir,
+            *mr_shard_id,
+        ) {
+            Ok(flag) => flag,
+            Err(e) => {
+                if let Some(ref pre) = early_health {
+                    pre.stop();
+                }
+                return Err(e);
+            }
+        }
+    } else {
+        false
+    };
+
+    let db = match TrajectDb::open_with_canonical_mv_non_finite(
+        cfg,
+        canonical_mv_non_finite_on_open,
+    ) {
         Ok(db) => db,
         Err(e) => {
             if let Some(ref pre) = early_health {
@@ -4437,6 +4573,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         mr_node_id,
         mr_bind,
         mr_peers,
+        mr_shared_db,
         mr_cli_tls,
         mr_sni,
         mr_hb_ms,
@@ -4444,7 +4581,13 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     )) = multi_raft_setup
     {
         let peer_count = mr_peers.len();
-        let mut mcfg = MultiRaftNodeConfig::new(mr_node_id, &mr_bind, &data_dir);
+        let mut mcfg = MultiRaftNodeConfig::new(mr_node_id, &mr_bind, &data_dir)
+            .with_shared_db(mr_shared_db);
+        if let Some(kr) = db.active_key_ring() {
+            mcfg = mcfg
+                .with_key_ring(kr)
+                .with_legacy_plaintext_raft_migration(true);
+        }
         mcfg.tls_server = tls.clone();
         mcfg.tls_client = mr_cli_tls;
         mcfg.tls_server_name = mr_sni;
@@ -4731,6 +4874,10 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     if drain_secs > 0 {
         thread::sleep(Duration::from_secs(drain_secs));
     }
+    // After the drain window, cancel any still-running statements (`COPY`, `OPTIMIZE`, long
+    // queries) so they roll back cleanly, deliver a definitive error to clients, and release
+    // locks promptly before the final shutdown flush.
+    db.begin_shutdown();
     if let Some(ch) = ch_tcp_handle {
         ch.stop();
     }
@@ -4825,6 +4972,44 @@ fn flush_then_checkpoint_audit(
     flushed
 }
 
+fn detect_reader_stateless_s3(
+    store: &Arc<dyn trajectdb::storage::object_store::ObjectStore>,
+    shard_prefix: &str,
+    keyring: Option<&trajectdb::crypto::aead::KeyRing>,
+    explicit_stateless_s3: bool,
+) -> bool {
+    if explicit_stateless_s3 {
+        return true;
+    }
+    let classic_cat = trajectdb::storage::compactor::ManifestCatalog::new(
+        Arc::clone(store),
+        shard_prefix,
+    )
+    .with_key_ring(keyring.cloned());
+    if classic_cat.load_latest().ok().flatten().is_some() {
+        return false;
+    }
+    let clean_p = shard_prefix.trim_matches('/');
+    let current_key = if clean_p.is_empty() {
+        "stateless_manifests/CURRENT".to_string()
+    } else {
+        format!("{clean_p}/stateless_manifests/CURRENT")
+    };
+    let v1_key = trajectdb::storage::stateless_ingest::stateless_manifest_key(shard_prefix, 1);
+    if store.exists(&current_key).unwrap_or(false) || store.exists(&v1_key).unwrap_or(false) {
+        return true;
+    }
+    let stateless_dir = if clean_p.is_empty() {
+        "stateless_manifests/".to_string()
+    } else {
+        format!("{clean_p}/stateless_manifests/")
+    };
+    store
+        .list(&stateless_dir)
+        .map(|keys| !keys.is_empty())
+        .unwrap_or(false)
+}
+
 fn cmd_reader(args: &[String]) -> Result<()> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print_reader_usage();
@@ -4913,6 +5098,7 @@ fn cmd_reader(args: &[String]) -> Result<()> {
             "--oidc-allow-loopback-jwks",
             "--run-crypto-post",
             "--object-store-primary",
+            "--stateless-s3",
             "--disable-query-cache",
             "--audit-ephemeral",
         ],
@@ -5089,6 +5275,7 @@ fn cmd_reader(args: &[String]) -> Result<()> {
         None
     };
     let run_crypto_post = parsed.bool_or_env("--run-crypto-post", "TRAJECTDB_RUN_CRYPTO_POST");
+    let explicit_stateless_s3 = parsed.bool_or_env("--stateless-s3", "TRAJECTDB_STATELESS_S3");
     let disable_query_cache =
         parsed.bool_or_env("--disable-query-cache", "TRAJECTDB_DISABLE_QUERY_CACHE");
     let allow_loopback_jwks = oidc_allow_loopback_jwks(&parsed);
@@ -5168,9 +5355,27 @@ fn cmd_reader(args: &[String]) -> Result<()> {
         } else {
             format!("{node_id}-shard-{shard_idx}")
         };
-        cfg.cold_store = Some(Arc::clone(&store));
-        cfg.object_store_primary = true;
-        cfg.object_store_prefix = shard_prefix.clone();
+        let use_stateless_s3 = detect_reader_stateless_s3(
+            &store,
+            shard_prefix,
+            keyring.as_ref(),
+            explicit_stateless_s3,
+        );
+        if use_stateless_s3 {
+            let s3_cfg = trajectdb::storage::stateless_ingest::StatelessS3Config::new(
+                shard_prefix.clone(),
+                shard_scratch.join("stateless_cache"),
+            )
+            .with_manifest_poll_ttl_ms(manifest_poll_ms);
+            cfg.cold_store = Some(Arc::clone(&store));
+            cfg.object_store_primary = false;
+            cfg.object_store_prefix = shard_prefix.clone();
+            cfg = cfg.with_stateless_s3(Arc::clone(&store), s3_cfg);
+        } else {
+            cfg.cold_store = Some(Arc::clone(&store));
+            cfg.object_store_primary = true;
+            cfg.object_store_prefix = shard_prefix.clone();
+        }
         cfg.pq_tls_enabled = tls.is_some();
         cfg.key_ring = keyring.clone();
         cfg.oidc_config = oidc_cfg.clone();
@@ -5184,7 +5389,7 @@ fn cmd_reader(args: &[String]) -> Result<()> {
         if let Some(ref audit_p) = audit_log_path {
             cfg.audit_log_path = Some(audit_p.clone());
         }
-        cfg.api_keys = api_keys
+        cfg.cli_bare_admin_keys = api_keys
             .iter()
             .filter(|(role_opt, _)| role_opt.is_none())
             .take(1)
@@ -5411,6 +5616,9 @@ fn cmd_reader(args: &[String]) -> Result<()> {
     }
     if drain_secs > 0 {
         thread::sleep(Duration::from_secs(drain_secs));
+    }
+    for replica in groups.values().flat_map(|group| &group.replicas) {
+        replica.begin_shutdown();
     }
     if let Some(ch) = ch_tcp_handle {
         ch.stop();
@@ -5823,20 +6031,28 @@ fn cmd_coordinator(args: &[String]) -> Result<()> {
     // The HTTP listener verifies JWTs before decoding a body with the same Arc as the PGwire and
     // ClickHouse TCP listeners, so the settings hook below updates all three.
     cfg.oidc_verifier = Some(Arc::clone(&oidc_verifier));
-    // A POST through this coordinator also updates the verifier used by its own ClickHouse TCP
-    // and PGwire listeners, saved under the explicit state directory that
-    // `coordinator_oidc_settings` reads at the next start. The hook is installed even when the
-    // coordinator started without OIDC, so OIDC configured later reaches those listeners too.
+    // A POST through this coordinator also updates the verifier used by its own HTTP,
+    // ClickHouse TCP and PGwire listeners, saved under the explicit state directory that
+    // `coordinator_oidc_settings` reads at the next start and replicated via the Raft control
+    // plane when one is attached. The hook is installed even when the coordinator started
+    // without OIDC, so OIDC configured later reaches all listeners too.
+    let has_raft_control_plane =
+        cfg.control_plane.is_some() || !cfg.raft_http_endpoints.is_empty();
+    cfg.oidc_startup_config = startup_oidc.clone();
+    cfg.oidc_settings_key_ring = coordinator_ring.clone();
+    cfg.oidc_settings_sync_dir = explicit_state_dir.clone();
     cfg.oidc_settings_apply = Some(coordinator_oidc_apply_hook(
         Arc::clone(&oidc_verifier),
         explicit_state_dir.clone(),
         startup_oidc,
         coordinator_ring.clone(),
+        has_raft_control_plane,
     ));
-    // Without a place to save them, settings posted here would last only until a restart, while
-    // every shard keeps them. Refuse such a POST before any shard is changed, unless the operator
-    // opts in to memory-only settings (tests and throwaway clusters).
-    let oidc_settings_durable = explicit_state_dir.is_some();
+    // Without a place to save them (explicit --state-dir/--raft-dir or a Raft control plane),
+    // settings posted here would last only until a restart, while every shard keeps them.
+    // Refuse such a POST before any shard is changed, unless the operator opts in to
+    // memory-only settings (tests and throwaway clusters).
+    let oidc_settings_durable = explicit_state_dir.is_some() || has_raft_control_plane;
     cfg.refuse_memory_only_oidc_settings = !oidc_settings_durable
         && !parsed.bool_or_env("--allow-ephemeral-oidc", "TRAJECTDB_ALLOW_EPHEMERAL_OIDC");
     // A coordinator started with --oidc-* settings but without --state-dir or --raft-dir cannot
@@ -8130,7 +8346,14 @@ fn cmd_migrate(args: &[String]) -> Result<()> {
                 if !plan.pending.is_empty() {
                     println!("Pending migrations:");
                     for p in &plan.pending {
-                        let stmts = trajectdb::storage::migrations::split_sql_statements(&p.sql);
+                        let stmts =
+                            trajectdb::storage::migrations::split_sql_statements_checked(&p.sql)
+                                .map_err(|e| {
+                                    DbError::QueryParse(format!(
+                                        "migration '{}' parse failed: {e}",
+                                        p.version
+                                    ))
+                                })?;
                         println!(
                             "  [PENDING] {} ({} statement(s), blake3:{}..)",
                             p.version,
@@ -8255,13 +8478,18 @@ fn cmd_migrate(args: &[String]) -> Result<()> {
                     ]);
                 }
                 for p in &plan.pending {
+                    let stmts =
+                        trajectdb::storage::migrations::split_sql_statements_checked(&p.sql)
+                            .map_err(|e| {
+                                DbError::QueryParse(format!(
+                                    "migration '{}' parse failed: {e}",
+                                    p.version
+                                ))
+                            })?;
                     rows.push(vec![
                         JsonValue::String(p.version.clone()),
                         JsonValue::String("PENDING".to_string()),
-                        JsonValue::Int(
-                            trajectdb::storage::migrations::split_sql_statements(&p.sql).len()
-                                as i64,
-                        ),
+                        JsonValue::Int(stmts.len() as i64),
                         JsonValue::Int(0),
                         JsonValue::String(short_checksum(&p.checksum, 12)),
                     ]);
@@ -8378,6 +8606,15 @@ fn cmd_migrate(args: &[String]) -> Result<()> {
                         plan.applied.len()
                     );
                     return Ok(());
+                }
+                for mig in &view.to_apply {
+                    trajectdb::storage::migrations::split_sql_statements_checked(&mig.sql)
+                        .map_err(|e| {
+                            DbError::QueryParse(format!(
+                                "migration '{}' parse failed: {e}",
+                                mig.version
+                            ))
+                        })?;
                 }
                 let mut applied_count = 0usize;
                 for mig in view.to_apply {
@@ -8767,49 +9004,9 @@ fn parse_verifying_key_arg(pk_arg: &str) -> Result<HybridPqVerifyingKey> {
     })
 }
 
-const COMPLIANCE_SIGNATURE_SCHEME: &str = "ML-DSA-65+Ed25519";
-
-fn canonical_compliance_envelope_fields(bundle: &ComplianceEvidenceBundle) -> BTreeMap<String, JsonValue> {
-    let mut m = BTreeMap::new();
-    m.insert(
-        "all_passed".into(),
-        JsonValue::Bool(bundle.crypto_self_test.all_passed),
-    );
-    m.insert(
-        "primitives_tested".into(),
-        JsonValue::Int(bundle.crypto_self_test.total_count as i64),
-    );
-    m.insert(
-        "passed_count".into(),
-        JsonValue::Int(bundle.crypto_self_test.passed_count as i64),
-    );
-    m.insert(
-        "elapsed_us".into(),
-        JsonValue::Int(bundle.crypto_self_test.total_elapsed_us as i64),
-    );
-    m.insert(
-        "report_digest".into(),
-        JsonValue::String(bundle.crypto_self_test.report_digest.clone()),
-    );
-    m.insert("bundle_id".into(), JsonValue::String(bundle.bundle_id.clone()));
-    m.insert(
-        "bundle_digest".into(),
-        JsonValue::String(bundle.bundle_digest.clone()),
-    );
-    m.insert(
-        "signer_key_id".into(),
-        JsonValue::String(bundle.signer_key_id.clone()),
-    );
-    m.insert(
-        "signature_scheme".into(),
-        JsonValue::String(COMPLIANCE_SIGNATURE_SCHEME.into()),
-    );
-    m.insert(
-        "controls_count".into(),
-        JsonValue::Int(bundle.controls.len() as i64),
-    );
-    m
-}
+use trajectdb::security::compliance::{
+    canonical_compliance_envelope_fields, COMPLIANCE_SIGNATURE_SCHEME,
+};
 
 /// Validates every unsigned top-level field of a `/api/v1/security/compliance-report` envelope
 /// against the cryptographically verified [`ComplianceEvidenceBundle`] and returns the canonical
@@ -8818,36 +9015,8 @@ fn validate_compliance_envelope(
     envelope: &JsonValue,
     bundle: &ComplianceEvidenceBundle,
 ) -> Result<JsonValue> {
-    let JsonValue::Object(map) = envelope else {
-        return Err(DbError::Corruption(
-            "compliance verification failed: envelope must be a JSON object".into(),
-        ));
-    };
-    if !map.contains_key("bundle") {
-        return Err(DbError::Corruption(
-            "compliance verification failed: envelope missing signed 'bundle' object".into(),
-        ));
-    }
-    let mut expected = canonical_compliance_envelope_fields(bundle);
-    for (k, v) in map {
-        if k == "bundle" {
-            continue;
-        }
-        let Some(exp) = expected.get(k) else {
-            return Err(DbError::Corruption(format!(
-                "compliance verification failed: unexpected unsigned top-level envelope field '{k}'"
-            )));
-        };
-        if v != exp {
-            return Err(DbError::Corruption(format!(
-                "compliance verification failed: unsigned top-level envelope field '{k}' does not match verified signed bundle (envelope={}, signed_bundle={})",
-                v.to_canonical_string(),
-                exp.to_canonical_string()
-            )));
-        }
-    }
-    expected.insert("bundle".into(), bundle.to_json_value());
-    Ok(JsonValue::Object(expected))
+    trajectdb::security::compliance::validate_compliance_envelope_fields(envelope, bundle)
+        .map_err(|e| DbError::Corruption(e.to_string()))
 }
 
 fn cmd_audit_upgrade(args: &[String]) -> Result<()> {
@@ -9397,7 +9566,9 @@ fn cmd_ingest(args: &[String]) -> Result<()> {
         .val("--file")
         .ok_or_else(|| DbError::InvalidArgument("missing --file <path>".into()))?;
     let content = fs::read_to_string(&file)?;
-    let db = TrajectDb::open_path(dir)?;
+    let mut cfg = DbConfig::new(dir);
+    cfg.wal_sync_mode = trajectdb::storage::wal::SyncMode::Always;
+    let db = TrajectDb::open(cfg)?;
     let trimmed = content.trim();
     if !trimmed.is_empty() && classify_ingest_payload(trimmed)? == IngestPayloadKind::OtlpJson {
         let count = db.ingest_otlp_json(trimmed)?;
@@ -9917,9 +10088,10 @@ fn cmd_compact(args: &[String]) -> Result<()> {
             return Ok(());
         }
         let multi_raft_member = data_dir_is_multi_raft_member(&data_dir);
-        let db = TrajectDb::open_path(data_dir)?;
+        let db = TrajectDb::open_path(data_dir.clone())?;
         if multi_raft_member {
             db.custom_tables().set_multi_raft_member(true);
+            db.dictionaries().set_multi_raft_member(true);
         }
         if let Some(tbl) = table_opt
             && !tbl.eq_ignore_ascii_case("spans")
@@ -11565,17 +11737,62 @@ fn cmd_embedded_bundle(args: &[String]) -> Result<()> {
     use std::os::fd::AsFd;
     use trajectdb::storage::bundle::LockedBundle;
 
-    let [action, target, work_dir] = args else {
-        return Err(DbError::InvalidArgument(
-            "expected a bundle and work directory".into(),
-        ));
+    let (action, target, work_dir) = match args {
+        [action, target] if action == "embedded-open" => (action.as_str(), target.as_str(), None),
+        [action, target, work_dir] => (action.as_str(), target.as_str(), Some(work_dir.as_str())),
+        _ => {
+            return Err(DbError::InvalidArgument(
+                "expected a bundle and work directory".into(),
+            ));
+        }
     };
     let lock = io::stdin().as_fd().try_clone_to_owned()?;
     let bundle = LockedBundle::acquire(Path::new(target), Some(lock.into()))?;
-    if action == "embedded-open" {
-        bundle.unpack_if_present(Path::new(work_dir))?;
-    } else {
-        bundle.pack(Path::new(work_dir))?;
+    match action {
+        "embedded-open" => {
+            if let Some(dir) = work_dir {
+                bundle.unpack_if_present(Path::new(dir))?;
+            } else {
+                let prepared = bundle.prepare_workspace()?;
+                let display = bundle.display_entry(&prepared);
+                let work_str = display.to_str().ok_or_else(|| {
+                    DbError::Storage(format!(
+                        "prepared workspace path '{}' is not valid UTF-8",
+                        display.display()
+                    ))
+                })?;
+                println!(
+                    "{}",
+                    JsonValue::String(work_str.to_owned()).to_canonical_string()
+                );
+            }
+        }
+        "embedded-pack" => {
+            let dir = work_dir.ok_or_else(|| {
+                DbError::InvalidArgument("embedded-pack requires a work directory".into())
+            })?;
+            bundle.pack(Path::new(dir))?;
+        }
+        "embedded-retire" => {
+            let dir = work_dir.ok_or_else(|| {
+                DbError::InvalidArgument("embedded-retire requires a work directory".into())
+            })?;
+            let work_path = Path::new(dir);
+            if !bundle.is_owned_ready_workspace(work_path) {
+                return Err(DbError::InvalidArgument(format!(
+                    "refusing to retire path '{}' outside bundle workspace",
+                    work_path.display()
+                )));
+            }
+            if work_path.try_exists()? {
+                bundle.retire_workspace(work_path)?;
+            }
+        }
+        other => {
+            return Err(DbError::InvalidArgument(format!(
+                "unknown embedded bundle action '{other}'"
+            )));
+        }
     }
     Ok(())
 }
@@ -11586,13 +11803,18 @@ fn cmd_embedded_bundle(args: &[String]) -> Result<()> {
 fn cmd_embedded_session(args: &[String]) -> Result<()> {
     use trajectdb::storage::bundle::LockedBundle;
 
-    let [target, work_dir, control_dir] = args else {
-        return Err(DbError::InvalidArgument(
-            "usage: trajectdb embedded-session <target.tdb> <work_dir> <control_dir>".into(),
-        ));
+    let (target, external_work_dir, control_dir) = match args {
+        [target, control_dir] => (target.as_str(), None, control_dir.as_str()),
+        [target, work_dir, control_dir] => {
+            (target.as_str(), Some(work_dir.as_str()), control_dir.as_str())
+        }
+        _ => {
+            return Err(DbError::InvalidArgument(
+                "usage: trajectdb embedded-session <target.tdb> [<work_dir>] <control_dir>".into(),
+            ));
+        }
     };
     let target_path = Path::new(target);
-    let work_path = Path::new(work_dir);
     let ctrl_path = Path::new(control_dir);
     fs::create_dir_all(ctrl_path)?;
 
@@ -11604,21 +11826,55 @@ fn cmd_embedded_session(args: &[String]) -> Result<()> {
         Ok(())
     };
 
-    let bundle = match LockedBundle::acquire(target_path, None)
-        .and_then(|b| b.unpack_if_present(work_path).map(|()| b))
-    {
-        Ok(b) => {
-            write_res(0, "OK")?;
-            b
+    let (bundle, work_path, owns_workspace) = match external_work_dir {
+        Some(work_dir) => {
+            let work_path = PathBuf::from(work_dir);
+            let bundle = match LockedBundle::acquire(target_path, None)
+                .and_then(|b| b.unpack_if_present(&work_path).map(|()| b))
+            {
+                Ok(b) => {
+                    write_res(0, "OK")?;
+                    b
+                }
+                Err(e) => {
+                    let _ = write_res(0, &format!("ERR:{e}"));
+                    std::process::exit(1);
+                }
+            };
+            (bundle, work_path, false)
         }
-        Err(e) => {
-            let _ = write_res(0, &format!("ERR:{e}"));
-            std::process::exit(1);
+        None => {
+            let opened = LockedBundle::acquire(target_path, None).and_then(|b| {
+                let work = b.prepare_workspace()?;
+                let display = b.display_entry(&work);
+                let work_str = display
+                    .to_str()
+                    .ok_or_else(|| {
+                        DbError::Storage(format!(
+                            "prepared workspace path '{}' is not valid UTF-8",
+                            display.display()
+                        ))
+                    })?
+                    .to_owned();
+                Ok((b, work, work_str))
+            });
+            match opened {
+                Ok((b, work, work_str)) => {
+                    let encoded = JsonValue::String(work_str).to_canonical_string();
+                    write_res(0, &format!("OK:{encoded}"))?;
+                    (b, work, true)
+                }
+                Err(e) => {
+                    let _ = write_res(0, &format!("ERR:{e}"));
+                    std::process::exit(1);
+                }
+            }
         }
     };
 
     // Parent liveness watchdog: when parent closes stdin or crashes, exit immediately so the OS
-    // releases LockFileEx/flock on the bundle sidecar.
+    // releases LockFileEx/flock on the bundle sidecar while leaving any owned workspace in place
+    // for crash recovery on the next open.
     thread::spawn(|| {
         let mut stdin = io::stdin();
         let mut buf = [0u8; 64];
@@ -11638,7 +11894,7 @@ fn cmd_embedded_session(args: &[String]) -> Result<()> {
                 let _ = fs::remove_file(&req_path);
                 let cmd = cmd_raw.trim();
                 match cmd {
-                    "PACK" => match bundle.pack(work_path) {
+                    "PACK" => match bundle.pack(&work_path) {
                         Ok(_) => {
                             let _ = write_res(seq, "OK");
                         }
@@ -11647,11 +11903,24 @@ fn cmd_embedded_session(args: &[String]) -> Result<()> {
                         }
                     },
                     "CLOSE" => {
+                        let retire_res = if owns_workspace && work_path.exists() {
+                            bundle.retire_workspace(&work_path)
+                        } else {
+                            Ok(())
+                        };
                         // Release the lock before replying so a reopen right after
                         // `close()` returns never sees "already locked".
                         drop(bundle);
-                        let _ = write_res(seq, "OK");
-                        std::process::exit(0);
+                        match retire_res {
+                            Ok(()) => {
+                                let _ = write_res(seq, "OK");
+                                std::process::exit(0);
+                            }
+                            Err(e) => {
+                                let _ = write_res(seq, &format!("ERR:{e}"));
+                                std::process::exit(1);
+                            }
+                        }
                     }
                     other => {
                         let _ = write_res(seq, &format!("ERR:unknown session command '{other}'"));
@@ -13189,7 +13458,7 @@ mod tests {
         coord_cfg.workers = 2;
         coord_cfg.oidc_enabled = verifier.is_configured();
         coord_cfg.oidc_verifier = Some(Arc::clone(&verifier));
-        let hook = coordinator_oidc_apply_hook(Arc::clone(&verifier), None, None, None);
+        let hook = coordinator_oidc_apply_hook(Arc::clone(&verifier), None, None, None, false);
         coord_cfg.oidc_settings_apply = Some(Arc::clone(&hook));
         let coord = spawn_coordinator_with_config(ConsistentHashRing::new(16), coord_cfg)?;
         let (inner, _) = coord.clickhouse_tcp_handler_with_cancel();
@@ -13265,7 +13534,7 @@ mod tests {
         // `cmd_coordinator` sets this from the verifier it built from the saved record.
         coord_cfg.oidc_enabled = verifier.is_configured();
         coord_cfg.oidc_verifier = Some(Arc::clone(&verifier));
-        let hook = coordinator_oidc_apply_hook(Arc::clone(&verifier), None, None, None);
+        let hook = coordinator_oidc_apply_hook(Arc::clone(&verifier), None, None, None, false);
         coord_cfg.oidc_settings_apply = Some(Arc::clone(&hook));
         let coord = spawn_coordinator_with_config(ConsistentHashRing::new(16), coord_cfg)?;
         let (inner, _) = coord.clickhouse_tcp_handler_with_cancel();
@@ -14087,14 +14356,52 @@ mod tests {
             );
         }
 
-        // Positive controls: valid commented SELECTs with '$' or 'SET ROLE' literals
-        // must NOT be rejected by the coordinator SET guard.
+        // After a refused role change on `c`, subsequent statements on the same session
+        // are locked (SQLSTATE 42501) and never forwarded.
+        let before = queries_run.load(Ordering::Acquire);
+        for sql in [
+            "DELETE FROM spans WHERE project_id = 'globex'",
+            "SELECT 1",
+            "SET application_name = 'bi'",
+        ] {
+            let frames = pg_simple_query(&mut c, sql);
+            let error = frames
+                .iter()
+                .find(|(t, _)| *t == b'E')
+                .map(|(_, p)| String::from_utf8_lossy(p).into_owned())
+                .unwrap_or_else(|| panic!("expected locked-session ErrorResponse for {sql:?}"));
+            assert!(error.contains("C42501"), "{sql:?}: {error}");
+            assert!(
+                !frames
+                    .iter()
+                    .any(|(t, p)| *t == b'C' && p.starts_with(b"SET")),
+                "{sql:?}: acknowledged on locked session"
+            );
+            assert_eq!(
+                queries_run.load(Ordering::Acquire),
+                before,
+                "{sql:?}: forwarded on locked session"
+            );
+        }
+        drop(c);
+
+        // Positive controls on a clean session: valid commented SELECTs with '$' or 'SET ROLE'
+        // literals, allowlisted driver settings, and ordinary queries continue to work.
+        let mut fresh = TcpStream::connect(&handle.addr).unwrap();
+        fresh.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        pg_send_startup(&mut fresh, "admin");
+        loop {
+            let (t, _) = pg_read_frame(&mut fresh).unwrap();
+            if t == b'Z' {
+                break;
+            }
+        }
         for sql in [
             "/* report */ SELECT '$100'",
             "-- note\nSELECT 'SET ROLE'",
         ] {
             let before = queries_run.load(Ordering::Acquire);
-            let frames = pg_simple_query(&mut c, sql);
+            let frames = pg_simple_query(&mut fresh, sql);
             assert!(
                 !frames.iter().any(|(t, _)| *t == b'E'),
                 "{sql:?}: valid commented SELECT rejected: {frames:?}"
@@ -14106,13 +14413,25 @@ mod tests {
             );
         }
 
-        // Positive controls: an allowlisted driver setting is acknowledged
-        // locally, and an ordinary query is forwarded.
-        let frames = pg_simple_query(&mut c, "SET application_name = 'bi'");
+        // Non-role unsupported SET statements are refused without locking the session.
+        let before = queries_run.load(Ordering::Acquire);
+        let frames = pg_simple_query(
+            &mut fresh,
+            "SET GEO RESIDENCY POLICY 'acme' REGION 'eu-west-1'",
+        );
+        let err = frames
+            .iter()
+            .find(|(t, _)| *t == b'E')
+            .map(|(_, p)| String::from_utf8_lossy(p).into_owned())
+            .expect("expected 0A000 for SET GEO RESIDENCY POLICY");
+        assert!(err.contains("C0A000"), "{err}");
+        assert_eq!(queries_run.load(Ordering::Acquire), before);
+
+        let frames = pg_simple_query(&mut fresh, "SET application_name = 'bi'");
         assert!(frames.iter().any(|(t, p)| *t == b'C' && p.starts_with(b"SET")));
         assert!(!frames.iter().any(|(t, _)| *t == b'E'));
         let before = queries_run.load(Ordering::Acquire);
-        let frames = pg_simple_query(&mut c, "SELECT 1");
+        let frames = pg_simple_query(&mut fresh, "SELECT 1");
         assert!(!frames.iter().any(|(t, _)| *t == b'E'));
         assert_eq!(queries_run.load(Ordering::Acquire), before + 1);
 
@@ -14275,11 +14594,11 @@ mod tests {
         }
     }
 
-    /// PostgreSQL answers a failed SET ROLE with ErrorResponse then ReadyForQuery and keeps the
-    /// session. The coordinator refuses role changes with 0A000 the same way: the connection
-    /// stays open, nothing is forwarded, and the next query runs as the login principal.
+    /// The coordinator refuses role and session-authorization changes with 0A000, forwards
+    /// nothing, and locks the session against further queries (42501) until reconnect. A fresh
+    /// connection still authenticates and runs as its login principal.
     #[test]
-    fn test_coordinator_pgwire_refused_role_change_keeps_session_as_login_principal() {
+    fn test_coordinator_pgwire_refused_role_change_locks_session_until_reconnect() {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let handler: Arc<dyn ClickHouseTcpHandler> = Arc::new(PrincipalRecordingPgHandler {
             seen: Arc::clone(&seen),
@@ -14293,24 +14612,28 @@ mod tests {
             1 << 20,
         )
         .expect("spawn coordinator pgwire");
-        let mut c = TcpStream::connect(&handle.addr).unwrap();
-        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        pg_send_startup(&mut c, "reader");
-        let (tag, payload) = pg_read_frame(&mut c).unwrap();
-        assert_eq!(tag, b'R');
-        assert_eq!(payload, 3u32.to_be_bytes(), "expected a password challenge");
-        let pw = b"reader-login-key\0";
-        let mut pmsg = vec![b'p'];
-        pmsg.extend_from_slice(&((pw.len() + 4) as u32).to_be_bytes());
-        pmsg.extend_from_slice(pw);
-        c.write_all(&pmsg).unwrap();
-        loop {
-            let (t, p) = pg_read_frame(&mut c).unwrap();
-            assert_ne!(t, b'E', "login failed: {}", String::from_utf8_lossy(&p));
-            if t == b'Z' {
-                break;
+
+        let connect_reader = || -> TcpStream {
+            let mut c = TcpStream::connect(&handle.addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            pg_send_startup(&mut c, "reader");
+            let (tag, payload) = pg_read_frame(&mut c).unwrap();
+            assert_eq!(tag, b'R');
+            assert_eq!(payload, 3u32.to_be_bytes(), "expected a password challenge");
+            let pw = b"reader-login-key\0";
+            let mut pmsg = vec![b'p'];
+            pmsg.extend_from_slice(&((pw.len() + 4) as u32).to_be_bytes());
+            pmsg.extend_from_slice(pw);
+            c.write_all(&pmsg).unwrap();
+            loop {
+                let (t, p) = pg_read_frame(&mut c).unwrap();
+                assert_ne!(t, b'E', "login failed: {}", String::from_utf8_lossy(&p));
+                if t == b'Z' {
+                    break;
+                }
             }
-        }
+            c
+        };
 
         let login: SeenPrincipal = ("api_key:reader".into(), Some("reader".into()), false, false);
         for sql in [
@@ -14320,8 +14643,14 @@ mod tests {
             "SET SESSION ROLE admin",
             "SET LOCAL ROLE admin",
             "SET SESSION AUTHORIZATION admin",
+            "SET role = 'admin'",
+            "SET role TO 'admin'",
+            "EXPLAIN ANALYZE SET ROLE admin",
+            "\u{FEFF}SET ROLE admin",
             "RESET ROLE",
+            "RESET SESSION AUTHORIZATION",
         ] {
+            let mut c = connect_reader();
             let frames = pg_simple_query(&mut c, sql);
             assert_eq!(frames.len(), 2, "{sql:?}: {frames:?}");
             assert_eq!(frames[0].0, b'E', "{sql:?}: {frames:?}");
@@ -14330,14 +14659,335 @@ mod tests {
             assert_eq!(frames[1], (b'Z', b"I".to_vec()), "{sql:?}");
             assert!(seen.lock().unwrap().is_empty(), "{sql:?}: forwarded");
 
-            let frames = pg_simple_query(&mut c, "SELECT 1");
-            assert!(!frames.iter().any(|(t, _)| *t == b'E'), "{sql:?}: {frames:?}");
-            assert_eq!(frames.last(), Some(&(b'Z', b"I".to_vec())), "{sql:?}");
-            let recorded = seen.lock().unwrap().pop();
-            assert_eq!(recorded.as_ref(), Some(&login), "{sql:?}");
+            for followup in ["DELETE FROM spans WHERE project_id = 'globex'", "SELECT 1"] {
+                let frames = pg_simple_query(&mut c, followup);
+                assert_eq!(frames.len(), 2, "{sql:?} -> {followup:?}: {frames:?}");
+                assert_eq!(frames[0].0, b'E', "{sql:?} -> {followup:?}: {frames:?}");
+                let err = String::from_utf8_lossy(&frames[0].1).into_owned();
+                assert!(err.contains("C42501"), "{sql:?} -> {followup:?}: {err}");
+                assert_eq!(frames[1], (b'Z', b"I".to_vec()), "{sql:?} -> {followup:?}");
+                assert!(seen.lock().unwrap().is_empty(), "{sql:?} -> {followup:?}: forwarded");
+            }
         }
 
+        // Startup `options=-c role=...` is rejected during startup with SQLSTATE 0A000.
+        {
+            let mut c = TcpStream::connect(&handle.addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut body = Vec::new();
+            body.extend_from_slice(&196608u32.to_be_bytes());
+            for (k, v) in [
+                ("user", "reader"),
+                ("database", "trajectdb"),
+                ("options", "-c role=admin"),
+            ] {
+                body.extend_from_slice(k.as_bytes());
+                body.push(0);
+                body.extend_from_slice(v.as_bytes());
+                body.push(0);
+            }
+            body.push(0);
+            let mut pkt = ((body.len() + 4) as u32).to_be_bytes().to_vec();
+            pkt.extend_from_slice(&body);
+            c.write_all(&pkt).unwrap();
+            let (tag, payload) = pg_read_frame(&mut c).unwrap();
+            assert_eq!(tag, b'R');
+            assert_eq!(payload, 3u32.to_be_bytes());
+            let pw = b"reader-login-key\0";
+            let mut pmsg = vec![b'p'];
+            pmsg.extend_from_slice(&((pw.len() + 4) as u32).to_be_bytes());
+            pmsg.extend_from_slice(pw);
+            c.write_all(&pmsg).unwrap();
+            let (tag, payload) = pg_read_frame(&mut c).unwrap();
+            assert_eq!(tag, b'E');
+            let err = String::from_utf8_lossy(&payload);
+            assert!(err.contains("C0A000"), "startup role option: {err}");
+        }
+
+        // A fresh session that did not attempt a role change still runs as its login principal.
+        let mut clean = connect_reader();
+        let frames = pg_simple_query(&mut clean, "SELECT 1");
+        assert!(!frames.iter().any(|(t, _)| *t == b'E'), "{frames:?}");
+        assert_eq!(frames.last(), Some(&(b'Z', b"I".to_vec())));
+        let recorded = seen.lock().unwrap().pop();
+        assert_eq!(recorded.as_ref(), Some(&login));
+
         handle.stop();
+    }
+
+    /// End-to-end 2-shard + coordinator PGwire regression test:
+    /// After a refused `SET ROLE` (and each variant), a subsequent `DELETE` on the same
+    /// coordinator PGwire session fails without reaching the shards and leaves other projects'
+    /// spans intact, while a clean admin session retains normal query and delete behavior.
+    #[test]
+    fn test_coordinator_pgwire_set_role_refusal_blocks_same_session_delete_across_shards()
+    -> Result<()> {
+        const ADMIN_KEY: &str = "coord-pgwire-role-e2e-admin-key";
+        let dir = env::temp_dir().join(format!(
+            "trajectdb_coord_pgwire_set_role_e2e_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir)?;
+        let keys_path = dir.join("api_keys.txt");
+        fs::write(&keys_path, format!("admin:{ADMIN_KEY}\n"))?;
+        let cli_keys = vec![(Some("admin".to_string()), ADMIN_KEY.to_string())];
+
+        let mut shard_handles = Vec::new();
+        let mut ring = ConsistentHashRing::new(16);
+        for sid in 0..2u32 {
+            let mut shard_cfg = DbConfig::new(dir.join(format!("shard_{sid}")));
+            shard_cfg.api_keys = vec![ADMIN_KEY.to_string()];
+            let shard_db = TrajectDb::open(shard_cfg)?;
+            register_cli_api_key_roles(&shard_db, &cli_keys)?;
+            let shard_srv = trajectdb::server::http::spawn_server(shard_db, "127.0.0.1:0", 4)?;
+            ring.add_shard(sid, vec![format!("http://{}", shard_srv.addr)]);
+            shard_handles.push(shard_srv);
+        }
+
+        let coord_cfg = CoordinatorConfig::new("127.0.0.1:0").with_api_keys_file(&keys_path)?;
+        let coord = spawn_coordinator_with_config(ring, coord_cfg)?;
+        let pg_handler = coord.pgwire_sql_handler();
+        let pg_srv = spawn_coordinator_pgwire_server(
+            "127.0.0.1:0",
+            pg_handler,
+            None,
+            32,
+            true,
+        )?;
+
+        // Seed spans across three projects (acme=4, globex=3, initech=2) via the coordinator HTTP
+        // batch endpoint using the admin API key.
+        let now = now_unix_nanos();
+        let mut span_objs = Vec::new();
+        for (project, count) in [("acme", 4usize), ("globex", 3usize), ("initech", 2usize)] {
+            for idx in 0..count {
+                let s = Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    name: format!("{project}_span_{idx}"),
+                    start_ns: now + (idx as u64) * 1_000,
+                    end_ns: now + (idx as u64) * 1_000 + 500,
+                    attributes: BTreeMap::from([(
+                        "project_id".to_string(),
+                        JsonValue::String(project.to_string()),
+                    )]),
+                    ..Span::default()
+                };
+                span_objs.push(s.to_json());
+            }
+        }
+        let batch_body = JsonValue::Array(span_objs).to_canonical_string();
+        {
+            let mut http = TcpStream::connect(&coord.addr)?;
+            http.set_read_timeout(Some(Duration::from_secs(10)))?;
+            let req = format!(
+                "POST /api/v1/spans/batch HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nX-Api-Key: {ADMIN_KEY}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{batch_body}",
+                coord.addr,
+                batch_body.len()
+            );
+            http.write_all(req.as_bytes())?;
+            let mut resp = String::new();
+            http.read_to_string(&mut resp)?;
+            assert!(
+                resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.1 201"),
+                "coordinator batch ingest failed: {resp}"
+            );
+        }
+
+        let connect_admin = || -> TcpStream {
+            let mut c = TcpStream::connect(&pg_srv.addr).expect("connect coordinator pgwire");
+            c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            pg_send_startup(&mut c, "admin");
+            let (tag, payload) = pg_read_frame(&mut c).expect("password challenge");
+            assert_eq!(tag, b'R');
+            assert_eq!(payload, 3u32.to_be_bytes());
+            let mut pw = ADMIN_KEY.as_bytes().to_vec();
+            pw.push(0);
+            let mut pmsg = vec![b'p'];
+            pmsg.extend_from_slice(&((pw.len() + 4) as u32).to_be_bytes());
+            pmsg.extend_from_slice(&pw);
+            c.write_all(&pmsg).unwrap();
+            loop {
+                let (t, p) = pg_read_frame(&mut c).expect("startup response");
+                assert_ne!(t, b'E', "admin login failed: {}", String::from_utf8_lossy(&p));
+                if t == b'Z' {
+                    break;
+                }
+            }
+            c
+        };
+
+        let parse_project_counts = |frames: &[(u8, Vec<u8>)]| -> BTreeMap<String, usize> {
+            assert!(
+                !frames.iter().any(|(t, _)| *t == b'E'),
+                "query failed: {frames:?}"
+            );
+            let mut counts = BTreeMap::new();
+            for (tag, payload) in frames {
+                if *tag != b'D' {
+                    continue;
+                }
+                let ncols = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+                assert_eq!(ncols, 2);
+                let mut pos = 2usize;
+                let mut cols = Vec::with_capacity(2);
+                for _ in 0..2 {
+                    let len = i32::from_be_bytes([
+                        payload[pos],
+                        payload[pos + 1],
+                        payload[pos + 2],
+                        payload[pos + 3],
+                    ]) as usize;
+                    pos += 4;
+                    cols.push(String::from_utf8_lossy(&payload[pos..pos + len]).into_owned());
+                    pos += len;
+                }
+                let cnt: usize = cols[1].parse().expect("count integer");
+                counts.insert(cols[0].clone(), cnt);
+            }
+            counts
+        };
+
+        // Configure acme_reader role, SELECT grant, and project_id = 'acme' policy across shards.
+        {
+            let mut setup = connect_admin();
+            for ddl in [
+                "CREATE ROLE acme_reader API_KEY 'k-acme-reader-e2e'",
+                "GRANT SELECT ON spans TO acme_reader",
+                "CREATE POLICY p_acme ON spans FOR acme_reader USING (project_id = 'acme')",
+            ] {
+                let frames = pg_simple_query(&mut setup, ddl);
+                assert!(
+                    !frames.iter().any(|(t, _)| *t == b'E'),
+                    "{ddl}: {frames:?}"
+                );
+            }
+        }
+
+        // Verify SET ROLE and each variant is refused with 0A000 and blocks subsequent DELETE
+        // and SELECT on the same session, leaving all globex rows untouched across both shards.
+        for stmt in [
+            "SET ROLE acme_reader",
+            "SET LOCAL ROLE acme_reader",
+            "SET SESSION AUTHORIZATION acme_reader",
+            "set  role acme_reader",
+            "SET\tROLE acme_reader",
+            "EXPLAIN ANALYZE SET ROLE acme_reader",
+            "\u{FEFF}SET ROLE acme_reader",
+            "RESET ROLE",
+        ] {
+            let mut sess = connect_admin();
+            let frames = pg_simple_query(&mut sess, stmt);
+            let err = frames
+                .iter()
+                .find(|(t, _)| *t == b'E')
+                .map(|(_, p)| String::from_utf8_lossy(p).into_owned())
+                .unwrap_or_else(|| panic!("expected 0A000 ErrorResponse for {stmt:?}"));
+            assert!(err.contains("C0A000"), "{stmt:?}: {err}");
+            assert!(
+                !frames
+                    .iter()
+                    .any(|(t, p)| *t == b'C' && p.starts_with(b"SET")),
+                "{stmt:?}: unexpected SET CommandComplete"
+            );
+
+            // Same-session DELETE must fail and never execute on shards.
+            let del_frames = pg_simple_query(
+                &mut sess,
+                "DELETE FROM spans WHERE project_id = 'globex'",
+            );
+            let del_err = del_frames
+                .iter()
+                .find(|(t, _)| *t == b'E')
+                .map(|(_, p)| String::from_utf8_lossy(p).into_owned())
+                .unwrap_or_else(|| panic!("same-session DELETE must fail after {stmt:?}"));
+            assert!(del_err.contains("C42501"), "{stmt:?}: {del_err}");
+            assert!(
+                !del_frames.iter().any(|(t, _)| *t == b'C'),
+                "{stmt:?}: DELETE produced CommandComplete"
+            );
+
+            // Same-session SELECT must also fail on the locked session.
+            let sel_frames = pg_simple_query(
+                &mut sess,
+                "SELECT project_id, count() FROM spans GROUP BY project_id",
+            );
+            assert!(
+                sel_frames.iter().any(|(t, _)| *t == b'E'),
+                "{stmt:?}: same-session SELECT must fail on locked session"
+            );
+        }
+
+        // Fresh admin session still sees all original counts (globex=3 preserved).
+        {
+            let mut verify = connect_admin();
+            let frames = pg_simple_query(
+                &mut verify,
+                "SELECT project_id, count() FROM spans GROUP BY project_id",
+            );
+            let counts = parse_project_counts(&frames);
+            assert_eq!(counts.get("acme").copied(), Some(4));
+            assert_eq!(counts.get("globex").copied(), Some(3));
+            assert_eq!(counts.get("initech").copied(), Some(2));
+        }
+
+        // Positive controls: allowlisted driver settings succeed, non-role unsupported SET
+        // returns 0A000 without locking the session, and a clean admin session can DELETE initech.
+        {
+            let mut admin = connect_admin();
+            for drv in ["SET extra_float_digits = 3", "SET application_name = 'psql'"] {
+                let frames = pg_simple_query(&mut admin, drv);
+                assert!(
+                    !frames.iter().any(|(t, _)| *t == b'E'),
+                    "{drv}: {frames:?}"
+                );
+                assert!(
+                    frames
+                        .iter()
+                        .any(|(t, p)| *t == b'C' && p.starts_with(b"SET")),
+                    "{drv}: missing SET tag"
+                );
+            }
+            let geo_frames = pg_simple_query(
+                &mut admin,
+                "SET GEO RESIDENCY POLICY 'acme' REGION 'eu-west-1'",
+            );
+            let geo_err = geo_frames
+                .iter()
+                .find(|(t, _)| *t == b'E')
+                .map(|(_, p)| String::from_utf8_lossy(p).into_owned())
+                .expect("expected 0A000 for SET GEO RESIDENCY POLICY");
+            assert!(geo_err.contains("C0A000"), "{geo_err}");
+
+            let del_frames = pg_simple_query(
+                &mut admin,
+                "DELETE FROM spans WHERE project_id = 'initech'",
+            );
+            assert!(
+                !del_frames.iter().any(|(t, _)| *t == b'E'),
+                "clean admin DELETE failed: {del_frames:?}"
+            );
+        }
+
+        {
+            let mut verify = connect_admin();
+            let frames = pg_simple_query(
+                &mut verify,
+                "SELECT project_id, count() FROM spans GROUP BY project_id",
+            );
+            let counts = parse_project_counts(&frames);
+            assert_eq!(counts.get("acme").copied(), Some(4));
+            assert_eq!(counts.get("globex").copied(), Some(3));
+            assert_eq!(counts.get("initech").copied(), None);
+        }
+
+        pg_srv.stop();
+        coord.stop();
+        for s in shard_handles {
+            s.stop();
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]
@@ -14707,5 +15357,74 @@ mod tests {
             .expect("non-AWS S3-compatible endpoint must pass");
         validate_s3_endpoint_region("s3.amazonaws.com", "eu-west-1")
             .expect("global s3.amazonaws.com endpoint has no region label and must pass");
+    }
+
+    #[test]
+    fn test_detect_reader_stateless_s3_auto_and_explicit() {
+        use trajectdb::storage::object_store::{InMemoryObjectStore, ObjectStore};
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let prefix = "cluster-v3/shard-0";
+
+        // Empty prefix defaults to classic unless explicitly flagged.
+        assert!(!detect_reader_stateless_s3(&store, prefix, None, false));
+        assert!(detect_reader_stateless_s3(&store, prefix, None, true));
+
+        // Stateless CURRENT marker triggers auto-detection.
+        store
+            .put("cluster-v3/shard-0/stateless_manifests/CURRENT", b"1")
+            .unwrap();
+        assert!(detect_reader_stateless_s3(&store, prefix, None, false));
+
+        // Stateless compacted prefix without CURRENT or v1 still triggers auto-detection via list.
+        let store2: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let v5_key = trajectdb::storage::stateless_ingest::stateless_manifest_key(prefix, 5);
+        store2.put(&v5_key, b"{}").unwrap();
+        assert!(detect_reader_stateless_s3(&store2, prefix, None, false));
+
+        // Classic manifest takes precedence when auto-detecting.
+        let store3: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let cat = trajectdb::storage::compactor::ManifestCatalog::new(Arc::clone(&store3), prefix);
+        let manifest = trajectdb::storage::compactor::ObjectStoreManifest {
+            epoch: 1,
+            parent_epoch: 0,
+            raft_checkpoint: None,
+            flushed_lsn: 1,
+            next_segment_id: 1,
+            created_ns: 1,
+            writer_id: "writer-0".into(),
+            owner_id: None,
+            commit_nonce: "nonce-1".into(),
+            segments: Vec::new(),
+            segment_list_refs: Vec::new(),
+            eval_ssts: Vec::new(),
+            retired_segments: Vec::new(),
+            catalog_v3_root_key: None,
+            custom_tables_manifest_key: None,
+            span_dedup_needed: None,
+        };
+        assert!(cat.try_commit(&manifest).unwrap());
+        assert!(!detect_reader_stateless_s3(&store3, prefix, None, false));
+        assert!(detect_reader_stateless_s3(&store3, prefix, None, true));
+    }
+
+    #[test]
+    fn resolve_serve_multi_raft_keeps_single_group_false_even_when_node_id_reused() {
+        let spec = "0=1@http://a|a:7200+2@http://b|b:7200,1=1@http://c|c:7200+2@http://d|d:7200";
+        let (peers, shared_db) =
+            resolve_serve_multi_raft_peers_and_shared_db(None, Some(spec), 0, 1).unwrap();
+        assert!(!shared_db, "serve attaches one group and must not enable shared-DB mode");
+        assert_eq!(peers.get(&2).map(String::as_str), Some("b:7200"));
+        assert!(!peers.contains_key(&1));
+    }
+
+    #[test]
+    fn resolve_serve_multi_raft_ignores_invalid_shards_spec_when_peers_given() {
+        let bad_shards = "0=1@http://a|a:7200,0=2@http://b|b:7200";
+        let (peers, shared_db) =
+            resolve_serve_multi_raft_peers_and_shared_db(Some("2=b:7200"), Some(bad_shards), 0, 1)
+                .unwrap();
+        assert!(!shared_db);
+        assert_eq!(peers.get(&2).map(String::as_str), Some("b:7200"));
     }
 }

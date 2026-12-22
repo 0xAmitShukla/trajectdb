@@ -428,6 +428,7 @@ impl RateLimiter {
 #[derive(Clone, Default)]
 pub struct HttpSecurityPolicy {
     pub cors_allow_origins: Vec<String>,
+    pub allowed_hosts: Vec<String>,
     pub serving_port: Option<u16>,
     pub use_tls: bool,
     /// True when the HTTP listener enforces mutual TLS (`--tls-client-ca`) client certificate verification.
@@ -445,6 +446,7 @@ impl std::fmt::Debug for HttpSecurityPolicy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HttpSecurityPolicy")
             .field("cors_allow_origins", &self.cors_allow_origins)
+            .field("allowed_hosts", &self.allowed_hosts)
             .field("serving_port", &self.serving_port)
             .field("use_tls", &self.use_tls)
             .field("require_client_auth", &self.require_client_auth)
@@ -642,25 +644,118 @@ fn detect_host_memory_bytes() -> u64 {
 
 /// Parse a cgroup memory limit file: v2 `memory.max` (`max` means no limit) or v1
 /// `memory.limit_in_bytes`. `None` for no limit, `0` or an unparsable value.
+#[cfg(any(target_os = "linux", test))]
 fn parse_cgroup_memory_limit(text: &str) -> Option<u64> {
     text.trim().parse::<u64>().ok().filter(|&bytes| bytes > 0)
 }
 
-/// The container memory limit from cgroup v2 `memory.max`, else cgroup v1
-/// `memory.limit_in_bytes` (Linux only; `None` elsewhere or when unlimited).
-fn detect_cgroup_memory_limit() -> Option<u64> {
-    let paths: &[&str] = if cfg!(target_os = "linux") {
-        &[
-            "/sys/fs/cgroup/memory.max",
-            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
-        ]
-    } else {
-        &[]
+/// Extract relative cgroup paths for unified cgroup v2 (`0::/path`) and cgroup v1 `memory`
+/// controller (`N:...,memory,...:/path`) from `/proc/self/cgroup` content.
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_self_cgroup(text: &str) -> (Option<String>, Option<String>) {
+    let mut v2_rel: Option<String> = None;
+    let mut v1_mem_rel: Option<String> = None;
+    for line in text.lines() {
+        let mut parts = line.splitn(3, ':');
+        let (Some(hierarchy), Some(controllers), Some(raw_path)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let rel = raw_path.trim().trim_start_matches('/').to_string();
+        if hierarchy == "0" && controllers.is_empty() {
+            v2_rel = Some(rel);
+        } else if controllers.split(',').any(|c| c == "memory") {
+            v1_mem_rel = Some(rel);
+        }
+    }
+    (v2_rel, v1_mem_rel)
+}
+
+/// Join only normal path components of `rel` onto `root`, rejecting `..` or absolute escapes.
+#[cfg(any(target_os = "linux", test))]
+fn safe_join_cgroup_rel(root: &std::path::Path, rel: &str) -> Option<std::path::PathBuf> {
+    let mut out = root.to_path_buf();
+    for comp in std::path::Path::new(rel).components() {
+        match comp {
+            std::path::Component::Normal(part) => out.push(part),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Walk a cgroup directory hierarchy from `root/<rel>` up to `root`, reading `file_name` at each
+/// level and returning the tightest (minimum) positive byte limit found.
+#[cfg(any(target_os = "linux", test))]
+fn collect_cgroup_hierarchy_min_limit(
+    root: &std::path::Path,
+    rel_path: Option<&str>,
+    file_name: &str,
+) -> Option<u64> {
+    let mut min_limit: Option<u64> = None;
+    let mut check_dir = |dir: &std::path::Path| {
+        if let Ok(text) = std::fs::read_to_string(dir.join(file_name))
+            && let Some(bytes) = parse_cgroup_memory_limit(&text)
+        {
+            min_limit = Some(min_limit.map_or(bytes, |prev| prev.min(bytes)));
+        }
     };
-    paths
-        .iter()
-        .find_map(|path| std::fs::read_to_string(path).ok())
-        .and_then(|text| parse_cgroup_memory_limit(&text))
+    check_dir(root);
+    if let Some(rel) = rel_path.filter(|r| !r.is_empty())
+        && let Some(mut cur) = safe_join_cgroup_rel(root, rel)
+    {
+        while cur.starts_with(root) && cur != root {
+            check_dir(&cur);
+            if !cur.pop() {
+                break;
+            }
+        }
+    }
+    min_limit
+}
+
+/// Resolve the tightest effective container memory limit from cgroup v2 (`memory.max`) and
+/// cgroup v1 (`memory.limit_in_bytes`) trees, walking nested cgroup hierarchies reported by
+/// `/proc/self/cgroup` so hybrid hosts and non-cgroup-namespaced pods still honor their cap.
+#[cfg(any(target_os = "linux", test))]
+fn cgroup_memory_limit_from_roots(
+    v2_root: &std::path::Path,
+    v1_mem_root: &std::path::Path,
+    proc_cgroup_text: Option<&str>,
+) -> Option<u64> {
+    let (v2_rel, v1_rel) = proc_cgroup_text
+        .map(parse_proc_self_cgroup)
+        .unwrap_or((None, None));
+    let v2 = collect_cgroup_hierarchy_min_limit(v2_root, v2_rel.as_deref(), "memory.max");
+    let v1 =
+        collect_cgroup_hierarchy_min_limit(v1_mem_root, v1_rel.as_deref(), "memory.limit_in_bytes");
+    match (v2, v1) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// The container memory limit from cgroup v2 `memory.max` and cgroup v1
+/// `memory.limit_in_bytes`, walking `/proc/self/cgroup` ancestors (Linux only; `None` elsewhere
+/// or when unlimited).
+fn detect_cgroup_memory_limit() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let proc_cgroup = std::fs::read_to_string("/proc/self/cgroup").ok();
+        cgroup_memory_limit_from_roots(
+            std::path::Path::new("/sys/fs/cgroup"),
+            std::path::Path::new("/sys/fs/cgroup/memory"),
+            proc_cgroup.as_deref(),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 /// Memory the HTTP admission defaults are sized from: host `MemTotal`, or a quarter of the
@@ -683,7 +778,7 @@ const QUEUED_ITEM_BUFFER_BYTES: u64 = 16 * 1024;
 /// socket, with its budget permit, and a read buffer, so the queue depth is a descriptor and
 /// memory bound (queue wait time is bounded separately, by the admission deadlines). Below a
 /// limit of about 1,280 descriptors the serving share is the lower of the two descriptor bounds.
-/// Connections default to RAM / 64 KiB clamped to `4096..=65536`, capped at 3/4 of the open-file
+/// Connections default to RAM / 64 KiB clamped to `64..=65536`, capped at 3/4 of the open-file
 /// limit, so the rest of the descriptors stay free for files, the WAL and the other listeners.
 /// Overrides are raised to at least `16` / `64`.
 fn http_admission_limits(
@@ -694,7 +789,7 @@ fn http_admission_limits(
 ) -> (usize, usize) {
     let fd_cap = nofile_limit.saturating_mul(3) / 4;
     let (fd_serving_share, _) = super::FdBudget::shares_for(nofile_limit);
-    let mem_conns = (mem_bytes / (64 * 1024)).clamp(4_096, 65_536) as usize;
+    let mem_conns = (mem_bytes / (64 * 1024)).clamp(64, 65_536) as usize;
     let mem_queue_cap =
         usize::try_from(mem_bytes / QUEUED_ITEM_BUFFER_BYTES).unwrap_or(usize::MAX);
     let default_queue = ((mem_bytes / (128 * 1024)).clamp(4_096, 32_768) as usize)
@@ -2255,6 +2350,7 @@ fn spawn_with_groups(
             .iter()
             .filter_map(|o| validate_explicit_cors_origin(o).ok())
             .collect(),
+        allowed_hosts: cfg.allowed_hosts.clone(),
         serving_port: Some(local_sock.port()),
         use_tls: cfg.tls.is_some(),
         require_client_auth: cfg.tls.as_ref().is_some_and(|t| t.require_client_auth),
@@ -4659,9 +4755,12 @@ fn handle_request_auth_then_decompress(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    if let Some(err_resp) =
-        crate::server::routes::enforce_internal_dremel_auth(req, &principal, policy)
-    {
+    if let Some(err_resp) = crate::server::routes::enforce_internal_dremel_auth_with_db(
+        Some(target_db),
+        req,
+        &principal,
+        policy,
+    ) {
         return err_resp;
     }
     if crate::server::routes::is_public_probe_or_ui_request(req) {
@@ -4709,10 +4808,14 @@ pub fn db_ready_extra_fields(db: &TrajectDb) -> String {
 }
 
 /// Why `db` should report `/readyz` not ready, besides draining and startup: a degraded audit
-/// ledger, or saved OIDC settings that have kept failing to reload on a read-only node.
+/// ledger, missing/truncated referenced span chunk files, or saved OIDC settings that have kept
+/// failing to reload on a read-only node.
 pub fn db_not_ready_reason(db: &TrajectDb) -> Option<String> {
     if let Some(problem) = db.audit_logger().checkpoint_problem() {
         return Some(format!("audit ledger degraded: {problem}"));
+    }
+    if let Some(chunk_err) = db.span_chunks_not_ready_reason() {
+        return Some(chunk_err);
     }
     db.oidc_settings_reload_degraded().then(|| {
         "saved OIDC settings could not be reloaded; the settings in force are kept".to_string()
@@ -4838,7 +4941,11 @@ fn dispatch_reader_request_auth_then_decompress<T>(
 
     if let Some((id, db, checkpoint)) = selected {
         let response = handle_request_auth_then_decompress(db, req, policy);
-        if !(200..300).contains(&response.status) {
+        // Stamp shard ownership and Multi-Raft checkpoint freshness headers on 2xx replies and on
+        // mounted-shard application 400/404 replies (excluding auth 401/403 and 5xx) so a
+        // coordinator enforcing `readers_only` + `reader_max_staleness_ms` can verify freshness
+        // before propagating an application 400/404.
+        if !((200..300).contains(&response.status) || matches!(response.status, 400 | 404)) {
             return response;
         }
         if let Some(cp) = checkpoint {
@@ -5079,9 +5186,9 @@ fn serve_single_http_request(
                     &crate::cluster::multi_raft::apply_halted_readiness_message(db),
                 )
             } else if req.path == "/readyz"
-                && let Some(problem) = db.audit_logger().checkpoint_problem()
+                && let Some(reason) = db_not_ready_reason(db)
             {
-                HttpResponse::error_json(503, &format!("not ready: audit ledger degraded: {problem}"))
+                HttpResponse::error_json(503, &format!("not ready: {reason}"))
             } else if req.path == "/readyz"
                 && let Some(reason) = db.write_fault_reason()
             {
@@ -5364,23 +5471,44 @@ pub(crate) fn is_explicitly_allowed_cors_origin_with_policy(
     false
 }
 
-fn is_explicitly_allowed_host(host_hdr: &str) -> bool {
+fn host_matches_allowlist_entry(req_host: &str, req_port: Option<u16>, entry: &str) -> bool {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() || trimmed == "*" || trimmed.contains(['\r', '\n']) {
+        return false;
+    }
+    let Some((allowed_host, allowed_port)) = parse_host_header(trimmed) else {
+        return false;
+    };
+    allowed_host == req_host && (allowed_port.is_none() || allowed_port == req_port)
+}
+
+fn is_explicitly_allowed_host_with_policy(host_hdr: &str, policy: &HttpSecurityPolicy) -> bool {
     let host = host_hdr.trim();
     if host.is_empty() || host.contains(['\r', '\n']) {
         return false;
     }
+    let Some((req_host, req_port)) = parse_host_header(host) else {
+        return false;
+    };
+    if policy
+        .allowed_hosts
+        .iter()
+        .any(|entry| host_matches_allowlist_entry(&req_host, req_port, entry))
+    {
+        return true;
+    }
     if let Ok(allowlist) = std::env::var("TRAJECTDB_ALLOWED_HOSTS") {
-        for entry in allowlist
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "*")
-        {
-            if !entry.contains(['\r', '\n']) && entry.eq_ignore_ascii_case(host) {
+        for entry in allowlist.split(',') {
+            if host_matches_allowlist_entry(&req_host, req_port, entry) {
                 return true;
             }
         }
     }
     false
+}
+
+fn is_explicitly_allowed_host(host_hdr: &str) -> bool {
+    is_explicitly_allowed_host_with_policy(host_hdr, &HttpSecurityPolicy::default())
 }
 
 fn is_same_origin_with_host(origin: &str, host_hdr: &str) -> bool {
@@ -5484,14 +5612,18 @@ pub(crate) fn check_cross_site_request_with_policy(
 ) -> std::result::Result<(), String> {
     let host_opt = req.headers.get("host").map(String::as_str);
 
-    // 1. DNS-rebinding protection in unauthenticated loopback mode: reject foreign `Host` headers
-    //    on all routes except K8s health/metrics probes unless allowlisted via `TRAJECTDB_ALLOWED_HOSTS`.
-    if !requires_auth
+    // 1. Host header validation in unauthenticated mode: reject non-loopback `Host` headers
+    //    on all routes except K8s health/metrics probes unless peer-authenticated (API key/OIDC,
+    //    mutual TLS client certificate, or verified internal cluster peer token) or explicitly
+    //    allowlisted via `--allowed-hosts` / `TRAJECTDB_ALLOWED_HOSTS`.
+    let is_peer_authenticated =
+        requires_auth || policy.require_client_auth || internal_dremel_peer_authenticated(req, policy);
+    if !is_peer_authenticated
         && !is_health_or_metrics_probe
         && let Some(host) = host_opt
         && !host.trim().is_empty()
         && !is_loopback_host(host)
-        && !is_explicitly_allowed_host(host)
+        && !is_explicitly_allowed_host_with_policy(host, policy)
     {
         return Err(
             "forbidden: non-loopback Host header rejected in unauthenticated loopback mode"
@@ -6155,11 +6287,14 @@ fn parse_and_validate_content_encodings(
     }
     // Validate every encoding token upfront so unknown encodings ALWAYS return 415 (even on empty bodies!)
     for enc in &encodings {
-        if !matches!(enc.as_str(), "identity" | "gzip" | "x-gzip" | "deflate" | "zstd") {
+        if !matches!(
+            enc.as_str(),
+            "identity" | "gzip" | "x-gzip" | "deflate" | "zstd" | "lz4"
+        ) {
             return Err((
                 415,
                 format!(
-                    "unsupported Content-Encoding '{enc}'; supported encodings: gzip, deflate, zstd, identity"
+                    "unsupported Content-Encoding '{enc}'; supported encodings: gzip, deflate, zstd, lz4, identity"
                 ),
             ));
         }
@@ -6237,10 +6372,187 @@ pub(crate) fn decompress_http_request_body_owned(
                     .map_err(|e| (400, format!("failed to configure zstd window limit: {e}")))?;
                 read_decompressed_bounded(dec, &mut remaining_budget, max_bytes)?
             }
+            "lz4" => decompress_http_lz4_frames_bounded(&cur, &mut remaining_budget, max_bytes)?,
             _ => unreachable!("validated above"),
         };
     }
     Ok(cur)
+}
+
+/// Bounds-checked standard LZ4 Frame Format (`0x184D2204`) HTTP `Content-Encoding: lz4`
+/// decompressor (used by `clickhouse-connect` and other ClickHouse HTTP clients). Supports single
+/// and concatenated frames, independent and dependent blocks, and enforces the cumulative
+/// `remaining_budget` / `max_bytes` zip-bomb limit (returning 413 on overflow, 400 on corruption).
+fn decompress_http_lz4_frames_bounded(
+    src: &[u8],
+    remaining_budget: &mut usize,
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, (u16, String)> {
+    const LZ4_MAGIC: [u8; 4] = [0x04, 0x22, 0x4D, 0x18];
+    let too_large = || {
+        (
+            413u16,
+            format!(
+                "decompressed HTTP request body exceeds {} MiB limit",
+                max_bytes / (1024 * 1024)
+            ),
+        )
+    };
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    while pos < src.len() {
+        if pos + 7 > src.len() || src[pos..pos + 4] != LZ4_MAGIC {
+            return Err((400, "corrupt lz4 HTTP request body: invalid LZ4 frame magic".into()));
+        }
+        let flg = src[pos + 4];
+        let version = (flg >> 6) & 0x03;
+        if version != 1 {
+            return Err((
+                400,
+                format!("corrupt lz4 HTTP request body: unsupported LZ4 frame version {version}"),
+            ));
+        }
+        if (flg & 0x02) != 0 {
+            return Err((400, "corrupt lz4 HTTP request body: reserved FLG bit set".into()));
+        }
+        let has_block_checksum = (flg & 0x10) != 0;
+        let has_content_size = (flg & 0x08) != 0;
+        let has_content_checksum = (flg & 0x04) != 0;
+        let has_dict_id = (flg & 0x01) != 0;
+        pos += 6; // magic(4) + FLG(1) + BD(1)
+        if has_content_size {
+            if pos + 8 > src.len() {
+                return Err((400, "corrupt lz4 HTTP request body: truncated content size".into()));
+            }
+            let csize = u64::from_le_bytes(src[pos..pos + 8].try_into().unwrap());
+            if csize > *remaining_budget as u64 {
+                return Err(too_large());
+            }
+            pos += 8;
+        }
+        if has_dict_id {
+            if pos + 4 > src.len() {
+                return Err((400, "corrupt lz4 HTTP request body: truncated dict id".into()));
+            }
+            pos += 4;
+        }
+        if pos >= src.len() {
+            return Err((400, "corrupt lz4 HTTP request body: missing header checksum".into()));
+        }
+        pos += 1; // HC byte
+
+        loop {
+            if pos + 4 > src.len() {
+                return Err((400, "corrupt lz4 HTTP request body: truncated block header".into()));
+            }
+            let raw_blk = u32::from_le_bytes(src[pos..pos + 4].try_into().unwrap());
+            pos += 4;
+            if raw_blk == 0 {
+                if has_content_checksum {
+                    if pos + 4 > src.len() {
+                        return Err((
+                            400,
+                            "corrupt lz4 HTTP request body: truncated content checksum".into(),
+                        ));
+                    }
+                    pos += 4;
+                }
+                break;
+            }
+            let uncompressed = (raw_blk & 0x8000_0000) != 0;
+            let blk_len = (raw_blk & 0x7FFF_FFFF) as usize;
+            if pos.checked_add(blk_len).is_none_or(|e| e > src.len()) {
+                return Err((400, "corrupt lz4 HTTP request body: truncated block payload".into()));
+            }
+            let blk = &src[pos..pos + blk_len];
+            pos += blk_len;
+            if has_block_checksum {
+                if pos + 4 > src.len() {
+                    return Err((
+                        400,
+                        "corrupt lz4 HTTP request body: truncated block checksum".into(),
+                    ));
+                }
+                pos += 4;
+            }
+            let before = out.len();
+            if uncompressed {
+                if blk.len() > *remaining_budget {
+                    return Err(too_large());
+                }
+                out.extend_from_slice(blk);
+            } else {
+                let cap_total = before.saturating_add(*remaining_budget);
+                let mut bp = 0usize;
+                while bp < blk.len() {
+                    let token = blk[bp];
+                    bp += 1;
+                    let mut lit_len = (token >> 4) as usize;
+                    if lit_len == 15 {
+                        loop {
+                            let b = *blk.get(bp).ok_or_else(|| {
+                                (400u16, "corrupt lz4 HTTP request body: truncated literal length".into())
+                            })?;
+                            bp += 1;
+                            lit_len = lit_len.saturating_add(b as usize);
+                            if lit_len > cap_total {
+                                return Err(too_large());
+                            }
+                            if b != 255 {
+                                break;
+                            }
+                        }
+                    }
+                    if bp.checked_add(lit_len).is_none_or(|e| e > blk.len()) {
+                        return Err((400, "corrupt lz4 HTTP request body: truncated literals".into()));
+                    }
+                    if out.len().saturating_add(lit_len) > cap_total {
+                        return Err(too_large());
+                    }
+                    out.extend_from_slice(&blk[bp..bp + lit_len]);
+                    bp += lit_len;
+                    if bp >= blk.len() {
+                        break;
+                    }
+                    if bp + 2 > blk.len() {
+                        return Err((400, "corrupt lz4 HTTP request body: truncated match offset".into()));
+                    }
+                    let offset = u16::from_le_bytes([blk[bp], blk[bp + 1]]) as usize;
+                    bp += 2;
+                    if offset == 0 || offset > out.len() {
+                        return Err((400, "corrupt lz4 HTTP request body: invalid match offset".into()));
+                    }
+                    let mut match_len = ((token & 0x0F) as usize) + 4;
+                    if (token & 0x0F) == 15 {
+                        loop {
+                            let b = *blk.get(bp).ok_or_else(|| {
+                                (400u16, "corrupt lz4 HTTP request body: truncated match length".into())
+                            })?;
+                            bp += 1;
+                            match_len = match_len.saturating_add(b as usize);
+                            if match_len > cap_total {
+                                return Err(too_large());
+                            }
+                            if b != 255 {
+                                break;
+                            }
+                        }
+                    }
+                    if out.len().saturating_add(match_len) > cap_total {
+                        return Err(too_large());
+                    }
+                    let start_idx = out.len() - offset;
+                    for j in 0..match_len {
+                        let byte = out[start_idx + j];
+                        out.push(byte);
+                    }
+                }
+            }
+            let produced = out.len() - before;
+            *remaining_budget = remaining_budget.saturating_sub(produced);
+        }
+    }
+    Ok(out)
 }
 
 /// Borrowed wrapper for direct in-process `handle_request` callers (validates header tokens before cloning).
@@ -6359,9 +6671,129 @@ fn is_already_compressed_or_sse_content_type(ct: &str) -> bool {
         || base.starts_with("video/")
 }
 
+/// Text-like chunked bodies (ClickHouse TSV/CSV/NDJSON/JSON and `Native` blocks, REST SQL JSON)
+/// that keep `Accept-Encoding` compression while they stream. Arrow IPC, Parquet and SSE bodies
+/// are left as they were.
+fn is_compressible_stream_content_type(ct: &str) -> bool {
+    let base = ct.split(';').next().unwrap_or(ct).trim().to_ascii_lowercase();
+    (base.starts_with("text/") && base != "text/event-stream")
+        || base == "application/json"
+        || base == "application/x-ndjson"
+        || base == "application/octet-stream"
+}
+
+enum StreamEncoder {
+    Gzip(flate2::write::GzEncoder<Vec<u8>>),
+    Zstd(zstd::stream::write::Encoder<'static, Vec<u8>>),
+}
+
+/// Incrementally compresses a chunked response. Every input chunk is sync-flushed, so the
+/// client can decode each emitted chunk as soon as it arrives and memory stays one chunk wide.
+struct CompressedChunkStream {
+    inner: ChunkStream,
+    enc: Option<StreamEncoder>,
+}
+
+impl Iterator for CompressedChunkStream {
+    type Item = Result<Vec<u8>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            self.enc.as_ref()?;
+            match self.inner.next() {
+                Some(Ok(chunk)) => {
+                    let out = match self.enc.as_mut()? {
+                        StreamEncoder::Gzip(g) => g
+                            .write_all(&chunk)
+                            .and_then(|_| g.flush())
+                            .map(|_| std::mem::take(g.get_mut())),
+                        StreamEncoder::Zstd(z) => z
+                            .write_all(&chunk)
+                            .and_then(|_| z.flush())
+                            .map(|_| std::mem::take(z.get_mut())),
+                    };
+                    match out {
+                        Ok(bytes) if bytes.is_empty() => continue,
+                        Ok(bytes) => return Some(Ok(bytes)),
+                        Err(e) => {
+                            self.enc = None;
+                            return Some(Err(crate::error::DbError::Io(e)));
+                        }
+                    }
+                }
+                Some(Err(e)) => {
+                    self.enc = None;
+                    return Some(Err(e));
+                }
+                None => {
+                    let tail = match self.enc.take()? {
+                        StreamEncoder::Gzip(g) => g.finish(),
+                        StreamEncoder::Zstd(z) => z.finish(),
+                    };
+                    return match tail {
+                        Ok(bytes) if bytes.is_empty() => None,
+                        Ok(bytes) => Some(Ok(bytes)),
+                        Err(e) => Some(Err(crate::error::DbError::Io(e))),
+                    };
+                }
+            }
+        }
+    }
+}
+
+fn maybe_compress_http_stream(resp: &mut HttpResponse, enc: HttpResponseEncoding) {
+    if !(200..300).contains(&resp.status)
+        || resp.status == 204
+        || !is_compressible_stream_content_type(resp.content_type)
+        || resp
+            .extra_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+    {
+        return;
+    }
+    let Some(inner) = resp.stream.take() else {
+        return;
+    };
+    let encoder = match enc {
+        HttpResponseEncoding::Gzip => StreamEncoder::Gzip(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        )),
+        HttpResponseEncoding::Zstd => match zstd::stream::write::Encoder::new(Vec::new(), 3) {
+            Ok(z) => StreamEncoder::Zstd(z),
+            Err(_) => {
+                resp.stream = Some(inner);
+                return;
+            }
+        },
+    };
+    resp.stream = Some(Box::new(CompressedChunkStream {
+        inner,
+        enc: Some(encoder),
+    }));
+    resp.extra_headers
+        .push(("Content-Encoding".into(), enc.header_value().into()));
+    if let Some((_, vary_val)) = resp
+        .extra_headers
+        .iter_mut()
+        .find(|(k, _)| k.eq_ignore_ascii_case("vary"))
+    {
+        if !vary_val.to_ascii_lowercase().contains("accept-encoding") {
+            vary_val.push_str(", Accept-Encoding");
+        }
+    } else {
+        resp.extra_headers
+            .push(("Vary".into(), "Accept-Encoding".into()));
+    }
+}
+
 fn maybe_compress_http_response(resp: &mut HttpResponse, enc: HttpResponseEncoding) {
-    if resp.stream.is_some()
-        || resp.body.len() < MIN_COMPRESS_RESPONSE_BYTES
+    if resp.stream.is_some() {
+        maybe_compress_http_stream(resp, enc);
+        return;
+    }
+    if resp.body.len() < MIN_COMPRESS_RESPONSE_BYTES
         || resp.status == 204
         || resp.status == 304
         || is_already_compressed_or_sse_content_type(resp.content_type)
@@ -7542,6 +7974,170 @@ mod http_admission_limit_tests {
         conn.note_request(&req);
         assert!(!conn.overload_aware);
     }
+
+    /// Hybrid cgroup v1+v2 hosts (where root v2 `memory.max` is `"max"`) and nested cgroup
+    /// hierarchies reported via `/proc/self/cgroup` resolve to the tightest effective byte limit.
+    #[test]
+    fn cgroup_memory_limit_handles_hybrid_and_nested_hierarchies() {
+        let base = std::env::temp_dir().join(format!(
+            "trajectdb_cgroup_test_{}",
+            crate::SpanId::new_random().to_hex()
+        ));
+        let v2_root = base.join("v2");
+        let v1_root = base.join("v1");
+        let pod_slice = v2_root.join("kubepods.slice/pod1");
+        let ctr_dir = pod_slice.join("ctr1");
+        let v1_docker = v1_root.join("docker/abc123");
+        std::fs::create_dir_all(&ctr_dir).unwrap();
+        std::fs::create_dir_all(&v1_docker).unwrap();
+
+        // 1. Hybrid host: v2 root says "max", v1 root holds 1 GiB. Must not short-circuit on "max".
+        std::fs::write(v2_root.join("memory.max"), "max\n").unwrap();
+        std::fs::write(v1_root.join("memory.limit_in_bytes"), format!("{GIB}\n")).unwrap();
+        assert_eq!(
+            cgroup_memory_limit_from_roots(&v2_root, &v1_root, Some("0::/\n4:memory:/\n")),
+            Some(GIB)
+        );
+
+        // 2. Nested v2 hierarchy: leaf is "max", parent slice has 512 MiB, v1 is unlimited.
+        std::fs::write(v1_root.join("memory.limit_in_bytes"), "9223372036854771712\n").unwrap();
+        std::fs::write(pod_slice.join("memory.max"), format!("{}\n", GIB / 2)).unwrap();
+        std::fs::write(ctr_dir.join("memory.max"), "max\n").unwrap();
+        let proc_v2 = "0::/kubepods.slice/pod1/ctr1\n";
+        assert_eq!(
+            cgroup_memory_limit_from_roots(&v2_root, &v1_root, Some(proc_v2)),
+            Some(GIB / 2)
+        );
+
+        // 3. Nested v2 leaf (2 GiB) looser than parent slice (512 MiB): tightest limit wins.
+        std::fs::write(ctr_dir.join("memory.max"), format!("{}\n", 2 * GIB)).unwrap();
+        assert_eq!(
+            cgroup_memory_limit_from_roots(&v2_root, &v1_root, Some(proc_v2)),
+            Some(GIB / 2)
+        );
+
+        // 4. Nested v2 leaf tighter (256 MiB) than parent slice (512 MiB): leaf wins.
+        std::fs::write(ctr_dir.join("memory.max"), format!("{}\n", GIB / 4)).unwrap();
+        assert_eq!(
+            cgroup_memory_limit_from_roots(&v2_root, &v1_root, Some(proc_v2)),
+            Some(GIB / 4)
+        );
+
+        // 5. Nested v1 memory controller (co-mounted with cpu) with 384 MiB limit.
+        let v1_limit = 384 * 1024 * 1024;
+        std::fs::write(v1_docker.join("memory.limit_in_bytes"), format!("{v1_limit}\n")).unwrap();
+        let proc_v1 = "0::/\n8:cpu,memory:/docker/abc123\n";
+        assert_eq!(
+            cgroup_memory_limit_from_roots(&v2_root, &v1_root, Some(proc_v1)),
+            Some(v1_limit)
+        );
+
+        // 6. Path traversal components in `/proc/self/cgroup` are safely rejected.
+        assert_eq!(
+            cgroup_memory_limit_from_roots(&v2_root, &v1_root, Some("0::/../../etc\n")),
+            Some(9_223_372_036_854_771_712)
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Sub-1-GiB containers scale default `max_connections` down below 4,096 so parked read
+    /// buffers stay within a small fraction of the container's memory limit, and very low
+    /// open-file limits still cap `max_connections` below 3/4 of `RLIMIT_NOFILE`.
+    #[test]
+    fn sub_1gib_cgroup_and_low_nofile_scale_default_connections() {
+        for (cgroup_mib, expected_conns) in [(512u64, 2_048usize), (256, 1_024), (128, 512)] {
+            let cgroup_bytes = cgroup_mib * 1024 * 1024;
+            let budget = admission_memory_budget(64 * GIB, Some(cgroup_bytes));
+            assert_eq!(budget, cgroup_bytes / 4);
+            let (_, conns) = http_admission_limits(budget, 65_536, None, None);
+            assert_eq!(conns, expected_conns, "cgroup {cgroup_mib} MiB");
+            assert!(
+                (conns as u64) * 16 * 1024 <= budget / 4,
+                "parked read buffers must stay within 1/4 of the admission memory budget"
+            );
+        }
+        // Very low RLIMIT_NOFILE caps connections strictly below the process descriptor limit.
+        assert_eq!(http_admission_limits(4 * GIB, 64, None, None).1, 48);
+    }
+
+    /// While draining, both readiness reactor loops (`epoll` and `poll`) drop idle keep-alive
+    /// sockets immediately and still expire zero-byte new sockets once their deadline passes,
+    /// releasing their reactor slots and descriptor permits.
+    #[cfg(unix)]
+    #[test]
+    fn reactor_drain_drops_keepalive_and_still_expires_new_connections() {
+        for use_poll_fallback in [false, true] {
+            let budget: &'static crate::server::FdBudget =
+                Box::leak(Box::new(crate::server::FdBudget::new(1_024)));
+            let (mux, wake_rx) = KeepAliveMux::new(64).unwrap();
+            let queue = Arc::new(WorkQueue::new(16));
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let draining = Arc::new(AtomicBool::new(false));
+            let reactor = {
+                let (m, q, s, d) = (mux.clone(), queue.clone(), shutdown.clone(), draining.clone());
+                thread::spawn(move || {
+                    if use_poll_fallback {
+                        run_keepalive_mux_poll(m, wake_rx, q, None, s, d);
+                    } else {
+                        run_keepalive_mux(m, wake_rx, q, None, s, d);
+                    }
+                })
+            };
+
+            let mut pairs = socket_pairs(2);
+            let (ka_client, ka_server) = pairs.pop().unwrap();
+            let (new_client, new_server) = pairs.pop().unwrap();
+
+            let mut ka = keepalive_conn(ka_server);
+            ka.fd_permit = Some(budget.try_acquire().expect("ka descriptor permit"));
+            mux.park(ka);
+
+            assert!(mux.try_reserve());
+            mux.inbox.lock().unwrap().push_back(MuxEntry {
+                conn: MuxConn::New {
+                    stream: new_server,
+                    peer_ip: "127.0.0.1".into(),
+                    fd_permit: Some(budget.try_acquire().expect("new descriptor permit")),
+                },
+                parked_at: Instant::now(),
+                deadline: Duration::from_millis(150),
+                _ip_slot: None,
+            });
+            mux.wake();
+            assert_eq!(budget.in_use(), 2);
+
+            // Start draining: idle keep-alive closes promptly, while the zero-byte new socket
+            // must also be swept once its deadline passes during drain.
+            draining.store(true, Ordering::SeqCst);
+            mux.wake();
+
+            assert!(
+                read_until_closed(&ka_client).is_empty(),
+                "idle keep-alive socket must close immediately when draining starts (poll={use_poll_fallback})"
+            );
+            assert!(
+                read_until_closed(&new_client).is_empty(),
+                "zero-byte new socket must expire even while draining (poll={use_poll_fallback})"
+            );
+
+            let start = Instant::now();
+            while budget.in_use() != 0 || mux.tracked_count.load(Ordering::Acquire) != 0 {
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "expired sockets kept permits/slots while draining (poll={use_poll_fallback}, in_use={}, tracked={})",
+                    budget.in_use(),
+                    mux.tracked_count.load(Ordering::Acquire),
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(queue.is_empty());
+
+            shutdown.store(true, Ordering::Release);
+            mux.wake();
+            reactor.join().unwrap();
+        }
+    }
 }
 
 /// The thread-pool health probe listeners and the keep-alive wait used on targets without the
@@ -7783,5 +8379,199 @@ mod internal_dremel_auth_tests {
                 .is_none(),
             "matching cluster peer token must authorize internal dremel request"
         );
+    }
+
+    #[test]
+    fn allowed_hosts_policy_matches_cli_flag_and_optional_port_while_blocking_foreign_hosts() {
+        let policy = HttpSecurityPolicy {
+            allowed_hosts: vec![
+                "trajectdb-readers.ns.svc.cluster.local".to_string(),
+                "10.244.0.15:4318".to_string(),
+                "*".to_string(),
+            ],
+            serving_port: Some(4318),
+            use_tls: false,
+            ..Default::default()
+        };
+
+        let make_req = |host: &str, extra: &[(&str, &str)]| {
+            let mut headers = HashMap::new();
+            headers.insert("host".to_string(), host.to_string());
+            headers.insert("content-type".to_string(), "application/json".to_string());
+            for (k, v) in extra {
+                headers.insert((*k).to_string(), (*v).to_string());
+            }
+            HttpRequest {
+                method: "POST".to_string(),
+                path: "/api/v1/query".to_string(),
+                query: String::new(),
+                headers,
+                body: br#"{"query":"SELECT 1"}"#.to_vec(),
+            }
+        };
+
+        // Host-only allowlist entry accepts both bare FQDN and explicit port.
+        assert!(
+            check_cross_site_request_with_policy(
+                &make_req("trajectdb-readers.ns.svc.cluster.local:4318", &[]),
+                false,
+                false,
+                false,
+                &policy,
+            )
+            .is_ok()
+        );
+        assert!(
+            check_cross_site_request_with_policy(
+                &make_req("trajectdb-readers.ns.svc.cluster.local", &[]),
+                false,
+                false,
+                false,
+                &policy,
+            )
+            .is_ok()
+        );
+
+        // Explicit host:port allowlist entry matches only that exact port.
+        assert!(
+            check_cross_site_request_with_policy(
+                &make_req("10.244.0.15:4318", &[]),
+                false,
+                false,
+                false,
+                &policy,
+            )
+            .is_ok()
+        );
+        assert!(
+            check_cross_site_request_with_policy(
+                &make_req("10.244.0.15:9999", &[]),
+                false,
+                false,
+                false,
+                &policy,
+            )
+            .is_err()
+        );
+
+        // Wildcard entry in allowlist is ignored and foreign Host headers remain rejected.
+        assert!(
+            check_cross_site_request_with_policy(
+                &make_req("untrusted.example:4318", &[]),
+                false,
+                false,
+                false,
+                &policy,
+            )
+            .is_err()
+        );
+
+        // Browser Origin and Sec-Fetch-Site checks remain strictly enforced even for allowed hosts.
+        assert!(
+            check_cross_site_request_with_policy(
+                &make_req(
+                    "trajectdb-readers.ns.svc.cluster.local:4318",
+                    &[("origin", "https://untrusted.example")],
+                ),
+                false,
+                false,
+                false,
+                &policy,
+            )
+            .is_err()
+        );
+        assert!(
+            check_cross_site_request_with_policy(
+                &make_req(
+                    "trajectdb-readers.ns.svc.cluster.local:4318",
+                    &[("sec-fetch-site", "cross-site")],
+                ),
+                false,
+                false,
+                false,
+                &policy,
+            )
+            .is_err()
+        );
+
+        // Mutual TLS listener accepts non-loopback cluster Host headers while still blocking foreign Origin.
+        let mtls_policy = HttpSecurityPolicy {
+            use_tls: true,
+            require_client_auth: true,
+            serving_port: Some(4318),
+            ..Default::default()
+        };
+        assert!(
+            check_cross_site_request_with_policy(
+                &make_req("trajectdb-readers.ns.svc.cluster.local:4318", &[]),
+                false,
+                false,
+                false,
+                &mtls_policy,
+            )
+            .is_ok()
+        );
+        assert!(
+            check_cross_site_request_with_policy(
+                &make_req(
+                    "trajectdb-readers.ns.svc.cluster.local:4318",
+                    &[("origin", "https://untrusted.example")],
+                ),
+                false,
+                false,
+                false,
+                &mtls_policy,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_decompress_http_lz4_frames_bounded_single_concat_dependent_overflow_and_corrupt() {
+        let make_frame = |blocks: &[(bool, &[u8])]| -> Vec<u8> {
+            let mut out = vec![0x04, 0x22, 0x4D, 0x18, 0x40, 0x40, 0x00];
+            for &(uncompressed, data) in blocks {
+                let len = (data.len() as u32) | if uncompressed { 0x8000_0000 } else { 0 };
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(data);
+            }
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out
+        };
+
+        // 1. Single frame with compressed block: literal "abcd" + match offset=4 len=8 ("abcdabcd")
+        let blk1 = [0x44u8, b'a', b'b', b'c', b'd', 0x04, 0x00];
+        let single = make_frame(&[(false, &blk1)]);
+        let mut budget = 1024;
+        let dec = decompress_http_lz4_frames_bounded(&single, &mut budget, 1024).unwrap();
+        assert_eq!(dec, b"abcdabcdabcd");
+
+        // 2. Concatenated frames (frame1 + uncompressed frame2 "XYZ")
+        let mut concat = single.clone();
+        concat.extend_from_slice(&make_frame(&[(true, b"XYZ")]));
+        let mut budget2 = 1024;
+        let dec2 = decompress_http_lz4_frames_bounded(&concat, &mut budget2, 1024).unwrap();
+        assert_eq!(dec2, b"abcdabcdabcdXYZ");
+
+        // 3. Dependent blocks: block 1 emits "hello", block 2 back-references offset=5 len=5 ("hello")
+        let blk_dep = [0x01u8, 0x05, 0x00]; // 0 literals, match_len = 1+4 = 5, offset = 5
+        let dep_frame = make_frame(&[(true, b"hello"), (false, &blk_dep)]);
+        let mut budget3 = 1024;
+        let dec3 = decompress_http_lz4_frames_bounded(&dep_frame, &mut budget3, 1024).unwrap();
+        assert_eq!(dec3, b"hellohello");
+
+        // 4. Budget overflow returns 413
+        let mut small_budget = 8;
+        let err_413 = decompress_http_lz4_frames_bounded(&single, &mut small_budget, 1024)
+            .expect_err("exceeding decompression budget must return 413");
+        assert_eq!(err_413.0, 413);
+
+        // 5. Corrupt back-reference offset (> out.len()) returns 400
+        let bad_blk = [0x10u8, b'a', 0x09, 0x00]; // literal 'a', offset=9 > 1
+        let corrupt = make_frame(&[(false, &bad_blk)]);
+        let mut budget5 = 1024;
+        let err_400 = decompress_http_lz4_frames_bounded(&corrupt, &mut budget5, 1024)
+            .expect_err("corrupt match offset must return 400");
+        assert_eq!(err_400.0, 400);
     }
 }

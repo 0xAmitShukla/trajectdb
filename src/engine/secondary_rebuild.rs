@@ -18,12 +18,17 @@ pub(super) struct Sources {
     dim: usize,
     profile: crate::codec::compress::CompressionProfile,
     collect_exclusions: bool,
+    span_clear_epoch: u64,
+    tombstones: lww_tombstones::LwwTombstoneSnapshot,
 }
 
 pub(super) struct Built {
     pub fulltext: FullTextIndex,
     pub complete: bool,
     pub vector: HnswIndex,
+    pub vector_partitions: BTreeMap<usize, HnswIndex>,
+    pub vector_partition_dims: HashMap<(TraceId, SpanId), usize>,
+    pub skipped_explicit_dims: HashSet<usize>,
     pub excluded: HashSet<[u8; 24]>,
 }
 
@@ -41,7 +46,7 @@ fn decoded(_rows: usize) {
 impl Sources {
     pub fn capture(db: &DbInner) -> Self {
         let mut segments = db.columnar.snapshot_segments();
-        let lww = db.lww_read_dedup_needed.load(Ordering::Acquire);
+        let lww = db.lww_read_dedup_needed.load(Ordering::Acquire) || db.has_active_lww_tombstones();
         if lww {
             segments.sort_by_key(|s| s.zonemap.segment_id);
         }
@@ -59,6 +64,8 @@ impl Sources {
             dim: db.config.vector_dim,
             profile: db.config.compression_profile,
             collect_exclusions: db.indexes.read().is_ok_and(|idx| idx.ivf_vector.is_some()),
+            span_clear_epoch: db.span_clear_epoch.load(Ordering::Acquire),
+            tombstones: db.active_lww_tombstone_snapshot(),
         }
     }
 
@@ -67,14 +74,18 @@ impl Sources {
             fulltext: FullTextIndex::new(),
             complete: !self.disabled && !self.segments.iter().any(|s| s.is_cold_remote()),
             vector: HnswIndex::new(self.dim, DistanceMetric::Cosine),
+            vector_partitions: BTreeMap::new(),
+            vector_partition_dims: HashMap::new(),
+            skipped_explicit_dims: HashSet::new(),
             excluded: HashSet::new(),
         };
         out.vector.set_compression_profile(self.profile);
-        if self.lww {
+        if self.lww || !self.tombstones.is_empty() {
             self.build_lww(&mut out)?;
         } else {
+            let mut seen_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
             for sp in self.mem.iter().rev() {
-                self.index(&mut out, sp);
+                self.index_newest_first(&mut out, sp, &mut seen_ids);
             }
             for seg in self.segments.iter().rev().filter(|s| !s.is_cold_remote()) {
                 if out.fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS {
@@ -85,14 +96,26 @@ impl Sources {
                 }
                 seg.for_each_row_group(None, None, |rows| {
                     decoded(rows.len());
-                    for sp in &rows {
-                        self.index(&mut out, sp);
+                    for sp in rows.iter().rev() {
+                        self.index_newest_first(&mut out, sp, &mut seen_ids);
                     }
                     Ok(true)
                 })?;
             }
         }
         Ok(out)
+    }
+
+    fn index_newest_first(
+        &self,
+        out: &mut Built,
+        sp: &Span,
+        seen_ids: &mut HashSet<(TraceId, SpanId)>,
+    ) {
+        if !sp.span_id.is_zero() && !seen_ids.insert((sp.trace_id, sp.span_id)) {
+            return;
+        }
+        self.index(out, sp);
     }
 
     fn index(&self, out: &mut Built, sp: &Span) {
@@ -102,12 +125,26 @@ impl Sources {
             }
             return;
         }
-        out.complete &= index_span_with_handle(
+        if let Some(ref emb) = sp.embedding
+            && (emb.len() > MAX_EXPLICIT_VECTOR_DIM
+                || (emb.len() != out.vector.dim()
+                    && !out.vector_partitions.contains_key(&emb.len())
+                    && out.vector_partitions.len() >= MAX_EXPLICIT_PARTITION_DIMS))
+        {
+            out.skipped_explicit_dims.insert(emb.len());
+        }
+        out.complete &= index_span_with_handle_partitioned(
             sp,
             &self.merkle,
             &mut out.fulltext,
             &mut out.vector,
+            &mut out.vector_partitions,
+            &mut out.vector_partition_dims,
+            None,
+            self.profile,
             self.auto_sketch,
+            self.span_clear_epoch,
+            true,
         );
     }
 
@@ -146,7 +183,7 @@ impl Sources {
                 JsonValue::Bool(sp.is_lww_deleted()),
                 JsonValue::Int(source as i64),
                 JsonValue::Int(row as i64),
-                JsonValue::Bool(sp.embedding.is_some()),
+                JsonValue::Bool(sp.embedding.as_ref().is_some_and(|e| e.len() == self.dim)),
             ])
         };
         for (source, seg) in self.segments.iter().enumerate() {
@@ -183,7 +220,44 @@ impl Sources {
             if row[..5] == last {
                 return Ok(());
             }
-            if row[6] == JsonValue::Bool(true) {
+            let shadowed_by_tombstone = if row[6] == JsonValue::Bool(true) {
+                true
+            } else if !self.tombstones.is_empty() {
+                let mut tid = [0u8; 16];
+                tid[..8].copy_from_slice(
+                    &row[1]
+                        .as_i64()
+                        .ok_or_else(|| DbError::Corruption("invalid LWW identity".into()))?
+                        .to_le_bytes(),
+                );
+                tid[8..].copy_from_slice(
+                    &row[2]
+                        .as_i64()
+                        .ok_or_else(|| DbError::Corruption("invalid LWW identity".into()))?
+                        .to_le_bytes(),
+                );
+                let sid = row[3]
+                    .as_i64()
+                    .ok_or_else(|| DbError::Corruption("invalid LWW identity".into()))?
+                    .to_le_bytes();
+                let key = SpanLwwKey {
+                    tenant_scope: row[0].as_str().unwrap_or("").to_string(),
+                    trace_id: TraceId(tid),
+                    span_id: SpanId(sid),
+                    raw_span_id: row[4].as_str().map(str::to_string),
+                };
+                let ver = (row[5]
+                    .as_i64()
+                    .ok_or_else(|| DbError::Corruption("invalid LWW version".into()))?
+                    as u64)
+                    ^ (1u64 << 63);
+                self.tombstones
+                    .get(&key, self.key_ring.as_ref())?
+                    .is_some_and(|tv| ver <= tv)
+            } else {
+                false
+            };
+            if shadowed_by_tombstone {
                 if self.collect_exclusions {
                     let mut id = [0; 24];
                     for (dst, part) in id.as_chunks_mut::<8>().0.iter_mut().zip(&row[1..4]) {
@@ -263,29 +337,26 @@ impl Sources {
                 let (tid, sid, txt, attrs, embedding) = match ns {
                     LsmNamespace::MediaAsset => {
                         let a = MediaAsset::decode_bin(payload)?;
-                        (
-                            a.trace_id,
-                            a.span_id,
-                            a.searchable_text(),
-                            a.attributes,
-                            None,
-                        )
+                        let sid = a
+                            .span_id
+                            .unwrap_or_else(|| synthetic_multimodal_span_id("media", &a.asset_id));
+                        (a.trace_id, sid, a.searchable_text(), a.attributes, None)
                     }
                     LsmNamespace::ComputerAction => {
                         let a = ComputerAction::decode_bin(payload)?;
-                        (
-                            a.trace_id,
-                            a.span_id,
-                            a.searchable_text(),
-                            a.attributes,
-                            None,
-                        )
+                        let sid = a.span_id.unwrap_or_else(|| {
+                            synthetic_multimodal_span_id("action", &a.action_id)
+                        });
+                        (a.trace_id, sid, a.searchable_text(), a.attributes, None)
                     }
                     LsmNamespace::VoiceTurn => {
                         let a = VoiceTurn::decode_bin(payload)?;
+                        let sid = a
+                            .span_id
+                            .unwrap_or_else(|| synthetic_multimodal_span_id("voice", &a.turn_id));
                         (
                             a.trace_id,
-                            a.span_id,
+                            sid,
                             a.searchable_text(),
                             a.attributes,
                             a.embedding,
@@ -293,7 +364,6 @@ impl Sources {
                     }
                     _ => unreachable!(),
                 };
-                let sid = sid.unwrap_or_else(SpanId::new_random);
                 if !txt.trim().is_empty() {
                     let mut paths = Vec::new();
                     for (k, v) in attrs.iter().take(32) {

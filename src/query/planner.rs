@@ -14,6 +14,10 @@ pub struct PushdownHints {
     pub trace_ids_in: Vec<TraceId>,
     pub user_id: Option<String>,
     pub conversation_id: Option<String>,
+    /// Separate from `conversation_id`: on `spans`, `session_id` is its own column and is not
+    /// indexed in `conversation_bloom` when `conversation_id` differs, while on rollup tables
+    /// (`traces`, `conversations`) `session_id` aliases `conversation_id`.
+    pub session_id: Option<String>,
     pub project_id: Option<String>,
     /// All non-empty `project_id`/`org_id`/`workspace_id` equality values so multi-tenant
     /// `project_id = P AND org_id = O AND workspace_id = W` checks EVERY value instead of overwriting.
@@ -782,10 +786,14 @@ fn apply_col_hint(col: &str, op: BinOp, lit: &Literal, hints: &mut PushdownHints
         ("user_id" | "end_user_id", BinOp::Eq, Literal::Str(s)) if !s.is_empty() => {
             hints.user_id = Some(s.clone())
         }
-        ("conversation_id" | "session_id" | "trace_session_id", BinOp::Eq, Literal::Str(s))
-            if !s.is_empty() =>
-        {
+        ("conversation_id", BinOp::Eq, Literal::Str(s)) if !s.is_empty() => {
             hints.conversation_id = Some(s.clone())
+        }
+        ("session_id" | "trace_session_id", BinOp::Eq, Literal::Str(s)) if !s.is_empty() => {
+            hints.session_id = Some(s.clone());
+            if s.len() >= 3 {
+                hints.core_trigram_needles.push(s.clone());
+            }
         }
         ("project_id" | "org_id" | "workspace_id", BinOp::Eq, Literal::Str(s)) if !s.is_empty() => {
             push_project_id(hints, s)
@@ -955,6 +963,12 @@ pub fn segment_may_match(zm: &SegmentZoneMap, hints: &PushdownHints, is_span_tab
         && !zm.may_match_conversation(c) {
             return false;
         }
+    if !is_span_table
+        && let Some(s) = &hints.session_id
+        && !zm.may_match_conversation(s)
+    {
+        return false;
+    }
     if let Some(p) = &hints.project_id
         && !zm.may_match_project(p)
     {
@@ -981,25 +995,33 @@ pub fn segment_may_match(zm: &SegmentZoneMap, hints: &PushdownHints, is_span_tab
         if !zm.may_match_time_range(hints.min_start_ns, hints.max_start_ns) {
             return false;
         }
-        if let Some(lo) = hints.min_duration_ns
-            && zm.max_duration_ns < lo
-        {
-            return false;
+        if zm.row_count == 0 || zm.min_duration_ns <= zm.max_duration_ns {
+            if let Some(lo) = hints.min_duration_ns
+                && zm.max_duration_ns < lo
+            {
+                return false;
+            }
+            if let Some(hi) = hints.max_duration_ns
+                && zm.min_duration_ns > hi
+            {
+                return false;
+            }
         }
-        if let Some(hi) = hints.max_duration_ns
-            && zm.min_duration_ns > hi
+        if zm.row_count == 0
+            || (zm.min_cost_usd.is_finite()
+                && zm.max_cost_usd.is_finite()
+                && zm.min_cost_usd <= zm.max_cost_usd)
         {
-            return false;
-        }
-        if let Some(lo) = hints.min_cost_usd
-            && zm.max_cost_usd < lo
-        {
-            return false;
-        }
-        if let Some(hi) = hints.max_cost_usd
-            && zm.min_cost_usd > hi
-        {
-            return false;
+            if let Some(lo) = hints.min_cost_usd
+                && zm.max_cost_usd < lo
+            {
+                return false;
+            }
+            if let Some(hi) = hints.max_cost_usd
+                && zm.min_cost_usd > hi
+            {
+                return false;
+            }
         }
         for (ak, av) in &hints.attr_eq_filters {
             if !zm.may_match_attr_value(ak, av) {
@@ -2011,6 +2033,7 @@ fn build_select_plan_with_cbo(
             || !hints.trace_ids_in.is_empty()
             || hints.user_id.is_some()
             || hints.conversation_id.is_some()
+            || (!is_span_table && hints.session_id.is_some())
             || hints.project_id.is_some()
             || !hints.project_ids.is_empty()
             || !hints.or_groups.is_empty()

@@ -946,8 +946,9 @@ fn test_active_active_wan_lww_convergence_skewed_versions_and_restart() {
     assert_eq!(table_row_count(&ew_db, "spans"), (GROUP_SIZE * 3) as i64);
     assert_eq!(table_row_count(&ec_db, "spans"), (GROUP_SIZE * 3) as i64);
 
-    // Earlier writes on EW with +200 ms skewed client `_version`.
-    let skew_ns = 200_000_000u64;
+    // Earlier writes on EW with a large (+10 min) forward-skewed client `_version` so slow CI
+    // ingest and sleep durations can never let wall-clock `t_ec` overtake `t_ew`.
+    let skew_ns = 600_000_000_000u64;
     let t_ew = now_unix_nanos() + skew_ns;
     let mut ew_writes = Vec::with_capacity(GROUP_SIZE * 3);
     for (i, &(tid, sid)) in g2_keys.iter().enumerate() {
@@ -961,12 +962,17 @@ fn test_active_active_wan_lww_convergence_skewed_versions_and_restart() {
     }
     ew_db.ingest_spans_lww(ew_writes).unwrap();
 
-    // 50 ms later, concurrent writes on EC with unskewed true-clock `_version` (< EW's `_version`).
+    // Ensure real wall clock advances strictly past EW's write HLC before issuing EC's concurrent
+    // writes with unskewed true-clock `_version` (< EW's `_version`).
+    let after_ew_ns = now_unix_nanos();
     thread::sleep(Duration::from_millis(50));
+    while now_unix_nanos() <= after_ew_ns.saturating_add(10_000_000) {
+        thread::sleep(Duration::from_millis(5));
+    }
     let t_ec = now_unix_nanos();
     assert!(
-        t_ew > t_ec,
-        "test setup requires EW client _version ({t_ew}) > EC client _version ({t_ec})"
+        t_ew > t_ec.saturating_add(GROUP_SIZE as u64),
+        "test setup requires EW client _version ({t_ew}) > EC client _version ({t_ec} + {GROUP_SIZE})"
     );
     let mut ec_writes = Vec::with_capacity(GROUP_SIZE * 3);
     for (i, &(tid, sid)) in g2_keys.iter().enumerate() {
@@ -2464,10 +2470,12 @@ fn test_multi_raft_3node_level2_geo_residency_cache_free_and_no_follower_halt() 
         thread::sleep(Duration::from_millis(25));
     };
 
-    // Warm `trace_tenant_cache` for `cached_tid` -> `us_co` ONLY on node 0 (leaving nodes 1 and 2
-    // cold!). Under level-2 replicated apply, `enforce_geo_residency_for_memory` must NOT consult
-    // `trace_tenant_cache`, so an untenanted memory referencing `cached_tid` must return 403 on
-    // EVERY replica (including node 0!) with zero divergence and zero follower halts.
+    // Warm `trace_tenant_cache` for `cached_tid` -> `us_co` ONLY on node 0, then purge the span
+    // from durable storage so `cached_tid` exists ONLY in node 0's uninvalidated in-memory
+    // `trace_tenant_cache` (leaving nodes 1 and 2 cold and all replicas' durable storage empty).
+    // Under level-2 replicated apply, leader stamping and `enforce_geo_residency_for_memory` must
+    // NEVER consult `trace_tenant_cache`, so an untenanted memory referencing `cached_tid` must
+    // return 403 regardless of which node is leader, with zero divergence and zero follower halts.
     let cached_tid = TraceId::new_random();
     dbs[0]
         .ingest_spans_lww(vec![make_lww_span(
@@ -2479,6 +2487,10 @@ fn test_multi_raft_3node_level2_geo_residency_cache_free_and_no_follower_halt() 
             false,
         )])
         .expect("warm node 0 trace_tenant_cache");
+    dbs[0].flush().expect("flush cache_only_node0");
+    dbs[0]
+        .purge_trace(&cached_tid)
+        .expect("purge cache_only_node0 so trace stays cache-only");
 
     let leader_group = nodes[leader_idx].shard_group(0).expect("leader shard 0");
     let propose_http_raw = |path: &str, body: &str| {

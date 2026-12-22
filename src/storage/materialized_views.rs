@@ -201,6 +201,25 @@ impl MvGroupKey {
         }
     }
 
+    /// Return the underlying source column name when this group key directly projects a single
+    /// source column or span attribute (without arbitrary expression aliasing).
+    pub fn direct_source_column(&self) -> Option<&str> {
+        match self {
+            MvGroupKey::Column(c) => {
+                let t = c.trim().trim_matches('`');
+                if t.is_empty() || t.contains('(') || t.contains(char::is_whitespace) {
+                    return None;
+                }
+                Some(t.rsplit('.').next().unwrap_or(t).trim_matches('`'))
+            }
+            MvGroupKey::Attribute { key, .. } => {
+                let k = key.trim();
+                (!k.is_empty()).then_some(k)
+            }
+            MvGroupKey::TimeBucket { .. } | MvGroupKey::Expr { .. } => None,
+        }
+    }
+
     pub fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
         match self {
@@ -489,6 +508,624 @@ impl MvFilter {
             MvFilter::Not(inner) => !inner.eval(row),
         }
     }
+
+    /// True static recursive AST check of whether any predicate or nested expression in this
+    /// filter references `cost_usd` (or `cost`). Inspects every branch of `if(...)`, `CASE`,
+    /// `coalesce(...)`/`ifNull(...)`, `CAST(...)`, `IN`, `BETWEEN`, binary/unary operators, and
+    /// function arguments without short-circuiting or evaluating against a dummy span.
+    pub(crate) fn reads_cost_usd(&self) -> bool {
+        match self {
+            MvFilter::IsNotNull(f)
+            | MvFilter::IsNotEmpty(f)
+            | MvFilter::Equals { field: f, .. }
+            | MvFilter::NotEquals { field: f, .. }
+            | MvFilter::GreaterThan { field: f, .. }
+            | MvFilter::GreaterOrEqual { field: f, .. }
+            | MvFilter::LessThan { field: f, .. }
+            | MvFilter::LessOrEqual { field: f, .. } => mv_expr_reads_cost_usd(f),
+            MvFilter::And(items) | MvFilter::Or(items) => {
+                items.iter().any(MvFilter::reads_cost_usd)
+            }
+            MvFilter::Not(inner) => inner.reads_cost_usd(),
+        }
+    }
+}
+
+fn is_single_quoted_literal(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'\'' || bytes[bytes.len() - 1] != b'\'' {
+        return false;
+    }
+    let mut i = 1usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'\'' {
+            if i + 2 < bytes.len() && bytes[i + 1] == b'\'' {
+                i += 2;
+                continue;
+            }
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[inline]
+fn is_mv_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_cost_column_ident(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix('`')
+        .and_then(|s| s.strip_suffix('`'))
+        .unwrap_or(trimmed)
+        .trim();
+    let col = if let Some((prefix, rest)) = stripped.split_once('.') {
+        let p = prefix.trim().trim_matches('`');
+        if p.eq_ignore_ascii_case("spans") {
+            rest.trim().trim_matches('`')
+        } else {
+            return false;
+        }
+    } else {
+        stripped
+    };
+    col.eq_ignore_ascii_case("cost_usd") || col.eq_ignore_ascii_case("cost")
+}
+
+fn split_top_level_keyword_ci<'a>(s: &'a str, kw: &str) -> Option<(&'a str, &'a str)> {
+    let bytes = s.as_bytes();
+    let kw_bytes = kw.as_bytes();
+    if bytes.len() < kw_bytes.len() {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_quote = false;
+    let mut in_backtick = false;
+    let mut i = 0usize;
+    while i + kw_bytes.len() <= bytes.len() {
+        let b = bytes[i];
+        if in_quote {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_quote = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_backtick {
+            if b == b'`' {
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => {
+                in_quote = true;
+                i += 1;
+                continue;
+            }
+            b'`' => {
+                in_backtick = true;
+                i += 1;
+                continue;
+            }
+            b'(' | b'[' => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            b')' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if depth == 0 && bytes[i..i + kw_bytes.len()].eq_ignore_ascii_case(kw_bytes) {
+            let left_ok = i == 0 || !is_mv_ident_byte(bytes[i - 1]);
+            let right_ok =
+                i + kw_bytes.len() == bytes.len() || !is_mv_ident_byte(bytes[i + kw_bytes.len()]);
+            if left_ok && right_ok {
+                return Some((s[..i].trim(), s[i + kw_bytes.len()..].trim()));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn strip_leading_keyword_ci<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    let bytes = s.as_bytes();
+    let kw_bytes = kw.as_bytes();
+    if bytes.len() <= kw_bytes.len() || !bytes[..kw_bytes.len()].eq_ignore_ascii_case(kw_bytes) {
+        return None;
+    }
+    if is_mv_ident_byte(bytes[kw_bytes.len()]) {
+        return None;
+    }
+    Some(s[kw_bytes.len()..].trim())
+}
+
+fn strip_trailing_keyword_ci<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    let bytes = s.as_bytes();
+    let kw_bytes = kw.as_bytes();
+    if bytes.len() <= kw_bytes.len()
+        || !bytes[bytes.len() - kw_bytes.len()..].eq_ignore_ascii_case(kw_bytes)
+    {
+        return None;
+    }
+    if is_mv_ident_byte(bytes[bytes.len() - kw_bytes.len() - 1]) {
+        return None;
+    }
+    Some(s[..bytes.len() - kw_bytes.len()].trim())
+}
+
+/// Extract subexpressions of a top-level `CASE [x] WHEN ... THEN ... [ELSE ...] END` expression.
+fn split_case_subexprs(s: &str) -> Option<Vec<&str>> {
+    let after_case = strip_leading_keyword_ci(s, "CASE")?;
+    let body = strip_trailing_keyword_ci(after_case, "END")?;
+    let bytes = body.as_bytes();
+    let mut parts = Vec::new();
+    let mut seg_start = 0usize;
+    let mut depth = 0usize;
+    let mut case_depth = 0usize;
+    let mut in_quote = false;
+    let mut in_backtick = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quote {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_quote = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_backtick {
+            if b == b'`' {
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => {
+                in_quote = true;
+                i += 1;
+                continue;
+            }
+            b'`' => {
+                in_backtick = true;
+                i += 1;
+                continue;
+            }
+            b'(' | b'[' => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            b')' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if depth == 0 {
+            let match_kw = |pos: usize, kw: &[u8]| -> bool {
+                pos + kw.len() <= bytes.len()
+                    && bytes[pos..pos + kw.len()].eq_ignore_ascii_case(kw)
+                    && (pos == 0 || !is_mv_ident_byte(bytes[pos - 1]))
+                    && (pos + kw.len() == bytes.len() || !is_mv_ident_byte(bytes[pos + kw.len()]))
+            };
+            if match_kw(i, b"CASE") {
+                case_depth += 1;
+                i += 4;
+                continue;
+            }
+            if match_kw(i, b"END") {
+                case_depth = case_depth.saturating_sub(1);
+                i += 3;
+                continue;
+            }
+            if case_depth == 0 {
+                let matched_len = if match_kw(i, b"WHEN") || match_kw(i, b"THEN") || match_kw(i, b"ELSE") {
+                    4
+                } else {
+                    0
+                };
+                if matched_len > 0 {
+                    let seg = body[seg_start..i].trim();
+                    if !seg.is_empty() {
+                        parts.push(seg);
+                    }
+                    i += matched_len;
+                    seg_start = i;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    let tail = body[seg_start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    Some(parts)
+}
+
+pub(crate) fn mv_expr_reads_cost_usd(raw: &str) -> bool {
+    mv_expr_reads_cost_usd_depth(raw, 0)
+}
+
+fn mv_expr_reads_cost_usd_depth(raw: &str, depth: usize) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let s = strip_outer_parens(raw.trim());
+    if s.is_empty()
+        || is_single_quoted_literal(s)
+        || s.eq_ignore_ascii_case("null")
+        || s.eq_ignore_ascii_case("true")
+        || s.eq_ignore_ascii_case("false")
+        || s.parse::<i64>().is_ok()
+        || s.parse::<f64>().is_ok_and(f64::is_finite)
+    {
+        return false;
+    }
+
+    // `CASE [expr] WHEN cond THEN val [ELSE val] END`
+    if let Some(parts) = split_case_subexprs(s) {
+        return parts
+            .into_iter()
+            .any(|p| mv_condition_reads_cost_usd(p, depth + 1));
+    }
+
+    // Function calls `func(arg1, arg2, ...)` including `if(...)`, `coalesce(...)`,
+    // `ifNull(...)`, `multiIf(...)`, `CAST(expr AS type)`, `arrayElement(...)`, etc.
+    if let Some((func_name, inner)) = split_func_call(s) {
+        if func_name.eq_ignore_ascii_case("cast")
+            && let Some((expr_part, _type_part)) = split_top_level_keyword_ci(inner, "AS")
+        {
+            return mv_expr_reads_cost_usd_depth(expr_part, depth + 1);
+        }
+        let args = split_expr_args(inner);
+        return args
+            .into_iter()
+            .any(|a| mv_condition_reads_cost_usd(a, depth + 1));
+    }
+
+    // Binary arithmetic (+, -, *, /) outside quotes & parens — inspect BOTH operands.
+    if let Some((lhs, _op, rhs)) = split_top_level_arith(s) {
+        return mv_expr_reads_cost_usd_depth(lhs, depth + 1)
+            || mv_expr_reads_cost_usd_depth(rhs, depth + 1);
+    }
+
+    // Unary `+` / `-`
+    if let Some(rest) = s.strip_prefix('-').or_else(|| s.strip_prefix('+')) {
+        return mv_expr_reads_cost_usd_depth(rest, depth + 1);
+    }
+
+    is_cost_column_ident(s)
+}
+
+fn mv_condition_reads_cost_usd(raw: &str, depth: usize) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let s = strip_outer_parens(raw.trim());
+    if s.is_empty() {
+        return false;
+    }
+    // Check `CASE` before top-level boolean/comparison keywords so `WHEN`/`AND` inside CASE
+    // stay scoped to the CASE expression.
+    if let Some(parts) = split_case_subexprs(s) {
+        return parts
+            .into_iter()
+            .any(|p| mv_condition_reads_cost_usd(p, depth + 1));
+    }
+    if let Some((lhs, rhs)) = split_top_level_keyword_ci(s, "OR") {
+        return mv_condition_reads_cost_usd(lhs, depth + 1)
+            || mv_condition_reads_cost_usd(rhs, depth + 1);
+    }
+    if let Some((lhs, rhs)) = split_top_level_keyword_ci(s, "BETWEEN") {
+        let lhs_clean = strip_trailing_keyword_ci(lhs, "NOT").unwrap_or(lhs);
+        if mv_expr_reads_cost_usd_depth(lhs_clean, depth + 1) {
+            return true;
+        }
+        if let Some((low, high)) = split_top_level_keyword_ci(rhs, "AND") {
+            return mv_expr_reads_cost_usd_depth(low, depth + 1)
+                || mv_condition_reads_cost_usd(high, depth + 1);
+        }
+        return mv_condition_reads_cost_usd(rhs, depth + 1);
+    }
+    if let Some((lhs, rhs)) = split_top_level_keyword_ci(s, "AND") {
+        return mv_condition_reads_cost_usd(lhs, depth + 1)
+            || mv_condition_reads_cost_usd(rhs, depth + 1);
+    }
+    if let Some(rest) = strip_leading_keyword_ci(s, "NOT") {
+        return mv_condition_reads_cost_usd(rest, depth + 1);
+    }
+    if let Some((lhs, rhs)) = split_top_level_keyword_ci(s, "IN") {
+        let lhs_clean = strip_trailing_keyword_ci(lhs, "NOT").unwrap_or(lhs);
+        if mv_expr_reads_cost_usd_depth(lhs_clean, depth + 1) {
+            return true;
+        }
+        let rhs_inner = strip_outer_parens(rhs);
+        return split_expr_args(rhs_inner)
+            .into_iter()
+            .any(|item| mv_expr_reads_cost_usd_depth(item, depth + 1));
+    }
+    if let Some(lhs) = strip_trailing_keyword_ci(s, "NULL") {
+        if let Some(before_not) = strip_trailing_keyword_ci(lhs, "NOT")
+            && let Some(expr_lhs) = strip_trailing_keyword_ci(before_not, "IS")
+        {
+            return mv_expr_reads_cost_usd_depth(expr_lhs, depth + 1);
+        }
+        if let Some(expr_lhs) = strip_trailing_keyword_ci(lhs, "IS") {
+            return mv_expr_reads_cost_usd_depth(expr_lhs, depth + 1);
+        }
+    }
+    for op in [">=", "<=", "!=", "<>", "=", ">", "<"] {
+        if let Some((lhs, rhs)) = split_top_level_op(s, op) {
+            return mv_expr_reads_cost_usd_depth(lhs, depth + 1)
+                || mv_expr_reads_cost_usd_depth(rhs, depth + 1);
+        }
+    }
+    mv_expr_reads_cost_usd_depth(s, depth + 1)
+}
+
+/// Statically collected, sorted, deduplicated non-cost column and attribute references read by
+/// a materialized view across its `WHERE`, `GROUP BY`, aggregate conditions, and aggregate
+/// argument expressions. Used by `LoadedMv::omitted_view_input_hash` so equal-`_version`
+/// rewrites of any statically referenced non-cost field (including fields inside `if()`/
+/// `multiIf()`/`CASE` cost bands) produce identical hash transitions across `auto_on` and
+/// `auto_off` replicas without probing sample cost values.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct MvStaticInputRefs {
+    pub(crate) columns: std::collections::BTreeSet<String>,
+    pub(crate) attributes: std::collections::BTreeSet<String>,
+    /// Set when an expression performs a dynamic attribute lookup (e.g.
+    /// `arrayElement(attributes, expr)` with a non-literal key) or exceeds recursion depth;
+    /// triggers a conservative fallback hashing all `span.attributes` entries.
+    pub(crate) has_dynamic_attribute_read: bool,
+}
+
+fn collect_mv_filter_input_refs(filter: &MvFilter, refs: &mut MvStaticInputRefs) {
+    match filter {
+        MvFilter::IsNotNull(f)
+        | MvFilter::IsNotEmpty(f)
+        | MvFilter::Equals { field: f, .. }
+        | MvFilter::NotEquals { field: f, .. }
+        | MvFilter::GreaterThan { field: f, .. }
+        | MvFilter::GreaterOrEqual { field: f, .. }
+        | MvFilter::LessThan { field: f, .. }
+        | MvFilter::LessOrEqual { field: f, .. } => collect_mv_expr_input_refs_depth(f, 0, refs),
+        MvFilter::And(items) | MvFilter::Or(items) => {
+            for item in items {
+                collect_mv_filter_input_refs(item, refs);
+            }
+        }
+        MvFilter::Not(inner) => collect_mv_filter_input_refs(inner, refs),
+    }
+}
+
+fn collect_mv_expr_input_refs_depth(raw: &str, depth: usize, refs: &mut MvStaticInputRefs) {
+    if depth > 32 {
+        refs.has_dynamic_attribute_read = true;
+        return;
+    }
+    let s = strip_outer_parens(raw.trim());
+    if s.is_empty()
+        || is_single_quoted_literal(s)
+        || s.eq_ignore_ascii_case("null")
+        || s.eq_ignore_ascii_case("true")
+        || s.eq_ignore_ascii_case("false")
+        || s.parse::<i64>().is_ok()
+        || s.parse::<f64>().is_ok_and(f64::is_finite)
+    {
+        return;
+    }
+
+    if let Some(parts) = split_case_subexprs(s) {
+        for p in parts {
+            collect_mv_condition_input_refs(p, depth + 1, refs);
+        }
+        return;
+    }
+
+    if let Some((func_name, inner)) = split_func_call(s) {
+        if func_name.eq_ignore_ascii_case("cast")
+            && let Some((expr_part, _type_part)) = split_top_level_keyword_ci(inner, "AS")
+        {
+            collect_mv_expr_input_refs_depth(expr_part, depth + 1, refs);
+            return;
+        }
+        let args = split_expr_args(inner);
+        if func_name.eq_ignore_ascii_case("tostartofinterval") && args.len() == 2 {
+            collect_mv_expr_input_refs_depth(args[0], depth + 1, refs);
+            if parse_interval_granularity(args[1]).is_none() {
+                collect_mv_condition_input_refs(args[1], depth + 1, refs);
+            }
+            return;
+        }
+        if func_name.eq_ignore_ascii_case("arrayelement") && args.len() == 2 {
+            let col = strip_outer_parens(args[0].trim()).trim_matches('`');
+            let bare = col.rsplit('.').next().unwrap_or(col);
+            if !matches!(
+                bare.to_ascii_lowercase().as_str(),
+                "attributes"
+                    | "attrs_string"
+                    | "attrs_num"
+                    | "attrs_bool"
+                    | "metadata"
+                    | "resource_attrs"
+                    | "attr"
+            ) {
+                collect_mv_expr_input_refs_depth(args[0], depth + 1, refs);
+            }
+            let key_expr = strip_outer_parens(args[1].trim());
+            if is_single_quoted_literal(key_expr) {
+                let unescaped = key_expr[1..key_expr.len() - 1].replace("''", "'");
+                refs.attributes.insert(unescaped);
+            } else {
+                collect_mv_condition_input_refs(args[1], depth + 1, refs);
+                refs.has_dynamic_attribute_read = true;
+            }
+            return;
+        }
+        for a in args {
+            collect_mv_condition_input_refs(a, depth + 1, refs);
+        }
+        return;
+    }
+
+    if let Some((lhs, _op, rhs)) = split_top_level_arith(s) {
+        collect_mv_expr_input_refs_depth(lhs, depth + 1, refs);
+        collect_mv_expr_input_refs_depth(rhs, depth + 1, refs);
+        return;
+    }
+
+    if let Some(rest) = s.strip_prefix('-').or_else(|| s.strip_prefix('+')) {
+        collect_mv_expr_input_refs_depth(rest, depth + 1, refs);
+        return;
+    }
+
+    let col = s.trim_matches('`').trim();
+    if !col.is_empty() && !is_cost_column_ident(col) {
+        refs.columns.insert(col.to_string());
+    }
+}
+
+fn collect_mv_condition_input_refs(raw: &str, depth: usize, refs: &mut MvStaticInputRefs) {
+    if depth > 32 {
+        refs.has_dynamic_attribute_read = true;
+        return;
+    }
+    let s = strip_outer_parens(raw.trim());
+    if s.is_empty() {
+        return;
+    }
+    if let Some(parts) = split_case_subexprs(s) {
+        for p in parts {
+            collect_mv_condition_input_refs(p, depth + 1, refs);
+        }
+        return;
+    }
+    if let Some((lhs, rhs)) = split_top_level_keyword_ci(s, "OR") {
+        collect_mv_condition_input_refs(lhs, depth + 1, refs);
+        collect_mv_condition_input_refs(rhs, depth + 1, refs);
+        return;
+    }
+    if let Some((lhs, rhs)) = split_top_level_keyword_ci(s, "BETWEEN") {
+        let lhs_clean = strip_trailing_keyword_ci(lhs, "NOT").unwrap_or(lhs);
+        collect_mv_expr_input_refs_depth(lhs_clean, depth + 1, refs);
+        if let Some((low, high)) = split_top_level_keyword_ci(rhs, "AND") {
+            collect_mv_expr_input_refs_depth(low, depth + 1, refs);
+            collect_mv_condition_input_refs(high, depth + 1, refs);
+        } else {
+            collect_mv_condition_input_refs(rhs, depth + 1, refs);
+        }
+        return;
+    }
+    if let Some((lhs, rhs)) = split_top_level_keyword_ci(s, "AND") {
+        collect_mv_condition_input_refs(lhs, depth + 1, refs);
+        collect_mv_condition_input_refs(rhs, depth + 1, refs);
+        return;
+    }
+    if let Some(rest) = strip_leading_keyword_ci(s, "NOT") {
+        collect_mv_condition_input_refs(rest, depth + 1, refs);
+        return;
+    }
+    if let Some((lhs, rhs)) = split_top_level_keyword_ci(s, "IN") {
+        let lhs_clean = strip_trailing_keyword_ci(lhs, "NOT").unwrap_or(lhs);
+        collect_mv_expr_input_refs_depth(lhs_clean, depth + 1, refs);
+        let rhs_inner = strip_outer_parens(rhs);
+        for item in split_expr_args(rhs_inner) {
+            collect_mv_expr_input_refs_depth(item, depth + 1, refs);
+        }
+        return;
+    }
+    if let Some(lhs) = strip_trailing_keyword_ci(s, "NULL") {
+        if let Some(before_not) = strip_trailing_keyword_ci(lhs, "NOT")
+            && let Some(expr_lhs) = strip_trailing_keyword_ci(before_not, "IS")
+        {
+            collect_mv_expr_input_refs_depth(expr_lhs, depth + 1, refs);
+            return;
+        }
+        if let Some(expr_lhs) = strip_trailing_keyword_ci(lhs, "IS") {
+            collect_mv_expr_input_refs_depth(expr_lhs, depth + 1, refs);
+            return;
+        }
+    }
+    for op in [">=", "<=", "!=", "<>", "=", ">", "<"] {
+        if let Some((lhs, rhs)) = split_top_level_op(s, op) {
+            collect_mv_expr_input_refs_depth(lhs, depth + 1, refs);
+            collect_mv_expr_input_refs_depth(rhs, depth + 1, refs);
+            return;
+        }
+    }
+    collect_mv_expr_input_refs_depth(s, depth + 1, refs);
+}
+
+fn hash_json_value_typed(val: Option<&JsonValue>, buf: &mut Vec<u8>) {
+    match val {
+        None => buf.push(0),
+        Some(JsonValue::Null) => buf.push(1),
+        Some(JsonValue::Bool(b)) => {
+            buf.push(2);
+            buf.push(u8::from(*b));
+        }
+        Some(JsonValue::Int(i)) => {
+            buf.push(3);
+            buf.extend_from_slice(&i.to_le_bytes());
+        }
+        Some(JsonValue::UInt(u)) => {
+            buf.push(8);
+            buf.extend_from_slice(&u.to_le_bytes());
+        }
+        Some(JsonValue::Float(f)) => {
+            buf.push(4);
+            let bits = if *f == 0.0 {
+                0.0_f64.to_bits()
+            } else {
+                f.to_bits()
+            };
+            buf.extend_from_slice(&bits.to_le_bytes());
+        }
+        Some(JsonValue::String(s)) => {
+            buf.push(5);
+            buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+        Some(JsonValue::Array(arr)) => {
+            buf.push(6);
+            buf.extend_from_slice(&(arr.len() as u32).to_le_bytes());
+            for item in arr {
+                hash_json_value_typed(Some(item), buf);
+            }
+        }
+        Some(JsonValue::Object(map)) => {
+            buf.push(7);
+            buf.extend_from_slice(&(map.len() as u32).to_le_bytes());
+            for (k, v) in map {
+                buf.extend_from_slice(&(k.len() as u32).to_le_bytes());
+                buf.extend_from_slice(k.as_bytes());
+                hash_json_value_typed(Some(v), buf);
+            }
+        }
+    }
 }
 
 fn json_scalar_equals(v: &JsonValue, target: &str) -> bool {
@@ -740,7 +1377,88 @@ pub struct MaterializedViewDef {
     pub const_array_joins: Vec<(String, Vec<String>)>,
 }
 
+const CUSTOM_MV_TENANT_COLS: &[&str] = &[
+    "project_id",
+    "project.id",
+    "fi.project_id",
+    "tenant_id",
+    "tenant.id",
+    "org_id",
+    "org.id",
+    "workspace_id",
+    "workspace.id",
+];
+
 impl MaterializedViewDef {
+    /// Return `true` if any group key, `WHERE` filter, aggregate expression/condition, or
+    /// RLS filter of this view reads source column `col_name` (exact case, matching custom-table
+    /// column lookup and `ALTER TABLE ... RENAME COLUMN`).
+    pub fn references_column(&self, col_name: &str) -> bool {
+        let target = col_name.trim().trim_matches('`');
+        if target.is_empty() {
+            return false;
+        }
+        let ignored: Vec<&str> = self
+            .const_array_joins
+            .iter()
+            .map(|(alias, _)| alias.as_str())
+            .collect();
+        for gk in &self.group_by_keys {
+            match gk {
+                MvGroupKey::Column(c) => {
+                    let clean = c.trim().trim_matches('`');
+                    let col = clean.rsplit('.').next().unwrap_or(clean).trim_matches('`');
+                    if !ignored.contains(&col) && col == target {
+                        return true;
+                    }
+                }
+                MvGroupKey::TimeBucket { column, .. } => {
+                    let clean = column.trim().trim_matches('`');
+                    let col = clean.rsplit('.').next().unwrap_or(clean).trim_matches('`');
+                    if (!ignored.contains(&col) && col == target)
+                        || mv_expr_references_column(column, target, &ignored)
+                    {
+                        return true;
+                    }
+                }
+                MvGroupKey::Attribute { key, .. } => {
+                    if key == target {
+                        return true;
+                    }
+                }
+                MvGroupKey::Expr { expr, .. } => {
+                    if mv_expr_references_column(expr, target, &ignored) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if let Some(ref flt) = self.where_filter
+            && mv_filter_references_column(flt, target, &ignored)
+        {
+            return true;
+        }
+        for agg in &self.aggregates {
+            if mv_expr_references_column(&agg.expr, target, &ignored) {
+                return true;
+            }
+            if let Some(ref cond) = agg.condition
+                && mv_filter_references_column(cond, target, &ignored)
+            {
+                return true;
+            }
+            match &agg.func {
+                MvAggregateFunc::ArgMax { arg_expr } | MvAggregateFunc::ArgMin { arg_expr }
+                    if mv_expr_references_column(arg_expr, target, &ignored) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        self.rls_filters.iter().any(|(col, _)| col == target)
+    }
+
     pub fn new(
         name: impl Into<String>,
         source_table: MvSourceTable,
@@ -811,6 +1529,84 @@ impl MaterializedViewDef {
     pub fn with_rls_filters(mut self, rls_filters: Vec<(String, String)>) -> Self {
         self.rls_filters = rls_filters;
         self
+    }
+
+    /// True static recursive AST check of whether any clause of this materialized view
+    /// (`WHERE`, `GROUP BY`, aggregate expressions, `argMax`/`argMin` arguments, or `*IfState`
+    /// combinator conditions) references `cost_usd` (or `cost`).
+    pub(crate) fn reads_cost_usd(&self) -> bool {
+        if self.where_filter.as_ref().is_some_and(MvFilter::reads_cost_usd) {
+            return true;
+        }
+        if self.group_by_keys.iter().any(|k| match k {
+            MvGroupKey::Column(c)
+            | MvGroupKey::TimeBucket { column: c, .. }
+            | MvGroupKey::Expr { expr: c, .. } => mv_expr_reads_cost_usd(c),
+            MvGroupKey::Attribute { .. } => false,
+        }) {
+            return true;
+        }
+        self.aggregates.iter().any(|a| {
+            mv_expr_reads_cost_usd(&a.expr)
+                || a.condition.as_ref().is_some_and(MvFilter::reads_cost_usd)
+                || match &a.func {
+                    MvAggregateFunc::Count
+                    | MvAggregateFunc::Sum
+                    | MvAggregateFunc::Avg
+                    | MvAggregateFunc::Min
+                    | MvAggregateFunc::Max
+                    | MvAggregateFunc::Uniq
+                    | MvAggregateFunc::Quantile(_)
+                    | MvAggregateFunc::Quantiles(_) => false,
+                    MvAggregateFunc::ArgMax { arg_expr }
+                    | MvAggregateFunc::ArgMin { arg_expr } => mv_expr_reads_cost_usd(arg_expr),
+                }
+        })
+    }
+
+    /// Exhaustively collect every non-`cost_usd` column and attribute statically referenced by
+    /// this view's `WHERE`, `GROUP BY`, aggregate conditions, and aggregate argument expressions
+    /// (including every branch of `if(...)`, `multiIf(...)`, `CASE`, `coalesce(...)`, etc.).
+    pub(crate) fn static_non_cost_input_refs(&self) -> MvStaticInputRefs {
+        let mut refs = MvStaticInputRefs::default();
+        if let Some(ref wf) = self.where_filter {
+            collect_mv_filter_input_refs(wf, &mut refs);
+        }
+        for gk in &self.group_by_keys {
+            match gk {
+                MvGroupKey::Column(c)
+                | MvGroupKey::TimeBucket { column: c, .. }
+                | MvGroupKey::Expr { expr: c, .. } => {
+                    collect_mv_expr_input_refs_depth(c, 0, &mut refs);
+                }
+                MvGroupKey::Attribute { key, .. } => {
+                    refs.attributes.insert(key.clone());
+                }
+            }
+        }
+        for agg in &self.aggregates {
+            let trimmed = agg.expr.trim();
+            if !matches!(trimmed, "" | "*" | "1") {
+                collect_mv_expr_input_refs_depth(trimmed, 0, &mut refs);
+            }
+            if let Some(ref cond) = agg.condition {
+                collect_mv_filter_input_refs(cond, &mut refs);
+            }
+            match &agg.func {
+                MvAggregateFunc::Count
+                | MvAggregateFunc::Sum
+                | MvAggregateFunc::Avg
+                | MvAggregateFunc::Min
+                | MvAggregateFunc::Max
+                | MvAggregateFunc::Uniq
+                | MvAggregateFunc::Quantile(_)
+                | MvAggregateFunc::Quantiles(_) => {}
+                MvAggregateFunc::ArgMax { arg_expr } | MvAggregateFunc::ArgMin { arg_expr } => {
+                    collect_mv_expr_input_refs_depth(arg_expr, 0, &mut refs);
+                }
+            }
+        }
+        refs
     }
 
     /// Enforce multi-tenant owner/admin access check (P0 #6).
@@ -906,23 +1702,13 @@ impl MaterializedViewDef {
         if self.tenant_scope.is_none() && self.rls_filters.is_empty() {
             return true;
         }
-        const TENANT_COLS: &[&str] = &[
-            "project_id",
-            "project.id",
-            "fi.project_id",
-            "tenant_id",
-            "tenant.id",
-            "org_id",
-            "org.id",
-            "workspace_id",
-            "workspace.id",
-        ];
         if let Some(ref expected_tenant) = self.tenant_scope {
             let has_tenant_col = row
                 .keys()
-                .any(|k| TENANT_COLS.iter().any(|tc| k.eq_ignore_ascii_case(tc)));
+                .any(|k| CUSTOM_MV_TENANT_COLS.iter().any(|tc| k.eq_ignore_ascii_case(tc)));
             if has_tenant_col || self.rls_filters.is_empty() {
-                let matched_tenant = json_map_ci_matches_any(row, TENANT_COLS, expected_tenant);
+                let matched_tenant =
+                    json_map_ci_matches_any(row, CUSTOM_MV_TENANT_COLS, expected_tenant);
                 if !matched_tenant {
                     return false;
                 }
@@ -1941,6 +2727,26 @@ impl AggregateState {
         }
     }
 
+    pub fn write_json_compact(&self, out: &mut String) {
+        use std::fmt::Write as _;
+        match self {
+            AggregateState::Count(s) => {
+                let _ = write!(out, "{{\"count\":{},\"k\":\"count\"}}", s.count as i64);
+            }
+            AggregateState::Sum(s) => {
+                let _ = write!(out, "{{\"count\":{},\"k\":\"sum\",\"sum\":", s.count as i64);
+                JsonValue::Float(s.sum).write_compact(out);
+                out.push('}');
+            }
+            AggregateState::Avg(s) => {
+                let _ = write!(out, "{{\"count\":{},\"k\":\"avg\",\"sum\":", s.count as i64);
+                JsonValue::Float(s.sum).write_compact(out);
+                out.push('}');
+            }
+            _ => self.to_json().write_compact(out),
+        }
+    }
+
     pub fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
         m.insert("k".into(), JsonValue::String(self.kind_name().to_string()));
@@ -2188,6 +2994,28 @@ struct MvGroupEntry {
 }
 
 impl MvGroupEntry {
+    fn write_json_compact(&self, canon_key: &str, out: &mut String) {
+        out.push_str("{\"group_keys\":{");
+        for (i, (k, v)) in self.group_keys.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            crate::codec::json::write_escaped_str(k, out);
+            out.push(':');
+            v.write_compact(out);
+        }
+        out.push_str("},\"key\":");
+        crate::codec::json::write_escaped_str(canon_key, out);
+        out.push_str(",\"states\":[");
+        for (i, st) in self.states.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            st.write_json_compact(out);
+        }
+        out.push_str("]}");
+    }
+
     fn to_json(&self, canon_key: &str) -> JsonValue {
         let mut g = BTreeMap::new();
         g.insert("key".into(), JsonValue::String(canon_key.to_string()));
@@ -2229,8 +3057,19 @@ impl MvGroupEntry {
 struct SeenSpanRecord {
     version: u64,
     is_deleted: bool,
+    /// `true` when `contribs` carries exact contributions / deterministic fingerprints for ALL
+    /// aggregate variants (encoded in `flags` bit 1; pre-upgrade `dev` builds wrote bit 1 = 0 and
+    /// left non-retractable `Min`/`Max`/`Uniq`/`Quantile`/`ArgMin`/`ArgMax` slots as `None`).
+    has_full_contribs: bool,
+    /// Provenance of the span's `cost_usd` (encoded in `flags` bits 2..=3; 0 extra bytes, ignored
+    /// by older builds).
+    cost_provenance: crate::model::span::CostProvenance,
+    /// Optional 64-bit pricing-inputs hash for level-2 omitted auto-priceable spans (`AutoEstimated`
+    /// / `OmittedLevel2`, encoded after `contribs` when `flags` bit 4 is set; `None` at level 1).
+    pricing_hash: Option<u64>,
     group_key: String,
-    /// Per-aggregate reversible contribution (`Some(val)` for Sum/Avg, `Some(1.0)` for Count).
+    /// Per-aggregate contribution (`Some(val)` for Sum/Avg/Quantile, `Some(1.0)` for Count, or
+    /// deterministic 52-bit fingerprint for Min/Max/Uniq/ArgMin/ArgMax).
     contribs: Vec<Option<f64>>,
 }
 
@@ -2251,6 +3090,9 @@ impl SeenSpanRecord {
         Some(Self {
             version,
             is_deleted,
+            has_full_contribs: false,
+            cost_provenance: crate::model::span::CostProvenance::Legacy,
+            pricing_hash: None,
             group_key,
             contribs,
         })
@@ -2258,7 +3100,11 @@ impl SeenSpanRecord {
 
     fn encode_bin(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.version.to_le_bytes());
-        out.push(u8::from(self.is_deleted));
+        let flags = u8::from(self.is_deleted)
+            | if self.has_full_contribs { 2 } else { 0 }
+            | self.cost_provenance.to_mv_flags_bits()
+            | if self.pricing_hash.is_some() { 16 } else { 0 };
+        out.push(flags);
         let gk = self.group_key.as_bytes();
         out.extend_from_slice(&(gk.len() as u32).to_le_bytes());
         out.extend_from_slice(gk);
@@ -2272,6 +3118,9 @@ impl SeenSpanRecord {
                 }
                 None => out.push(0),
             }
+        }
+        if let Some(ph) = self.pricing_hash {
+            out.extend_from_slice(&ph.to_le_bytes());
         }
     }
 
@@ -2291,6 +3140,9 @@ impl SeenSpanRecord {
         let version = u64::from_le_bytes(ver_b.try_into().unwrap());
         let flags = take(1, pos)?[0];
         let is_deleted = (flags & 1) != 0;
+        let has_full_contribs = (flags & 2) != 0;
+        let cost_provenance = crate::model::span::CostProvenance::from_mv_flags(flags);
+        let has_pricing_hash = (flags & 16) != 0;
         let gk_len = u32::from_le_bytes(take(4, pos)?.try_into().unwrap()) as usize;
         let gk_bytes = take(gk_len, pos)?;
         let group_key = std::str::from_utf8(gk_bytes)
@@ -2307,9 +3159,17 @@ impl SeenSpanRecord {
                 contribs.push(Some(v));
             }
         }
+        let pricing_hash = if has_pricing_hash {
+            Some(u64::from_le_bytes(take(8, pos)?.try_into().unwrap()))
+        } else {
+            None
+        };
         Ok(Self {
             version,
             is_deleted,
+            has_full_contribs,
+            cost_provenance,
+            pricing_hash,
             group_key,
             contribs,
         })
@@ -2933,6 +3793,31 @@ pub(crate) fn emit_json_array_parts<F>(
     field: &str,
     items: Vec<JsonValue>,
     target_bytes: usize,
+    sink: F,
+) -> Result<()>
+where
+    F: FnMut(String) -> Result<()>,
+{
+    emit_json_array_parts_with_internal_floats(
+        owner_key,
+        owner,
+        field,
+        items,
+        target_bytes,
+        false,
+        sink,
+    )
+}
+
+/// [`emit_json_array_parts`], optionally preserving IEEE-754 non-finite floats using the tagged
+/// internal JSON encoding when `internal_floats` is `true`.
+pub(crate) fn emit_json_array_parts_with_internal_floats<F>(
+    owner_key: &str,
+    owner: &str,
+    field: &str,
+    items: Vec<JsonValue>,
+    target_bytes: usize,
+    internal_floats: bool,
     mut sink: F,
 ) -> Result<()>
 where
@@ -2940,24 +3825,41 @@ where
 {
     let overhead = field.len() + owner_key.len() + owner.len() + 12;
     let budget = target_bytes.max(1024);
-    let wrap = |body: &str| format!("{{\"{field}\":[{body}],\"{owner_key}\":{owner}}}");
+    let wrap = |body: &str, tagged: bool| {
+        if tagged {
+            format!(
+                "{}{{\"{field}\":[{body}],\"{owner_key}\":{owner}}}",
+                json::INTERNAL_STORAGE_PREFIX
+            )
+        } else {
+            format!("{{\"{field}\":[{body}],\"{owner_key}\":{owner}}}")
+        }
+    };
     let mut body = String::new();
     let mut count = 0usize;
+    let mut batch_tagged = false;
     for item in items {
-        let encoded = item.to_canonical_string();
+        let item_needs_internal = internal_floats && item.needs_internal_encoding();
+        let encoded = if internal_floats {
+            item.to_internal_string()
+        } else {
+            item.to_canonical_string()
+        };
         if count > 0 && overhead + body.len() + 1 + encoded.len() > budget {
-            sink(wrap(&body))?;
+            sink(wrap(&body, batch_tagged))?;
             body.clear();
             count = 0;
+            batch_tagged = false;
         }
         if count > 0 {
             body.push(',');
         }
         body.push_str(&encoded);
+        batch_tagged |= item_needs_internal;
         count += 1;
     }
     if count > 0 {
-        sink(wrap(&body))?;
+        sink(wrap(&body, batch_tagged))?;
     }
     Ok(())
 }
@@ -3028,13 +3930,24 @@ fn decode_exported_view(item: &JsonValue) -> Result<LoadedMv> {
 /// [`MaterializedViewCatalog::finish_state_import`].
 pub struct MvStateImport {
     views: HashMap<String, LoadedMv>,
+    internal_floats: bool,
 }
 
 impl MvStateImport {
     /// Start from the definitions document ([`MvStateExportPart::Defs`]).
     pub fn begin(defs: &[u8]) -> Result<Self> {
+        Self::begin_with_internal_floats(defs, false)
+    }
+
+    /// [`Self::begin`], optionally decoding tagged internal non-finite float encodings when
+    /// `internal_floats` is `true`.
+    pub fn begin_with_internal_floats(defs: &[u8], internal_floats: bool) -> Result<Self> {
         let text = std::str::from_utf8(defs).map_err(|e| DbError::Corruption(e.to_string()))?;
-        let parsed = json::parse(text)?;
+        let parsed = if internal_floats {
+            json::parse_tagged_internal(text)?
+        } else {
+            json::parse(text)?
+        };
         let mut views = HashMap::new();
         if let Some(arr) = parsed.get("views").and_then(|x| x.as_array()) {
             for item in arr {
@@ -3042,15 +3955,32 @@ impl MvStateImport {
                 views.insert(loaded.def.name.clone(), loaded);
             }
         }
-        Ok(Self { views })
+        Ok(Self {
+            views,
+            internal_floats,
+        })
     }
 
     /// Add one [`MvStateExportPart::Part`]: group states or identity history of a view that
     /// the definitions document lists. Identity history of a view that keeps none is
     /// ignored, as in a whole document.
     pub fn add_part(&mut self, part: &[u8]) -> Result<()> {
+        self.add_part_with_internal_floats(part, false)
+    }
+
+    /// [`Self::add_part`], optionally decoding tagged internal non-finite float encodings when
+    /// `internal_floats` is `true`.
+    pub fn add_part_with_internal_floats(
+        &mut self,
+        part: &[u8],
+        internal_floats: bool,
+    ) -> Result<()> {
         let text = std::str::from_utf8(part).map_err(|e| DbError::Corruption(e.to_string()))?;
-        let parsed = json::parse(text)?;
+        let parsed = if internal_floats {
+            json::parse_tagged_internal(text)?
+        } else {
+            json::parse(text)?
+        };
         let name = parsed
             .get("mv")
             .and_then(|x| x.as_str())
@@ -3094,7 +4024,21 @@ impl MvStateImport {
     /// [`MaterializedViewCatalog::import_state_bytes`] reads, for a receiver that does not
     /// accept parts. The result has no size bound; the caller checks it.
     pub fn assemble_document(defs: &str, parts: &[String]) -> Result<String> {
-        let mut root = json::parse(defs)?;
+        Self::assemble_document_with_internal_floats(defs, parts, false)
+    }
+
+    /// [`Self::assemble_document`], preserving tagged internal non-finite float encodings when
+    /// `internal_floats` is `true`.
+    pub fn assemble_document_with_internal_floats(
+        defs: &str,
+        parts: &[String],
+        internal_floats: bool,
+    ) -> Result<String> {
+        let mut root = if internal_floats {
+            json::parse_tagged_internal(defs)?
+        } else {
+            json::parse(defs)?
+        };
         let JsonValue::Object(root_map) = &mut root else {
             return Err(DbError::Corruption("MV definitions document is not an object".into()));
         };
@@ -3111,7 +4055,12 @@ impl MvStateImport {
             index.insert(name.to_string(), i);
         }
         for part in parts {
-            let JsonValue::Object(mut fields) = json::parse(part)? else {
+            let parsed_part = if internal_floats {
+                json::parse_tagged_internal(part)?
+            } else {
+                json::parse(part)?
+            };
+            let JsonValue::Object(mut fields) = parsed_part else {
                 return Err(DbError::Corruption("MV state part is not an object".into()));
             };
             let Some(JsonValue::String(name)) = fields.remove("mv") else {
@@ -3147,7 +4096,11 @@ impl MvStateImport {
                 }
             }
         }
-        Ok(root.to_canonical_string())
+        if internal_floats {
+            Ok(root.to_tagged_internal_string())
+        } else {
+            Ok(root.to_canonical_string())
+        }
     }
 }
 
@@ -3303,6 +4256,9 @@ struct LoadedMv {
     wal_seq: u64,
     checkpoint_wal_seq: u64,
     batches_since_checkpoint: usize,
+    /// Cumulative number of touched group entries written to `.wal` deltas since the last
+    /// full `.bin` checkpoint, used to bound full-snapshot write amplification on high-cardinality views.
+    wal_groups_since_checkpoint: usize,
     /// Set to `true` once any prior span contribution was retracted by a higher-version
     /// LWW update or tombstone (so non-retractable aggs like Min/Max/Uniq/Quantile never
     /// serve stale state via transparent MV query rewriting!).
@@ -3320,6 +4276,21 @@ struct LoadedMv {
     applied_raft_indices: BTreeMap<u32, u64>,
     /// Highest `(raft_index, step_ordinal)` durably applied per `shard_id` to this MV (`TRA-396`).
     applied_raft_steps: BTreeMap<u32, (u64, u32)>,
+    /// Contiguous `write_seq` watermark durably applied from a custom source table (`None` for
+    /// non-custom views or pre-tracking checkpoints).
+    applied_custom_seq: Option<u64>,
+    /// Sorted, disjoint, non-adjacent `(start_seq, end_seq)` custom-table write ranges applied
+    /// ahead of `applied_custom_seq` during concurrent out-of-order inserts.
+    applied_custom_ranges: Vec<(u64, u64)>,
+    /// Persistent per-instance UUID of the custom source table that `applied_custom_seq` tracks
+    /// (`None` for non-custom views, pre-tracking checkpoints, or before a table instance is bound).
+    applied_custom_table_uuid: Option<String>,
+    /// Last `applied_custom_seq` value durably written to this MV's `.wal` or `.bin` snapshot.
+    /// Used so `flush()` and amortized zero-match cursor persistence keep selective views from
+    /// lagging indefinitely behind non-matching custom-table batches.
+    persisted_custom_seq: Option<u64>,
+    /// Number of consecutive non-matching custom-table batches since the last durable cursor write.
+    unmatched_batches_since_cursor_persist: usize,
     // Older checkpoints could persist invalidated groups without erasing them.
     legacy_span_checkpoint: bool,
     /// Cached index of this MV's unconditional `COUNT(*)`/`COUNT(1)` aggregate (if any).
@@ -3333,6 +4304,99 @@ struct LoadedMv {
     /// rewrite can refuse such an MV before copying any group (`TRA-288`).
     empty_project_live_groups: u64,
     upgrade_snapshot: bool,
+    /// Precomputed static check of whether `def.where_filter` references `cost_usd` (or `cost`).
+    where_reads_cost: bool,
+    /// Precomputed static check of whether any clause of `def` references `cost_usd` (or `cost`).
+    mv_reads_cost: bool,
+    /// Precomputed sorted, deduplicated non-cost columns/attributes referenced anywhere in `def`.
+    static_non_cost_refs: MvStaticInputRefs,
+    /// Set when created during level-1 pre-activation Multi-Raft apply. While set, catalog
+    /// persistence and snapshot export canonicalize non-finite floats in `def.to_json()` to
+    /// `Null` so neither `.ddl` records, later `flush()` checkpoints, nor post-upgrade level-2
+    /// snapshots emit `\0__tdb_v1:` or diverge from restarted replicas.
+    legacy_canonical_def: bool,
+    /// Group keys whose aggregate state became non-finite while canonical level-1 mode was active.
+    /// Kept canonical in checkpoints, WAL deltas, and snapshots, and deterministically reconciled
+    /// to `0.0` (matching restarted replicas) when the shard transitions out of canonical mode.
+    legacy_canonical_groups: HashSet<String>,
+}
+
+fn canonicalize_mv_filter_non_finite_in_place(filter: &mut MvFilter) {
+    match filter {
+        MvFilter::GreaterThan { value, .. }
+        | MvFilter::GreaterOrEqual { value, .. }
+        | MvFilter::LessThan { value, .. }
+        | MvFilter::LessOrEqual { value, .. } => {
+            if !value.is_finite() {
+                *value = 0.0;
+            }
+        }
+        MvFilter::And(items) | MvFilter::Or(items) => {
+            for item in items {
+                canonicalize_mv_filter_non_finite_in_place(item);
+            }
+        }
+        MvFilter::Not(inner) => canonicalize_mv_filter_non_finite_in_place(inner),
+        MvFilter::IsNotNull(_)
+        | MvFilter::IsNotEmpty(_)
+        | MvFilter::Equals { .. }
+        | MvFilter::NotEquals { .. } => {}
+    }
+}
+
+fn canonicalize_aggregate_state_non_finite_in_place(st: &mut AggregateState) {
+    match st {
+        AggregateState::Sum(s) => {
+            if !s.sum.is_finite() {
+                s.sum = 0.0;
+            }
+        }
+        AggregateState::Avg(s) => {
+            if !s.sum.is_finite() {
+                s.sum = 0.0;
+            }
+        }
+        AggregateState::Quantile(q) => {
+            if q.min.is_some_and(|v| !v.is_finite()) {
+                q.min = None;
+            }
+            if q.max.is_some_and(|v| !v.is_finite()) {
+                q.max = None;
+            }
+            q.centroids.retain(|&(m, _)| m.is_finite());
+        }
+        _ => {}
+    }
+}
+
+fn state_has_non_finite(st: &AggregateState) -> bool {
+    match st {
+        AggregateState::Sum(s) => !s.sum.is_finite(),
+        AggregateState::Avg(s) => !s.sum.is_finite(),
+        AggregateState::Quantile(q) => {
+            q.min.is_some_and(|v| !v.is_finite())
+                || q.max.is_some_and(|v| !v.is_finite())
+                || q.centroids.iter().any(|&(m, _)| !m.is_finite())
+        }
+        _ => false,
+    }
+}
+
+fn canonicalize_json_non_finite_in_place(val: &mut JsonValue) {
+    match val {
+        JsonValue::Float(f) if !f.is_finite() => *val = JsonValue::Null,
+        JsonValue::Array(items) => {
+            for item in items {
+                canonicalize_json_non_finite_in_place(item);
+            }
+        }
+        JsonValue::Object(map) => {
+            for v in map.values_mut() {
+                canonicalize_json_non_finite_in_place(v);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Whether `entry` is a live group (unconditional `COUNT` state not 0) whose `key` group value
@@ -3375,6 +4439,16 @@ impl LoadedMv {
                 matches!(gk, MvGroupKey::Column(c) if c.trim().eq_ignore_ascii_case("project_id"))
             })
             .map(|gk| gk.output_name().to_string());
+        let where_reads_cost = def
+            .where_filter
+            .as_ref()
+            .is_some_and(MvFilter::reads_cost_usd);
+        let mv_reads_cost = where_reads_cost || def.reads_cost_usd();
+        let static_non_cost_refs = if mv_reads_cost {
+            def.static_non_cost_input_refs()
+        } else {
+            MvStaticInputRefs::default()
+        };
         Self {
             generation: NEXT_MV_GENERATION.fetch_add(1, AtomicOrdering::Relaxed),
             def,
@@ -3384,18 +4458,50 @@ impl LoadedMv {
             wal_seq: 1,
             checkpoint_wal_seq: 1,
             batches_since_checkpoint: 0,
+            wal_groups_since_checkpoint: 0,
             has_retraction: false,
             coverage_valid: true,
             state_corrupt: false,
             applied_raft_indices: BTreeMap::new(),
             applied_raft_steps: BTreeMap::new(),
+            applied_custom_seq: None,
+            applied_custom_ranges: Vec::new(),
+            applied_custom_table_uuid: None,
+            persisted_custom_seq: None,
+            unmatched_batches_since_cursor_persist: 0,
             legacy_span_checkpoint: false,
             uncond_count_idx,
             total_count_rows: 0,
             project_key,
             empty_project_live_groups: 0,
             upgrade_snapshot: false,
+            where_reads_cost,
+            mv_reads_cost,
+            static_non_cost_refs,
+            legacy_canonical_def: false,
+            legacy_canonical_groups: HashSet::new(),
         }
+    }
+
+    fn def_to_catalog_json(&self) -> JsonValue {
+        let mut val = self.def.to_json();
+        if self.legacy_canonical_def {
+            canonicalize_json_non_finite_in_place(&mut val);
+        }
+        val
+    }
+
+    fn group_to_persisted_json(
+        &self,
+        key: &str,
+        entry: &MvGroupEntry,
+        canonical_mode: bool,
+    ) -> JsonValue {
+        let mut val = entry.to_json(key);
+        if canonical_mode || self.legacy_canonical_groups.contains(key) {
+            canonicalize_json_non_finite_in_place(&mut val);
+        }
+        val
     }
 
     fn unconditional_count_agg_idx(&self) -> Option<usize> {
@@ -3435,6 +4541,95 @@ impl LoadedMv {
             .or_insert(raft_index);
     }
 
+    pub(super) fn init_custom_seq(&mut self, seq: u64) {
+        self.applied_custom_seq = Some(seq);
+        self.applied_custom_ranges.clear();
+    }
+
+    pub(super) fn init_custom_cursor(&mut self, seq: u64, table_uuid: Option<String>) {
+        self.applied_custom_seq = Some(seq);
+        self.applied_custom_ranges.clear();
+        self.applied_custom_table_uuid = table_uuid.filter(|s| !s.is_empty());
+    }
+
+    /// Advance this MV's custom-table cursor for a live batch `(start_seq, end_seq)` belonging to
+    /// `table_uuid`. If `table_uuid` differs from `self.applied_custom_table_uuid` (meaning the
+    /// source table was dropped/renamed and replaced by a new table instance via any SQL or Rust
+    /// API path), resets the cursor to `0` for the new table UUID before recording the batch.
+    pub(super) fn advance_custom_cursor_for_batch(
+        &mut self,
+        start_seq: u64,
+        end_seq: u64,
+        table_uuid: Option<&str>,
+    ) {
+        let cur_uid = table_uuid.filter(|s| !s.is_empty());
+        let table_replaced = match (self.applied_custom_table_uuid.as_deref(), cur_uid) {
+            (Some(prev_uid), Some(new_uid)) => prev_uid != new_uid,
+            _ => false,
+        };
+        if table_replaced {
+            self.init_custom_cursor(0, cur_uid.map(str::to_string));
+        } else {
+            if self.applied_custom_seq.is_none() {
+                // Pre-upgrade checkpoint loaded without `applied_custom_seq`: all rows before
+                // `start_seq` already existed prior to this batch, so seed the watermark at
+                // `start_seq - 1` instead of 0 to prevent replaying pre-upgrade rows on reopen.
+                self.init_custom_seq(start_seq.saturating_sub(1));
+            }
+            if self.applied_custom_table_uuid.is_none()
+                && let Some(new_uid) = cur_uid
+            {
+                self.applied_custom_table_uuid = Some(new_uid.to_string());
+            }
+        }
+        self.record_custom_seq_range(start_seq, end_seq);
+    }
+
+    pub(super) fn is_custom_seq_applied(&self, seq: u64) -> bool {
+        let Some(watermark) = self.applied_custom_seq else {
+            return false;
+        };
+        if seq <= watermark {
+            return true;
+        }
+        self.applied_custom_ranges
+            .iter()
+            .any(|&(s, e)| seq >= s && seq <= e)
+    }
+
+    pub(super) fn record_custom_seq_range(&mut self, start: u64, end: u64) {
+        if start == 0 || end < start {
+            return;
+        }
+        let mut watermark = self.applied_custom_seq.unwrap_or(0);
+        if end <= watermark {
+            return;
+        }
+        let eff_start = start.max(watermark.saturating_add(1));
+        self.applied_custom_ranges.push((eff_start, end));
+        self.applied_custom_ranges.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(self.applied_custom_ranges.len());
+        for (s, e) in self.applied_custom_ranges.drain(..) {
+            if let Some(last) = merged.last_mut()
+                && s <= last.1.saturating_add(1)
+            {
+                last.1 = last.1.max(e);
+            } else {
+                merged.push((s, e));
+            }
+        }
+        let mut remaining = Vec::with_capacity(merged.len());
+        for (s, e) in merged {
+            if s <= watermark.saturating_add(1) {
+                watermark = watermark.max(e);
+            } else {
+                remaining.push((s, e));
+            }
+        }
+        self.applied_custom_seq = Some(watermark);
+        self.applied_custom_ranges = remaining;
+    }
+
     /// Recompute both O(1) group summaries from the groups: `total_count_rows` and
     /// `empty_project_live_groups` (`TRA-288`).
     fn recompute_total_count_rows(&mut self) {
@@ -3464,7 +4659,14 @@ impl LoadedMv {
         prev: &SeenSpanRecord,
         touched_groups: &mut HashSet<String>,
     ) {
-        if prev.is_deleted || prev.group_key.is_empty() {
+        let allow_global_retraction =
+            crate::cluster::apply_level::global_mv_retraction_active();
+        let no_group_to_retract = if allow_global_retraction {
+            prev.group_key.is_empty() && prev.contribs.is_empty()
+        } else {
+            prev.group_key.is_empty()
+        };
+        if prev.is_deleted || no_group_to_retract {
             return;
         }
         self.has_retraction = true;
@@ -3511,6 +4713,7 @@ impl LoadedMv {
         }
         if should_remove {
             self.groups.remove(&prev.group_key);
+            self.legacy_canonical_groups.remove(&prev.group_key);
         }
     }
 
@@ -3523,6 +4726,7 @@ impl LoadedMv {
         prefetched_seen: &HashMap<Vec<u8>, SeenSpanRecord>,
         touched_groups: &mut HashSet<String>,
         touched_seen: &mut Vec<(Vec<u8>, SeenSpanRecord)>,
+        canonical_mode: bool,
     ) -> bool {
         if !self.def.const_array_joins.is_empty() {
             let combos = self.def.const_array_join_combinations();
@@ -3544,6 +4748,7 @@ impl LoadedMv {
                     prefetched_seen,
                     touched_groups,
                     touched_seen,
+                    canonical_mode,
                 ) {
                     any_changed = true;
                 }
@@ -3551,9 +4756,18 @@ impl LoadedMv {
             return any_changed;
         }
         let accessor = SpanAccessor(span);
-        self.ingest_span_tracked_one(span, &accessor, None, prefetched_seen, touched_groups, touched_seen)
+        self.ingest_span_tracked_one(
+            span,
+            &accessor,
+            None,
+            prefetched_seen,
+            touched_groups,
+            touched_seen,
+            canonical_mode,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ingest_span_tracked_one(
         &mut self,
         span: &Span,
@@ -3562,6 +4776,7 @@ impl LoadedMv {
         prefetched_seen: &HashMap<Vec<u8>, SeenSpanRecord>,
         touched_groups: &mut HashSet<String>,
         touched_seen: &mut Vec<(Vec<u8>, SeenSpanRecord)>,
+        canonical_mode: bool,
     ) -> bool {
         let incoming_ver = span.lww_version();
         let incoming_del = span.is_lww_deleted();
@@ -3579,6 +4794,20 @@ impl LoadedMv {
         });
 
         let mut retracted_prior = false;
+        let allow_equal_ver_replace =
+            crate::cluster::apply_level::equal_version_span_replace_active();
+        let where_reads_cost = self.where_reads_cost;
+        let mv_reads_cost = self.mv_reads_cost;
+        let incoming_input_hash = if lww_key_bytes.is_some()
+            && matches!(
+                span.cost_provenance,
+                crate::model::span::CostProvenance::AutoEstimated
+                    | crate::model::span::CostProvenance::OmittedLevel2
+            ) {
+            Some(self.omitted_view_input_hash(span, accessor))
+        } else {
+            None
+        };
         if let Some(ref key_bytes) = lww_key_bytes
             && let Some(prev) = self
                 .seen_store
@@ -3587,17 +4816,82 @@ impl LoadedMv {
                 .or_else(|| prefetched_seen.get(key_bytes))
                 .cloned()
         {
-            // Identical (version, is_deleted) retry -> strictly idempotent skip!
-            if incoming_ver == prev.version && incoming_del == prev.is_deleted {
+            // Lower version, live arriving at equal version after tombstone, or a Multi-Raft
+            // entry below `LEVEL_EQUAL_VERSION_SPAN_REPLACE` at equal version -> ignore stale!
+            let incoming_rank = usize::from(allow_equal_ver_replace || incoming_del);
+            if !lww_winner_replaces(
+                prev.version,
+                prev.is_deleted,
+                0,
+                incoming_ver,
+                incoming_del,
+                incoming_rank,
+            ) {
                 return false;
             }
-            // Lower version or live arriving at equal version after tombstone -> ignore stale!
-            if !lww_winner_replaces(prev.version, prev.is_deleted, 0, incoming_ver, incoming_del, 0)
+            if incoming_ver == prev.version && incoming_del && prev.is_deleted {
+                // Identical duplicate tombstone -> strictly idempotent no-op.
+                return false;
+            }
+            let probe = CostReadProbeRowAccessor::new(accessor);
+            if incoming_ver == prev.version
+                && !incoming_del
+                && !prev.is_deleted
+                && self.preview_matches_seen(&probe, &prev)
+                && (!(probe.read_cost() || mv_reads_cost)
+                    || !crate::model::span::view_cost_provenance_needs_independence_check(
+                        prev.cost_provenance,
+                        prev.pricing_hash,
+                        span.cost_provenance,
+                        incoming_input_hash.unwrap_or(0),
+                    ))
             {
+                // Identical live retry at equal version with identical group & aggregate inputs
+                // -> strictly idempotent no-op (avoids redundant WAL deltas, never double-counts
+                // non-retractable aggregates, and preserves `has_retraction == false`).
+                // When the stored and incoming cost provenances (or omitted-cost pricing /
+                // cost-filtered view inputs) can correspond to a transition on a peer with a
+                // different `auto_cost_estimation` setting, require that evaluating the MV never
+                // read `cost_usd` (including threshold aggregates, conditional combinators, and
+                // `WHERE cost_usd` filters) so all replicas agree identically on retraction and
+                // `has_retraction`.
                 return false;
             }
-            // Winning higher version or tombstone: retract prior reversible contributions first!
+            // Winning higher version, equal-version rewrite, or tombstone: retract prior
+            // reversible contributions first!
             self.retract_seen_record(&prev, touched_groups);
+            if allow_equal_ver_replace
+                && incoming_ver == prev.version
+                && !prev.is_deleted
+                && where_reads_cost
+                && (matches!(
+                    prev.cost_provenance,
+                    crate::model::span::CostProvenance::AutoEstimated
+                        | crate::model::span::CostProvenance::OmittedLevel2
+                        | crate::model::span::CostProvenance::Legacy
+                ) || span.replaced_eqver_ambiguous_cost)
+            {
+                // On a peer with the opposite `auto_cost_estimation` setting, `prev` may have
+                // matched the `cost_usd` WHERE filter and been retracted here; keep
+                // `has_retraction` identical across replicas. Gated on `allow_equal_ver_replace`
+                // so level-1 apply and level-1 open-time replay preserve exact v1.12.0/dev
+                // behavior on global (no GROUP BY) cost-filtered MVs.
+                self.has_retraction = true;
+            }
+            retracted_prior = true;
+        }
+        if !retracted_prior
+            && allow_equal_ver_replace
+            && span.replaced_eqver_ambiguous_cost
+            && where_reads_cost
+        {
+            // Pre-level-2 omitted row that failed this replica's `cost_usd` WHERE filter (leaving
+            // no prior seen record here) while passing on a peer with the opposite
+            // `auto_cost_estimation` setting: keep `has_retraction` and empty seen-record
+            // promotion identical across replicas. Tombstones omit a scope gate here to match
+            // `retract_seen_record` above (which never scope-checks tombstones because
+            // `compact_tombstone_copy` does not retain all RLS/tenant columns).
+            self.has_retraction = true;
             retracted_prior = true;
         }
 
@@ -3612,6 +4906,9 @@ impl LoadedMv {
                 let rec = SeenSpanRecord {
                     version: incoming_ver,
                     is_deleted: true,
+                    has_full_contribs: true,
+                    cost_provenance: crate::model::span::CostProvenance::Legacy,
+                    pricing_hash: None,
                     group_key: String::new(),
                     contribs: Vec::new(),
                 };
@@ -3622,12 +4919,16 @@ impl LoadedMv {
             return false;
         }
 
-        if let Some((canon_key, contribs)) = self.ingest_row_returning_key(accessor) {
+        let pricing_hash = incoming_input_hash;
+        if let Some((canon_key, contribs)) = self.ingest_row_returning_key(accessor, canonical_mode) {
             touched_groups.insert(canon_key.clone());
             if let Some(key_bytes) = lww_key_bytes {
                 let rec = SeenSpanRecord {
                     version: incoming_ver,
                     is_deleted: false,
+                    has_full_contribs: true,
+                    cost_provenance: span.cost_provenance,
+                    pricing_hash,
                     group_key: canon_key,
                     contribs,
                 };
@@ -3635,12 +4936,26 @@ impl LoadedMv {
                 touched_seen.push((key_bytes, rec));
             }
             true
-        } else if retracted_prior {
-            // Prior live span was retracted because the newer version no longer matches `where_filter`.
+        } else if retracted_prior
+            || (where_reads_cost
+                && matches!(
+                    span.cost_provenance,
+                    crate::model::span::CostProvenance::AutoEstimated
+                        | crate::model::span::CostProvenance::OmittedLevel2
+                ))
+        {
+            // Either a prior live span was retracted because the newer version no longer matches
+            // `where_filter`, or this is a post-level-2 omitted auto-priceable span filtered out
+            // by a `cost_usd` WHERE predicate (recorded with empty group/contribs + pricing_hash
+            // so equal-version rewrites match peers whose `auto_cost_estimation` passed the
+            // filter, while identical WAL replays stay no-ops).
             if let Some(key_bytes) = lww_key_bytes {
                 let rec = SeenSpanRecord {
                     version: incoming_ver,
                     is_deleted: false,
+                    has_full_contribs: true,
+                    cost_provenance: span.cost_provenance,
+                    pricing_hash,
                     group_key: String::new(),
                     contribs: Vec::new(),
                 };
@@ -3660,6 +4975,7 @@ impl LoadedMv {
         prefetched_seen: &HashMap<Vec<u8>, SeenSpanRecord>,
         touched_groups: &mut HashSet<String>,
         touched_seen: &mut Vec<(Vec<u8>, SeenSpanRecord)>,
+        canonical_mode: bool,
     ) -> bool {
         if !self.def.score_matches_live_scope(score) {
             return false;
@@ -3687,11 +5003,14 @@ impl LoadedMv {
             retracted_prior = true;
         }
         let accessor = ScoreAccessor(score);
-        if let Some((canon_key, contribs)) = self.ingest_row_returning_key(&accessor) {
+        if let Some((canon_key, contribs)) = self.ingest_row_returning_key(&accessor, canonical_mode) {
             touched_groups.insert(canon_key.clone());
             let rec = SeenSpanRecord {
                 version: incoming_ver,
                 is_deleted: false,
+                has_full_contribs: true,
+                cost_provenance: crate::model::span::CostProvenance::Legacy,
+                pricing_hash: None,
                 group_key: canon_key,
                 contribs,
             };
@@ -3702,6 +5021,9 @@ impl LoadedMv {
             let rec = SeenSpanRecord {
                 version: incoming_ver,
                 is_deleted: false,
+                has_full_contribs: true,
+                cost_provenance: crate::model::span::CostProvenance::Legacy,
+                pricing_hash: None,
                 group_key: String::new(),
                 contribs: Vec::new(),
             };
@@ -3738,6 +5060,9 @@ impl LoadedMv {
         let rec = SeenSpanRecord {
             version: version_ns,
             is_deleted: true,
+            has_full_contribs: true,
+            cost_provenance: crate::model::span::CostProvenance::Legacy,
+            pricing_hash: None,
             group_key: String::new(),
             contribs: Vec::new(),
         };
@@ -3746,17 +5071,115 @@ impl LoadedMv {
         true
     }
 
+    /// Compute a deterministic 64-bit fingerprint for post-level-2 omitted-cost spans that is
+    /// strictly independent of node-local `auto_cost_estimation`. Always covers pricing inputs
+    /// (`model` and all token counters); for any `cost_usd`-reading MV (`self.mv_reads_cost` —
+    /// whether `cost_usd` appears in `WHERE`, `GROUP BY`, aggregate conditions, or aggregate
+    /// expressions), hashes the raw typed span values of every non-cost column and attribute
+    /// statically referenced anywhere in the view definition (including every branch of `if(...)`,
+    /// `multiIf(...)`, `CASE`, `coalesce(...)`, etc., with a conservative all-attributes fallback
+    /// for dynamic attribute lookups), so an equal-`_version` rewrite of any referenced field
+    /// retracts identically on `auto_on` and `auto_off` while rewrites of unreferenced fields and
+    /// restart WAL replays stay strict no-ops.
+    fn omitted_view_input_hash(&self, span: &Span, accessor: &dyn RowAccessor) -> u64 {
+        let base_hash = crate::model::span::span_pricing_inputs_hash(span);
+        if !self.mv_reads_cost {
+            return base_hash;
+        }
+        let mut buf = Vec::with_capacity(96);
+        buf.extend_from_slice(b"mv_cf_static_v1");
+        buf.extend_from_slice(&base_hash.to_le_bytes());
+        for col in &self.static_non_cost_refs.columns {
+            buf.push(b'C');
+            buf.extend_from_slice(&(col.len() as u32).to_le_bytes());
+            buf.extend_from_slice(col.as_bytes());
+            let val = accessor.get_value(col);
+            hash_json_value_typed(val.as_ref(), &mut buf);
+        }
+        for attr in &self.static_non_cost_refs.attributes {
+            buf.push(b'A');
+            buf.extend_from_slice(&(attr.len() as u32).to_le_bytes());
+            buf.extend_from_slice(attr.as_bytes());
+            let val = accessor.get_attribute(attr);
+            hash_json_value_typed(val.as_ref(), &mut buf);
+        }
+        if self.static_non_cost_refs.has_dynamic_attribute_read {
+            buf.push(b'D');
+            buf.extend_from_slice(&(span.attributes.len() as u32).to_le_bytes());
+            for (k, v) in &span.attributes {
+                buf.extend_from_slice(&(k.len() as u32).to_le_bytes());
+                buf.extend_from_slice(k.as_bytes());
+                hash_json_value_typed(Some(v), &mut buf);
+            }
+        }
+        let out = crate::crypto::blake3::hash(&buf);
+        u64::from_le_bytes(out[..8].try_into().unwrap())
+    }
+
+    /// Pure read-only check of whether `row` produces the exact same group key and aggregate
+    /// inputs/contributions already recorded in `prev` (without mutating `self.groups`).
+    fn preview_matches_seen(&self, row: &dyn RowAccessor, prev: &SeenSpanRecord) -> bool {
+        if !row.matches_mv_scope(&self.def) {
+            return prev.group_key.is_empty() && prev.contribs.is_empty();
+        }
+        if let Some(ref filter) = self.def.where_filter
+            && !filter.eval(row)
+        {
+            return prev.group_key.is_empty() && prev.contribs.is_empty();
+        }
+        let mut canon_parts = Vec::with_capacity(self.def.group_by_keys.len());
+        for gk in &self.def.group_by_keys {
+            canon_parts.push(extract_group_key(gk, row).to_canonical_string());
+        }
+        let canon_key = canon_parts.join("\x1f");
+        if canon_key != prev.group_key || self.def.aggregates.len() != prev.contribs.len() {
+            return false;
+        }
+        for (spec, prev_c) in self.def.aggregates.iter().zip(prev.contribs.iter()) {
+            let cur_c = if let Some(ref cond) = spec.condition
+                && !cond.eval(row)
+            {
+                None
+            } else {
+                preview_aggregate_contrib(spec, row)
+            };
+            let is_non_retractable = !matches!(
+                spec.func,
+                MvAggregateFunc::Count | MvAggregateFunc::Sum | MvAggregateFunc::Avg
+            );
+            // Pre-upgrade records (`!prev.has_full_contribs`) did not store fingerprints for
+            // non-retractable aggregates (`Min`/`Max`/`Uniq`/`Quantile`/`ArgMin`/`ArgMax`), so
+            // `preview_matches_seen` cannot prove those inputs are unchanged on its own: fail
+            // closed here (identical retries of stored pre-upgrade spans are already filtered by
+            // `spans_logically_equal` in `TrajectDb` before feeding MVs).
+            if !prev.has_full_contribs && is_non_retractable {
+                return false;
+            }
+            let same = match (cur_c, *prev_c) {
+                (Some(a), Some(b)) => (a == 0.0 && b == 0.0) || a.to_bits() == b.to_bits(),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                return false;
+            }
+        }
+        true
+    }
+
     fn ingest_row_returning_key(
         &mut self,
         row: &dyn RowAccessor,
+        canonical_mode: bool,
     ) -> Option<(String, Vec<Option<f64>>)> {
-        self.ingest_row_with_undo(row, None)
+        self.ingest_row_with_undo(row, None, canonical_mode)
     }
 
     fn ingest_row_with_undo(
         &mut self,
         row: &dyn RowAccessor,
         undo: Option<&mut HashMap<String, Option<MvGroupEntry>>>,
+        canonical_mode: bool,
     ) -> Option<(String, Vec<Option<f64>>)> {
         if !row.matches_mv_scope(&self.def) {
             return None;
@@ -3813,11 +5236,15 @@ impl LoadedMv {
             contribs.push(c);
         }
         let now_empty_live = is_live_empty_key_group(entry, self.uncond_count_idx, project_key);
+        let group_has_non_finite = entry.states.iter().any(state_has_non_finite);
         adjust_live_group_count(
             &mut self.empty_project_live_groups,
             was_empty_live,
             now_empty_live,
         );
+        if canonical_mode && group_has_non_finite {
+            self.legacy_canonical_groups.insert(canon_key.clone());
+        }
         Some((canon_key, contribs))
     }
 
@@ -3844,6 +5271,7 @@ impl LoadedMv {
         &self,
         touched_groups: &HashSet<String>,
         touched_seen: &[(Vec<u8>, SeenSpanRecord)],
+        canonical_mode: bool,
     ) -> Vec<u8> {
         let mut sorted_keys: Vec<&String> = touched_groups.iter().collect();
         sorted_keys.sort();
@@ -3851,7 +5279,7 @@ impl LoadedMv {
         let mut removed_groups: Vec<JsonValue> = Vec::new();
         for k in sorted_keys {
             if let Some(e) = self.groups.get(k) {
-                groups_arr.push(e.to_json(k));
+                groups_arr.push(self.group_to_persisted_json(k, e, canonical_mode));
             } else {
                 removed_groups.push(JsonValue::String(k.clone()));
             }
@@ -3888,12 +5316,40 @@ impl LoadedMv {
             }
             root.insert("applied_raft_steps".into(), JsonValue::Object(sm));
         }
+        if let Some(seq) = self.applied_custom_seq {
+            root.insert("applied_custom_seq".into(), JsonValue::Int(seq as i64));
+            if !self.applied_custom_ranges.is_empty() {
+                let ranges = self
+                    .applied_custom_ranges
+                    .iter()
+                    .map(|&(s, e)| {
+                        JsonValue::Array(vec![
+                            JsonValue::Int(s as i64),
+                            JsonValue::Int(e as i64),
+                        ])
+                    })
+                    .collect();
+                root.insert("applied_custom_ranges".into(), JsonValue::Array(ranges));
+            }
+        }
+        if let Some(ref uid) = self.applied_custom_table_uuid {
+            root.insert(
+                "applied_custom_table_uuid".into(),
+                JsonValue::String(uid.clone()),
+            );
+        }
         if !touched_seen.is_empty() {
             // TMVW v1 promises a JSON object. Older readers consume the exact
             // same group and removal records and skip this optional LWW index.
             root.insert("seen_records".into(), encode_seen_chunk(touched_seen));
         }
-        JsonValue::Object(root).to_canonical_string().into_bytes()
+        if canonical_mode {
+            JsonValue::Object(root).to_canonical_string().into_bytes()
+        } else {
+            JsonValue::Object(root)
+                .to_tagged_internal_string()
+                .into_bytes()
+        }
     }
 
     fn apply_seen_records(&mut self, bytes: &[u8]) -> Result<()> {
@@ -3933,12 +5389,12 @@ impl LoadedMv {
             }
             let text = std::str::from_utf8(&payload[pos..gend])
                 .map_err(|e| DbError::Corruption(e.to_string()))?;
-            let parsed = json::parse(text)?;
+            let parsed = json::parse_tagged_internal(text)?;
             self.apply_wal_groups_json(&parsed)?;
             return self.apply_seen_records(&payload[gend..]);
         }
         let text = std::str::from_utf8(payload).map_err(|e| DbError::Corruption(e.to_string()))?;
-        let parsed = json::parse(text)?;
+        let parsed = json::parse_tagged_internal(text)?;
         self.apply_wal_groups_json(&parsed)?;
         if let Some(value) = parsed.get("seen_records") {
             let encoded = value.as_str()
@@ -4060,61 +5516,306 @@ impl LoadedMv {
                 }
             }
         }
+        if let Some(seq) = parsed.get("applied_custom_seq").and_then(JsonValue::as_u64) {
+            self.applied_custom_seq = Some(seq);
+            self.persisted_custom_seq = Some(seq);
+            self.unmatched_batches_since_cursor_persist = 0;
+            self.applied_custom_ranges.clear();
+            if let Some(arr) = parsed
+                .get("applied_custom_ranges")
+                .and_then(|x| x.as_array())
+            {
+                for item in arr {
+                    if let Some(pair) = item.as_array()
+                        && let (Some(s), Some(e)) = (
+                            pair.first().and_then(JsonValue::as_u64),
+                            pair.get(1).and_then(JsonValue::as_u64),
+                        )
+                        && s > 0
+                        && e >= s
+                    {
+                        self.applied_custom_ranges.push((s, e));
+                    }
+                }
+                self.applied_custom_ranges.sort_unstable();
+            }
+        } else if matches!(self.def.source_table, MvSourceTable::Custom(_)) {
+            // A custom-table MV delta without `applied_custom_seq` was written by an older build
+            // (e.g. after a rollback/downgrade). Clear any stale checkpoint cursor so open-time
+            // `adopt_legacy_custom_seq` adopts the table's current sequence instead of re-feeding
+            // those older-build batches a second time.
+            self.applied_custom_seq = None;
+            self.persisted_custom_seq = None;
+            self.unmatched_batches_since_cursor_persist = 0;
+            self.applied_custom_ranges.clear();
+        }
+        if let Some(uid) = parsed
+            .get("applied_custom_table_uuid")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            self.applied_custom_table_uuid = Some(uid.to_string());
+        }
         Ok(())
     }
 
-    fn encode_state_bin(&self) -> Vec<u8> {
-        self.encode_state_with_runs(&self.seen_store.runs)
+    fn should_auto_checkpoint(&self, checkpoint_every: usize, explicit: bool) -> bool {
+        if self.seen_store.mem_len() >= SEEN_MEM_SPILL_THRESHOLD {
+            return true;
+        }
+        if self.batches_since_checkpoint < checkpoint_every {
+            return false;
+        }
+        if explicit {
+            return true;
+        }
+        // Bound write amplification for high-cardinality views: avoid synchronously rewriting
+        // all groups into a full `.bin` snapshot after only a tiny fraction of groups have been
+        // appended to the incremental `.wal`.
+        self.wal_groups_since_checkpoint >= self.groups.len() / 2
     }
 
-    fn encode_state_with_runs(&self, runs: &[Arc<SeenSstHandle>]) -> Vec<u8> {
-        let groups_arr: Vec<JsonValue> = self
-            .groups
-            .iter()
-            .map(|(k, e)| e.to_json(k))
-            .collect();
-        let mut root = BTreeMap::new();
-        root.insert("mv".into(), JsonValue::String(self.def.name.clone()));
-        root.insert(
-            "checkpoint_wal_seq".into(),
-            JsonValue::Int(self.wal_seq as i64),
-        );
-        root.insert("has_retraction".into(), JsonValue::Bool(self.has_retraction));
-        root.insert("coverage_valid".into(), JsonValue::Bool(self.coverage_valid));
-        if self.state_corrupt {
-            root.insert("state_corrupt".into(), JsonValue::Bool(true));
-        }
-        root.insert("groups".into(), JsonValue::Array(groups_arr));
-        root.insert("seen_sst_seq".into(), JsonValue::Int(runs.last().map_or(0, |r| r.seq as i64)));
-        if !runs.is_empty() {
-            root.insert("seen_runs".into(), JsonValue::Array(runs.iter().map(|r| {
-                JsonValue::Array(vec![JsonValue::Int(r.seq as i64), JsonValue::Int(r.level as i64)])
-            }).collect()));
-        }
-        if !self.applied_raft_indices.is_empty() {
-            let mut rm = BTreeMap::new();
-            for (&sid, &idx) in &self.applied_raft_indices {
-                rm.insert(sid.to_string(), JsonValue::Int(idx as i64));
+    fn encode_state_bin(&self, canonical_mode: bool) -> Vec<u8> {
+        self.encode_state_with_runs(&self.seen_store.runs, canonical_mode)
+    }
+
+    fn needs_tagged_non_finite_state_encoding(&self) -> bool {
+        fn json_needs_tag(v: &JsonValue) -> bool {
+            match v {
+                JsonValue::Float(f) => !f.is_finite(),
+                JsonValue::String(s) => s.starts_with("\0__tdb_"),
+                JsonValue::Array(arr) => arr.iter().any(json_needs_tag),
+                JsonValue::Object(m) => m
+                    .iter()
+                    .any(|(k, val)| k.starts_with("\0__tdb_") || json_needs_tag(val)),
+                _ => false,
             }
-            root.insert("applied_raft_indices".into(), JsonValue::Object(rm));
         }
-        if !self.applied_raft_steps.is_empty() {
-            let mut sm = BTreeMap::new();
-            for (&sid, &(idx, step)) in &self.applied_raft_steps {
-                sm.insert(
-                    sid.to_string(),
-                    JsonValue::Array(vec![
-                        JsonValue::Int(idx as i64),
-                        JsonValue::Int(i64::from(step)),
-                    ]),
+        if self.def.name.starts_with("\0__tdb_") {
+            return true;
+        }
+        for (k, e) in &self.groups {
+            if self.legacy_canonical_groups.contains(k) {
+                continue;
+            }
+            if k.starts_with("\0__tdb_")
+                || e.group_keys
+                    .iter()
+                    .any(|(gk, gv)| gk.starts_with("\0__tdb_") || json_needs_tag(gv))
+            {
+                return true;
+            }
+            for st in &e.states {
+                match st {
+                    AggregateState::Sum(s) if !s.sum.is_finite() => return true,
+                    AggregateState::Avg(s) if !s.sum.is_finite() => return true,
+                    AggregateState::Count(_) | AggregateState::Sum(_) | AggregateState::Avg(_) => {}
+                    other => {
+                        if json_needs_tag(&other.to_json()) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn encode_state_with_runs(
+        &self,
+        runs: &[Arc<SeenSstHandle>],
+        canonical_mode: bool,
+    ) -> Vec<u8> {
+        use std::fmt::Write as _;
+
+        let payload = if !canonical_mode && self.needs_tagged_non_finite_state_encoding() {
+            let groups_arr: Vec<JsonValue> = self
+                .groups
+                .iter()
+                .map(|(k, e)| self.group_to_persisted_json(k, e, false))
+                .collect();
+            let mut root = BTreeMap::new();
+            root.insert("mv".into(), JsonValue::String(self.def.name.clone()));
+            root.insert(
+                "checkpoint_wal_seq".into(),
+                JsonValue::Int(self.wal_seq as i64),
+            );
+            root.insert("has_retraction".into(), JsonValue::Bool(self.has_retraction));
+            root.insert("coverage_valid".into(), JsonValue::Bool(self.coverage_valid));
+            if self.state_corrupt {
+                root.insert("state_corrupt".into(), JsonValue::Bool(true));
+            }
+            if self.def.source_table == MvSourceTable::Spans {
+                root.insert("erasure_aware".into(), JsonValue::Bool(true));
+            }
+            root.insert("groups".into(), JsonValue::Array(groups_arr));
+            if !runs.is_empty() {
+                let seen_runs: Vec<JsonValue> = runs
+                    .iter()
+                    .map(|r| {
+                        JsonValue::Array(vec![
+                            JsonValue::Int(r.seq as i64),
+                            JsonValue::Int(r.level as i64),
+                        ])
+                    })
+                    .collect();
+                root.insert("seen_runs".into(), JsonValue::Array(seen_runs));
+            }
+            root.insert(
+                "seen_sst_seq".into(),
+                JsonValue::Int(runs.last().map_or(0i64, |r| r.seq as i64)),
+            );
+            if let Some(seq) = self.applied_custom_seq {
+                root.insert("applied_custom_seq".into(), JsonValue::Int(seq as i64));
+                if !self.applied_custom_ranges.is_empty() {
+                    let ranges = self
+                        .applied_custom_ranges
+                        .iter()
+                        .map(|&(s, e)| {
+                            JsonValue::Array(vec![
+                                JsonValue::Int(s as i64),
+                                JsonValue::Int(e as i64),
+                            ])
+                        })
+                        .collect();
+                    root.insert("applied_custom_ranges".into(), JsonValue::Array(ranges));
+                }
+            }
+            if let Some(ref uid) = self.applied_custom_table_uuid {
+                root.insert(
+                    "applied_custom_table_uuid".into(),
+                    JsonValue::String(uid.clone()),
                 );
             }
-            root.insert("applied_raft_steps".into(), JsonValue::Object(sm));
-        }
-        if self.def.source_table == MvSourceTable::Spans {
-            root.insert("erasure_aware".into(), JsonValue::Bool(true));
-        }
-        let payload = JsonValue::Object(root).to_canonical_string().into_bytes();
+            if !self.applied_raft_indices.is_empty() {
+                let mut rm = BTreeMap::new();
+                for (&sid, &idx) in &self.applied_raft_indices {
+                    rm.insert(sid.to_string(), JsonValue::Int(idx as i64));
+                }
+                root.insert("applied_raft_indices".into(), JsonValue::Object(rm));
+            }
+            if !self.applied_raft_steps.is_empty() {
+                let mut sm = BTreeMap::new();
+                for (&sid, &(idx, step)) in &self.applied_raft_steps {
+                    sm.insert(
+                        sid.to_string(),
+                        JsonValue::Array(vec![
+                            JsonValue::Int(idx as i64),
+                            JsonValue::Int(i64::from(step)),
+                        ]),
+                    );
+                }
+                root.insert("applied_raft_steps".into(), JsonValue::Object(sm));
+            }
+            JsonValue::Object(root)
+                .to_tagged_internal_string()
+                .into_bytes()
+        } else {
+            // Stream canonical JSON directly into a single pre-sized buffer rather than building
+            // per-group `JsonValue`/`BTreeMap` DOM trees, avoiding millions of allocations on
+            // high-cardinality views.
+            let est_cap = 256usize.saturating_add(self.groups.len().saturating_mul(96));
+            let mut payload_str = String::with_capacity(est_cap);
+            payload_str.push('{');
+            let mut first = true;
+            let mut push_key = |out: &mut String, key: &str| {
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                crate::codec::json::write_escaped_str(key, out);
+                out.push(':');
+            };
+
+            if let Some(seq) = self.applied_custom_seq {
+                if !self.applied_custom_ranges.is_empty() {
+                    push_key(&mut payload_str, "applied_custom_ranges");
+                    let ranges = self
+                        .applied_custom_ranges
+                        .iter()
+                        .map(|&(s, e)| {
+                            JsonValue::Array(vec![
+                                JsonValue::Int(s as i64),
+                                JsonValue::Int(e as i64),
+                            ])
+                        })
+                        .collect();
+                    JsonValue::Array(ranges).write_compact(&mut payload_str);
+                }
+                push_key(&mut payload_str, "applied_custom_seq");
+                let _ = write!(payload_str, "{}", seq as i64);
+            }
+            if let Some(ref uid) = self.applied_custom_table_uuid {
+                push_key(&mut payload_str, "applied_custom_table_uuid");
+                crate::codec::json::write_escaped_str(uid, &mut payload_str);
+            }
+            if !self.applied_raft_indices.is_empty() {
+                push_key(&mut payload_str, "applied_raft_indices");
+                let mut rm = BTreeMap::new();
+                for (&sid, &idx) in &self.applied_raft_indices {
+                    rm.insert(sid.to_string(), JsonValue::Int(idx as i64));
+                }
+                JsonValue::Object(rm).write_compact(&mut payload_str);
+            }
+            if !self.applied_raft_steps.is_empty() {
+                push_key(&mut payload_str, "applied_raft_steps");
+                let mut sm = BTreeMap::new();
+                for (&sid, &(idx, step)) in &self.applied_raft_steps {
+                    sm.insert(
+                        sid.to_string(),
+                        JsonValue::Array(vec![
+                            JsonValue::Int(idx as i64),
+                            JsonValue::Int(i64::from(step)),
+                        ]),
+                    );
+                }
+                JsonValue::Object(sm).write_compact(&mut payload_str);
+            }
+            push_key(&mut payload_str, "checkpoint_wal_seq");
+            let _ = write!(payload_str, "{}", self.wal_seq as i64);
+            push_key(&mut payload_str, "coverage_valid");
+            payload_str.push_str(if self.coverage_valid { "true" } else { "false" });
+            if self.def.source_table == MvSourceTable::Spans {
+                push_key(&mut payload_str, "erasure_aware");
+                payload_str.push_str("true");
+            }
+            push_key(&mut payload_str, "groups");
+            payload_str.push('[');
+            for (i, (k, e)) in self.groups.iter().enumerate() {
+                if i > 0 {
+                    payload_str.push(',');
+                }
+                e.write_json_compact(k, &mut payload_str);
+            }
+            payload_str.push(']');
+            push_key(&mut payload_str, "has_retraction");
+            payload_str.push_str(if self.has_retraction { "true" } else { "false" });
+            push_key(&mut payload_str, "mv");
+            crate::codec::json::write_escaped_str(&self.def.name, &mut payload_str);
+            if !runs.is_empty() {
+                push_key(&mut payload_str, "seen_runs");
+                payload_str.push('[');
+                for (i, r) in runs.iter().enumerate() {
+                    if i > 0 {
+                        payload_str.push(',');
+                    }
+                    let _ = write!(payload_str, "[{},{}]", r.seq as i64, r.level as i64);
+                }
+                payload_str.push(']');
+            }
+            push_key(&mut payload_str, "seen_sst_seq");
+            let _ = write!(
+                payload_str,
+                "{}",
+                runs.last().map_or(0i64, |r| r.seq as i64)
+            );
+            if self.state_corrupt {
+                push_key(&mut payload_str, "state_corrupt");
+                payload_str.push_str("true");
+            }
+            payload_str.push('}');
+            payload_str.into_bytes()
+        };
         let checksum = crc32c(&payload);
 
         // v2 header (28 bytes): [MAGIC:4][version=2:4][checkpoint_wal_seq:8][payload_len:8][crc32c:4]
@@ -4194,7 +5895,7 @@ impl LoadedMv {
             )));
         }
         let text = std::str::from_utf8(payload).map_err(|e| DbError::Corruption(e.to_string()))?;
-        let parsed = json::parse(text)?;
+        let parsed = json::parse_tagged_internal(text)?;
         let mut groups = BTreeMap::new();
         if let Some(arr) = parsed.get("groups").and_then(|x| x.as_array()) {
             for item in arr {
@@ -4262,6 +5963,35 @@ impl LoadedMv {
                 .unwrap_or(false);
         self.applied_raft_indices.clear();
         self.applied_raft_steps.clear();
+        self.applied_custom_seq = parsed
+            .get("applied_custom_seq")
+            .and_then(JsonValue::as_u64);
+        self.persisted_custom_seq = self.applied_custom_seq;
+        self.unmatched_batches_since_cursor_persist = 0;
+        self.applied_custom_table_uuid = parsed
+            .get("applied_custom_table_uuid")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        self.applied_custom_ranges.clear();
+        if let Some(arr) = parsed
+            .get("applied_custom_ranges")
+            .and_then(|x| x.as_array())
+        {
+            for item in arr {
+                if let Some(pair) = item.as_array()
+                    && let (Some(s), Some(e)) = (
+                        pair.first().and_then(JsonValue::as_u64),
+                        pair.get(1).and_then(JsonValue::as_u64),
+                    )
+                    && s > 0
+                    && e >= s
+                {
+                    self.applied_custom_ranges.push((s, e));
+                }
+            }
+            self.applied_custom_ranges.sort_unstable();
+        }
         if let Some(obj) = parsed
             .get("applied_raft_steps")
             .and_then(|x| x.as_object())
@@ -4302,6 +6032,7 @@ impl LoadedMv {
         self.checkpoint_wal_seq = hdr_wal_seq;
         self.wal_seq = hdr_wal_seq;
         self.batches_since_checkpoint = 0;
+        self.wal_groups_since_checkpoint = 0;
         self.recompute_total_count_rows();
         Ok(())
     }
@@ -4381,6 +6112,59 @@ pub struct MvWorkStats {
 }
 
 
+/// Immutable definition lookup snapshot rebuilt only on MV DDL, open, or import.
+/// Decouples query-time MV name/target resolution and attribute-dependency checks from `mvs`
+/// write locks held during span/score/custom-table ingestion.
+#[derive(Default)]
+struct MvDefIndex {
+    by_name: HashMap<String, Arc<MaterializedViewDef>>,
+    by_target: HashMap<String, Arc<MaterializedViewDef>>,
+    span_defs: Vec<Arc<MaterializedViewDef>>,
+    custom_sources: HashSet<String>,
+    all_sorted: Vec<Arc<MaterializedViewDef>>,
+}
+
+impl MvDefIndex {
+    fn from_registry(registry: &MvRegistry) -> Self {
+        let mut by_name = HashMap::with_capacity(registry.views.len());
+        let mut span_defs = Vec::new();
+        let mut custom_sources = HashSet::new();
+        let mut all_sorted = Vec::with_capacity(registry.views.len());
+        for (name, mv) in &registry.views {
+            let def = Arc::new(mv.def.clone());
+            if def.source_table == MvSourceTable::Spans {
+                span_defs.push(Arc::clone(&def));
+            } else if let MvSourceTable::Custom(ref t) = def.source_table {
+                custom_sources.insert(t.clone());
+            }
+            all_sorted.push(Arc::clone(&def));
+            by_name.insert(name.clone(), def);
+        }
+        all_sorted.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut by_target = HashMap::with_capacity(registry.by_target.len());
+        for (target, names) in &registry.by_target {
+            if let Some(first_name) = names.first()
+                && let Some(def) = by_name.get(first_name)
+            {
+                by_target.insert(target.clone(), Arc::clone(def));
+            }
+        }
+        Self {
+            by_name,
+            by_target,
+            span_defs,
+            custom_sources,
+            all_sorted,
+        }
+    }
+
+    fn get(&self, name_or_target: &str) -> Option<&Arc<MaterializedViewDef>> {
+        self.by_name
+            .get(name_or_target)
+            .or_else(|| self.by_target.get(name_or_target))
+    }
+}
+
 /// Catalog and incremental execution engine for `AggregatingMergeTree` Materialized Views.
 pub struct MaterializedViewCatalog {
     catalog_log: super::catalog_log::CatalogLog,
@@ -4388,6 +6172,7 @@ pub struct MaterializedViewCatalog {
     data_dir: PathBuf,
     states_dir: PathBuf,
     checkpoint_every: AtomicUsize,
+    checkpoint_every_explicit: AtomicBool,
     mv_count: AtomicUsize,
     span_mv_count: AtomicUsize,
     span_coverage_valid: AtomicBool,
@@ -4400,8 +6185,11 @@ pub struct MaterializedViewCatalog {
     /// to the base rows, and no later settled rebuild has recorded a newer position.
     span_erasure_unsettled: AtomicBool,
     /// Cached sorted list of `Arc<MaterializedViewDef>` for unfiltered `spans`-sourced MVs with
-    /// an unconditional `COUNT(*)`, rebuilt only on MV DDL/open/import (`TRA-288`).
+    /// an unconditional `COUNT(*)`, rebuilt only on MV DDL/open/import.
     span_rewrite_defs_cache: RwLock<Arc<Vec<Arc<MaterializedViewDef>>>>,
+    /// Immutable definition lookup index rebuilt only on MV DDL/open/import so `get_mv`,
+    /// `has_mv`, `list_mvs`, and attribute checks never contend with `mvs` ingest locks.
+    defs_index_cache: RwLock<Arc<MvDefIndex>>,
     /// Serializes MV disk persistence (`.seen.*.sst`, `.bin`, `.wal`) and hot backup snapshots
     /// before taking `mvs`. Normal ingest and flush release the catalog write lock
     /// during SST I/O. An erasure rebuild also releases it while it scans and writes:
@@ -4419,6 +6207,11 @@ pub struct MaterializedViewCatalog {
     custom_rows_shared: AtomicUsize,
     flush_wal_syncs: AtomicUsize,
     span_rewrite_rows_copied: AtomicUsize,
+    /// When `true`, MV group-state `.bin` checkpoints and `.wal` deltas stay plain canonical
+    /// RFC-8259 JSON (no `\0__tdb_v1:` prefix) even when called outside a Multi-Raft
+    /// `CanonicalizeNonFiniteFloatsScope` (backup, stateless sync, local `FLUSH`, or open-time
+    /// WAL replay on a level-1 Multi-Raft shard).
+    canonical_non_finite_state: AtomicBool,
     key_ring: RwLock<Option<KeyRing>>,
 }
 
@@ -4564,7 +6357,7 @@ impl MaterializedViewCatalog {
                 }
             }
             if quarantined_on_open && !read_only {
-                let bytes = loaded.encode_state_with_runs(&[]);
+                let bytes = loaded.encode_state_with_runs(&[], true);
                 let disk_bytes = if let Some(kr) = active_kr {
                     kr.encrypt(&mv_state_aad(&loaded.def.name), &bytes)?
                 } else {
@@ -4617,6 +6410,7 @@ impl MaterializedViewCatalog {
                 .any(|mv| mv.def.source_table == MvSourceTable::Spans && mv.coverage_valid);
         let init_rewrite_defs = Self::build_span_rewrite_defs_cache(&mvs);
         let mvs = MvRegistry::from_views(mvs);
+        let init_defs_index = MvDefIndex::from_registry(&mvs);
         let catalog = Self {
             data_dir,
             states_dir,
@@ -4628,9 +6422,11 @@ impl MaterializedViewCatalog {
             custom_rows_shared: AtomicUsize::new(0),
             flush_wal_syncs: AtomicUsize::new(0),
             span_rewrite_rows_copied: AtomicUsize::new(0),
+            canonical_non_finite_state: AtomicBool::new(false),
             span_count: AtomicUsize::new(mvs.count(&MvSourceTable::Spans)),
             score_count: AtomicUsize::new(mvs.count(&MvSourceTable::Scores)),
             checkpoint_every: AtomicUsize::new(DEFAULT_MV_CHECKPOINT_EVERY),
+            checkpoint_every_explicit: AtomicBool::new(false),
             mv_count: AtomicUsize::new(init_count),
             span_mv_count: AtomicUsize::new(init_span_count),
             span_coverage_valid: AtomicBool::new(init_span_cov),
@@ -4638,6 +6434,7 @@ impl MaterializedViewCatalog {
             span_rebuild_error: std::sync::Mutex::new(None),
             span_erasure_unsettled: AtomicBool::new(false),
             span_rewrite_defs_cache: RwLock::new(Arc::new(init_rewrite_defs)),
+            defs_index_cache: RwLock::new(Arc::new(init_defs_index)),
             io_lock: std::sync::Mutex::new(()),
             score_io: std::sync::Mutex::new(()),
             mvs: RwLock::new(mvs),
@@ -4821,6 +6618,8 @@ impl MaterializedViewCatalog {
         for mv in guard.views.values() {
             if mv.def.source_table == MvSourceTable::Spans {
                 let mut fresh = LoadedMv::new(mv.def.clone());
+                fresh.legacy_canonical_def = mv.legacy_canonical_def;
+                fresh.legacy_canonical_groups = mv.legacy_canonical_groups.clone();
                 fresh.wal_seq = mv.wal_seq.max(mv.seen_store.sst_seq()).saturating_add(1);
                 fresh.coverage_valid = false;
                 replacements.push(fresh);
@@ -4850,12 +6649,19 @@ impl MaterializedViewCatalog {
         let empty = HashMap::new();
         let mut groups = HashSet::new();
         let mut seen = Vec::new();
+        let canonical_mode = self.canonical_non_finite_mode();
         scan(&mut |batch| {
             for fresh in &mut replacements {
                 // The scan emits each LWW winner once, including tombstone
                 // watermarks. No lookups against earlier spills are necessary.
                 for span in batch {
-                    fresh.ingest_span_tracked(span, &empty, &mut groups, &mut seen);
+                    fresh.ingest_span_tracked(
+                        span,
+                        &empty,
+                        &mut groups,
+                        &mut seen,
+                        canonical_mode,
+                    );
                     groups.clear();
                     seen.clear();
                     if fresh.seen_store.mem_len() >= SEEN_MEM_SPILL_THRESHOLD {
@@ -4869,7 +6675,7 @@ impl MaterializedViewCatalog {
             spill(&mut fresh)?;
             fresh.seen_store.mem = HashMap::new();
             fresh.checkpoint_wal_seq = fresh.wal_seq;
-            let bytes = fresh.encode_state_with_runs(&fresh.seen_store.runs);
+            let bytes = fresh.encode_state_with_runs(&fresh.seen_store.runs, canonical_mode);
             let name = fresh.def.name.clone();
             self.write_mv_state_file_with_kr(&name, &bytes, kr)?;
             self.reset_wal(&name)?;
@@ -4897,6 +6703,7 @@ impl MaterializedViewCatalog {
         if !self.has_mvs() {
             return;
         }
+        let canonical_mode = self.canonical_non_finite_mode();
         let mut dirty_wal: Vec<(String, u64, Vec<u8>)> = Vec::new();
         if let Ok(mut guard) = self.mvs.write() {
             let empty_groups = HashSet::new();
@@ -4905,7 +6712,7 @@ impl MaterializedViewCatalog {
                     mv.coverage_valid = false;
                     let frame_seq = mv.wal_seq;
                     mv.wal_seq = mv.wal_seq.saturating_add(1);
-                    let payload = mv.encode_wal_delta_payload(&empty_groups, &[]);
+                    let payload = mv.encode_wal_delta_payload(&empty_groups, &[], canonical_mode);
                     dirty_wal.push((mv.def.name.clone(), frame_seq, payload));
                 }
             }
@@ -4927,6 +6734,7 @@ impl MaterializedViewCatalog {
         let Ok(_io_guard) = self.io_lock.lock() else {
             return;
         };
+        let canonical_mode = self.canonical_non_finite_mode();
         let mut dirty_wal: Vec<(String, u64, Vec<u8>)> = Vec::new();
         if let Ok(mut guard) = self.mvs.write() {
             let empty_groups = HashSet::new();
@@ -4938,7 +6746,7 @@ impl MaterializedViewCatalog {
                     mv.state_corrupt = true;
                     let frame_seq = mv.wal_seq;
                     mv.wal_seq = mv.wal_seq.saturating_add(1);
-                    let payload = mv.encode_wal_delta_payload(&empty_groups, &[]);
+                    let payload = mv.encode_wal_delta_payload(&empty_groups, &[], canonical_mode);
                     dirty_wal.push((mv.def.name.clone(), frame_seq, payload));
                 }
             }
@@ -4946,6 +6754,85 @@ impl MaterializedViewCatalog {
         for (name, frame_seq, payload) in dirty_wal {
             let _ = self.append_mv_wal_delta(&name, frame_seq, &payload, true);
         }
+    }
+
+    /// Configure whether MV state persistence (`.bin` / `.wal`) must stay plain canonical
+    /// RFC-8259 JSON (used by Multi-Raft shards at apply level 1 before `non_finite_float_v1`
+    /// activates, so backups, flushes, stateless syncs, and engine-open WAL replay never emit
+    /// `\0__tdb_v1:` markers).
+    ///
+    /// Whenever `canonical` is `false` (including the deterministic transition at apply-level-2
+    /// adoption or `non_finite_float_v1` activation on every replica, and any recovery re-sync),
+    /// reconciles any in-memory `legacy_canonical_def` definitions (both `where_filter` and every
+    /// aggregate `*If` condition via canonical JSON round-trip) and `legacy_canonical_groups`
+    /// states to their canonical on-disk (`0.0`) values and clears both markers so un-restarted
+    /// replicas, restarted replicas, and snapshot installers converge identically on all
+    /// subsequent level-2 writes.
+    pub fn set_canonical_non_finite_encoding(&self, canonical: bool) {
+        self.canonical_non_finite_state
+            .store(canonical, AtomicOrdering::Release);
+        if !canonical {
+            self.reconcile_legacy_canonical_views_for_upgrade();
+        }
+    }
+
+    fn reconcile_legacy_canonical_views_for_upgrade(&self) {
+        let needs_reconcile = self
+            .mvs
+            .read()
+            .map(|guard| {
+                guard
+                    .views
+                    .values()
+                    .any(|mv| mv.legacy_canonical_def || !mv.legacy_canonical_groups.is_empty())
+            })
+            .unwrap_or(false);
+        if !needs_reconcile {
+            return;
+        }
+        let Ok(mut guard) = self.mvs.write() else {
+            return;
+        };
+        let mut changed_def = false;
+        for mv in guard.views.values_mut() {
+            if mv.legacy_canonical_def {
+                if let Ok(canonical_def) =
+                    MaterializedViewDef::from_json(&mv.def_to_catalog_json())
+                {
+                    mv.def = canonical_def;
+                } else {
+                    if let Some(ref mut filter) = mv.def.where_filter {
+                        canonicalize_mv_filter_non_finite_in_place(filter);
+                    }
+                    for agg in &mut mv.def.aggregates {
+                        if let Some(ref mut cond) = agg.condition {
+                            canonicalize_mv_filter_non_finite_in_place(cond);
+                        }
+                    }
+                }
+                mv.legacy_canonical_def = false;
+                changed_def = true;
+            }
+            for key in std::mem::take(&mut mv.legacy_canonical_groups) {
+                if let Some(entry) = mv.groups.get_mut(&key) {
+                    for st in &mut entry.states {
+                        canonicalize_aggregate_state_non_finite_in_place(st);
+                    }
+                }
+            }
+        }
+        if changed_def {
+            let rebuilt = Self::build_span_rewrite_defs_cache(&guard.views);
+            if let Ok(mut cache) = self.span_rewrite_defs_cache.write() {
+                *cache = Arc::new(rebuilt);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn canonical_non_finite_mode(&self) -> bool {
+        crate::cluster::apply_level::canonicalize_non_finite_floats_active()
+            || self.canonical_non_finite_state.load(AtomicOrdering::Acquire)
     }
 
     /// Returns `true` when at least one span MV may be eligible for transparent query rewriting.
@@ -5133,6 +7020,8 @@ impl MaterializedViewCatalog {
     pub fn set_checkpoint_every(&self, n: usize) {
         self.checkpoint_every
             .store(n.max(1), AtomicOrdering::Relaxed);
+        self.checkpoint_every_explicit
+            .store(true, AtomicOrdering::Release);
     }
 
     fn validate_definition(def: &MaterializedViewDef) -> Result<()> {
@@ -5159,12 +7048,21 @@ impl MaterializedViewCatalog {
         let path = self.data_dir.join("mv_catalog.json");
         let kr = self.active_master_key_ring();
         if path.try_exists()? {
-            self.catalog_log.append(&loaded.def.name, None, Some(loaded.def.to_json()), kr.as_ref())?;
+            self.catalog_log.append(
+                &loaded.def.name,
+                None,
+                Some(loaded.def_to_catalog_json()),
+                kr.as_ref(),
+            )?;
         } else {
             let mut root = BTreeMap::new();
             root.insert("version".into(), JsonValue::Int(1));
-            root.insert("views".into(), JsonValue::Array(vec![loaded.def.to_json()]));
-            self.catalog_log.checkpoint(&path, root, MV_CATALOG_AAD, kr.as_ref())?;
+            root.insert(
+                "views".into(),
+                JsonValue::Array(vec![loaded.def_to_catalog_json()]),
+            );
+            self.catalog_log
+                .checkpoint(&path, root, MV_CATALOG_AAD, kr.as_ref())?;
         }
         Ok(())
     }
@@ -5209,6 +7107,18 @@ impl MaterializedViewCatalog {
         if_not_exists: bool,
         raft_step: Option<(u32, u64, u32)>,
     ) -> Result<bool> {
+        self.create_mv_with_status_at_step_options(def, if_not_exists, raft_step, None, None, true)
+    }
+
+    pub(crate) fn create_mv_with_status_at_step_options(
+        &self,
+        def: MaterializedViewDef,
+        if_not_exists: bool,
+        raft_step: Option<(u32, u64, u32)>,
+        initial_custom_seq: Option<u64>,
+        initial_table_uuid: Option<String>,
+        initial_coverage_valid: bool,
+    ) -> Result<bool> {
         Self::validate_definition(&def)?;
         let _io = self.io_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let _scores = self.score_io.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -5239,11 +7149,20 @@ impl MaterializedViewCatalog {
         }
         drop(guard);
         let is_spans_mv = def.source_table == MvSourceTable::Spans;
+        let is_custom_mv = matches!(def.source_table, MvSourceTable::Custom(_));
+        let canonical_mode = self.canonical_non_finite_mode();
         let mut loaded = LoadedMv::new(def);
+        if is_spans_mv {
+            loaded.coverage_valid = initial_coverage_valid;
+        }
+        if is_custom_mv {
+            loaded.init_custom_cursor(initial_custom_seq.unwrap_or(0), initial_table_uuid);
+        }
+        loaded.legacy_canonical_def = canonical_mode;
         if let Some((sid, ridx, step)) = raft_step {
             loaded.record_raft_step(sid, ridx, step);
         }
-        let state_bytes = loaded.encode_state_bin();
+        let state_bytes = loaded.encode_state_bin(canonical_mode);
         self.write_mv_state_file(&loaded.def.name, &state_bytes)?;
         self.reset_wal(&loaded.def.name)?;
         self.persist_definition(&loaded)?;
@@ -5251,7 +7170,12 @@ impl MaterializedViewCatalog {
         guard.insert(loaded);
         self.update_source_counts(&guard);
         if is_spans_mv {
-            self.span_coverage_valid.store(true, AtomicOrdering::Release);
+            let span_cov = guard
+                .views
+                .values()
+                .any(|mv| mv.def.source_table == MvSourceTable::Spans && mv.coverage_valid);
+            self.span_coverage_valid
+                .store(span_cov, AtomicOrdering::Release);
         }
         Ok(true)
     }
@@ -5340,28 +7264,49 @@ impl MaterializedViewCatalog {
 
     /// List all registered Materialized View definitions sorted by name.
     pub fn list_mvs(&self) -> Result<Vec<MaterializedViewDef>> {
-        let guard = self
-            .mvs
+        if self.mv_count.load(AtomicOrdering::Acquire) == 0 {
+            return Ok(Vec::new());
+        }
+        let idx = self
+            .defs_index_cache
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        self.definitions_cloned.fetch_add(guard.views.len(), AtomicOrdering::Relaxed);
-        let mut out: Vec<MaterializedViewDef> = guard.views.values().map(|m| m.def.clone()).collect();
-        out.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(out)
+        self.definitions_cloned
+            .fetch_add(idx.all_sorted.len(), AtomicOrdering::Relaxed);
+        Ok(idx.all_sorted.iter().map(|d| (**d).clone()).collect())
     }
 
-    /// Look up a Materialized View definition by MV name or `TO <target_table>` name.
+    /// O(1) contention-free check whether an MV or `TO <target_table>` exists by exact name,
+    /// without acquiring `mvs` locks or cloning definitions.
+    #[inline]
+    pub fn has_mv(&self, name_or_target: &str) -> bool {
+        if self.mv_count.load(AtomicOrdering::Acquire) == 0
+            || is_reserved_table_name(name_or_target)
+        {
+            return false;
+        }
+        self.defs_index_cache
+            .read()
+            .map(|idx| idx.get(name_or_target).is_some())
+            .unwrap_or(false)
+    }
+
+    /// Look up a Materialized View definition by MV name or `TO <target_table>` name without
+    /// acquiring `mvs` ingest/checkpoint locks.
     pub fn get_mv(&self, name_or_target: &str) -> Result<Option<MaterializedViewDef>> {
-        let guard = self
-            .mvs
+        if self.mv_count.load(AtomicOrdering::Acquire) == 0
+            || is_reserved_table_name(name_or_target)
+        {
+            return Ok(None);
+        }
+        let idx = self
+            .defs_index_cache
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        Ok(find_mv_key(&guard, name_or_target)
-            .and_then(|k| guard.views.get(&k))
-            .map(|m| {
-                self.definitions_cloned.fetch_add(1, AtomicOrdering::Relaxed);
-                m.def.clone()
-            }))
+        Ok(idx.get(name_or_target).map(|def| {
+            self.definitions_cloned.fetch_add(1, AtomicOrdering::Relaxed);
+            (**def).clone()
+        }))
     }
 
     /// O(1) lock-free check whether at least one `spans`-sourced incremental MV is registered.
@@ -5379,7 +7324,38 @@ impl MaterializedViewCatalog {
             return false;
         }
         let source = MvSourceTable::Custom(table.to_owned());
-        self.populations.active(&source) || self.mvs.read().map_or(true, |g| g.count(&source) > 0)
+        self.populations.active(&source)
+            || self
+                .defs_index_cache
+                .read()
+                .map_or(true, |idx| idx.custom_sources.contains(table))
+    }
+
+    /// Return sorted names of all registered incremental materialized views sourcing custom table
+    /// `table_name` that reference `col_name`.
+    pub fn views_referencing_custom_column(
+        &self,
+        table_name: &str,
+        col_name: &str,
+    ) -> Result<Vec<String>> {
+        if !self.has_mvs() {
+            return Ok(Vec::new());
+        }
+        let guard = self
+            .mvs
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut out: Vec<String> = guard
+            .views
+            .values()
+            .filter(|m| {
+                matches!(&m.def.source_table, MvSourceTable::Custom(src) if src == table_name)
+                    && m.def.references_column(col_name)
+            })
+            .map(|m| m.def.name.clone())
+            .collect();
+        out.sort();
+        Ok(out)
     }
 
     fn update_source_counts(&self, registry: &MvRegistry) {
@@ -5387,6 +7363,10 @@ impl MaterializedViewCatalog {
         self.score_count.store(registry.count(&MvSourceTable::Scores), AtomicOrdering::Release);
         self.mv_count.store(registry.views.len(), AtomicOrdering::Release);
         self.refresh_span_rewrite_cache_locked(&registry.views);
+        let index = MvDefIndex::from_registry(registry);
+        if let Ok(mut cache) = self.defs_index_cache.write() {
+            *cache = Arc::new(index);
+        }
     }
 
     pub fn work_stats(&self) -> MvWorkStats {
@@ -5423,24 +7403,27 @@ impl MaterializedViewCatalog {
     }
 
     fn spans_mvs_reference_any_key(&self, keys: &[&str]) -> bool {
-        let Ok(guard) = self.mvs.read() else {
+        if self.span_mv_count.load(AtomicOrdering::Acquire) == 0 {
+            return false;
+        }
+        let Ok(idx) = self.defs_index_cache.read() else {
             return true;
         };
-        let names = guard.by_source.get(&MvSourceTable::Spans).into_iter().flatten();
-        Self::span_defs_reference_any_key(names.map(|name| &guard.views[name].def), keys, false)
+        Self::span_defs_reference_any_key(idx.span_defs.iter().map(|d| d.as_ref()), keys, false)
     }
 
     /// Whether any span view, including its RLS scope, reads attribute `key`. Callers use this
     /// to hydrate or keep raw values that Merkle offload would replace with a pointer.
-    /// Never call it while holding the registry write lock.
     pub(crate) fn spans_mvs_read_attribute(&self, key: &str) -> bool {
-        let Ok(guard) = self.mvs.read() else {
+        if self.span_mv_count.load(AtomicOrdering::Acquire) == 0 {
+            return false;
+        }
+        let Ok(idx) = self.defs_index_cache.read() else {
             return true;
         };
         let key = key.to_ascii_lowercase();
-        let names = guard.by_source.get(&MvSourceTable::Spans).into_iter().flatten();
         Self::span_defs_reference_any_key(
-            names.map(|name| &guard.views[name].def),
+            idx.span_defs.iter().map(|d| d.as_ref()),
             &[key.as_str()],
             true,
         )
@@ -5654,11 +7637,18 @@ impl MaterializedViewCatalog {
         }
         let mut groups = HashSet::new();
         let mut seen = Vec::new();
+        let canonical_mode = self.canonical_non_finite_mode();
         let matched = spans
             .iter()
             .filter(|sp| {
                 (sp.is_lww_deleted() || mv.def.span_matches_live_scope(sp))
-                    && mv.ingest_span_tracked(sp, &prefetched, &mut groups, &mut seen)
+                    && mv.ingest_span_tracked(
+                        sp,
+                        &prefetched,
+                        &mut groups,
+                        &mut seen,
+                        canonical_mode,
+                    )
             })
             .count();
         if matched == 0 && !restore_coverage {
@@ -5667,14 +7657,13 @@ impl MaterializedViewCatalog {
         let seq = mv.wal_seq;
         mv.wal_seq = mv.wal_seq.saturating_add(1);
         mv.batches_since_checkpoint += 1;
-        if populate
-            || mv.batches_since_checkpoint >= checkpoint_every
-            || mv.seen_store.mem_len() >= SEEN_MEM_SPILL_THRESHOLD
-        {
+        mv.wal_groups_since_checkpoint = mv.wal_groups_since_checkpoint.saturating_add(groups.len());
+        let explicit_cadence = self.checkpoint_every_explicit.load(AtomicOrdering::Acquire);
+        if populate || mv.should_auto_checkpoint(checkpoint_every, explicit_cadence) {
             drop(guard);
             self.checkpoint_one(name, kr)?;
         } else {
-            let payload = mv.encode_wal_delta_payload(&groups, &seen);
+            let payload = mv.encode_wal_delta_payload(&groups, &seen, canonical_mode);
             drop(guard);
             self.append_mv_wal_delta_with_kr(name, seq, &payload, sync, kr)?;
         }
@@ -5695,9 +7684,10 @@ impl MaterializedViewCatalog {
             )
         };
         let obsolete = store.spill(&self.states_dir, name, seq, kr)?;
+        let canonical_mode = self.canonical_non_finite_mode();
         let bytes = {
             let guard = self.mvs.read().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            guard.views[name].encode_state_with_runs(&store.runs)
+            guard.views[name].encode_state_with_runs(&store.runs, canonical_mode)
         };
         self.write_mv_state_file_with_kr(name, &bytes, kr)?;
         // The atomic checkpoint now references all replacement runs.
@@ -5708,6 +7698,9 @@ impl MaterializedViewCatalog {
             mv.seen_store = store;
             mv.checkpoint_wal_seq = seq;
             mv.batches_since_checkpoint = 0;
+            mv.persisted_custom_seq = mv.applied_custom_seq;
+            mv.unmatched_batches_since_cursor_persist = 0;
+            mv.wal_groups_since_checkpoint = 0;
             mv.upgrade_snapshot = false;
         }
         self.reset_wal(name)?;
@@ -5742,8 +7735,15 @@ impl MaterializedViewCatalog {
         let mut matched = 0usize;
         let mut touched_groups = HashSet::new();
         let mut touched_seen = Vec::new();
+        let canonical_mode = self.canonical_non_finite_mode();
         for score in scores {
-            if mv.ingest_score_tracked(score, &prefetched_seen, &mut touched_groups, &mut touched_seen) {
+            if mv.ingest_score_tracked(
+                score,
+                &prefetched_seen,
+                &mut touched_groups,
+                &mut touched_seen,
+                canonical_mode,
+            ) {
                 matched += 1;
             }
         }
@@ -5753,14 +7753,16 @@ impl MaterializedViewCatalog {
         let frame_seq = mv.wal_seq;
         mv.wal_seq = mv.wal_seq.saturating_add(1);
         mv.batches_since_checkpoint += 1;
-        if populate
-            || mv.batches_since_checkpoint >= checkpoint_every
-            || mv.seen_store.mem_len() >= SEEN_MEM_SPILL_THRESHOLD
-        {
+        mv.wal_groups_since_checkpoint = mv
+            .wal_groups_since_checkpoint
+            .saturating_add(touched_groups.len());
+        let explicit_cadence = self.checkpoint_every_explicit.load(AtomicOrdering::Acquire);
+        if populate || mv.should_auto_checkpoint(checkpoint_every, explicit_cadence) {
             drop(guard);
             self.checkpoint_one(name, kr)?;
         } else {
-            let payload = mv.encode_wal_delta_payload(&touched_groups, &touched_seen);
+            let payload =
+                mv.encode_wal_delta_payload(&touched_groups, &touched_seen, canonical_mode);
             drop(guard);
             self.append_mv_wal_delta_with_kr(name, frame_seq, &payload, true, kr)?;
         }
@@ -5860,13 +7862,19 @@ impl MaterializedViewCatalog {
                 let frame_seq = mv.wal_seq;
                 mv.wal_seq = mv.wal_seq.saturating_add(1);
                 mv.batches_since_checkpoint += 1;
-                if mv.batches_since_checkpoint >= checkpoint_every
-                    || mv.seen_store.mem_len() >= SEEN_MEM_SPILL_THRESHOLD
-                {
+                mv.wal_groups_since_checkpoint = mv
+                    .wal_groups_since_checkpoint
+                    .saturating_add(touched_groups.len());
+                let explicit_cadence = self.checkpoint_every_explicit.load(AtomicOrdering::Acquire);
+                if mv.should_auto_checkpoint(checkpoint_every, explicit_cadence) {
                     drop(guard);
                     self.checkpoint_one(&name, active_kr.as_ref())?;
                 } else {
-                    let payload = mv.encode_wal_delta_payload(&touched_groups, &touched_seen);
+                    let payload = mv.encode_wal_delta_payload(
+                        &touched_groups,
+                        &touched_seen,
+                        self.canonical_non_finite_mode(),
+                    );
                     drop(guard);
                     self.append_mv_wal_delta_with_kr(&name, frame_seq, &payload, true, active_kr.as_ref())?;
                 }
@@ -5878,13 +7886,28 @@ impl MaterializedViewCatalog {
     /// O(batch) real-time incremental update of all MVs sourced from a generic
     /// custom table (e.g. `tracer_eval_logger`) with O(batch) `.wal` persistence.
     pub fn on_custom_rows_ingested(&self, table_name: &str, rows: &[CustomRow]) -> Result<usize> {
+        self.on_custom_rows_ingested_with_seq(table_name, rows, None, None)
+    }
+
+    /// O(batch) real-time incremental update of all MVs sourced from a custom table,
+    /// recording the table's durable `(start_seq, end_seq)` write range and `table_uuid` in the MV
+    /// WAL/checkpoint so startup recovery can replay any batch committed to the base table before
+    /// a crash and detect table recreation across every SQL and Rust API path.
+    pub(crate) fn on_custom_rows_ingested_with_seq(
+        &self,
+        table_name: &str,
+        rows: &[CustomRow],
+        seq_range: Option<(u64, u64)>,
+        table_uuid: Option<&str>,
+    ) -> Result<usize> {
         if rows.is_empty() {
             return Ok(0);
         }
         // An I/O failure must undo only this batch. Serialize through
         // persistence with concurrent feeds, DDL, and checkpoint replacement.
         let _io = self.io_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        self.populations.capture_rows(table_name, rows);
+        self.populations
+            .capture_rows_with_seq(table_name, rows, seq_range, table_uuid);
         let raft_step = crate::cluster::multi_raft::current_raft_apply_step();
         let checkpoint_every = self.checkpoint_every.load(AtomicOrdering::Relaxed).max(1);
         let mut guard = self
@@ -5901,10 +7924,26 @@ impl MaterializedViewCatalog {
             prev_wal_seq: u64,
             prev_checkpoint_wal_seq: u64,
             prev_batches: usize,
+            prev_wal_groups: usize,
             prev_raft_indices: BTreeMap<u32, u64>,
             prev_raft_steps: BTreeMap<u32, (u64, u32)>,
+            prev_custom_seq: Option<u64>,
+            prev_custom_ranges: Vec<(u64, u64)>,
+            prev_custom_table_uuid: Option<String>,
+            prev_persisted_custom_seq: Option<u64>,
+            prev_unmatched_batches: usize,
+        }
+        struct CursorRollback {
+            name: String,
+            prev_seq: Option<u64>,
+            prev_ranges: Vec<(u64, u64)>,
+            prev_table_uuid: Option<String>,
+            prev_persisted_seq: Option<u64>,
+            prev_unmatched_batches: usize,
         }
         let mut dirty_deltas: Vec<PendingMvDelta> = Vec::new();
+        let mut unmatched_cursor_rollbacks: Vec<CursorRollback> = Vec::new();
+        let explicit_cadence = self.checkpoint_every_explicit.load(AtomicOrdering::Acquire);
 
         let MvRegistry { views, by_source, .. } = &mut *guard;
         let Some(names) = by_source.get(&MvSourceTable::Custom(table_name.to_owned())) else {
@@ -5912,6 +7951,7 @@ impl MaterializedViewCatalog {
         };
         self.custom_rows_shared.fetch_add(rows.len(), AtomicOrdering::Relaxed);
         self.views_visited.fetch_add(names.len(), AtomicOrdering::Relaxed);
+        let canonical_mode = self.canonical_non_finite_mode();
         for name in names {
             let mv = views.get_mut(name).expect("indexed MV exists");
             if let Some((sid, ridx, step)) = raft_step
@@ -5922,8 +7962,14 @@ impl MaterializedViewCatalog {
             let prev_wal_seq = mv.wal_seq;
             let prev_checkpoint_wal_seq = mv.checkpoint_wal_seq;
             let prev_batches = mv.batches_since_checkpoint;
+            let prev_wal_groups = mv.wal_groups_since_checkpoint;
             let prev_raft_indices = mv.applied_raft_indices.clone();
             let prev_raft_steps = mv.applied_raft_steps.clone();
+            let prev_custom_seq = mv.applied_custom_seq;
+            let prev_custom_ranges = mv.applied_custom_ranges.clone();
+            let prev_custom_table_uuid = mv.applied_custom_table_uuid.clone();
+            let prev_persisted_custom_seq = mv.persisted_custom_seq;
+            let prev_unmatched_batches = mv.unmatched_batches_since_cursor_persist;
             let mut prev_groups = HashMap::new();
             let mut matched = 0usize;
             let mut touched_groups = HashSet::new();
@@ -5932,26 +7978,48 @@ impl MaterializedViewCatalog {
                     continue;
                 }
                 let accessor = CustomRowAccessor(row);
-                if let Some((gk, _)) = mv.ingest_row_with_undo(&accessor, Some(&mut prev_groups)) {
+                if let Some((gk, _)) =
+                    mv.ingest_row_with_undo(&accessor, Some(&mut prev_groups), canonical_mode)
+                {
                     touched_groups.insert(gk);
                     matched += 1;
                 }
             }
-            if matched > 0 {
-                if let Some((sid, ridx, step)) = raft_step {
+            if let Some((start_seq, end_seq)) = seq_range {
+                mv.advance_custom_cursor_for_batch(start_seq, end_seq, table_uuid);
+            }
+            let persist_unmatched_cursor = if matched == 0
+                && mv.applied_custom_seq != mv.persisted_custom_seq
+            {
+                mv.unmatched_batches_since_cursor_persist =
+                    mv.unmatched_batches_since_cursor_persist.saturating_add(1);
+                mv.unmatched_batches_since_cursor_persist >= checkpoint_every
+            } else {
+                false
+            };
+            if matched > 0 || persist_unmatched_cursor {
+                if matched > 0
+                    && let Some((sid, ridx, step)) = raft_step
+                {
                     mv.record_raft_step(sid, ridx, step);
                 }
                 total_updates += matched;
                 let frame_seq = mv.wal_seq;
                 mv.wal_seq = mv.wal_seq.saturating_add(1);
                 mv.batches_since_checkpoint += 1;
-                let needs_checkpoint = mv.batches_since_checkpoint >= checkpoint_every;
+                mv.persisted_custom_seq = mv.applied_custom_seq;
+                mv.unmatched_batches_since_cursor_persist = 0;
+                mv.wal_groups_since_checkpoint = mv
+                    .wal_groups_since_checkpoint
+                    .saturating_add(touched_groups.len());
+                let needs_checkpoint = mv.should_auto_checkpoint(checkpoint_every, explicit_cadence);
                 let payload = if needs_checkpoint {
                     mv.checkpoint_wal_seq = mv.wal_seq;
                     mv.batches_since_checkpoint = 0;
-                    mv.encode_state_bin()
+                    mv.wal_groups_since_checkpoint = 0;
+                    mv.encode_state_bin(canonical_mode)
                 } else {
-                    mv.encode_wal_delta_payload(&touched_groups, &[])
+                    mv.encode_wal_delta_payload(&touched_groups, &[], canonical_mode)
                 };
                 dirty_deltas.push(PendingMvDelta {
                     name: mv.def.name.clone(),
@@ -5962,8 +8030,27 @@ impl MaterializedViewCatalog {
                     prev_wal_seq,
                     prev_checkpoint_wal_seq,
                     prev_batches,
+                    prev_wal_groups,
                     prev_raft_indices,
                     prev_raft_steps,
+                    prev_custom_seq,
+                    prev_custom_ranges,
+                    prev_custom_table_uuid,
+                    prev_persisted_custom_seq,
+                    prev_unmatched_batches,
+                });
+            } else if mv.applied_custom_seq != prev_custom_seq
+                || mv.applied_custom_ranges != prev_custom_ranges
+                || mv.applied_custom_table_uuid != prev_custom_table_uuid
+                || mv.unmatched_batches_since_cursor_persist != prev_unmatched_batches
+            {
+                unmatched_cursor_rollbacks.push(CursorRollback {
+                    name: mv.def.name.clone(),
+                    prev_seq: prev_custom_seq,
+                    prev_ranges: prev_custom_ranges,
+                    prev_table_uuid: prev_custom_table_uuid,
+                    prev_persisted_seq: prev_persisted_custom_seq,
+                    prev_unmatched_batches,
                 });
             }
         }
@@ -5978,8 +8065,9 @@ impl MaterializedViewCatalog {
                 self.append_mv_wal_delta(&d.name, d.frame_seq, &d.payload, true)
             };
             if let Err(err) = write_res {
-                // Roll back in-memory state of this and all subsequent unpersisted MVs so an
-                // in-process retry applies and persists them exactly once (`TRA-63`).
+                // Roll back in-memory state of this, all subsequent unpersisted MVs, and any
+                // zero-match sibling MVs whose cursor advanced in memory so an in-process retry
+                // applies and persists every MV cleanly without cursor skew.
                 if let Ok(mut guard) = self.mvs.write() {
                     for pending in dirty_deltas.drain(idx..) {
                         if let Some(mv) = guard.views.get_mut(&pending.name) {
@@ -5994,8 +8082,24 @@ impl MaterializedViewCatalog {
                             mv.wal_seq = pending.prev_wal_seq;
                             mv.checkpoint_wal_seq = pending.prev_checkpoint_wal_seq;
                             mv.batches_since_checkpoint = pending.prev_batches;
+                            mv.wal_groups_since_checkpoint = pending.prev_wal_groups;
                             mv.applied_raft_indices = pending.prev_raft_indices;
                             mv.applied_raft_steps = pending.prev_raft_steps;
+                            mv.applied_custom_seq = pending.prev_custom_seq;
+                            mv.applied_custom_ranges = pending.prev_custom_ranges;
+                            mv.applied_custom_table_uuid = pending.prev_custom_table_uuid;
+                            mv.persisted_custom_seq = pending.prev_persisted_custom_seq;
+                            mv.unmatched_batches_since_cursor_persist =
+                                pending.prev_unmatched_batches;
+                        }
+                    }
+                    for rb in unmatched_cursor_rollbacks.drain(..) {
+                        if let Some(mv) = guard.views.get_mut(&rb.name) {
+                            mv.applied_custom_seq = rb.prev_seq;
+                            mv.applied_custom_ranges = rb.prev_ranges;
+                            mv.applied_custom_table_uuid = rb.prev_table_uuid;
+                            mv.persisted_custom_seq = rb.prev_persisted_seq;
+                            mv.unmatched_batches_since_cursor_persist = rb.prev_unmatched_batches;
                         }
                     }
                 }
@@ -6003,6 +8107,686 @@ impl MaterializedViewCatalog {
             }
         }
         Ok(total_updates)
+    }
+
+    /// Return the distinct custom source table names that have at least one registered MV.
+    pub(crate) fn custom_table_names(&self) -> Vec<String> {
+        let Ok(guard) = self.mvs.read() else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        for source in guard.by_source.keys() {
+            if let MvSourceTable::Custom(table_name) = source {
+                names.push(table_name.clone());
+            }
+        }
+        names
+    }
+
+    /// For pre-upgrade custom-table MVs loaded with `applied_custom_seq == None`, adopt the base
+    /// table's current `max_seq` so post-upgrade inserts track from `max_seq` forward without
+    /// replaying pre-upgrade rows on reopen. When `persist` is true, durably records the adopted
+    /// cursor so even a crash on the very first post-upgrade insert recovers cleanly.
+    pub(crate) fn adopt_legacy_custom_seq(
+        &self,
+        table_name: &str,
+        max_seq: u64,
+        table_uuid: Option<&str>,
+        persist: bool,
+    ) -> Result<()> {
+        let _io = self
+            .io_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut dirty: Vec<(String, u64, Vec<u8>)> = Vec::new();
+        {
+            let mut guard = self
+                .mvs
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let MvRegistry { views, by_source, .. } = &mut *guard;
+            let Some(names) = by_source.get(&MvSourceTable::Custom(table_name.to_owned())) else {
+                return Ok(());
+            };
+            let canonical_mode = self.canonical_non_finite_mode();
+            let empty_groups = HashSet::new();
+            for name in names {
+                if let Some(mv) = views.get_mut(name)
+                    && mv.applied_custom_seq.is_none()
+                {
+                    mv.init_custom_cursor(max_seq, table_uuid.map(str::to_string));
+                    if persist {
+                        let frame_seq = mv.wal_seq;
+                        mv.wal_seq = mv.wal_seq.saturating_add(1);
+                        mv.batches_since_checkpoint += 1;
+                        mv.persisted_custom_seq = mv.applied_custom_seq;
+                        mv.unmatched_batches_since_cursor_persist = 0;
+                        let payload =
+                            mv.encode_wal_delta_payload(&empty_groups, &[], canonical_mode);
+                        dirty.push((mv.def.name.clone(), frame_seq, payload));
+                    }
+                }
+            }
+        }
+        for (name, frame_seq, payload) in dirty {
+            self.append_mv_wal_delta(&name, frame_seq, &payload, true)?;
+        }
+        Ok(())
+    }
+
+    /// Return the union of column names referenced by all MVs on `table_name` (including tenant
+    /// and RLS scope columns matched case-insensitively against `schema`), or `None` if any MV
+    /// uses a general expression or unprojected extra-column scope that could reference arbitrary
+    /// columns.
+    pub(crate) fn needed_columns_for_custom_table(
+        &self,
+        table_name: &str,
+        schema: Option<&super::custom_tables::CustomTableSchema>,
+    ) -> Option<HashSet<String>> {
+        fn add_col_ci(
+            out: &mut HashSet<String>,
+            target: &str,
+            schema_cols: Option<&[super::custom_tables::CustomColDef]>,
+        ) {
+            let trimmed = target.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            out.insert(trimmed.to_string());
+            if let Some(scols) = schema_cols {
+                for sc in scols {
+                    if sc.name.eq_ignore_ascii_case(trimmed) {
+                        out.insert(sc.name.clone());
+                    }
+                }
+            }
+        }
+        fn is_simple_ident(s: &str) -> bool {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        }
+        fn collect_filter_cols(
+            f: &MvFilter,
+            out: &mut HashSet<String>,
+            schema_cols: Option<&[super::custom_tables::CustomColDef]>,
+        ) -> bool {
+            match f {
+                MvFilter::IsNotNull(c)
+                | MvFilter::IsNotEmpty(c)
+                | MvFilter::Equals { field: c, .. }
+                | MvFilter::NotEquals { field: c, .. }
+                | MvFilter::GreaterThan { field: c, .. }
+                | MvFilter::GreaterOrEqual { field: c, .. }
+                | MvFilter::LessThan { field: c, .. }
+                | MvFilter::LessOrEqual { field: c, .. } => {
+                    let trimmed = c.trim();
+                    if !is_simple_ident(trimmed) {
+                        return false;
+                    }
+                    add_col_ci(out, trimmed, schema_cols);
+                    true
+                }
+                MvFilter::And(items) | MvFilter::Or(items) => {
+                    for item in items {
+                        if !collect_filter_cols(item, out, schema_cols) {
+                            return false;
+                        }
+                    }
+                    true
+                }
+                MvFilter::Not(inner) => collect_filter_cols(inner, out, schema_cols),
+            }
+        }
+        let guard = self.mvs.read().ok()?;
+        let names = guard
+            .by_source
+            .get(&MvSourceTable::Custom(table_name.to_owned()))?;
+        let schema_cols = schema.map(|s| s.columns.as_slice());
+        let allow_extra = schema.is_some_and(|s| s.allow_extra_columns);
+        let has_encrypted_cols =
+            schema.is_some_and(|s| s.columns.iter().any(|c| c.encryption.is_some()));
+        let mut cols = HashSet::new();
+        for name in names {
+            let mv = guard.views.get(name)?;
+            if !mv.def.const_array_joins.is_empty() {
+                return None;
+            }
+            if mv.def.tenant_scope.is_some() || !mv.def.rls_filters.is_empty() {
+                schema_cols?;
+                if allow_extra && !has_encrypted_cols {
+                    return None;
+                }
+            }
+            if mv.def.tenant_scope.is_some() {
+                for &tc in CUSTOM_MV_TENANT_COLS {
+                    add_col_ci(&mut cols, tc, schema_cols);
+                }
+            }
+            for gk in &mv.def.group_by_keys {
+                match gk {
+                    MvGroupKey::Column(c) => {
+                        if !is_simple_ident(c.trim()) {
+                            return None;
+                        }
+                        add_col_ci(&mut cols, c, schema_cols);
+                    }
+                    MvGroupKey::TimeBucket { column, .. } => {
+                        if !is_simple_ident(column.trim()) {
+                            return None;
+                        }
+                        add_col_ci(&mut cols, column, schema_cols);
+                    }
+                    MvGroupKey::Attribute { .. } | MvGroupKey::Expr { .. } => return None,
+                }
+            }
+            if let Some(ref wf) = mv.def.where_filter
+                && !collect_filter_cols(wf, &mut cols, schema_cols)
+            {
+                return None;
+            }
+            for (rls_col, _) in &mv.def.rls_filters {
+                if !is_simple_ident(rls_col.trim()) {
+                    return None;
+                }
+                add_col_ci(&mut cols, rls_col, schema_cols);
+            }
+            for agg in &mv.def.aggregates {
+                if let Some(ref cond) = agg.condition
+                    && !collect_filter_cols(cond, &mut cols, schema_cols)
+                {
+                    return None;
+                }
+                match &agg.func {
+                    MvAggregateFunc::ArgMax { arg_expr }
+                    | MvAggregateFunc::ArgMin { arg_expr } => {
+                        let arg = arg_expr.trim();
+                        if !is_simple_ident(arg) {
+                            return None;
+                        }
+                        add_col_ci(&mut cols, arg, schema_cols);
+                    }
+                    _ => {}
+                }
+                let expr = agg.expr.trim();
+                if expr.is_empty() || expr == "*" || expr == "1" {
+                    continue;
+                }
+                if !is_simple_ident(expr) {
+                    return None;
+                }
+                add_col_ci(&mut cols, expr, schema_cols);
+            }
+        }
+        Some(cols)
+    }
+
+    /// Self-heal any custom-table MV whose persisted `applied_custom_table_uuid` differs from the
+    /// base table's current `table_uuid` (or, for legacy UUID-less checkpoints, whose cursor
+    /// exceeds the base table's monotonic `max_write_seq`). Resets those stale MVs to cursor `0`
+    /// bound to `table_uuid` so startup reconciliation recovers unapplied rows of the recreated
+    /// table, and binds `applied_custom_table_uuid` on legacy cursors that match.
+    pub(crate) fn heal_stale_custom_cursors(
+        &self,
+        table_name: &str,
+        table_max_write_seq: u64,
+        table_uuid: Option<&str>,
+        persist: bool,
+    ) -> Result<()> {
+        let _io = self
+            .io_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let cur_uid = table_uuid.filter(|s| !s.is_empty());
+        let mut snapshots: Vec<(String, Vec<u8>)> = Vec::new();
+        {
+            let mut guard = self
+                .mvs
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let MvRegistry { views, by_source, .. } = &mut *guard;
+            let Some(names) = by_source.get(&MvSourceTable::Custom(table_name.to_owned())) else {
+                return Ok(());
+            };
+            for name in names {
+                let Some(mv) = views.get_mut(name) else {
+                    continue;
+                };
+                let Some(w) = mv.applied_custom_seq else {
+                    continue;
+                };
+                let mv_max = mv
+                    .applied_custom_ranges
+                    .iter()
+                    .map(|&(_, e)| e)
+                    .fold(w, u64::max);
+                let uuid_mismatch = match (mv.applied_custom_table_uuid.as_deref(), cur_uid) {
+                    (Some(prev_uid), Some(new_uid)) => prev_uid != new_uid,
+                    _ => false,
+                };
+                let legacy_seq_exceeds =
+                    mv.applied_custom_table_uuid.is_none() && mv_max > table_max_write_seq;
+                let canonical_mode = self.canonical_non_finite_mode();
+                if uuid_mismatch || legacy_seq_exceeds {
+                    mv.init_custom_cursor(0, cur_uid.map(str::to_string));
+                    if persist {
+                        mv.wal_seq = mv.wal_seq.saturating_add(1);
+                        mv.checkpoint_wal_seq = mv.wal_seq;
+                        mv.batches_since_checkpoint = 0;
+                        mv.persisted_custom_seq = mv.applied_custom_seq;
+                        mv.unmatched_batches_since_cursor_persist = 0;
+                        snapshots.push((
+                            mv.def.name.clone(),
+                            mv.encode_state_bin(canonical_mode),
+                        ));
+                    }
+                } else if mv.applied_custom_table_uuid.is_none()
+                    && let Some(new_uid) = cur_uid
+                {
+                    mv.applied_custom_table_uuid = Some(new_uid.to_string());
+                    if persist {
+                        mv.wal_seq = mv.wal_seq.saturating_add(1);
+                        mv.checkpoint_wal_seq = mv.wal_seq;
+                        mv.batches_since_checkpoint = 0;
+                        mv.persisted_custom_seq = mv.applied_custom_seq;
+                        mv.unmatched_batches_since_cursor_persist = 0;
+                        snapshots.push((
+                            mv.def.name.clone(),
+                            mv.encode_state_bin(canonical_mode),
+                        ));
+                    }
+                }
+            }
+        }
+        for (name, payload) in snapshots {
+            self.write_mv_state_file(&name, &payload)?;
+            self.reset_wal(&name)?;
+        }
+        Ok(())
+    }
+
+    /// Advance lagging custom-table MV cursors up to `flushed_max_seq` when the base table's
+    /// manifest was rewritten by an older build without `update_seq_ranges` tracking (for
+    /// example an `ALTER TABLE ... UPDATE` performed after rolling back), preventing those
+    /// untracked flushed rewrite sequences from being replayed as new inserts on re-upgrade.
+    pub(crate) fn advance_custom_seq_for_untracked_manifest(
+        &self,
+        table_name: &str,
+        flushed_max_seq: u64,
+        persist: bool,
+    ) -> Result<()> {
+        if flushed_max_seq == 0 {
+            return Ok(());
+        }
+        let _io = self
+            .io_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut snapshots: Vec<(String, Vec<u8>)> = Vec::new();
+        {
+            let mut guard = self
+                .mvs
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let MvRegistry { views, by_source, .. } = &mut *guard;
+            let Some(names) = by_source.get(&MvSourceTable::Custom(table_name.to_owned())) else {
+                return Ok(());
+            };
+            for name in names {
+                let Some(mv) = views.get_mut(name) else {
+                    continue;
+                };
+                if let Some(cur) = mv.applied_custom_seq
+                    && cur < flushed_max_seq
+                {
+                    mv.record_custom_seq_range(1, flushed_max_seq);
+                    if persist {
+                        mv.wal_seq = mv.wal_seq.saturating_add(1);
+                        mv.checkpoint_wal_seq = mv.wal_seq;
+                        mv.batches_since_checkpoint = 0;
+                        mv.persisted_custom_seq = mv.applied_custom_seq;
+                        mv.unmatched_batches_since_cursor_persist = 0;
+                        snapshots.push((
+                            mv.def.name.clone(),
+                            mv.encode_state_bin(self.canonical_non_finite_mode()),
+                        ));
+                    }
+                }
+            }
+        }
+        for (name, payload) in snapshots {
+            self.write_mv_state_file(&name, &payload)?;
+            self.reset_wal(&name)?;
+        }
+        Ok(())
+    }
+
+    /// Return `(table_name, min_applied_custom_seq)` for each custom source table that has
+    /// at least one incremental MV tracking `applied_custom_seq`.
+    pub fn custom_table_watermarks(&self) -> Vec<(String, u64)> {
+        let Ok(guard) = self.mvs.read() else {
+            return Vec::new();
+        };
+        let mut by_table: BTreeMap<String, u64> = BTreeMap::new();
+        for (source, names) in &guard.by_source {
+            let MvSourceTable::Custom(table_name) = source else {
+                continue;
+            };
+            for name in names {
+                if let Some(mv) = guard.views.get(name)
+                    && let Some(seq) = mv.applied_custom_seq
+                {
+                    by_table
+                        .entry(table_name.clone())
+                        .and_modify(|min_seq| *min_seq = (*min_seq).min(seq))
+                        .or_insert(seq);
+                }
+            }
+        }
+        by_table.into_iter().collect()
+    }
+
+    /// Inspect `(applied_custom_seq, applied_custom_ranges)` for a named MV (test & diagnostics helper).
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn custom_mv_cursor_state(&self, mv_name: &str) -> Option<(Option<u64>, Vec<(u64, u64)>)> {
+        let guard = self.mvs.read().ok()?;
+        let key = find_mv_key(&guard, mv_name)?;
+        let mv = guard.views.get(&key)?;
+        Some((mv.applied_custom_seq, mv.applied_custom_ranges.clone()))
+    }
+
+    /// Reset custom-table sequence tracking on all MVs referencing `table_name` to `(0, None)`
+    /// (used when a custom table is dropped or renamed away from an MV's source name).
+    pub(crate) fn reset_custom_source_seq(&self, table_name: &str) -> Result<()> {
+        self.set_custom_source_cursor(table_name, 0, None)
+    }
+
+    /// Set and durably persist custom-table sequence tracking and `table_uuid` on all MVs
+    /// referencing `table_name` (case-insensitively), clearing any stale out-of-order ranges
+    /// (used when a table is dropped or renamed into an MV's source name).
+    pub(crate) fn set_custom_source_cursor(
+        &self,
+        table_name: &str,
+        seq: u64,
+        table_uuid: Option<String>,
+    ) -> Result<()> {
+        let _io = self.io_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut guard = self
+            .mvs
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut matching_names: Vec<String> = Vec::new();
+        for (source, names) in &guard.by_source {
+            if let MvSourceTable::Custom(src_tbl) = source
+                && src_tbl.eq_ignore_ascii_case(table_name)
+            {
+                matching_names.extend(names.iter().cloned());
+            }
+        }
+        if matching_names.is_empty() {
+            return Ok(());
+        }
+        let canonical_mode = self.canonical_non_finite_mode();
+        let mut snapshots: Vec<(String, Vec<u8>)> = Vec::new();
+        for name in matching_names {
+            if let Some(mv) = guard.views.get_mut(&name) {
+                mv.init_custom_cursor(seq, table_uuid.clone());
+                mv.wal_seq = mv.wal_seq.saturating_add(1);
+                mv.checkpoint_wal_seq = mv.wal_seq;
+                mv.batches_since_checkpoint = 0;
+                snapshots.push((mv.def.name.clone(), mv.encode_state_bin(canonical_mode)));
+            }
+        }
+        drop(guard);
+        for (name, payload) in snapshots {
+            self.write_mv_state_file(&name, &payload)?;
+            self.reset_wal(&name)?;
+        }
+        Ok(())
+    }
+
+    /// Advance custom-table MV cursors past non-insert `write_seq` ranges (such as `ALTER TABLE
+    /// ... UPDATE` rewrites) and durably persist any cursor advancement so `applied_custom_seq`
+    /// never stays pinned behind an update range across restarts.
+    pub(crate) fn record_custom_skipped_seq_ranges(
+        &self,
+        table_name: &str,
+        ranges: &[(u64, u64)],
+    ) -> Result<()> {
+        if ranges.is_empty() {
+            return Ok(());
+        }
+        let _io = self.io_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let checkpoint_every = self.checkpoint_every.load(AtomicOrdering::Relaxed).max(1);
+        let mut dirty: Vec<(String, u64, Vec<u8>, bool)> = Vec::new();
+        {
+            let mut guard = self
+                .mvs
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let MvRegistry { views, by_source, .. } = &mut *guard;
+            let mut matching_names: Vec<String> = Vec::new();
+            for (source, names) in by_source.iter() {
+                if let MvSourceTable::Custom(src_tbl) = source
+                    && src_tbl.eq_ignore_ascii_case(table_name)
+                {
+                    matching_names.extend(names.iter().cloned());
+                }
+            }
+            let empty_groups = HashSet::new();
+            for name in matching_names {
+                let Some(mv) = views.get_mut(&name) else {
+                    continue;
+                };
+                if mv.applied_custom_seq.is_none() {
+                    continue;
+                }
+                let prev_seq = mv.applied_custom_seq;
+                let prev_ranges = mv.applied_custom_ranges.clone();
+                for &(s, e) in ranges {
+                    mv.record_custom_seq_range(s, e);
+                }
+                if mv.applied_custom_seq != prev_seq || mv.applied_custom_ranges != prev_ranges {
+                    let frame_seq = mv.wal_seq;
+                    mv.wal_seq = mv.wal_seq.saturating_add(1);
+                    mv.batches_since_checkpoint += 1;
+                    let needs_checkpoint = mv.batches_since_checkpoint >= checkpoint_every;
+                    let canonical_mode = self.canonical_non_finite_mode();
+                    let payload = if needs_checkpoint {
+                        mv.checkpoint_wal_seq = mv.wal_seq;
+                        mv.batches_since_checkpoint = 0;
+                        mv.encode_state_bin(canonical_mode)
+                    } else {
+                        mv.encode_wal_delta_payload(&empty_groups, &[], canonical_mode)
+                    };
+                    dirty.push((mv.def.name.clone(), frame_seq, payload, needs_checkpoint));
+                }
+            }
+        }
+        for (name, frame_seq, payload, is_checkpoint) in dirty {
+            if is_checkpoint {
+                self.write_mv_state_file(&name, &payload)?;
+                self.reset_wal(&name)?;
+            } else {
+                self.append_mv_wal_delta(&name, frame_seq, &payload, true)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Replay custom-table rows with `write_seq` not yet applied to each custom-table MV,
+    /// bridging any `ALTER TABLE ... UPDATE` sequence ranges, syncing the base table's durably
+    /// applied Multi-Raft steps so subsequent Raft replay does not double-count reconciled
+    /// batches, and persisting reconciled MV deltas when `persist` is true.
+    pub(crate) fn reconcile_custom_table_rows(
+        &self,
+        table_name: &str,
+        rows: &[(u64, CustomRow)],
+        update_seq_ranges: &[(u64, u64)],
+        table_raft_steps: &BTreeMap<u32, (u64, u32)>,
+        persist: bool,
+    ) -> Result<usize> {
+        if rows.is_empty() && update_seq_ranges.is_empty() && table_raft_steps.is_empty() {
+            return Ok(0);
+        }
+        let _io = self.io_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let checkpoint_every = self.checkpoint_every.load(AtomicOrdering::Relaxed).max(1);
+        let mut guard = self
+            .mvs
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let MvRegistry { views, by_source, .. } = &mut *guard;
+        let Some(names) = by_source.get(&MvSourceTable::Custom(table_name.to_owned())) else {
+            return Ok(0);
+        };
+        struct PendingReconcile {
+            name: String,
+            frame_seq: u64,
+            payload: Vec<u8>,
+            is_checkpoint: bool,
+            prev_groups: HashMap<String, Option<MvGroupEntry>>,
+            prev_wal_seq: u64,
+            prev_checkpoint_wal_seq: u64,
+            prev_batches: usize,
+            prev_raft_indices: BTreeMap<u32, u64>,
+            prev_raft_steps: BTreeMap<u32, (u64, u32)>,
+            prev_custom_seq: Option<u64>,
+            prev_custom_ranges: Vec<(u64, u64)>,
+        }
+        let mut dirty: Vec<PendingReconcile> = Vec::new();
+        let mut total_reconciled = 0usize;
+        for name in names {
+            let mv = views.get_mut(name).expect("indexed MV exists");
+            if mv.applied_custom_seq.is_none() {
+                continue;
+            }
+            let prev_wal_seq = mv.wal_seq;
+            let prev_checkpoint_wal_seq = mv.checkpoint_wal_seq;
+            let prev_batches = mv.batches_since_checkpoint;
+            let prev_raft_indices = mv.applied_raft_indices.clone();
+            let prev_raft_steps = mv.applied_raft_steps.clone();
+            let prev_custom_seq = mv.applied_custom_seq;
+            let prev_custom_ranges = mv.applied_custom_ranges.clone();
+            let mut prev_groups = HashMap::new();
+            let mut touched_groups = HashSet::new();
+            let mut matched = 0usize;
+            let mut applied_seqs: Vec<u64> = Vec::with_capacity(rows.len());
+            let canonical_mode = self.canonical_non_finite_mode();
+            for (seq, row) in rows {
+                if mv.is_custom_seq_applied(*seq) {
+                    continue;
+                }
+                if mv.def.custom_row_matches_live_scope(row) {
+                    let accessor = CustomRowAccessor(row);
+                    if let Some((gk, _)) = mv.ingest_row_with_undo(
+                        &accessor,
+                        Some(&mut prev_groups),
+                        canonical_mode,
+                    ) {
+                        touched_groups.insert(gk);
+                        matched += 1;
+                    }
+                }
+                applied_seqs.push(*seq);
+            }
+            if !applied_seqs.is_empty() {
+                applied_seqs.sort_unstable();
+                applied_seqs.dedup();
+                let mut run_start = applied_seqs[0];
+                let mut run_end = run_start;
+                for &seq in &applied_seqs[1..] {
+                    if seq <= run_end.saturating_add(1) {
+                        run_end = run_end.max(seq);
+                    } else {
+                        mv.record_custom_seq_range(run_start, run_end);
+                        run_start = seq;
+                        run_end = seq;
+                    }
+                }
+                mv.record_custom_seq_range(run_start, run_end);
+            }
+            for &(s, e) in update_seq_ranges {
+                mv.record_custom_seq_range(s, e);
+            }
+            let mut raft_steps_advanced = false;
+            for (&sid, &(ridx, step)) in table_raft_steps {
+                if !mv.is_raft_step_applied(sid, ridx, step) {
+                    mv.record_raft_step(sid, ridx, step);
+                    raft_steps_advanced = true;
+                }
+            }
+            let cursor_changed = mv.applied_custom_seq != prev_custom_seq
+                || mv.applied_custom_ranges != prev_custom_ranges;
+            if matched > 0 || raft_steps_advanced || cursor_changed {
+                total_reconciled += matched;
+                if persist {
+                    let frame_seq = mv.wal_seq;
+                    mv.wal_seq = mv.wal_seq.saturating_add(1);
+                    mv.batches_since_checkpoint += 1;
+                    mv.persisted_custom_seq = mv.applied_custom_seq;
+                    mv.unmatched_batches_since_cursor_persist = 0;
+                    let needs_checkpoint = mv.batches_since_checkpoint >= checkpoint_every;
+                    let payload = if needs_checkpoint {
+                        mv.checkpoint_wal_seq = mv.wal_seq;
+                        mv.batches_since_checkpoint = 0;
+                        mv.encode_state_bin(canonical_mode)
+                    } else {
+                        mv.encode_wal_delta_payload(&touched_groups, &[], canonical_mode)
+                    };
+                    dirty.push(PendingReconcile {
+                        name: mv.def.name.clone(),
+                        frame_seq,
+                        payload,
+                        is_checkpoint: needs_checkpoint,
+                        prev_groups,
+                        prev_wal_seq,
+                        prev_checkpoint_wal_seq,
+                        prev_batches,
+                        prev_raft_indices,
+                        prev_raft_steps,
+                        prev_custom_seq,
+                        prev_custom_ranges,
+                    });
+                }
+            }
+        }
+        drop(guard);
+
+        for idx in 0..dirty.len() {
+            let d = &dirty[idx];
+            let write_res = if d.is_checkpoint {
+                self.write_mv_state_file(&d.name, &d.payload)
+                    .and_then(|()| self.reset_wal(&d.name))
+            } else {
+                self.append_mv_wal_delta(&d.name, d.frame_seq, &d.payload, true)
+            };
+            if let Err(err) = write_res {
+                if let Ok(mut guard) = self.mvs.write() {
+                    for pending in dirty.drain(idx..) {
+                        if let Some(mv) = guard.views.get_mut(&pending.name) {
+                            for (key, prev) in pending.prev_groups {
+                                if let Some(group) = prev {
+                                    mv.groups.insert(key, group);
+                                } else {
+                                    mv.groups.remove(&key);
+                                }
+                            }
+                            mv.recompute_total_count_rows();
+                            mv.wal_seq = pending.prev_wal_seq;
+                            mv.checkpoint_wal_seq = pending.prev_checkpoint_wal_seq;
+                            mv.batches_since_checkpoint = pending.prev_batches;
+                            mv.applied_raft_indices = pending.prev_raft_indices;
+                            mv.applied_raft_steps = pending.prev_raft_steps;
+                            mv.applied_custom_seq = pending.prev_custom_seq;
+                            mv.applied_custom_ranges = pending.prev_custom_ranges;
+                        }
+                    }
+                }
+                return Err(err);
+            }
+        }
+        Ok(total_reconciled)
     }
 
     /// Targeted backfill for `CREATE MATERIALIZED VIEW ... POPULATE` over `spans`
@@ -6066,6 +8850,7 @@ impl MaterializedViewCatalog {
             return Ok(0);
         }
         let _io = self.io_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let canonical_mode = self.canonical_non_finite_mode();
         let (matched, snap_bytes, resolved_name) = {
             let mut guard = self
                 .mvs
@@ -6078,7 +8863,10 @@ impl MaterializedViewCatalog {
             mv.coverage_valid = true;
             let mut matched = 0usize;
             for row in rows {
-                if mv.ingest_row_returning_key(&CustomRowAccessor(row)).is_some() {
+                if mv
+                    .ingest_row_returning_key(&CustomRowAccessor(row), canonical_mode)
+                    .is_some()
+                {
                     matched += 1;
                 }
             }
@@ -6086,7 +8874,7 @@ impl MaterializedViewCatalog {
                 mv.wal_seq = mv.wal_seq.saturating_add(1);
                 mv.checkpoint_wal_seq = mv.wal_seq;
                 mv.batches_since_checkpoint = 0;
-                Some(mv.encode_state_bin())
+                Some(mv.encode_state_bin(canonical_mode))
             } else {
                 None
             };
@@ -6115,6 +8903,7 @@ impl MaterializedViewCatalog {
             guard.views.values().filter(|mv| {
                 mv.upgrade_snapshot || mv.batches_since_checkpoint > 0
                     || mv.wal_seq > mv.checkpoint_wal_seq
+                    || mv.applied_custom_seq != mv.persisted_custom_seq
                     || mv.seen_store.mem_len() > 0
                     || mv.seen_store.needs_reencrypt(active_kr.as_ref())
             }).map(|mv| mv.def.name.clone()).collect()
@@ -6138,9 +8927,181 @@ impl MaterializedViewCatalog {
         Ok(())
     }
 
+    /// Return indices in `spans` for which every matching loaded `Spans` MV already holds a live
+    /// `SeenSpanRecord` at the exact same `span.lww_version()`. Conservative: returns false for a
+    /// span if any matching MV uses `ARRAY JOIN` expansion, has a corrupt state, or encounters a
+    /// seen-SST read error.
+    pub(crate) fn spans_with_live_seen_in_all_mvs(
+        &self,
+        spans: &[Span],
+        kr: Option<&KeyRing>,
+    ) -> HashSet<usize> {
+        let mut eligible: HashSet<usize> = spans
+            .iter()
+            .enumerate()
+            .filter_map(|(i, sp)| {
+                ((sp.trace_id != TraceId::ZERO || sp.span_id != SpanId::ZERO)
+                    && !sp.is_lww_deleted())
+                    .then_some(i)
+            })
+            .collect();
+        if eligible.is_empty() {
+            return eligible;
+        }
+        let span_mv_names: Vec<String> = {
+            let Ok(guard) = self.mvs.read() else {
+                return HashSet::new();
+            };
+            guard
+                .views
+                .iter()
+                .filter(|(_, mv)| mv.def.source_table == MvSourceTable::Spans)
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        if span_mv_names.is_empty() {
+            return HashSet::new();
+        }
+        let raw_keys: Vec<Option<Vec<u8>>> = spans
+            .iter()
+            .map(|sp| {
+                (sp.trace_id != TraceId::ZERO || sp.span_id != SpanId::ZERO)
+                    .then(|| encode_span_lww_key(sp))
+            })
+            .collect();
+        for name in &span_mv_names {
+            let (to_check, lookup, has_array_join, corrupt) = {
+                let Ok(guard) = self.mvs.read() else {
+                    return HashSet::new();
+                };
+                let Some(mv) = guard.views.get(name) else {
+                    continue;
+                };
+                let mut keys_for_mv = Vec::new();
+                let mut matching_indices = Vec::new();
+                for &idx in &eligible {
+                    if mv.def.span_matches_live_scope(&spans[idx]) {
+                        matching_indices.push(idx);
+                        if let Some(ref k) = raw_keys[idx] {
+                            keys_for_mv.push(k.clone());
+                        }
+                    }
+                }
+                if matching_indices.is_empty() {
+                    continue;
+                }
+                let has_aj = !mv.def.const_array_joins.is_empty();
+                let corrupt = mv.state_corrupt;
+                let lookup = if has_aj || corrupt {
+                    None
+                } else {
+                    Some(mv.seen_store.lookup_keys(&keys_for_mv))
+                };
+                (matching_indices, lookup, has_aj, corrupt)
+            };
+            if has_array_join || corrupt {
+                for idx in to_check {
+                    eligible.remove(&idx);
+                }
+                if eligible.is_empty() {
+                    return eligible;
+                }
+                continue;
+            }
+            let Ok(prefetched) = lookup.expect("lookup constructed").read(kr) else {
+                for idx in to_check {
+                    eligible.remove(&idx);
+                }
+                if eligible.is_empty() {
+                    return eligible;
+                }
+                continue;
+            };
+            let Ok(guard) = self.mvs.read() else {
+                return HashSet::new();
+            };
+            let Some(mv) = guard.views.get(name) else {
+                continue;
+            };
+            for idx in to_check {
+                let Some(ref k) = raw_keys[idx] else {
+                    eligible.remove(&idx);
+                    continue;
+                };
+                let in_ver = spans[idx].lww_version();
+                let seen_ok = mv
+                    .seen_store
+                    .mem
+                    .get(k)
+                    .or_else(|| prefetched.get(k))
+                    .is_some_and(|rec| !rec.is_deleted && rec.version == in_ver);
+                if !seen_ok {
+                    eligible.remove(&idx);
+                }
+            }
+            if eligible.is_empty() {
+                return eligible;
+            }
+        }
+        eligible
+    }
+
     /// Sub-millisecond pre-aggregated read of an MV by its MV name or `TO <target_table>` name.
     pub fn query_mv_rows(&self, mv_or_target_name: &str) -> Result<Vec<MvRow>> {
         self.query_mv_rows_scoped(mv_or_target_name, None, true)
+    }
+
+    /// Test helper: downgrade in-memory `SeenSpanRecord`s for `mv_name` to pre-upgrade format
+    /// (`has_full_contribs = false` and `None` in every non-retractable aggregate slot) and
+    /// checkpoint the downgraded SST to disk so restart/upgrade paths can be exercised end-to-end.
+    #[cfg(test)]
+    pub(crate) fn downgrade_seen_records_to_pre_upgrade(&self, mv_name: &str) -> Result<usize> {
+        let count = {
+            let mut guard = self
+                .mvs
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let mv = guard
+                .views
+                .get_mut(mv_name)
+                .ok_or_else(|| DbError::NotFound(format!("materialized view '{mv_name}' not found")))?;
+            let non_retractable: Vec<bool> = mv
+                .def
+                .aggregates
+                .iter()
+                .map(|a| {
+                    !matches!(
+                        a.func,
+                        MvAggregateFunc::Count | MvAggregateFunc::Sum | MvAggregateFunc::Avg
+                    )
+                })
+                .collect();
+            let mut n = 0usize;
+            for rec in mv.seen_store.mem.values_mut() {
+                rec.has_full_contribs = false;
+                rec.cost_provenance = crate::model::span::CostProvenance::Legacy;
+                rec.pricing_hash = None;
+                for (slot, &is_nr) in rec.contribs.iter_mut().zip(non_retractable.iter()) {
+                    if is_nr {
+                        *slot = None;
+                    }
+                }
+                n += 1;
+            }
+            n
+        };
+        self.checkpoint_one(mv_name, None)?;
+        Ok(count)
+    }
+
+    /// Test helper: inspect whether `mv_name` currently has `has_retraction` set.
+    #[cfg(test)]
+    pub(crate) fn mv_has_retraction(&self, mv_name: &str) -> bool {
+        self.mvs
+            .read()
+            .ok()
+            .and_then(|g| g.views.get(mv_name).map(|v| v.has_retraction))
+            .unwrap_or(false)
     }
 
     /// Tenant-RLS-aware pre-aggregated read of an MV (P0 #6 / P0 #7):
@@ -6218,6 +9179,16 @@ impl MaterializedViewCatalog {
     /// same form, so an imported view can still retract a value counted before the
     /// transfer (`TRA-310`). Export and import memory grows with that history.
     pub fn export_state_bytes(&self) -> Result<Vec<u8>> {
+        self.export_state_bytes_with_internal_floats(false)
+    }
+
+    /// [`Self::export_state_bytes`], choosing whether non-finite floats use tagged internal
+    /// JSON encoding (`internal_floats == true`, used at Multi-Raft apply level >= 2 or once
+    /// `non_finite_float_v1` activates) or canonical RFC-8259 JSON (`false`).
+    pub fn export_state_bytes_with_internal_floats(
+        &self,
+        internal_floats: bool,
+    ) -> Result<Vec<u8>> {
         let views = self.export_view_entries()?;
         let mut arr = Vec::with_capacity(views.len());
         for view in views {
@@ -6231,7 +9202,12 @@ impl MaterializedViewCatalog {
         let mut root = BTreeMap::new();
         root.insert("version".into(), JsonValue::Int(1));
         root.insert("views".into(), JsonValue::Array(arr));
-        Ok(JsonValue::Object(root).to_canonical_string().into_bytes())
+        let encoded = if internal_floats {
+            JsonValue::Object(root).to_tagged_internal_string()
+        } else {
+            JsonValue::Object(root).to_canonical_string()
+        };
+        Ok(encoded.into_bytes())
     }
 
     /// Export the state of [`Self::export_state_bytes`] as a definitions document followed by
@@ -6242,7 +9218,21 @@ impl MaterializedViewCatalog {
     /// part holds at most `target_part_bytes` of JSON unless one group or one identity chunk
     /// is larger, which then travels alone. [`MvStateImport`] followed by
     /// [`Self::finish_state_import`] installs exactly what [`Self::import_state_bytes`] would.
-    pub fn export_state_parts<F>(&self, target_part_bytes: usize, mut emit: F) -> Result<()>
+    pub fn export_state_parts<F>(&self, target_part_bytes: usize, emit: F) -> Result<()>
+    where
+        F: FnMut(MvStateExportPart) -> Result<()>,
+    {
+        self.export_state_parts_with_internal_floats(target_part_bytes, false, emit)
+    }
+
+    /// [`Self::export_state_parts`], optionally preserving IEEE-754 non-finite floats using
+    /// tagged internal JSON encoding when `internal_floats` is `true`.
+    pub fn export_state_parts_with_internal_floats<F>(
+        &self,
+        target_part_bytes: usize,
+        internal_floats: bool,
+        mut emit: F,
+    ) -> Result<()>
     where
         F: FnMut(MvStateExportPart) -> Result<()>,
     {
@@ -6259,18 +9249,33 @@ impl MaterializedViewCatalog {
         let mut root = BTreeMap::new();
         root.insert("version".into(), JsonValue::Int(1));
         root.insert("views".into(), JsonValue::Array(headers));
-        emit(MvStateExportPart::Defs(
-            JsonValue::Object(root).to_canonical_string(),
-        ))?;
+        let defs_str = if internal_floats {
+            JsonValue::Object(root).to_tagged_internal_string()
+        } else {
+            JsonValue::Object(root).to_canonical_string()
+        };
+        emit(MvStateExportPart::Defs(defs_str))?;
         for view in views {
             let owner = JsonValue::String(view.name).to_canonical_string();
-            emit_json_array_parts("mv", &owner, "groups", view.groups, target_part_bytes, |s| {
-                emit(MvStateExportPart::Part(s))
-            })?;
+            emit_json_array_parts_with_internal_floats(
+                "mv",
+                &owner,
+                "groups",
+                view.groups,
+                target_part_bytes,
+                internal_floats,
+                |s| emit(MvStateExportPart::Part(s)),
+            )?;
             if let Some(chunks) = view.seen_chunks {
-                emit_json_array_parts("mv", &owner, "seen_chunks", chunks, target_part_bytes, |s| {
-                    emit(MvStateExportPart::Part(s))
-                })?;
+                emit_json_array_parts_with_internal_floats(
+                    "mv",
+                    &owner,
+                    "seen_chunks",
+                    chunks,
+                    target_part_bytes,
+                    false,
+                    |s| emit(MvStateExportPart::Part(s)),
+                )?;
             }
         }
         Ok(())
@@ -6296,14 +9301,17 @@ impl MaterializedViewCatalog {
             for name in names {
                 let mv = &guard.views[name];
                 let mut header: BTreeMap<String, JsonValue> = BTreeMap::new();
-                header.insert("def".into(), mv.def.to_json());
+                header.insert("def".into(), mv.def_to_catalog_json());
                 header.insert("has_retraction".into(), JsonValue::Bool(mv.has_retraction));
                 header.insert("coverage_valid".into(), JsonValue::Bool(mv.coverage_valid));
                 if mv.state_corrupt {
                     header.insert("state_corrupt".into(), JsonValue::Bool(true));
                 }
-                let groups: Vec<JsonValue> =
-                    mv.groups.iter().map(|(k, e)| e.to_json(k)).collect();
+                let groups: Vec<JsonValue> = mv
+                    .groups
+                    .iter()
+                    .map(|(k, e)| mv.group_to_persisted_json(k, e, false))
+                    .collect();
                 let has_history = matches!(
                     mv.def.source_table,
                     MvSourceTable::Spans | MvSourceTable::Scores
@@ -6340,8 +9348,22 @@ impl MaterializedViewCatalog {
     /// `CREATE OR REPLACE MATERIALIZED VIEW ... POPULATE` rebuilds it, because a later
     /// update could not retract the value it replaces.
     pub fn import_state_bytes(&self, bytes: &[u8]) -> Result<()> {
+        self.import_state_bytes_with_internal_floats(bytes, false)
+    }
+
+    /// [`Self::import_state_bytes`], optionally decoding tagged internal non-finite float
+    /// encodings when `internal_floats` is `true`.
+    pub fn import_state_bytes_with_internal_floats(
+        &self,
+        bytes: &[u8],
+        internal_floats: bool,
+    ) -> Result<()> {
         let text = std::str::from_utf8(bytes).map_err(|e| DbError::Corruption(e.to_string()))?;
-        let parsed = json::parse(text)?;
+        let parsed = if internal_floats {
+            json::parse_tagged_internal(text)?
+        } else {
+            json::parse(text)?
+        };
         let mut fresh = HashMap::new();
         if let Some(arr) = parsed.get("views").and_then(|x| x.as_array()) {
             for item in arr {
@@ -6349,25 +9371,31 @@ impl MaterializedViewCatalog {
                 fresh.insert(loaded.def.name.clone(), loaded);
             }
         }
-        self.install_imported_views(fresh)
+        self.install_imported_views(fresh, internal_floats)
     }
 
     /// Install the views that `import` rebuilt from [`Self::export_state_parts`], replacing
     /// every registered view exactly as [`Self::import_state_bytes`] does. An import with no
     /// views leaves the catalog empty.
     pub fn finish_state_import(&self, import: MvStateImport) -> Result<()> {
+        let internal_floats = import.internal_floats;
         let mut fresh = import.views;
         for mv in fresh.values_mut() {
             mv.recompute_total_count_rows();
         }
-        self.install_imported_views(fresh)
+        self.install_imported_views(fresh, internal_floats)
     }
 
     /// Write every imported checkpoint, then replace the registry with `fresh`.
-    fn install_imported_views(&self, mut fresh: HashMap<String, LoadedMv>) -> Result<()> {
+    fn install_imported_views(
+        &self,
+        mut fresh: HashMap<String, LoadedMv>,
+        internal_floats: bool,
+    ) -> Result<()> {
         let _io = self.io_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let _scores = self.score_io.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let kr = self.active_master_key_ring();
+        let canonical_mode = !internal_floats;
         let old: HashMap<String, u64> = {
             let guard = self
                 .mvs
@@ -6387,7 +9415,11 @@ impl MaterializedViewCatalog {
             mv.checkpoint_wal_seq = mv.wal_seq;
             mv.seen_store
                 .spill(&self.states_dir, name, mv.wal_seq, kr.as_ref())?;
-            self.write_mv_state_file_with_kr(name, &mv.encode_state_bin(), kr.as_ref())?;
+            self.write_mv_state_file_with_kr(
+                name,
+                &mv.encode_state_bin(canonical_mode),
+                kr.as_ref(),
+            )?;
             self.reset_wal(name)?;
         }
         self.persist_catalog_locked(&fresh)?;
@@ -6481,16 +9513,19 @@ impl MaterializedViewCatalog {
     }
 
     fn persist_catalog_locked(&self, mvs: &HashMap<String, LoadedMv>) -> Result<()> {
-        let mut sorted: Vec<&MaterializedViewDef> = mvs.values().map(|m| &m.def).collect();
-        sorted.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut sorted: Vec<&LoadedMv> = mvs.values().collect();
+        sorted.sort_by(|a, b| a.def.name.cmp(&b.def.name));
         let mut root = BTreeMap::new();
         root.insert("version".into(), JsonValue::Int(1));
         root.insert(
             "views".into(),
-            JsonValue::Array(sorted.into_iter().map(|d| d.to_json()).collect()),
+            JsonValue::Array(sorted.into_iter().map(|m| m.def_to_catalog_json()).collect()),
         );
         self.catalog_log.checkpoint(
-            &self.data_dir.join("mv_catalog.json"), root, MV_CATALOG_AAD, self.active_master_key_ring().as_ref(),
+            &self.data_dir.join("mv_catalog.json"),
+            root,
+            MV_CATALOG_AAD,
+            self.active_master_key_ring().as_ref(),
         )
     }
 }
@@ -6558,7 +9593,7 @@ fn load_mv_catalog_defs(
             };
         }
     };
-    let parsed = match json::parse(&text) {
+    let parsed = match json::parse_tagged_internal(&text) {
         Ok(v) => v,
         Err(e) => {
             return if is_env {
@@ -7007,6 +10042,41 @@ impl RowAccessor for BoundRowAccessor<'_> {
     }
 }
 
+struct CostReadProbeRowAccessor<'a> {
+    inner: &'a dyn RowAccessor,
+    read_cost: std::cell::Cell<bool>,
+}
+
+impl<'a> CostReadProbeRowAccessor<'a> {
+    fn new(inner: &'a dyn RowAccessor) -> Self {
+        Self {
+            inner,
+            read_cost: std::cell::Cell::new(false),
+        }
+    }
+
+    fn read_cost(&self) -> bool {
+        self.read_cost.get()
+    }
+}
+
+impl RowAccessor for CostReadProbeRowAccessor<'_> {
+    fn matches_mv_scope(&self, def: &MaterializedViewDef) -> bool {
+        self.inner.matches_mv_scope(def)
+    }
+
+    fn get_value(&self, field: &str) -> Option<JsonValue> {
+        if matches!(field, "cost" | "cost_usd") {
+            self.read_cost.set(true);
+        }
+        self.inner.get_value(field)
+    }
+
+    fn get_attribute(&self, key: &str) -> Option<JsonValue> {
+        self.inner.get_attribute(key)
+    }
+}
+
 struct SpanAccessor<'a>(&'a Span);
 
 impl RowAccessor for SpanAccessor<'_> {
@@ -7154,6 +10224,145 @@ impl RowAccessor for CustomRowAccessor<'_> {
         }
         self.0.get(field).cloned()
     }
+}
+
+fn mv_filter_references_column(flt: &MvFilter, target: &str, ignored: &[&str]) -> bool {
+    match flt {
+        MvFilter::IsNotNull(field)
+        | MvFilter::IsNotEmpty(field)
+        | MvFilter::Equals { field, .. }
+        | MvFilter::NotEquals { field, .. }
+        | MvFilter::GreaterThan { field, .. }
+        | MvFilter::GreaterOrEqual { field, .. }
+        | MvFilter::LessThan { field, .. }
+        | MvFilter::LessOrEqual { field, .. } => mv_expr_references_column(field, target, ignored),
+        MvFilter::And(items) | MvFilter::Or(items) => items
+            .iter()
+            .any(|item| mv_filter_references_column(item, target, ignored)),
+        MvFilter::Not(inner) => mv_filter_references_column(inner, target, ignored),
+    }
+}
+
+fn mv_bare_column(raw: &str) -> &str {
+    let clean = raw.trim().trim_matches('`');
+    clean.rsplit('.').next().unwrap_or(clean).trim_matches('`')
+}
+
+/// Return `true` if MV expression `expr` reads source column `target` (exact case),
+/// mirroring [`eval_mv_expr_depth`] and [`eval_mv_condition`] so SQL keywords/operators
+/// (`AND`, `OR`, `NOT`, `IS`, `INTERVAL N UNIT`) never shadow real columns of the same name
+/// and never false-positive when used purely as SQL syntax.
+fn mv_expr_references_column(expr: &str, target: &str, ignored: &[&str]) -> bool {
+    mv_expr_references_column_depth(expr, target, ignored, 0)
+}
+
+fn mv_expr_references_column_depth(
+    raw: &str,
+    target: &str,
+    ignored: &[&str],
+    depth: usize,
+) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    let s = strip_outer_parens(raw.trim());
+    if s.is_empty() {
+        return false;
+    }
+
+    // String literal
+    if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
+        return false;
+    }
+    // Single backtick-quoted identifier (e.g. `` `or` `` or `` `a+b` ``; compound
+    // expressions like `` `or` + `not` `` contain inner backticks and fall through to
+    // arithmetic splitting).
+    let is_backticked =
+        s.starts_with('`') && s.ends_with('`') && s.len() >= 2 && !s[1..s.len() - 1].contains('`');
+    if !is_backticked {
+        // Null / bool / numeric literals (matching `eval_mv_expr_depth`)
+        if s.eq_ignore_ascii_case("null")
+            || s.eq_ignore_ascii_case("true")
+            || s.eq_ignore_ascii_case("false")
+        {
+            return false;
+        }
+        if s.parse::<i64>().is_ok() || s.parse::<f64>().is_ok_and(f64::is_finite) {
+            return false;
+        }
+    }
+
+    // Function call `func(arg1, arg2, ...)`
+    if let Some((func_name, inner)) = split_func_call(s) {
+        let args = split_expr_args(inner);
+        let lower = func_name.to_ascii_lowercase();
+        return match lower.as_str() {
+            "if" if args.len() == 3 => {
+                mv_condition_references_column(args[0], target, ignored, depth + 1)
+                    || mv_expr_references_column_depth(args[1], target, ignored, depth + 1)
+                    || mv_expr_references_column_depth(args[2], target, ignored, depth + 1)
+            }
+            "tostartofinterval" if args.len() == 2 => {
+                // `args[1]` is `INTERVAL N UNIT`, never a column reference.
+                mv_expr_references_column_depth(args[0], target, ignored, depth + 1)
+            }
+            "arrayelement" if args.len() == 2 => {
+                let bare = mv_bare_column(strip_outer_parens(args[0].trim()));
+                (!bare.is_empty() && !ignored.contains(&bare) && bare == target)
+                    || mv_expr_references_column_depth(args[1], target, ignored, depth + 1)
+            }
+            _ => args
+                .iter()
+                .any(|a| mv_expr_references_column_depth(a, target, ignored, depth + 1)),
+        };
+    }
+
+    // Exact bare / table-qualified column match before arithmetic splitting (handles
+    // backticked or hyphenated column names directly).
+    if is_backticked || (!s.contains(' ') && !s.contains('(')) {
+        let bare = mv_bare_column(s);
+        if !bare.is_empty() && !ignored.contains(&bare) && bare == target {
+            return true;
+        }
+    }
+
+    // Binary arithmetic (+, -, *, /) outside quotes & parens
+    if !is_backticked
+        && let Some((lhs, _op, rhs)) = split_top_level_arith(s)
+    {
+        return mv_expr_references_column_depth(lhs, target, ignored, depth + 1)
+            || mv_expr_references_column_depth(rhs, target, ignored, depth + 1);
+    }
+
+    // Fallback: direct column lookup (matching `eval_mv_expr_depth`)
+    let bare = mv_bare_column(s);
+    !bare.is_empty() && !ignored.contains(&bare) && bare == target
+}
+
+fn mv_condition_references_column(
+    raw: &str,
+    target: &str,
+    ignored: &[&str],
+    depth: usize,
+) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    let s = strip_outer_parens(raw.trim());
+    let upper = s.to_ascii_uppercase();
+    if let Some(pos) = upper.rfind(" IS NOT NULL") {
+        return mv_expr_references_column_depth(&s[..pos], target, ignored, depth + 1);
+    }
+    if let Some(pos) = upper.rfind(" IS NULL") {
+        return mv_expr_references_column_depth(&s[..pos], target, ignored, depth + 1);
+    }
+    for op in [">=", "<=", "!=", "<>", "=", ">", "<"] {
+        if let Some((lhs, rhs)) = split_top_level_op(s, op) {
+            return mv_expr_references_column_depth(lhs, target, ignored, depth + 1)
+                || mv_expr_references_column_depth(rhs, target, ignored, depth + 1);
+        }
+    }
+    mv_expr_references_column_depth(s, target, ignored, depth + 1)
 }
 
 /// Evaluate a nested ClickHouse MV expression against a [`Span`] (P0 #13).
@@ -7806,8 +11015,92 @@ fn extract_group_key(gk: &MvGroupKey, row: &dyn RowAccessor) -> JsonValue {
     }
 }
 
-/// Update one aggregate state and return its reversible numeric contribution
-/// (`Some(1.0)` for Count, `Some(n)` for Sum/Avg) for LWW retraction tracking.
+/// Deterministic 52-bit exact finite `f64` fingerprint (`>= 2.0`) stored in `SeenSpanRecord.contribs`
+/// for non-retractable aggregates (`Min`/`Max`/`Uniq`/`ArgMin`/`ArgMax`) so identical equal-version
+/// retries are detected as strict no-ops without changing the `SeenSpanRecord` wire layout.
+fn blake3_fingerprint_f64(bytes: &[u8]) -> f64 {
+    let digest = crate::crypto::blake3::hash(bytes);
+    let raw = u64::from_le_bytes(digest[..8].try_into().unwrap());
+    ((raw >> 12) + 2) as f64
+}
+
+fn encode_scalar_for_fingerprint(scalar: &AggregateScalar, out: &mut Vec<u8>) {
+    match scalar {
+        AggregateScalar::Int(i) => {
+            out.push(1);
+            out.extend_from_slice(&i.to_le_bytes());
+        }
+        AggregateScalar::Float(f) => {
+            out.push(2);
+            let bits = if *f == 0.0 {
+                0.0f64.to_bits()
+            } else {
+                f.to_bits()
+            };
+            out.extend_from_slice(&bits.to_le_bytes());
+        }
+        AggregateScalar::String(s) => {
+            out.push(3);
+            out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+    }
+}
+
+fn scalar_fingerprint_f64(scalar: &AggregateScalar) -> f64 {
+    let mut buf = Vec::with_capacity(24);
+    encode_scalar_for_fingerprint(scalar, &mut buf);
+    blake3_fingerprint_f64(&buf)
+}
+
+fn arg_pair_fingerprint_f64(val: &AggregateScalar, arg: &AggregateScalar) -> f64 {
+    let mut buf = Vec::with_capacity(48);
+    encode_scalar_for_fingerprint(val, &mut buf);
+    encode_scalar_for_fingerprint(arg, &mut buf);
+    blake3_fingerprint_f64(&buf)
+}
+
+/// Pure read-only preview matching [`update_aggregate_state`]'s exact contribution / fingerprint.
+fn preview_aggregate_contrib(spec: &MvAggregateSpec, row: &dyn RowAccessor) -> Option<f64> {
+    match &spec.func {
+        MvAggregateFunc::Count => {
+            if matches!(spec.expr.trim(), "" | "*" | "1")
+                || eval_mv_expr(&spec.expr, row)
+                    .is_some_and(|v| !matches!(v, JsonValue::Null))
+            {
+                Some(1.0)
+            } else {
+                None
+            }
+        }
+        MvAggregateFunc::Sum
+        | MvAggregateFunc::Avg
+        | MvAggregateFunc::Quantile(_)
+        | MvAggregateFunc::Quantiles(_) => eval_mv_expr(&spec.expr, row).and_then(|v| v.as_f64()),
+        MvAggregateFunc::Min | MvAggregateFunc::Max => eval_mv_expr(&spec.expr, row)
+            .and_then(|v| AggregateScalar::from_json(&v))
+            .map(|s| scalar_fingerprint_f64(&s)),
+        MvAggregateFunc::Uniq => eval_mv_expr(&spec.expr, row).and_then(|v| {
+            if matches!(v, JsonValue::Null) {
+                return None;
+            }
+            let key_str = match v {
+                JsonValue::String(s) => s,
+                other => other.to_canonical_string(),
+            };
+            Some(blake3_fingerprint_f64(key_str.as_bytes()))
+        }),
+        MvAggregateFunc::ArgMax { arg_expr } | MvAggregateFunc::ArgMin { arg_expr } => {
+            let val = eval_mv_expr(&spec.expr, row).and_then(|v| AggregateScalar::from_json(&v))?;
+            let arg = eval_mv_expr(arg_expr, row).and_then(|v| AggregateScalar::from_json(&v))?;
+            Some(arg_pair_fingerprint_f64(&val, &arg))
+        }
+    }
+}
+
+/// Update one aggregate state and return its contribution (`Some(1.0)` for Count, `Some(n)` for
+/// Sum/Avg/Quantile, or a deterministic input fingerprint for Min/Max/Uniq/ArgMin/ArgMax) for
+/// LWW retraction and identical-retry detection.
 fn update_aggregate_state(
     spec: &MvAggregateSpec,
     state: &mut AggregateState,
@@ -7842,7 +11135,9 @@ fn update_aggregate_state(
             if let Some(scalar) = eval_mv_expr(&spec.expr, row)
                 .and_then(|v| AggregateScalar::from_json(&v))
             {
+                let fp = scalar_fingerprint_f64(&scalar);
                 st.add(scalar);
+                return Some(fp);
             }
             None
         }
@@ -7850,7 +11145,9 @@ fn update_aggregate_state(
             if let Some(scalar) = eval_mv_expr(&spec.expr, row)
                 .and_then(|v| AggregateScalar::from_json(&v))
             {
+                let fp = scalar_fingerprint_f64(&scalar);
                 st.add(scalar);
+                return Some(fp);
             }
             None
         }
@@ -7862,13 +11159,16 @@ fn update_aggregate_state(
                     JsonValue::String(s) => s,
                     other => other.to_canonical_string(),
                 };
+                let fp = blake3_fingerprint_f64(key_str.as_bytes());
                 st.add(&key_str);
+                return Some(fp);
             }
             None
         }
         AggregateState::Quantile(st) => {
             if let Some(n) = eval_mv_expr(&spec.expr, row).and_then(|v| v.as_f64()) {
                 st.add(n);
+                return Some(n);
             }
             None
         }
@@ -7879,7 +11179,9 @@ fn update_aggregate_state(
                 let arg = eval_mv_expr(arg_expr, row)
                     .and_then(|v| AggregateScalar::from_json(&v));
                 if let (Some(v), Some(a)) = (val, arg) {
+                    let fp = arg_pair_fingerprint_f64(&v, &a);
                     st.add(v, a);
+                    return Some(fp);
                 }
             }
             None
@@ -7891,7 +11193,9 @@ fn update_aggregate_state(
                 let arg = eval_mv_expr(arg_expr, row)
                     .and_then(|v| AggregateScalar::from_json(&v));
                 if let (Some(v), Some(a)) = (val, arg) {
+                    let fp = arg_pair_fingerprint_f64(&v, &a);
                     st.add(v, a);
+                    return Some(fp);
                 }
             }
             None
@@ -7960,6 +11264,316 @@ mod tests {
         };
         assert!(scope(true));
         assert!(!scope(false));
+    }
+
+    #[test]
+    fn equal_version_span_rewrite_retracts_and_replaces_while_identical_retry_is_noop() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_eqver_unit_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let cat = MaterializedViewCatalog::open(&dir).unwrap();
+        let def = MaterializedViewDef::new(
+            "mv_eqver",
+            MvSourceTable::Spans,
+            None,
+            vec![MvGroupKey::Column("name".into())],
+            None,
+            vec![
+                MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "*"),
+                MvAggregateSpec::new("sum_cost", MvAggregateFunc::Sum, "cost_usd"),
+            ],
+        );
+        cat.create_mv(def, false).unwrap();
+
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let make = |name: &str, cost: f64, ver: i64, del: bool| {
+            let mut sp = Span {
+                trace_id: tid,
+                span_id: sid,
+                name: name.to_string(),
+                cost_usd: cost,
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                start_ns: 1_770_000_000_000_000_000,
+                end_ns: 1_770_000_000_001_000_000,
+                ..Span::default()
+            };
+            sp.attributes.insert("_version".into(), JsonValue::Int(ver));
+            if del {
+                sp.attributes.insert("is_deleted".into(), JsonValue::Int(1));
+            }
+            sp
+        };
+
+        assert_eq!(cat.on_spans_ingested(&[make("c_first", 10.0, 7, false)]).unwrap(), 1);
+        // Exact identical retry at equal version -> 0 updates, no retraction flag.
+        assert_eq!(cat.on_spans_ingested(&[make("c_first", 10.0, 7, false)]).unwrap(), 0);
+        // Equal-version rewrite changing group and sum -> retracts c_first, applies c_second.
+        assert_eq!(cat.on_spans_ingested(&[make("c_second", 25.0, 7, false)]).unwrap(), 1);
+        let rows = cat.query_mv_rows("mv_eqver").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].group_keys["name"].as_str(), Some("c_second"));
+        assert_eq!(rows[0].values["cnt"].as_u64(), Some(1));
+        assert!((rows[0].values["sum_cost"].as_f64().unwrap() - 25.0).abs() < 1e-9);
+
+        // Equal-version tombstone beats live row; equal-version live after tombstone is ignored.
+        assert_eq!(cat.on_spans_ingested(&[make("c_tomb", 0.0, 7, true)]).unwrap(), 1);
+        assert!(cat.query_mv_rows("mv_eqver").unwrap().is_empty());
+        assert_eq!(cat.on_spans_ingested(&[make("c_ghost", 99.0, 7, false)]).unwrap(), 0);
+        assert!(cat.query_mv_rows("mv_eqver").unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn identical_retry_preserves_non_retractable_mvs_and_global_mv_retraction_follows_apply_level() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_EQUAL_VERSION_SPAN_REPLACE, LEVEL_GLOBAL_MV_RETRACTION,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_nonretract_global_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let cat = MaterializedViewCatalog::open(&dir).unwrap();
+
+        // 1. Non-retractable MV (quantile / min / max / uniq / argMax / argMin):
+        //    identical retries at equal version MUST be strict no-ops (zero double-counting,
+        //    `has_retraction == false`).
+        cat.create_mv(
+            MaterializedViewDef::new(
+                "mv_nonretract",
+                MvSourceTable::Spans,
+                None,
+                vec![MvGroupKey::Column("model".into())],
+                None,
+                vec![
+                    MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "*"),
+                    MvAggregateSpec::new("sum_cost", MvAggregateFunc::Sum, "cost_usd"),
+                    MvAggregateSpec::new("min_cost", MvAggregateFunc::Min, "cost_usd"),
+                    MvAggregateSpec::new("max_cost", MvAggregateFunc::Max, "cost_usd"),
+                    MvAggregateSpec::new("uniq_u", MvAggregateFunc::Uniq, "user_id"),
+                    MvAggregateSpec::new("p50_cost", MvAggregateFunc::Quantile(0.5), "cost_usd"),
+                    MvAggregateSpec::new(
+                        "top_name",
+                        MvAggregateFunc::ArgMax {
+                            arg_expr: "cost_usd".into(),
+                        },
+                        "name",
+                    ),
+                ],
+            ),
+            false,
+        )
+        .unwrap();
+
+        let tid = TraceId::new_random();
+        let s1_id = SpanId::new_random();
+        let s2_id = SpanId::new_random();
+        let s3_id = SpanId::new_random();
+        let make = |sid: SpanId, name: &str, user: &str, cost: f64, ver: i64| {
+            let mut sp = Span {
+                trace_id: tid,
+                span_id: sid,
+                model: "gpt-4o".into(),
+                name: name.into(),
+                user_id: user.into(),
+                cost_usd: cost,
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                start_ns: 1_770_000_000_000_000_000,
+                end_ns: 1_770_000_000_001_000_000,
+                ..Span::default()
+            };
+            sp.attributes.insert("_version".into(), JsonValue::Int(ver));
+            sp
+        };
+
+        let sp1 = make(s1_id, "low", "u1", 10.0, 7);
+        let sp2 = make(s2_id, "mid", "u2", 100.0, 7);
+        let sp3 = make(s3_id, "high", "u3", 200.0, 7);
+        assert_eq!(cat.on_spans_ingested(&[sp1.clone(), sp2, sp3]).unwrap(), 3);
+
+        // Retry `sp1` five times identically: if DDSketch double-counted it, p50 would collapse
+        // from ~100.0 down to ~10.0 and `has_retraction` would flip true.
+        for _ in 0..5 {
+            assert_eq!(cat.on_spans_ingested(std::slice::from_ref(&sp1)).unwrap(), 0);
+        }
+        {
+            let guard = cat.mvs.read().unwrap();
+            assert!(
+                !guard.views["mv_nonretract"].has_retraction,
+                "identical retry on non-retractable MV must not set has_retraction"
+            );
+        }
+        let rows = cat.query_mv_rows("mv_nonretract").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].values["cnt"].as_u64(), Some(3));
+        assert!((rows[0].values["sum_cost"].as_f64().unwrap() - 310.0).abs() < 1e-9);
+        assert!((rows[0].values["min_cost"].as_f64().unwrap() - 10.0).abs() < 1e-9);
+        assert!((rows[0].values["max_cost"].as_f64().unwrap() - 200.0).abs() < 1e-9);
+        assert_eq!(rows[0].values["uniq_u"].as_u64(), Some(3));
+        let p50 = rows[0].values["p50_cost"].as_f64().unwrap();
+        assert!(
+            p50 > 80.0 && p50 < 120.0,
+            "identical retries must not double-count quantile sketch (got p50={p50})"
+        );
+        assert_eq!(rows[0].values["top_name"].as_str(), Some("high"));
+
+        // A genuinely changed equal-version write DOES update and retract.
+        assert_eq!(
+            cat.on_spans_ingested(&[make(s1_id, "low_upd", "u4", 50.0, 7)])
+                .unwrap(),
+            1
+        );
+        let rows = cat.query_mv_rows("mv_nonretract").unwrap();
+        assert_eq!(rows[0].values["cnt"].as_u64(), Some(3));
+        assert!((rows[0].values["sum_cost"].as_f64().unwrap() - 350.0).abs() < 1e-9);
+
+        // 2. Global (no GROUP BY) MV retraction follows `LEVEL_GLOBAL_MV_RETRACTION`:
+        cat.create_mv(
+            MaterializedViewDef::new(
+                "mv_global",
+                MvSourceTable::Spans,
+                None,
+                Vec::new(),
+                None,
+                vec![
+                    MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "*"),
+                    MvAggregateSpec::new("sum_cost", MvAggregateFunc::Sum, "cost_usd"),
+                ],
+            ),
+            false,
+        )
+        .unwrap();
+        let g_sid = SpanId::new_random();
+        assert_eq!(
+            cat.on_spans_ingested(&[make(g_sid, "g1", "u1", 10.0, 1)])
+                .unwrap(),
+            2
+        );
+        // Below `LEVEL_GLOBAL_MV_RETRACTION`: preserves level-1 early return on empty group_key.
+        {
+            let _lvl = ApplyLevelScope::enter(LEVEL_GLOBAL_MV_RETRACTION - 1);
+            assert_eq!(
+                cat.on_spans_ingested(&[make(g_sid, "g2", "u1", 20.0, 2)])
+                    .unwrap(),
+                2
+            );
+        }
+        let g_rows = cat.query_mv_rows("mv_global").unwrap();
+        assert_eq!(g_rows[0].values["cnt"].as_u64(), Some(2));
+        assert!((g_rows[0].values["sum_cost"].as_f64().unwrap() - 30.0).abs() < 1e-9);
+
+        // At `LEVEL_GLOBAL_MV_RETRACTION` / `LEVEL_EQUAL_VERSION_SPAN_REPLACE`: retracts cleanly.
+        {
+            let _lvl =
+                ApplyLevelScope::enter(LEVEL_GLOBAL_MV_RETRACTION.max(LEVEL_EQUAL_VERSION_SPAN_REPLACE));
+            assert_eq!(
+                cat.on_spans_ingested(&[make(g_sid, "g2_eq", "u1", 40.0, 2)])
+                    .unwrap(),
+                2
+            );
+        }
+        let g_rows = cat.query_mv_rows("mv_global").unwrap();
+        assert_eq!(g_rows[0].values["cnt"].as_u64(), Some(2));
+        assert!((g_rows[0].values["sum_cost"].as_f64().unwrap() - 50.0).abs() < 1e-9);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pre_upgrade_dev_mv_nonretractable_change_fails_closed_after_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_preupgrade_change_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let tid = TraceId::new_random();
+        let s1_id = SpanId::new_random();
+        let make = |sid: SpanId, user: &str, cost: f64| {
+            let mut sp = Span {
+                trace_id: tid,
+                span_id: sid,
+                model: "gpt-4o".into(),
+                user_id: user.into(),
+                cost_usd: cost,
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                start_ns: 1_770_000_000_000_000_000,
+                end_ns: 1_770_000_000_001_000_000,
+                ..Span::default()
+            };
+            sp.attributes.insert("_version".into(), JsonValue::Int(7));
+            sp
+        };
+        let sp1 = make(s1_id, "u1", 10.0);
+
+        {
+            let cat = MaterializedViewCatalog::open(&dir).unwrap();
+            // MV with ONLY non-retractable aggregates (no Sum/Avg): if a legacy record's `None`
+            // slot were treated as unconditionally equal, a real equal-version change to `cost_usd`
+            // or `user_id` would be silently hidden!
+            cat.create_mv(
+                MaterializedViewDef::new(
+                    "mv_preupgrade",
+                    MvSourceTable::Spans,
+                    None,
+                    vec![MvGroupKey::Column("model".into())],
+                    None,
+                    vec![
+                        MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "*"),
+                        MvAggregateSpec::new("min_cost", MvAggregateFunc::Min, "cost_usd"),
+                        MvAggregateSpec::new("max_cost", MvAggregateFunc::Max, "cost_usd"),
+                        MvAggregateSpec::new("uniq_u", MvAggregateFunc::Uniq, "user_id"),
+                    ],
+                ),
+                false,
+            )
+            .unwrap();
+            assert_eq!(cat.on_spans_ingested(&[sp1]).unwrap(), 1);
+
+            // Simulate pre-upgrade on-disk `SeenSpanRecord` format: flags bit 1 = 0
+            // (`has_full_contribs = false`) and `None` in every non-retractable contrib slot,
+            // then checkpoint to SST on disk.
+            {
+                let mut guard = cat.mvs.write().unwrap();
+                let mv = guard.views.get_mut("mv_preupgrade").unwrap();
+                for rec in mv.seen_store.mem.values_mut() {
+                    rec.has_full_contribs = false;
+                    for slot in rec.contribs.iter_mut().skip(1) {
+                        *slot = None;
+                    }
+                }
+            }
+            cat.checkpoint_one("mv_preupgrade", None).unwrap();
+        }
+
+        // Reopen after upgrade and apply a genuinely CHANGED equal-version write (cost_usd: 10 ->
+        // 50, user_id: u1 -> u2): must NOT be hidden as a no-op; must set `has_retraction = true`
+        // (disqualifying stale min/max/uniq from transparent rewrite) and update max_cost.
+        let reopened = MaterializedViewCatalog::open(&dir).unwrap();
+        assert_eq!(
+            reopened
+                .on_spans_ingested(&[make(s1_id, "u2", 50.0)])
+                .unwrap(),
+            1,
+            "changed equal-version write on pre-upgrade non-retractable MV must not be skipped"
+        );
+        {
+            let guard = reopened.mvs.read().unwrap();
+            assert!(
+                guard.views["mv_preupgrade"].has_retraction,
+                "changed equal-version write on pre-upgrade non-retractable MV must set has_retraction"
+            );
+        }
+        let rows = reopened.query_mv_rows("mv_preupgrade").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].values["cnt"].as_u64(), Some(1));
+        assert!((rows[0].values["max_cost"].as_f64().unwrap() - 50.0).abs() < 1e-9);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

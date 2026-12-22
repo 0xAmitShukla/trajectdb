@@ -1,7 +1,7 @@
 //! Immutable Columnar Analytical Segment Store (`.tseg`) with Zonemaps, Bloom Filters,
 //! Column Projection, Atomic Manifest Commits, and Size-Tiered Compaction.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -23,7 +23,7 @@ use crate::crypto::crc32c::crc32c;
 use crate::error::{DbError, Result};
 use crate::model::ids::{SpanId, TraceId};
 use crate::model::span::{
-    lww_winner_replaces, Span, SpanIdentity, SpanKind, SpanLwwKey, SpanStatus, OTLP_USER_ID_KEYS,
+    Span, SpanIdentity, SpanKind, SpanLwwKey, SpanLwwMerger, SpanStatus, OTLP_USER_ID_KEYS,
 };
 use crate::storage::attr_store::{
     DecodedAttrColumn, ShreddedAttrBlock, DEFAULT_MAX_DYNAMIC_PATHS,
@@ -251,6 +251,18 @@ fn is_valid_manifest_filename(fname: &str) -> bool {
 /// Strictly parse `segments/MANIFEST` (verifying `checksum_blake3=` when present and rejecting
 /// ANY unknown or malformed non-empty line fail-closed with `DbError::Corruption`).
 pub(crate) fn parse_segments_manifest_strict(content: &str) -> Result<ParsedSegmentsManifest> {
+    if content.trim().is_empty() {
+        return Err(DbError::Corruption(
+            "corrupt empty segments/MANIFEST: refusing to open store as empty; restore from backup or inspect segment files before restarting"
+                .into(),
+        ));
+    }
+    if !content.ends_with('\n') {
+        return Err(DbError::Corruption(
+            "corrupt truncated segments/MANIFEST: missing trailing newline; restore from backup or inspect segment files before restarting"
+                .into(),
+        ));
+    }
     let (body, has_valid_checksum) =
         verify_and_strip_manifest_checksum(content, "segments/MANIFEST")?;
     let mut parsed = ParsedSegmentsManifest {
@@ -258,6 +270,8 @@ pub(crate) fn parse_segments_manifest_strict(content: &str) -> Result<ParsedSegm
         has_valid_checksum,
         ..ParsedSegmentsManifest::default()
     };
+    let mut saw_flushed_lsn = false;
+    let mut saw_next_seg = false;
     for (idx, raw_line) in body.lines().enumerate() {
         let line_no = idx + 1;
         let line = raw_line.trim();
@@ -270,12 +284,19 @@ pub(crate) fn parse_segments_manifest_strict(content: &str) -> Result<ParsedSegm
                     "segments/MANIFEST line {line_no}: invalid flushed_lsn {rest:?}: {e}"
                 ))
             })?;
+            saw_flushed_lsn = true;
         } else if let Some(rest) = line.strip_prefix("next_seg=") {
             parsed.next_segment_id = rest.parse::<u64>().map_err(|e| {
                 DbError::Corruption(format!(
                     "segments/MANIFEST line {line_no}: invalid next_seg {rest:?}: {e}"
                 ))
             })?;
+            if parsed.next_segment_id == 0 {
+                return Err(DbError::Corruption(format!(
+                    "segments/MANIFEST line {line_no}: next_seg must be >= 1"
+                )));
+            }
+            saw_next_seg = true;
         } else if let Some(fname) = line.strip_prefix("seg=") {
             if !is_valid_manifest_filename(fname) {
                 return Err(DbError::Corruption(format!(
@@ -338,6 +359,12 @@ pub(crate) fn parse_segments_manifest_strict(content: &str) -> Result<ParsedSegm
                 "segments/MANIFEST line {line_no}: unrecognized or malformed entry {line:?}"
             )));
         }
+    }
+    if !saw_flushed_lsn || !saw_next_seg {
+        return Err(DbError::Corruption(
+            "corrupt truncated segments/MANIFEST: missing required flushed_lsn= or next_seg= header; restore from backup or inspect segment files before restarting"
+                .into(),
+        ));
     }
     Ok(parsed)
 }
@@ -682,6 +709,11 @@ pub struct SegmentZoneMap {
     /// Defaults to `false` on segments without TLV tag 11. Text filters that can match input
     /// text are not pruned through the payload Bloom of such segments.
     pub payload_bloom_effective_text: bool,
+    /// `true` if this segment may contain duplicate `(trace_id, span_id)` pairs internally.
+    /// Computed exactly at segment write time (`false` when all rows in this segment have
+    /// distinct `(trace_id, span_id)` pairs). Defaults to `true` on legacy segments without
+    /// TLV tag 12.
+    pub may_have_duplicate_span_ids: bool,
 }
 
 /// Returns `true` if `s` contains any non-ASCII character whose Unicode uppercase mapping expands
@@ -772,6 +804,10 @@ const LEGACY_USER_INDEX_TAG: u8 = 8;
 /// Zonemap TLV tag of [`SegmentZoneMap::payload_bloom_effective_text`] (one byte). Readers that
 /// predate it skip it, like any unknown tag.
 const PAYLOAD_EFFECTIVE_TEXT_TAG: u8 = 11;
+
+/// Zonemap TLV tag of [`SegmentZoneMap::may_have_duplicate_span_ids`] (one byte). Readers that
+/// predate it skip it, like any unknown tag.
+const MAY_HAVE_DUP_SPAN_IDS_TAG: u8 = 12;
 
 #[derive(Clone)]
 enum LegacyUserIndex {
@@ -953,6 +989,9 @@ impl SegmentZoneMap {
     }
 
     pub fn may_match_time_range(&self, min_ns: Option<u64>, max_ns: Option<u64>) -> bool {
+        if self.row_count > 0 && self.min_start_ns > self.max_start_ns {
+            return true;
+        }
         if let Some(lo) = min_ns
             && self.max_start_ns < lo {
                 return false;
@@ -1044,6 +1083,9 @@ impl SegmentZoneMap {
             &[u8::from(self.has_upper_case_expansion), UPPER_FLAG_COVERS_OFFLOADED],
             &mut out,
         );
+        // Written before tag 11 and tag 10, which stay the last two TLVs.
+        out.push(MAY_HAVE_DUP_SPAN_IDS_TAG);
+        write_bytes(&[u8::from(self.may_have_duplicate_span_ids)], &mut out);
         // Written before tag 10, which stays the last TLV.
         out.push(PAYLOAD_EFFECTIVE_TEXT_TAG);
         write_bytes(&[u8::from(self.payload_bloom_effective_text)], &mut out);
@@ -1101,6 +1143,7 @@ impl SegmentZoneMap {
         let mut has_upper_case_expansion = true;
         let mut unicode_folded_blooms = false;
         let mut payload_bloom_effective_text = false;
+        let mut may_have_duplicate_span_ids = true;
         while pos < data.len() {
             let tag = data[pos];
             pos += 1;
@@ -1145,6 +1188,10 @@ impl SegmentZoneMap {
                 PAYLOAD_EFFECTIVE_TEXT_TAG => {
                     let bytes = read_bytes(data, &mut pos)?;
                     payload_bloom_effective_text = bytes.first().copied().unwrap_or(0) != 0;
+                }
+                MAY_HAVE_DUP_SPAN_IDS_TAG => {
+                    let bytes = read_bytes(data, &mut pos)?;
+                    may_have_duplicate_span_ids = bytes.first().copied().unwrap_or(1) != 0;
                 }
                 0 => break,
                 _ => {
@@ -1192,6 +1239,7 @@ impl SegmentZoneMap {
             has_upper_case_expansion,
             unicode_folded_blooms,
             payload_bloom_effective_text,
+            may_have_duplicate_span_ids,
         };
         Ok((zonemap, legacy_users))
     }
@@ -1428,12 +1476,60 @@ impl ColCacheKey {
     }
 
     #[inline]
+    fn proof_leaves(seg_fp: u64, tenant_id: &str) -> Self {
+        let mut h = crate::crypto::blake3::Blake3Hasher::new();
+        h.update(b"\0plv1\0");
+        h.update(tenant_id.as_bytes());
+        let digest = h.finalize();
+        let hi = (u64::from_le_bytes(digest[0..8].try_into().unwrap()) & !(1u64 << 63))
+            | (1u64 << 62);
+        Self {
+            seg_fp,
+            col_hash: hi,
+        }
+    }
+
+    #[inline]
     fn shard_idx(&self) -> usize {
         ((self.seg_fp ^ self.col_hash.rotate_left(17)) as usize) & (COL_CACHE_SHARDS - 1)
     }
 }
 
 pub type TraceIndexTable = Vec<([u8; 16], u32, u32)>;
+
+const PROOF_LEAVES_MAGIC: &[u8; 4] = b"PLV1";
+
+/// Pre-computed per-trace Merkle leaf summary stored inside a segment's optional `proof_leaves`
+/// section so `PROVE TRACE` can assemble a tenant's Merkle tree without decoding full span rows
+/// from interleaved multi-tenant segments.
+#[derive(Debug, Clone)]
+pub(crate) struct SegProofLeaf {
+    pub trace_id: TraceId,
+    pub display_trace_id: String,
+    pub start_row: u32,
+    pub row_count: u32,
+    pub span_count: u64,
+    pub sealed_at_ns: u64,
+    pub content_hash: [u8; 32],
+}
+
+thread_local! {
+    static THREAD_DECODED_SPAN_ROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn record_decoded_span_rows(count: usize) {
+    if count > 0 {
+        THREAD_DECODED_SPAN_ROWS.with(|c| c.set(c.get().wrapping_add(count as u64)));
+    }
+}
+
+/// Cumulative count of columnar segment span rows decoded on the current thread via
+/// `Span::decode_bin` (used by regression tests to verify targeted row decoding).
+#[doc(hidden)]
+pub fn thread_decoded_span_rows() -> u64 {
+    THREAD_DECODED_SPAN_ROWS.with(std::cell::Cell::get)
+}
 
 #[derive(Clone)]
 enum CachedCol {
@@ -1448,6 +1544,7 @@ enum CachedCol {
     TraceHll(Arc<crate::cluster::hll::HllSketch>),
     ShreddedAttr(Arc<DecodedAttrColumn>),
     Sa02Dir(Arc<crate::storage::attr_store::Sa02RemoteDir>),
+    ProofLeaves(String, Arc<Vec<SegProofLeaf>>),
     AttrAbsent,
 }
 
@@ -1903,6 +2000,212 @@ impl ColumnarSegment {
         )
     }
 
+    /// Write `spans_in` into one or more segments whose `.tidx` sidecars each stay within the
+    /// shared [`crate::storage::fst_index::max_tidx_file_bytes`] reader/writer cap. When a chunk's
+    /// `.tidx` exceeds the cap, recursively splits the chunk in half while slots remain; if a
+    /// single span alone exceeds the cap (or no extra slot is available), writes the segment
+    /// without a `.tidx` sidecar so readers can always open it cleanly.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_bounded_segments<F>(
+        dir: &Path,
+        min_lsn: u64,
+        max_lsn: u64,
+        spans_in: &[Span],
+        key_ring: Option<KeyRing>,
+        merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
+        profile: CompressionProfile,
+        alloc_slot: F,
+    ) -> Result<Vec<Self>>
+    where
+        F: FnMut() -> Result<Option<(u64, bool)>>,
+    {
+        Self::write_bounded_segments_returning_order(
+            dir,
+            min_lsn,
+            max_lsn,
+            spans_in,
+            key_ring,
+            merkle_handle,
+            profile,
+            alloc_slot,
+        )
+        .map(|pairs| pairs.into_iter().map(|(seg, _)| seg).collect())
+    }
+
+    /// Like [`Self::write_bounded_segments`], also returning for each emitted segment the
+    /// index vector `order` mapping each physical output row back to its index in `spans_in`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_bounded_segments_returning_order<F>(
+        dir: &Path,
+        min_lsn: u64,
+        max_lsn: u64,
+        spans_in: &[Span],
+        key_ring: Option<KeyRing>,
+        merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
+        profile: CompressionProfile,
+        mut alloc_slot: F,
+    ) -> Result<Vec<(Self, Vec<usize>)>>
+    where
+        F: FnMut() -> Result<Option<(u64, bool)>>,
+    {
+        #[allow(clippy::too_many_arguments)]
+        fn write_rec(
+            dir: &Path,
+            min_lsn: u64,
+            max_lsn: u64,
+            spans: &[Span],
+            base_offset: usize,
+            key_ring: &Option<KeyRing>,
+            merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
+            profile: CompressionProfile,
+            alloc_slot: &mut dyn FnMut() -> Result<Option<(u64, bool)>>,
+            out: &mut Vec<(ColumnarSegment, Vec<usize>)>,
+        ) -> Result<()> {
+            if spans.is_empty() {
+                return Ok(());
+            }
+            let Some((seg_id, allow_mmap)) = alloc_slot()? else {
+                return Err(DbError::Storage(
+                    "segment ID reservation exhausted during bounded write".into(),
+                ));
+            };
+            match ColumnarSegment::write_with_options_handle_returning_order(
+                dir,
+                seg_id,
+                min_lsn,
+                max_lsn,
+                spans,
+                key_ring.clone(),
+                merkle_handle,
+                allow_mmap,
+                profile,
+            ) {
+                Ok((seg, mut order)) => {
+                    for idx in &mut order {
+                        *idx += base_offset;
+                    }
+                    out.push((seg, order));
+                    Ok(())
+                }
+                Err(e) if crate::storage::fst_index::is_tidx_cap_exceeded(&e) => {
+                    if spans.len() > 1 {
+                        let mid = spans.len() / 2;
+                        let (left, right) = spans.split_at(mid);
+                        // The failed write already unlinked its `.tseg` and `.tidx`, so `seg_id`
+                        // can be reused for the left split without consuming an extra ID.
+                        let mut reused = Some((seg_id, allow_mmap));
+                        let mut next_slot = || -> Result<Option<(u64, bool)>> {
+                            if let Some(slot) = reused.take() {
+                                Ok(Some(slot))
+                            } else {
+                                alloc_slot()
+                            }
+                        };
+                        let before_len = out.len();
+                        let split_res = write_rec(
+                            dir,
+                            min_lsn,
+                            max_lsn,
+                            left,
+                            base_offset,
+                            key_ring,
+                            merkle_handle,
+                            profile,
+                            &mut next_slot,
+                            out,
+                        )
+                        .and_then(|()| {
+                            write_rec(
+                                dir,
+                                min_lsn,
+                                max_lsn,
+                                right,
+                                base_offset + mid,
+                                key_ring,
+                                merkle_handle,
+                                profile,
+                                &mut next_slot,
+                                out,
+                            )
+                        });
+                        match split_res {
+                            Ok(()) => Ok(()),
+                            Err(split_err) => {
+                                for (seg, _) in out.drain(before_len..) {
+                                    seg.mark_unlink_on_drop();
+                                }
+                                // If slot reservation was exhausted, fall back to a no-FST segment
+                                // using the original slot so compaction still completes safely.
+                                if split_err.to_string().contains("reservation exhausted") {
+                                    let (seg, mut order) =
+                                        ColumnarSegment::write_with_options_handle_ext_with_order(
+                                            dir,
+                                            seg_id,
+                                            min_lsn,
+                                            max_lsn,
+                                            spans,
+                                            key_ring.clone(),
+                                            merkle_handle,
+                                            allow_mmap,
+                                            false,
+                                            profile,
+                                        )?;
+                                    for idx in &mut order {
+                                        *idx += base_offset;
+                                    }
+                                    out.push((seg, order));
+                                    Ok(())
+                                } else {
+                                    Err(split_err)
+                                }
+                            }
+                        }
+                    } else {
+                        let (seg, mut order) =
+                            ColumnarSegment::write_with_options_handle_ext_with_order(
+                                dir,
+                                seg_id,
+                                min_lsn,
+                                max_lsn,
+                                spans,
+                                key_ring.clone(),
+                                merkle_handle,
+                                allow_mmap,
+                                false,
+                                profile,
+                            )?;
+                        for idx in &mut order {
+                            *idx += base_offset;
+                        }
+                        out.push((seg, order));
+                        Ok(())
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        }
+
+        let mut out = Vec::new();
+        if let Err(e) = write_rec(
+            dir,
+            min_lsn,
+            max_lsn,
+            spans_in,
+            0,
+            &key_ring,
+            merkle_handle,
+            profile,
+            &mut alloc_slot,
+            &mut out,
+        ) {
+            for (seg, _) in out {
+                seg.mark_unlink_on_drop();
+            }
+            return Err(e);
+        }
+        Ok(out)
+    }
+
     /// Lock-free segment writer that also returns `order`, where `order[out_row]` is the
     /// index in `spans_in` written at physical row `out_row` of the resulting `.tseg`.
     /// Honors an explicit [`CompressionProfile`] like [`Self::write_with_options_handle_profile`].
@@ -2150,8 +2453,23 @@ impl ColumnarSegment {
 
         // Trace index (trace_id -> (start_row, count))
         let mut trace_row_ranges: BTreeMap<TraceId, (u32, u32)> = BTreeMap::new();
+        // Because `sorted` groups all rows of each `trace_id` contiguously, tracking seen
+        // `span_id`s for the current `trace_id` detects intra-segment duplicates in O(n) time
+        // and O(spans-per-trace) memory.
+        let mut may_have_duplicate_span_ids = false;
+        let mut cur_dup_trace: Option<TraceId> = None;
+        let mut cur_dup_spans: HashSet<SpanId> = HashSet::new();
 
         for (idx, s) in sorted.iter().enumerate() {
+            if !may_have_duplicate_span_ids {
+                if cur_dup_trace != Some(s.trace_id) {
+                    cur_dup_trace = Some(s.trace_id);
+                    cur_dup_spans.clear();
+                    cur_dup_spans.insert(s.span_id);
+                } else if !cur_dup_spans.insert(s.span_id) {
+                    may_have_duplicate_span_ids = true;
+                }
+            }
             span_bloom.insert(&s.span_id.0);
             for field in [
                 s.name.as_str(),
@@ -2590,6 +2908,7 @@ impl ColumnarSegment {
             has_upper_case_expansion,
             unicode_folded_blooms: true,
             payload_bloom_effective_text: true,
+            may_have_duplicate_span_ids,
         };
 
         // Encode trace index section + pre-computed O(1) `trace_id_hll` sketch (~6 KiB LZ4) so
@@ -2721,6 +3040,10 @@ impl ColumnarSegment {
                 compress_section_with_profile(&trace_idx_buf, profile),
             ),
             ("trace_id_hll".into(), trace_hll.to_bytes()),
+            (
+                "proof_leaves".into(),
+                Self::encode_proof_leaves_section(&sorted, &trace_row_ranges),
+            ),
             (
                 "col_trace_ids".into(),
                 compress_section_with_profile(&col_trace_ids, profile),
@@ -4138,6 +4461,15 @@ impl ColumnarSegment {
         }
     }
 
+    /// Return `true` if any physical row in `[start_row .. start_row + count)` is marked deleted
+    /// in `<seg_path>.tdv`. Runs in O(1) when no deletion vector is present.
+    #[inline]
+    pub(crate) fn has_deleted_row_in_range(&self, start_row: u32, count: u32) -> bool {
+        self.deletion_vec
+            .as_ref()
+            .is_some_and(|dv| dv.has_any_in_range(start_row, count))
+    }
+
     /// Clear bits in packed 64-row SIMD selection bitmask `mask` for any soft-deleted rows in
     /// `[base_row .. base_row + n)`. Runs in O(1) no-op when no deletion vector exists and O(words)
     /// when a Roaring bitmap/run deletion vector is active (for vectorized `executor.rs` fast-paths!).
@@ -4405,10 +4737,342 @@ impl ColumnarSegment {
         })
     }
 
-    fn incomplete_attr_index(&self) -> bool {
+    pub(crate) fn incomplete_attr_index(&self) -> bool {
         self.zonemap.unique_attr_keys != 0
             && self.zonemap.attr_val_bloom.is_none()
             && !self.footer.section_offsets.contains_key("attr_paths_complete")
+    }
+
+    #[inline]
+    pub(crate) fn has_typed_attr_values(&self) -> bool {
+        self.footer.section_offsets.contains_key("typed_attr_values")
+    }
+
+    #[inline]
+    pub(crate) fn has_indexed_trace_lookup(&self) -> bool {
+        self.footer.section_offsets.contains_key("trace_index") || self.has_row_groups()
+    }
+
+    #[inline]
+    pub(crate) fn has_proof_leaves(&self) -> bool {
+        self.footer.section_offsets.contains_key("proof_leaves")
+    }
+
+    /// Build the optional per-tenant `proof_leaves` section (`PLV1`) from `sorted` and
+    /// `trace_row_ranges` using the exact intra-segment LWW merge order and leaf commitment hash.
+    fn encode_proof_leaves_section(
+        sorted: &[&Span],
+        trace_row_ranges: &BTreeMap<TraceId, (u32, u32)>,
+    ) -> Vec<u8> {
+        let mut by_tenant: BTreeMap<String, Vec<SegProofLeaf>> = BTreeMap::new();
+        for (&tid, &(start_row, row_count)) in trace_row_ranges {
+            let start = start_row as usize;
+            let end = start.saturating_add(row_count as usize).min(sorted.len());
+            if start >= end {
+                continue;
+            }
+            let slice = &sorted[start..end];
+            if slice.len() == 1 {
+                let sp = slice[0];
+                if crate::engine::span_is_deleted(sp) {
+                    continue;
+                }
+                let tenant = crate::engine::span_tenant_id(sp).into_owned();
+                let disp = sp.display_trace_id().into_owned();
+                let mut single = [sp];
+                let (span_count, content_hash, sealed_at_ns) =
+                    crate::crypto::proofs::compute_trace_leaf_commitment(&mut single);
+                by_tenant.entry(tenant).or_default().push(SegProofLeaf {
+                    trace_id: tid,
+                    display_trace_id: disp,
+                    start_row,
+                    row_count,
+                    span_count,
+                    sealed_at_ns,
+                    content_hash,
+                });
+                continue;
+            }
+
+            let mut winners: HashMap<crate::model::span::SpanLwwKey, (u64, bool, usize, &Span)> =
+                HashMap::with_capacity(slice.len());
+            for (rank, &sp) in slice.iter().enumerate() {
+                let key = sp.lww_key();
+                let in_ver = crate::engine::span_lww_version(sp);
+                let in_del = crate::engine::span_is_deleted(sp);
+                match winners.get_mut(&key) {
+                    Some((ex_ver, ex_del, ex_rank, ex_sp)) => {
+                        if crate::model::span::lww_winner_replaces(
+                            *ex_ver, *ex_del, *ex_rank, in_ver, in_del, rank,
+                        ) {
+                            *ex_ver = in_ver;
+                            *ex_del = in_del;
+                            *ex_rank = rank;
+                            *ex_sp = sp;
+                        }
+                    }
+                    None => {
+                        winners.insert(key, (in_ver, in_del, rank, sp));
+                    }
+                }
+            }
+            let mut grouped: BTreeMap<(String, String), Vec<&Span>> = BTreeMap::new();
+            for (_, del, _, sp) in winners.into_values() {
+                if del {
+                    continue;
+                }
+                let tenant = crate::engine::span_tenant_id(sp).into_owned();
+                let disp = sp.display_trace_id().into_owned();
+                grouped.entry((tenant, disp)).or_default().push(sp);
+            }
+            for ((tenant, disp), mut t_spans) in grouped {
+                let (span_count, content_hash, sealed_at_ns) =
+                    crate::crypto::proofs::compute_trace_leaf_commitment(&mut t_spans);
+                by_tenant.entry(tenant).or_default().push(SegProofLeaf {
+                    trace_id: tid,
+                    display_trace_id: disp,
+                    start_row,
+                    row_count,
+                    span_count,
+                    sealed_at_ns,
+                    content_hash,
+                });
+            }
+        }
+
+        let mut dir_entries: Vec<(String, usize, u32, u32)> = Vec::with_capacity(by_tenant.len());
+        let mut payload = Vec::new();
+        for (tenant, mut leaves) in by_tenant {
+            leaves.sort_by(|a, b| {
+                a.display_trace_id
+                    .cmp(&b.display_trace_id)
+                    .then_with(|| a.trace_id.cmp(&b.trace_id))
+            });
+            let mut raw = Vec::with_capacity(leaves.len() * 68 + 8);
+            varint::encode_u64(leaves.len() as u64, &mut raw);
+            for leaf in &leaves {
+                raw.extend_from_slice(&leaf.trace_id.0);
+                raw.extend_from_slice(&leaf.start_row.to_le_bytes());
+                raw.extend_from_slice(&leaf.row_count.to_le_bytes());
+                varint::encode_u64(leaf.span_count, &mut raw);
+                raw.extend_from_slice(&leaf.sealed_at_ns.to_le_bytes());
+                raw.extend_from_slice(&leaf.content_hash);
+                let hex = leaf.trace_id.to_hex();
+                if leaf.display_trace_id == hex {
+                    varint::encode_u64(0, &mut raw);
+                } else {
+                    varint::encode_u64(leaf.display_trace_id.len() as u64, &mut raw);
+                    raw.extend_from_slice(leaf.display_trace_id.as_bytes());
+                }
+            }
+            let comp = lz4::compress(&raw);
+            let off = payload.len() as u32;
+            let len = comp.len() as u32;
+            payload.extend_from_slice(&comp);
+            dir_entries.push((tenant, leaves.len(), off, len));
+        }
+
+        let mut out = Vec::with_capacity(16 + dir_entries.len() * 32 + payload.len());
+        out.extend_from_slice(PROOF_LEAVES_MAGIC);
+        varint::encode_u64(dir_entries.len() as u64, &mut out);
+        for (tenant, entry_count, off, len) in &dir_entries {
+            varint::encode_u64(tenant.len() as u64, &mut out);
+            out.extend_from_slice(tenant.as_bytes());
+            varint::encode_u64(*entry_count as u64, &mut out);
+            out.extend_from_slice(&off.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+        }
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    /// Read ONLY `tenant_id`'s pre-computed [`SegProofLeaf`] partition from `"proof_leaves"`,
+    /// backed by the global bounded CLOCK-LRU column pool (zero `Span::decode_bin` calls).
+    pub(crate) fn read_proof_leaves_for_tenant_cached(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Arc<Vec<SegProofLeaf>>> {
+        self.check_legacy_crc()?;
+        let key = ColCacheKey::proof_leaves(self.cache_fingerprint(), tenant_id);
+        let pool = global_column_pool();
+        if let Some(CachedCol::ProofLeaves(cached_t, arc)) = pool.get(&key)
+            && cached_t == tenant_id
+        {
+            return Ok(arc);
+        }
+        let sec = self.read_section_cow("proof_leaves")?;
+        if sec.len() < 4 || &sec[..4] != PROOF_LEAVES_MAGIC {
+            return Err(DbError::Corruption("invalid proof_leaves magic".into()));
+        }
+        let mut pos = 4usize;
+        let num_tenants = varint::decode_u64(&sec, &mut pos)? as usize;
+        if num_tenants > crate::codec::columnar::MAX_COL_ROWS {
+            return Err(DbError::Corruption(
+                "proof_leaves tenant count exceeds cap".into(),
+            ));
+        }
+        let mut matched: Option<(usize, u32, u32)> = None;
+        for _ in 0..num_tenants {
+            let tlen = varint::decode_u64(&sec, &mut pos)? as usize;
+            let tend = pos
+                .checked_add(tlen)
+                .ok_or_else(|| DbError::Corruption("proof_leaves tenant len overflow".into()))?;
+            if tend > sec.len() {
+                return Err(DbError::Corruption("truncated proof_leaves directory".into()));
+            }
+            let tstr = std::str::from_utf8(&sec[pos..tend])
+                .map_err(|_| DbError::Corruption("invalid UTF-8 in proof_leaves tenant".into()))?;
+            pos = tend;
+            let entry_count = varint::decode_u64(&sec, &mut pos)? as usize;
+            let meta_end = pos
+                .checked_add(8)
+                .ok_or_else(|| DbError::Corruption("proof_leaves meta overflow".into()))?;
+            if meta_end > sec.len() {
+                return Err(DbError::Corruption("truncated proof_leaves offsets".into()));
+            }
+            let block_off = u32::from_le_bytes(sec[pos..pos + 4].try_into().unwrap());
+            let block_len = u32::from_le_bytes(sec[pos + 4..pos + 8].try_into().unwrap());
+            pos = meta_end;
+            if tstr == tenant_id {
+                matched = Some((entry_count, block_off, block_len));
+            }
+        }
+        let payload_base = pos;
+        let Some((expected_count, block_off, block_len)) = matched else {
+            let empty = Arc::new(Vec::new());
+            pool.insert(
+                key,
+                CachedCol::ProofLeaves(tenant_id.to_string(), empty.clone()),
+                64 + tenant_id.len(),
+            );
+            return Ok(empty);
+        };
+        let b_start = payload_base
+            .checked_add(block_off as usize)
+            .ok_or_else(|| DbError::Corruption("proof_leaves block offset overflow".into()))?;
+        let b_end = b_start
+            .checked_add(block_len as usize)
+            .ok_or_else(|| DbError::Corruption("proof_leaves block end overflow".into()))?;
+        if b_end > sec.len() {
+            return Err(DbError::Corruption(
+                "proof_leaves tenant block out of bounds".into(),
+            ));
+        }
+        let raw = lz4::decompress(&sec[b_start..b_end])?;
+        let mut rpos = 0usize;
+        let count = varint::decode_u64(&raw, &mut rpos)? as usize;
+        if count != expected_count || count > crate::codec::columnar::MAX_COL_ROWS {
+            return Err(DbError::Corruption(
+                "proof_leaves entry count mismatch".into(),
+            ));
+        }
+        let mut leaves = Vec::with_capacity(count.min(65_536));
+        let mut approx_bytes = 64 + tenant_id.len();
+        for _ in 0..count {
+            let fixed_end = rpos
+                .checked_add(24)
+                .ok_or_else(|| DbError::Corruption("proof_leaves entry overflow".into()))?;
+            if fixed_end > raw.len() {
+                return Err(DbError::Corruption("truncated proof_leaves entry".into()));
+            }
+            let mut tid_bytes = [0u8; 16];
+            tid_bytes.copy_from_slice(&raw[rpos..rpos + 16]);
+            let trace_id = TraceId(tid_bytes);
+            let start_row = u32::from_le_bytes(raw[rpos + 16..rpos + 20].try_into().unwrap());
+            let row_count = u32::from_le_bytes(raw[rpos + 20..rpos + 24].try_into().unwrap());
+            rpos = fixed_end;
+            let row_end = start_row
+                .checked_add(row_count)
+                .ok_or_else(|| DbError::Corruption("proof_leaves row range overflow".into()))?;
+            if row_end > self.zonemap.row_count {
+                return Err(DbError::Corruption(
+                    "proof_leaves row range exceeds segment row_count".into(),
+                ));
+            }
+            let span_count = varint::decode_u64(&raw, &mut rpos)?;
+            let tail_end = rpos
+                .checked_add(40)
+                .ok_or_else(|| DbError::Corruption("proof_leaves hash overflow".into()))?;
+            if tail_end > raw.len() {
+                return Err(DbError::Corruption("truncated proof_leaves hash".into()));
+            }
+            let sealed_at_ns = u64::from_le_bytes(raw[rpos..rpos + 8].try_into().unwrap());
+            let mut content_hash = [0u8; 32];
+            content_hash.copy_from_slice(&raw[rpos + 8..rpos + 40]);
+            rpos = tail_end;
+            let raw_disp_len = varint::decode_u64(&raw, &mut rpos)? as usize;
+            let display_trace_id = if raw_disp_len == 0 {
+                trace_id.to_hex()
+            } else {
+                let d_end = rpos
+                    .checked_add(raw_disp_len)
+                    .ok_or_else(|| DbError::Corruption("proof_leaves display len overflow".into()))?;
+                if d_end > raw.len() {
+                    return Err(DbError::Corruption(
+                        "truncated proof_leaves display_trace_id".into(),
+                    ));
+                }
+                let s = std::str::from_utf8(&raw[rpos..d_end])
+                    .map_err(|_| {
+                        DbError::Corruption("invalid UTF-8 in proof_leaves display_trace_id".into())
+                    })?
+                    .to_string();
+                rpos = d_end;
+                s
+            };
+            approx_bytes = approx_bytes
+                .saturating_add(std::mem::size_of::<SegProofLeaf>())
+                .saturating_add(display_trace_id.len());
+            leaves.push(SegProofLeaf {
+                trace_id,
+                display_trace_id,
+                start_row,
+                row_count,
+                span_count,
+                sealed_at_ns,
+                content_hash,
+            });
+        }
+        let arc = Arc::new(leaves);
+        pool.insert(
+            key,
+            CachedCol::ProofLeaves(tenant_id.to_string(), arc.clone()),
+            approx_bytes,
+        );
+        Ok(arc)
+    }
+
+    /// For legacy segments lacking `proof_leaves`, compute the exact sorted candidate physical
+    /// row IDs whose tenant attributes can match `tenant_id` (trimmed) using only shredded
+    /// attribute columns, so callers decode ONLY matching rows via `read_spans_at_rows` instead
+    /// of decoding unrelated interleaved tenants. Returns `Ok(None)` if the segment requires a
+    /// full row scan (e.g., incomplete attribute index, untyped legacy columns, or default scope).
+    pub(crate) fn read_tenant_candidate_rows_for_proof(
+        &self,
+        tenant_id: &str,
+        tenant_keys: &[&str],
+    ) -> Result<Option<Vec<u32>>> {
+        if tenant_id.is_empty()
+            || tenant_id == crate::storage::branching::DEFAULT_TENANT_ID
+            || !self.has_row_groups()
+            || self.incomplete_attr_index()
+            || !self.has_typed_attr_values()
+        {
+            return Ok(None);
+        }
+        self.verify_legacy_crc_before_prune()?;
+        if self.zonemap.unique_attr_keys == 0 || !self.zonemap.may_match_attr_trigrams(tenant_id) {
+            return Ok(Some(Vec::new()));
+        }
+        let keys: Vec<String> = tenant_keys.iter().map(|&k| k.to_string()).collect();
+        let cols = self.read_shredded_attributes_cached(&keys)?;
+        let mut rows: Vec<u32> = Vec::new();
+        for col in cols.values() {
+            col.collect_trimmed_tenant_rows(tenant_id, &mut rows);
+        }
+        rows.sort_unstable();
+        rows.dedup();
+        Ok(Some(rows))
     }
 
     fn needs_attr_rows(&self, keys: &[String]) -> bool {
@@ -5628,6 +6292,37 @@ impl ColumnarSegment {
         ShreddedAttrBlock::read_catalog_from_bytes(&self.read_section_cow("shredded_attrs")?)
     }
 
+    /// Return the full attribute catalog for this segment, including mixed-type and overflow keys
+    /// stored in the shared tail. Returns `(catalog, paths_truncated)` so callers can fall back to
+    /// scanning live spans only when per-span path truncation occurred.
+    pub fn read_attribute_catalog_full(
+        &self,
+    ) -> Result<(
+        std::collections::BTreeMap<String, crate::storage::attr_store::AttrZoneMap>,
+        bool,
+    )> {
+        self.check_legacy_crc()?;
+        if self.zonemap.unique_attr_keys == 0 {
+            return Ok((std::collections::BTreeMap::new(), false));
+        }
+        if self.incomplete_attr_index() {
+            return Ok((std::collections::BTreeMap::new(), true));
+        }
+        let has_tail = self
+            .sa02_dir
+            .as_ref()
+            .is_some_and(|dir| dir.tail_section_len > 0);
+        if !has_tail {
+            let cat = self.read_attribute_catalog()?;
+            if cat.len() >= self.zonemap.unique_attr_keys as usize {
+                return Ok((cat, false));
+            }
+        }
+        ShreddedAttrBlock::read_catalog_with_tail_from_bytes(
+            &self.read_section_cow("shredded_attrs")?,
+        )
+    }
+
     /// Cached O(1) view of this segment's `SA02` shredded attribute catalog.
     pub fn cached_attribute_catalog(
         &self,
@@ -5787,6 +6482,7 @@ impl ColumnarSegment {
             out.push(Span::decode_bin(row)?);
             Ok(())
         })?;
+        record_decoded_span_rows(out.len());
         Ok(out)
     }
 
@@ -5904,6 +6600,7 @@ impl ColumnarSegment {
                     let mut decoded = QueryScratch::new(qctx);
                     decoded.reserve(len.saturating_add(std::mem::size_of::<Span>()))?;
                     let span = Span::decode_bin(&raw[pos..end])?;
+                    record_decoded_span_rows(1);
                     let actual = crate::storage::stateless_ingest::span_memory_bytes(&span);
                     decoded.reserve(actual.saturating_sub(len + std::mem::size_of::<Span>()))?;
                     if !visit(row, span)? {
@@ -6039,6 +6736,7 @@ impl ColumnarSegment {
                 }
                 let last_local = (live_rows[j - 1] - rg_base).min(rg_total.saturating_sub(1));
                 let mut target_idx = i;
+                let mut decoded_in_rg = 0usize;
                 for local_row in 0..=last_local {
                     if local_row >= rg_total || target_idx >= j {
                         break;
@@ -6052,10 +6750,12 @@ impl ColumnarSegment {
                     }
                     if live_rows[target_idx] - rg_base == local_row {
                         visit(live_rows[target_idx], Span::decode_bin(&raw[rpos..row_end])?);
+                        decoded_in_rg += 1;
                         target_idx += 1;
                     }
                     rpos = row_end;
                 }
+                record_decoded_span_rows(decoded_in_rg);
                 i = j;
             }
             return Ok(());
@@ -6070,6 +6770,7 @@ impl ColumnarSegment {
         }
         let last_row = last.min(n.saturating_sub(1));
         let mut target_idx = 0usize;
+        let mut decoded_legacy = 0usize;
         for row_idx in 0..=last_row {
             if row_idx >= n || target_idx >= live_rows.len() {
                 break;
@@ -6083,10 +6784,12 @@ impl ColumnarSegment {
             }
             if live_rows[target_idx] == row_idx {
                 visit(row_idx, Span::decode_bin(&raw[rpos..row_end])?);
+                decoded_legacy += 1;
                 target_idx += 1;
             }
             rpos = row_end;
         }
+        record_decoded_span_rows(decoded_legacy);
         Ok(())
     }
 
@@ -6201,6 +6904,7 @@ impl ColumnarSegment {
             }
             rpos = row_end;
         }
+        record_decoded_span_rows(out.len());
         Ok(out)
     }
 
@@ -6237,6 +6941,7 @@ impl ColumnarSegment {
             }
             rpos = row_end;
         }
+        record_decoded_span_rows(out.len());
         Ok(out)
     }
 
@@ -6322,6 +7027,121 @@ impl ColumnarSegment {
         Ok(arc)
     }
 
+    /// Read spans matching a specific `trace_id` while enforcing per-query deadline and memory
+    /// budgets from `qctx`.
+    pub fn read_trace_spans_with_ctx(
+        &self,
+        trace_id: &TraceId,
+        qctx: &crate::query::executor::QueryExecutionContext,
+    ) -> Result<Vec<Span>> {
+        qctx.check()?;
+        self.verify_legacy_crc_before_prune()?;
+        if !self.zonemap.may_match_trace(trace_id) {
+            return Ok(Vec::new());
+        }
+        if self.footer.section_offsets.contains_key("trace_index") {
+            let idx = self.read_trace_index_cached()?;
+            let Ok(pos) = idx.binary_search_by(|(tid, _, _)| tid.cmp(&trace_id.0)) else {
+                return Ok(Vec::new());
+            };
+            let (_, start_u32, count_u32) = idx[pos];
+            let start_row = start_u32 as usize;
+            let count = count_u32 as usize;
+            if count == 0 {
+                return Ok(Vec::new());
+            }
+            let seg_total = self.zonemap.row_count as usize;
+            let end_row = start_row
+                .checked_add(count)
+                .ok_or_else(|| DbError::Corruption("trace_index row range overflow".into()))?;
+            if seg_total > crate::codec::columnar::MAX_COL_ROWS || end_row > seg_total {
+                return Err(DbError::Corruption(
+                    "trace_index row range exceeds segment row_count".into(),
+                ));
+            }
+            if self.has_row_groups() {
+                let dir = self.read_row_group_dir()?;
+                let mut out = Vec::with_capacity(count.min(4_096));
+                let mut seen = 0usize;
+                for rg in dir {
+                    qctx.check()?;
+                    let rg_base = rg.start_row as usize;
+                    let rg_end = rg_base.saturating_add(rg.row_count as usize);
+                    if rg_end <= start_row || rg_base >= end_row {
+                        continue;
+                    }
+                    let local_start = start_row.saturating_sub(rg_base);
+                    let local_end = end_row.saturating_sub(rg_base).min(rg.row_count as usize);
+                    for sp in self.read_row_group_slice(rg.rg_idx, rg_base, local_start, local_end)? {
+                        seen += 1;
+                        if seen.is_multiple_of(256) {
+                            qctx.check()?;
+                        }
+                        if sp.trace_id == *trace_id {
+                            qctx.reserve_memory(crate::storage::stateless_ingest::span_memory_bytes(&sp))?;
+                            out.push(sp);
+                        }
+                    }
+                }
+                return Ok(out);
+            }
+            let raw = lz4::decompress(&self.read_section("rows")?)?;
+            let mut rpos = 0;
+            let total = varint::decode_u64(&raw, &mut rpos)? as usize;
+            if total > crate::codec::columnar::MAX_COL_ROWS || end_row > total {
+                return Err(DbError::Corruption(
+                    "trace_index row range exceeds legacy rows count".into(),
+                ));
+            }
+            let mut out = Vec::with_capacity(count.min(4_096));
+            for row_idx in 0..total {
+                if row_idx.is_multiple_of(256) {
+                    qctx.check()?;
+                }
+                let slen = varint::decode_u64(&raw, &mut rpos)? as usize;
+                let row_end = rpos
+                    .checked_add(slen)
+                    .ok_or_else(|| DbError::Corruption("span row length overflow in .tseg".into()))?;
+                if row_end > raw.len() {
+                    return Err(DbError::Corruption("truncated span row in .tseg".into()));
+                }
+                if row_idx >= start_row && row_idx < end_row && !self.is_row_deleted(row_idx) {
+                    let sp = Span::decode_bin(&raw[rpos..row_end])?;
+                    qctx.reserve_memory(crate::storage::stateless_ingest::span_memory_bytes(&sp))?;
+                    out.push(sp);
+                }
+                rpos = row_end;
+                if row_idx + 1 >= end_row {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+        if self.has_row_groups() {
+            let dir = self.read_row_group_dir()?;
+            let mut out = Vec::new();
+            let mut seen = 0usize;
+            for rg in dir {
+                qctx.check()?;
+                if *trace_id < rg.min_trace_id || *trace_id > rg.max_trace_id {
+                    continue;
+                }
+                for sp in self.read_row_group(rg.rg_idx)? {
+                    seen += 1;
+                    if seen.is_multiple_of(256) {
+                        qctx.check()?;
+                    }
+                    if sp.trace_id == *trace_id {
+                        qctx.reserve_memory(crate::storage::stateless_ingest::span_memory_bytes(&sp))?;
+                        out.push(sp);
+                    }
+                }
+            }
+            return Ok(out);
+        }
+        Ok(Vec::new())
+    }
+
     /// Read spans matching a specific `trace_id` using Split-Block Bloom pruning + O(log T) binary
     /// search on the cached `trace_index` + exact single-row-group byte-skipping!
     pub fn read_trace_spans(&self, trace_id: &TraceId) -> Result<Vec<Span>> {
@@ -6398,6 +7218,7 @@ impl ColumnarSegment {
                     break;
                 }
             }
+            record_decoded_span_rows(out.len());
             return Ok(out);
         }
         // Fallback for segments without `trace_index`
@@ -6412,6 +7233,29 @@ impl ColumnarSegment {
                     if sp.trace_id == *trace_id {
                         out.push(sp);
                     }
+                }
+            }
+            return Ok(out);
+        }
+        Ok(Vec::new())
+    }
+
+    /// Proof-path variant of [`Self::read_trace_spans`] that also scans legacy single-blob
+    /// `rows` segments lacking both `trace_index` and `row_group_dir`, keeping
+    /// [`Self::read_trace_spans`] unchanged for replication and snapshot reconcile callers.
+    pub(crate) fn read_trace_spans_for_proof(&self, trace_id: &TraceId) -> Result<Vec<Span>> {
+        self.verify_legacy_crc_before_prune()?;
+        if !self.zonemap.may_match_trace(trace_id) {
+            return Ok(Vec::new());
+        }
+        if self.has_indexed_trace_lookup() {
+            return self.read_trace_spans(trace_id);
+        }
+        if self.footer.section_offsets.contains_key("rows") {
+            let mut out = Vec::new();
+            for sp in self.read_all_spans()? {
+                if sp.trace_id == *trace_id {
+                    out.push(sp);
                 }
             }
             return Ok(out);
@@ -6480,6 +7324,7 @@ fn segment_to_catalog_input(
 /// Phase 2 uploads `.tseg` + `.tidx` files to `ObjectStore` in parallel and commits CAS manifest!
 pub struct OffLockColumnarPublishPlan {
     pub(crate) raft_publish: Option<(crate::storage::compactor::RaftCheckpoint, bool)>,
+    pub(crate) span_dedup_needed: Option<bool>,
     store: Arc<dyn ObjectStore>,
     prefix: String,
     flushed_lsn: u64,
@@ -6514,6 +7359,7 @@ impl OffLockColumnarPublishPlan {
 
         let mut catalog = ManifestCatalog::new(self.store.clone(), &self.prefix);
         catalog.raft_publish = self.raft_publish;
+        catalog.span_dedup_needed = self.span_dedup_needed;
         if !self.staged.is_empty() {
             let upload_res: Result<()> = if self.staged.len() == 1 {
                 let item = &self.staged[0];
@@ -6797,7 +7643,12 @@ impl ColumnarStore {
         let mut manifest_has_checksum = false;
 
         if manifest_path.exists() {
-            let content = fs::read_to_string(&manifest_path)?;
+            let content = fs::read_to_string(&manifest_path).map_err(|e| {
+                DbError::Corruption(format!(
+                    "corrupt segments MANIFEST at '{}': {e}; restore from backup or inspect segment files before restarting",
+                    manifest_path.display()
+                ))
+            })?;
             let parsed = parse_segments_manifest_strict(&content)?;
             flushed_lsn = parsed.flushed_lsn;
             next_segment_id = parsed.next_segment_id;
@@ -6809,6 +7660,24 @@ impl ColumnarStore {
             pending_cold_purge_traces = parsed.pending_cold_purge_traces;
             legacy_manifest_deferred = parsed.legacy_manifest_deferred;
             manifest_has_checksum = parsed.has_valid_checksum;
+            // For pre-checksum legacy manifests (where crash-leftover sweeping is inactive),
+            // scan existing segment files on disk so we never reuse an existing segment ID and
+            // detect truncated legacy manifests that lost all segment entries.
+            if !manifest_has_checksum {
+                let max_disk_seg_id = max_seg_id_on_disk(&dir);
+                if local_seg_fnames.is_empty() && pending_cold.is_empty() && max_disk_seg_id > 0 {
+                    return Err(DbError::Corruption(format!(
+                        "corrupt truncated segments MANIFEST at '{}': lists no segments while seg_*.tseg files exist on disk (max id {max_disk_seg_id}); restore from backup or inspect segment files before restarting",
+                        manifest_path.display()
+                    )));
+                }
+                next_segment_id = next_segment_id.max(max_disk_seg_id.saturating_add(1));
+            }
+        } else {
+            let max_disk_seg_id = max_seg_id_on_disk(&dir);
+            if max_disk_seg_id > 0 {
+                next_segment_id = next_segment_id.max(max_disk_seg_id.saturating_add(1));
+            }
         }
         // A key whose delete has started is no longer held.
         held_remote_deletes.retain(|k| !pending_remote_deletes.contains(k));
@@ -6832,6 +7701,9 @@ impl ColumnarStore {
                 max_cached_zonemaps.max(1),
             )?))
         } else {
+            if !read_only {
+                let _ = fs::remove_file(dir.join("catalog.zidx"));
+            }
             None
         };
 
@@ -6910,8 +7782,28 @@ impl ColumnarStore {
             }
             segments.push(Arc::new(seg));
         }
-        if catalog_dirty && let Some(ref cat) = lazy_catalog {
-            let _ = cat.sync();
+        if let Some(ref cat) = lazy_catalog {
+            if !read_only {
+                let compact_res = if pending_cold.is_empty() {
+                    let live_ids: HashSet<u64> =
+                        segments.iter().map(|s| s.zonemap.segment_id).collect();
+                    cat.retain_segments(&live_ids)
+                } else {
+                    cat.compact_if_dead()
+                };
+                let compacted = match compact_res {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("[WARN] catalog.zidx compaction skipped on open: {e}");
+                        false
+                    }
+                };
+                if catalog_dirty && !compacted {
+                    let _ = cat.sync();
+                }
+            } else if catalog_dirty {
+                let _ = cat.sync();
+            }
         }
         // Reclaim crash-leftover retired/staged `.tseg` (+ companion `.tdv`/`.tidx`) and `.tmp`
         // files once a checksum-verified MANIFEST and every referenced segment opened cleanly, so
@@ -6960,6 +7852,9 @@ impl ColumnarStore {
             let trace_map: HashMap<TraceId, u64> = traces.iter().copied().collect();
             store.purge_mounted_segments_matching(
                 |seg| {
+                    if seg.legacy_crc_pending() {
+                        return true;
+                    }
                     let is_cold = seg.is_cold_remote();
                     let seg_min_lsn = seg.zonemap.min_lsn;
                     users.iter().any(|(u, lsn)| {
@@ -7045,6 +7940,28 @@ impl ColumnarStore {
     /// Borrow the wired `LazySegmentCatalog` (`catalog.zidx`), if enabled (unencrypted mode).
     pub fn lazy_catalog(&self) -> Option<&Arc<LazySegmentCatalog>> {
         self.lazy_catalog.as_ref()
+    }
+
+    /// Reconcile and compact `catalog.zidx` if any retired/overwritten segment records remain.
+    /// On TDE-encrypted stores where `lazy_catalog` is disabled, removes any legacy plaintext
+    /// `catalog.zidx` left behind by an earlier release.
+    pub fn compact_lazy_catalog_if_dead(&self) -> Result<bool> {
+        let Some(ref cat) = self.lazy_catalog else {
+            if self.key_ring.is_some() {
+                let _ = fs::remove_file(self.dir.join("catalog.zidx"));
+            }
+            return Ok(false);
+        };
+        if self.pending_cold.is_empty() {
+            let live_ids: HashSet<u64> = self
+                .segments
+                .iter()
+                .map(|s| s.zonemap.segment_id)
+                .collect();
+            cat.retain_segments(&live_ids)
+        } else {
+            cat.compact_if_dead()
+        }
     }
 
     /// Retrieve a segment's full `SegmentZoneMap` via the bounded-RAM `LazySegmentCatalog`
@@ -7180,6 +8097,7 @@ impl ColumnarStore {
         }
         if key_ring.is_some() {
             self.lazy_catalog = None;
+            let _ = fs::remove_file(self.dir.join("catalog.zidx"));
         }
         for seg in &mut self.segments {
             Arc::make_mut(seg).key_ring = key_ring.clone();
@@ -7780,6 +8698,9 @@ impl ColumnarStore {
             if !self.segments.is_empty() {
                 if let Err(e) = self.purge_mounted_segments_matching(
                     |seg| {
+                        if seg.legacy_crc_pending() {
+                            return true;
+                        }
                         let is_cold = seg.is_cold_remote();
                         let seg_min_lsn = seg.zonemap.min_lsn;
                         users.iter().any(|(u, lsn)| {
@@ -7808,7 +8729,8 @@ impl ColumnarStore {
             // Stage & purge every newly opened cold segment strictly BEFORE pushing to `self.segments`!
             for (orig_entry, seg) in opened_entries {
                 next_id = next_id.max(seg.zonemap.segment_id + 1);
-                let may_match = users.iter().any(|(u, _)| SpanUserMatch::purge(u).may_match(&seg))
+                let may_match = seg.legacy_crc_pending()
+                    || users.iter().any(|(u, _)| SpanUserMatch::purge(u).may_match(&seg))
                     || traces.iter().any(|(t, _)| seg.zonemap.may_match_trace(t));
                 if !may_match {
                     ready_to_mount.push(Arc::new(seg));
@@ -8369,7 +9291,9 @@ impl ColumnarStore {
         for seg in &final_mounted {
             self.record_catalog_insert(&seg.zonemap);
         }
-        if let Some(ref cat) = self.lazy_catalog {
+        if let Some(ref cat) = self.lazy_catalog
+            && !cat.compact_if_dead().unwrap_or(false)
+        {
             let _ = cat.sync();
         }
         self.segments = final_mounted;
@@ -8543,6 +9467,7 @@ impl ColumnarStore {
 
         Ok(OffLockColumnarPublishPlan {
             raft_publish: None,
+            span_dedup_needed: None,
             store,
             prefix: prefix.to_string(),
             flushed_lsn: self.flushed_lsn,
@@ -8584,6 +9509,7 @@ impl ColumnarStore {
                     }
                 }
                 self.segments = kept;
+                let _ = self.compact_lazy_catalog_if_dead();
             }
             return Ok(0);
         }
@@ -8670,6 +9596,7 @@ impl ColumnarStore {
         self.next_segment_id = self.next_segment_id.max(pub_res.next_id);
         self.cold_store = Some(store);
         self.commit_manifest()?;
+        let _ = self.compact_lazy_catalog_if_dead();
         for old_seg in retired_segs {
             old_seg.mark_unlink_on_drop();
         }
@@ -8788,7 +9715,9 @@ impl ColumnarStore {
         self.segments = final_segs;
         self.next_segment_id = next_id;
         self.set_max_mmap_segments(self.max_mmap_segments);
-        if let Some(ref cat) = self.lazy_catalog {
+        if let Some(ref cat) = self.lazy_catalog
+            && !cat.compact_if_dead().unwrap_or(false)
+        {
             let _ = cat.sync();
         }
         Ok(())
@@ -9008,7 +9937,11 @@ impl ColumnarStore {
         watermark_barriers: &[u64],
     ) -> Result<HotCompactionReport> {
         Ok(self
-            .compact_tenant_partitioned_with_reclaim_and_barriers(target_rows, watermark_barriers)?
+            .compact_tenant_partitioned_with_reclaim_and_barriers_cancellable(
+                target_rows,
+                watermark_barriers,
+                None,
+            )?
             .0)
     }
 
@@ -9017,9 +9950,25 @@ impl ColumnarStore {
         target_rows: usize,
         watermark_barriers: &[u64],
     ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
+        self.compact_tenant_partitioned_with_reclaim_and_barriers_cancellable(
+            target_rows,
+            watermark_barriers,
+            None,
+        )
+    }
+
+    pub(crate) fn compact_tenant_partitioned_with_reclaim_and_barriers_cancellable(
+        &mut self,
+        target_rows: usize,
+        watermark_barriers: &[u64],
+        shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
         if !watermark_barriers.is_empty() {
-            return self
-                .compact_tenant_partitioned_by_watermark_buckets(target_rows, watermark_barriers);
+            return self.compact_tenant_partitioned_by_watermark_buckets(
+                target_rows,
+                watermark_barriers,
+                shutdown_cancel,
+            );
         }
         let hot_indices: Vec<usize> = self
             .segments
@@ -9028,13 +9977,14 @@ impl ColumnarStore {
             .filter(|(_, s)| !s.is_cold_remote())
             .map(|(idx, _)| idx)
             .collect();
-        self.compact_tenant_partitioned_hot_indices(target_rows, hot_indices, false)
+        self.compact_tenant_partitioned_hot_indices(target_rows, hot_indices, false, shutdown_cancel)
     }
 
     fn compact_tenant_partitioned_by_watermark_buckets(
         &mut self,
         target_rows: usize,
         watermark_barriers: &[u64],
+        shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
         let mut by_bucket: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
         for s in &self.segments {
@@ -9054,6 +10004,14 @@ impl ColumnarStore {
         let mut total_compacted = 0usize;
         let mut all_superseded = Vec::new();
         for (_, seg_ids) in by_bucket {
+            if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(DbError::unavailable(
+                    "server_shutdown",
+                    1_000,
+                    false,
+                    "statement cancelled: server is shutting down",
+                ));
+            }
             let id_set: std::collections::HashSet<u64> = seg_ids.into_iter().collect();
             let subset: Vec<usize> = self
                 .segments
@@ -9069,6 +10027,7 @@ impl ColumnarStore {
                 target_rows,
                 subset,
                 multi_bucket || watermark_barriers.iter().any(|&w| w > 0),
+                shutdown_cancel,
             )?;
             total_compacted = total_compacted.saturating_add(r.compacted);
             all_superseded.extend(sup);
@@ -9087,7 +10046,20 @@ impl ColumnarStore {
         target_rows: usize,
         mut hot_indices: Vec<usize>,
         force_retain_tombstones: bool,
+        shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
+        let check_shutdown = || -> Result<()> {
+            if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(DbError::unavailable(
+                    "server_shutdown",
+                    1_000,
+                    false,
+                    "statement cancelled: server is shutting down",
+                ));
+            }
+            Ok(())
+        };
+        check_shutdown()?;
         let target_rows = target_rows.clamp(16_384, 524_288);
         let dedicated_thresh = (target_rows / 8).clamp(8_192, 32_768);
         if hot_indices.is_empty() {
@@ -9115,6 +10087,7 @@ impl ColumnarStore {
         ];
 
         for &seg_idx in &hot_indices {
+            check_shutdown()?;
             let seg = &self.segments[seg_idx];
             let n = seg.zonemap.row_count as usize;
             if n == 0 || seg.live_row_count() == 0 {
@@ -9291,6 +10264,7 @@ impl ColumnarStore {
         let mut superseded_refs: Vec<crate::model::ids::Hash256> = Vec::new();
         let build_res: Result<()> = (|| {
             for (group_idx, group_pids) in groups.iter().enumerate() {
+                check_shutdown()?;
                 // Coalesce `(seg_idx -> sorted row_ids)` across all projects in this group!
                 let mut per_seg_rids: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
                 for pid in group_pids {
@@ -9318,11 +10292,13 @@ impl ColumnarStore {
                     .collect();
                 ordered_seg_rids.sort_by_key(|&(sid, _, _)| sid);
 
-                let mut merged: HashMap<SpanLwwKey, (u64, bool, usize, Span)> = HashMap::new();
+                let mut merged: HashMap<SpanLwwKey, SpanLwwMerger> = HashMap::new();
                 let mut rank = 0usize;
                 for &(_, seg_idx, ref rids) in &ordered_seg_rids {
+                    check_shutdown()?;
                     let seg = &self.segments[seg_idx];
                     for chunk_rids in rids.chunks(8_192) {
+                        check_shutdown()?;
                         let spans = seg.read_spans_at_rows(chunk_rids)?;
                         for sp in spans {
                             rank += 1;
@@ -9330,23 +10306,17 @@ impl ColumnarStore {
                             let v = sp.lww_version();
                             let del = sp.is_lww_deleted();
                             match merged.get_mut(&k) {
-                                Some((ev, edel, erank, esp)) => {
-                                    if lww_winner_replaces(*ev, *edel, *erank, v, del, rank) {
-                                        let replaced = std::mem::replace(esp, sp);
-                                        superseded_refs.extend(
-                                            crate::storage::merkle_dag::span_merkle_refs(&replaced),
-                                        );
-                                        *ev = v;
-                                        *edel = del;
-                                        *erank = rank;
-                                    } else {
-                                        superseded_refs.extend(
-                                            crate::storage::merkle_dag::span_merkle_refs(&sp),
-                                        );
-                                    }
+                                Some(merger) => {
+                                    merger.push_tracking_refs(
+                                        v,
+                                        del,
+                                        rank as u128,
+                                        sp,
+                                        &mut superseded_refs,
+                                    );
                                 }
                                 None => {
-                                    merged.insert(k, (v, del, rank, sp));
+                                    merged.insert(k, SpanLwwMerger::new(v, del, rank as u128, sp));
                                 }
                             }
                         }
@@ -9368,11 +10338,10 @@ impl ColumnarStore {
                 }
                 let mut spans: Vec<Span> = merged
                     .into_values()
-                    .filter_map(|(_, del, _, sp)| {
+                    .filter_map(|merger| {
+                        let (_, del, _, sp) =
+                            merger.finalize_with_superseded_refs(&mut superseded_refs);
                         if del {
-                            superseded_refs.extend(
-                                crate::storage::merkle_dag::span_merkle_refs(&sp),
-                            );
                             if retain_tombstones {
                                 Some(sp.compact_tombstone_copy())
                             } else {
@@ -9457,6 +10426,7 @@ impl ColumnarStore {
                 // written chunk immediately so RAM stays strictly bounded!
                 let max_hard = target_rows.saturating_mul(2);
                 while !spans.is_empty() {
+                    check_shutdown()?;
                     let mut end = target_rows.min(spans.len());
                     if end < spans.len() {
                         let boundary_tid = spans[end - 1].trace_id;
@@ -9483,24 +10453,29 @@ impl ColumnarStore {
                         }
                     }
                     let chunk_spans: Vec<Span> = spans.drain(..end).collect();
-                    let seg_id = next_id;
-                    next_id += 1;
-                    let allow_mmap =
-                        self.max_mmap_segments > 0 && new_segs.len() < self.max_mmap_segments;
-                    let new_seg = ColumnarSegment::write_with_options_handle_profile(
+                    let mut emitted = new_segs.len();
+                    let segs = ColumnarSegment::write_bounded_segments(
                         &self.dir,
-                        seg_id,
                         min_lsn,
                         max_lsn,
                         &chunk_spans,
                         self.key_ring.clone(),
                         self.merkle_handle.as_ref(),
-                        allow_mmap,
                         self.compression_profile,
+                        || {
+                            let seg_id = next_id;
+                            next_id += 1;
+                            let allow_mmap =
+                                self.max_mmap_segments > 0 && emitted < self.max_mmap_segments;
+                            emitted += 1;
+                            Ok(Some((seg_id, allow_mmap)))
+                        },
                     )?;
                     drop(chunk_spans);
-                    created_paths.push(new_seg.path.clone());
-                    new_segs.push(Arc::new(new_seg));
+                    for new_seg in segs {
+                        created_paths.push(new_seg.path.clone());
+                        new_segs.push(Arc::new(new_seg));
+                    }
                 }
             }
             Ok(())
@@ -9550,11 +10525,20 @@ impl ColumnarStore {
         }
         final_segs.extend(new_segs);
         self.segments = final_segs;
+        self.next_segment_id = next_id;
         self.set_max_mmap_segments(self.max_mmap_segments);
         if let Some(ref cat) = self.lazy_catalog {
-            let _ = cat.sync();
+            match cat.compact_if_dead() {
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = cat.sync();
+                }
+                Err(e) => {
+                    eprintln!("[WARN] catalog.zidx compaction failed after hot compaction: {e}");
+                    let _ = cat.sync();
+                }
+            }
         }
-        self.next_segment_id = next_id;
         let fully_reconciled =
             !retain_tombstones && self.pending_cold.is_empty() && !scope_split_across_groups;
         Ok((
@@ -10255,12 +11239,8 @@ impl ColumnarStore {
                 }
             }
             self.segments = final_segs;
-            self.set_max_mmap_segments(self.max_mmap_segments);
-            if let Some(ref cat) = self.lazy_catalog {
-                let _ = cat.sync();
-            }
             self.next_segment_id = next_id;
-
+            self.set_max_mmap_segments(self.max_mmap_segments);
             for local_p in local_temp_to_unlink {
                 let _ = fs::remove_file(&local_p);
                 let _ = fs::remove_file(tidx_path_for_segment(&local_p));
@@ -10268,6 +11248,32 @@ impl ColumnarStore {
             for (rkey, store) in old_remote_to_delete {
                 let _ = store.delete(&rkey);
                 let _ = store.delete(&tidx_key_for_segment_key(&rkey));
+            }
+            if let Some(ref cat) = self.lazy_catalog {
+                let live_ids: HashSet<u64> = self
+                    .segments
+                    .iter()
+                    .map(|s| s.zonemap.segment_id)
+                    .collect();
+                let compact_res = if self.pending_cold.is_empty() {
+                    cat.retain_segments(&live_ids)
+                } else {
+                    cat.compact_if_dead()
+                };
+                let compacted = match compact_res {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!(
+                            "[WARN] catalog.zidx compaction failed after segment rewrite: {e}"
+                        );
+                        false
+                    }
+                };
+                if !compacted {
+                    let _ = cat.sync();
+                }
+            } else if self.key_ring.is_some() {
+                let _ = fs::remove_file(self.dir.join("catalog.zidx"));
             }
         }
         Ok((rewritten, removed_rows))
@@ -10296,9 +11302,6 @@ impl ColumnarStore {
             self.commit_manifest_refs(&staged_refs, self.next_segment_id)?;
             let seg = self.segments.remove(idx);
             self.record_catalog_remove(seg.zonemap.segment_id);
-            if let Some(ref cat) = self.lazy_catalog {
-                let _ = cat.sync();
-            }
             let remote_del = if delete_remote {
                 seg.remote_key.clone().zip(seg.remote_store.clone())
             } else {
@@ -10309,6 +11312,20 @@ impl ColumnarStore {
             if let Some((rkey, store)) = remote_del {
                 store.delete(&rkey)?;
                 let _ = store.delete(&tidx_key_for_segment_key(&rkey));
+            }
+            if let Some(ref cat) = self.lazy_catalog {
+                match cat.compact_if_dead() {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let _ = cat.sync();
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[WARN] catalog.zidx compaction failed after removing segment {segment_id}: {e}"
+                        );
+                        let _ = cat.sync();
+                    }
+                }
             }
             Ok(true)
         } else {
@@ -11002,6 +12019,19 @@ fn infer_seg_id_from_path(path: &Path) -> Option<u64> {
     let fname = path.file_name()?.to_str()?;
     let inner = fname.strip_prefix("seg_")?.strip_suffix(".tseg")?;
     inner.split('_').next()?.parse::<u64>().ok()
+}
+
+fn max_seg_id_on_disk(dir: &Path) -> u64 {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut max_id = 0u64;
+    for entry in rd.flatten() {
+        if let Some(id) = infer_seg_id_from_path(&entry.path()) {
+            max_id = max_id.max(id);
+        }
+    }
+    max_id
 }
 
 const SECTION_CRCS_MAGIC: &[u8; 4] = b"SCRC";
@@ -12765,5 +13795,206 @@ mod tests {
         assert!(span_has_upper_case_expansion(&span));
         span.input_messages = vec![crate::model::span::ChatMessage::new("user", "Strasse")];
         assert!(!span_has_upper_case_expansion(&span));
+    }
+
+    #[test]
+    fn legacy_rows_only_segment_isolated_to_proof_trace_lookup() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_col_legacy_rows_proof_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let tid = TraceId::new_random();
+        let sp = mk_span(tid, 1, Some(JsonValue::String("legacy_proj".into())));
+        let base_seg =
+            ColumnarSegment::write(&dir, 8203, 1, 1, std::slice::from_ref(&sp)).unwrap();
+
+        let mut rows_raw = Vec::new();
+        varint::encode_u64(1, &mut rows_raw);
+        let sp_enc = sp.encode_bin();
+        varint::encode_u64(sp_enc.len() as u64, &mut rows_raw);
+        rows_raw.extend_from_slice(&sp_enc);
+
+        let sections: Vec<(String, Vec<u8>)> = vec![
+            ("zonemap".into(), lz4::compress(&base_seg.zonemap.encode())),
+            ("rows".into(), lz4::compress(&rows_raw)),
+        ];
+        let mut file_buf = Vec::new();
+        file_buf.extend_from_slice(SEG_MAGIC);
+        file_buf.extend_from_slice(&SEG_VERSION.to_le_bytes());
+        let mut section_offsets = BTreeMap::new();
+        let mut section_crcs = BTreeMap::new();
+        for (name, bytes) in sections {
+            let sec_crc = crc32c(&bytes);
+            let offset = file_buf.len() as u64;
+            let len = bytes.len() as u32;
+            file_buf.extend_from_slice(&bytes);
+            section_offsets.insert(name.clone(), (offset, len));
+            section_crcs.insert(name, sec_crc);
+        }
+        let raw_scrc = encode_section_crcs(&section_crcs);
+        let sc_off = file_buf.len() as u64;
+        let sc_len = raw_scrc.len() as u32;
+        file_buf.extend_from_slice(&raw_scrc);
+        section_offsets.insert("section_crcs".into(), (sc_off, sc_len));
+
+        let footer_offset = file_buf.len() as u64;
+        varint::encode_u64(section_offsets.len() as u64, &mut file_buf);
+        for (name, (off, len)) in &section_offsets {
+            varint::encode_u64(name.len() as u64, &mut file_buf);
+            file_buf.extend_from_slice(name.as_bytes());
+            file_buf.extend_from_slice(&off.to_le_bytes());
+            file_buf.extend_from_slice(&len.to_le_bytes());
+        }
+        let footer_len = (file_buf.len() as u64 - footer_offset) as u32;
+        file_buf.extend_from_slice(&footer_offset.to_le_bytes());
+        file_buf.extend_from_slice(&footer_len.to_le_bytes());
+        let crc = crc32c(&file_buf);
+        file_buf.extend_from_slice(&crc.to_le_bytes());
+        file_buf.extend_from_slice(SEG_MAGIC);
+
+        let legacy_path = dir.join("seg_00008204.tseg");
+        fs::write(&legacy_path, &file_buf).unwrap();
+        let legacy = ColumnarSegment::open(&legacy_path).unwrap();
+
+        assert!(
+            legacy.read_trace_spans(&tid).unwrap().is_empty(),
+            "shared read_trace_spans must preserve existing behavior on legacy rows-only segments"
+        );
+        let proof_spans = legacy.read_trace_spans_for_proof(&tid).unwrap();
+        assert_eq!(proof_spans.len(), 1);
+        assert_eq!(proof_spans[0].trace_id, tid);
+        assert_eq!(proof_spans[0].span_id, sp.span_id);
+        assert!(
+            legacy
+                .read_trace_spans_for_proof(&TraceId::new_random())
+                .unwrap()
+                .is_empty()
+        );
+        drop(legacy);
+        drop(base_seg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_tseg_zonemap_without_optional_tlvs_fails_open_while_new_prunes() {
+        use crate::codec::json::JsonValue;
+        use crate::query::planner::{PushdownHints, segment_may_match};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_col_legacy_zm_fallback_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut span = mk_span(TraceId::new_random(), 1, None);
+        span.model = "gpt-4o".into();
+        span.name = "alpha_step".into();
+        span.output_text = "payload_signal_present".into();
+        span.cost_usd = 0.25;
+        span.attributes
+            .insert("project_id".into(), JsonValue::String("proj_alpha".into()));
+        span.attributes
+            .insert("env".into(), JsonValue::String("prod_us".into()));
+
+        let seg = ColumnarSegment::write(&dir, 8203, 1, 1, std::slice::from_ref(&span)).unwrap();
+        let modern = seg.zonemap.clone();
+
+        // Modern segment carries exact optional metadata and prunes non-matching predicates accurately.
+        assert!(modern.exact_projects.is_some());
+        assert!(modern.unicode_folded_blooms);
+        assert!(modern.payload_bloom_effective_text);
+        assert!(!modern.has_upper_case_expansion);
+        assert!(modern.may_match_project("proj_alpha"));
+        assert!(!modern.may_match_project("proj_other"));
+        assert!(modern.may_match_attr_value("env", "prod_us"));
+        assert!(!modern.may_match_attr_value("env", "staging_eu"));
+
+        let miss_hints = PushdownHints {
+            project_id: Some("proj_other".into()),
+            ..Default::default()
+        };
+        assert!(!segment_may_match(&modern, &miss_hints, true));
+
+        let mut miss_attr = PushdownHints::default();
+        miss_attr
+            .attr_eq_filters
+            .push(("env".into(), "staging_eu".into()));
+        assert!(!segment_may_match(&modern, &miss_attr, true));
+
+        let mut miss_core_tri = PushdownHints::default();
+        miss_core_tri
+            .core_trigram_needles
+            .push("unmatched_core_token".into());
+        assert!(!segment_may_match(&modern, &miss_core_tri, true));
+
+        let mut miss_upper_tri = PushdownHints::default();
+        miss_upper_tri
+            .upper_core_trigram_needles
+            .push("unmatched_upper_token".into());
+        assert!(!segment_may_match(&modern, &miss_upper_tri, true));
+
+        // Strip all optional TLV tags (tags 1..=11) to simulate a legacy pre-TLV zonemap.
+        let mut legacy_no_tlvs = modern.clone();
+        legacy_no_tlvs.project_bloom = None;
+        legacy_no_tlvs.exact_projects = None;
+        legacy_no_tlvs.trigram_bloom = None;
+        legacy_no_tlvs.attr_val_bloom = None;
+        legacy_no_tlvs.attr_trigram_bloom = None;
+        legacy_no_tlvs.unindexed_attr_val_keys.clear();
+        legacy_no_tlvs.payload_trigram_bloom = None;
+        let full_enc = legacy_no_tlvs.encode();
+        // Keep only the fixed header up to the trailing tag 9 / tag 11 / tag 10 bytes.
+        // Tag 9 is `[9, 2, flag, 1]` (4B), tag 11 is `[11, 1, flag]` (3B), tag 10 is `[10, 1, flag]` (3B).
+        let fixed_end = full_enc.len() - 10;
+        assert_eq!(full_enc[fixed_end], 9);
+        assert_eq!(full_enc[fixed_end + 4], PAYLOAD_EFFECTIVE_TEXT_TAG);
+        assert_eq!(full_enc[fixed_end + 7], 10);
+        let decoded_legacy = SegmentZoneMap::decode(&full_enc[..fixed_end]).unwrap();
+
+        // Decoded legacy zonemap must fail open on every absent optional metadata field.
+        assert!(decoded_legacy.project_bloom.is_none());
+        assert!(decoded_legacy.exact_projects.is_none());
+        assert!(decoded_legacy.trigram_bloom.is_none());
+        assert!(decoded_legacy.attr_val_bloom.is_none());
+        assert!(decoded_legacy.attr_trigram_bloom.is_none());
+        assert!(decoded_legacy.payload_trigram_bloom.is_none());
+        assert!(decoded_legacy.has_upper_case_expansion);
+        assert!(!decoded_legacy.unicode_folded_blooms);
+        assert!(!decoded_legacy.payload_bloom_effective_text);
+
+        assert!(decoded_legacy.may_match_project("proj_other"));
+        assert!(decoded_legacy.may_match_attr_value("env", "staging_eu"));
+        assert!(decoded_legacy.may_match_core_trigrams("unmatched_core_token"));
+        assert!(decoded_legacy.may_match_attr_trigrams("unmatched_attr_token"));
+        assert!(decoded_legacy.may_match_payload_trigrams("unmatched_payload_token"));
+        assert!(decoded_legacy.may_match_input_text_payload_trigrams("unmatched_payload_token"));
+        assert!(segment_may_match(&decoded_legacy, &miss_hints, true));
+        assert!(segment_may_match(&decoded_legacy, &miss_attr, true));
+        assert!(segment_may_match(&decoded_legacy, &miss_core_tri, true));
+        assert!(segment_may_match(&decoded_legacy, &miss_upper_tri, true));
+
+        // Legacy segments with inverted/uninitialized numeric bounds also fail open rather than pruning.
+        let mut inverted = decoded_legacy.clone();
+        inverted.min_start_ns = 5_000;
+        inverted.max_start_ns = 1_000;
+        inverted.min_duration_ns = 5_000;
+        inverted.max_duration_ns = 1_000;
+        inverted.min_cost_usd = 10.0;
+        inverted.max_cost_usd = 1.0;
+        assert!(inverted.may_match_time_range(Some(2_000), Some(3_000)));
+        let range_hints = PushdownHints {
+            min_start_ns: Some(2_000),
+            max_start_ns: Some(3_000),
+            min_duration_ns: Some(2_000),
+            max_duration_ns: Some(3_000),
+            min_cost_usd: Some(2.0),
+            max_cost_usd: Some(3.0),
+            ..Default::default()
+        };
+        assert!(segment_may_match(&inverted, &range_hints, true));
+
+        drop(seg);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

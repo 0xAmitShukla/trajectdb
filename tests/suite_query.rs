@@ -10,18 +10,26 @@ mod require;
 mod e2e_columnar_agg_extras;
 #[path = "e2e_columnar_storage_and_agg_sota_parity.rs"]
 mod e2e_columnar_storage_and_agg_sota_parity;
+#[path = "e2e_datetime64_instants_and_epochs.rs"]
+mod e2e_datetime64_instants_and_epochs;
 #[path = "e2e_clickhouse_tuple_function_types.rs"]
 mod e2e_clickhouse_tuple_function_types;
+#[path = "e2e_dictionaries_lifetime_atomic_cache_and_errors.rs"]
+mod e2e_dictionaries_lifetime_atomic_cache_and_errors;
 #[path = "e2e_hastoken_and_flush.rs"]
 mod e2e_hastoken_and_flush;
 #[path = "e2e_ivf_delta_tenant_isolation.rs"]
 mod e2e_ivf_delta_tenant_isolation;
 #[path = "e2e_join_exact_integer_aggregates.rs"]
 mod e2e_join_exact_integer_aggregates;
+#[path = "e2e_pgwire_copy_relations_ndarrays_dates.rs"]
+mod e2e_pgwire_copy_relations_ndarrays_dates;
 #[path = "e2e_query_limits_cancel_and_arrayjoin_count.rs"]
 mod e2e_query_limits_cancel_and_arrayjoin_count;
 #[path = "e2e_quoted_keyword_identifiers.rs"]
 mod e2e_quoted_keyword_identifiers;
+#[path = "e2e_sql_trajectory_session_atql_scoping.rs"]
+mod e2e_sql_trajectory_session_atql_scoping;
 #[path = "e2e_tra07_clickhouse_native_utf8.rs"]
 mod e2e_tra07_clickhouse_native_utf8;
 #[path = "e2e_tra08_correlated_subquery_errors.rs"]
@@ -163,16 +171,22 @@ mod e2e_v114_sqlancer_and_clickbench_regression;
 mod e2e_v117_vectordbbench_hybrid_regression;
 #[path = "e2e_v180_learned_index.rs"]
 mod e2e_v180_learned_index;
+#[path = "e2e_sql_catalog_scores_and_atql_bounds.rs"]
+mod e2e_sql_catalog_scores_and_atql_bounds;
 #[path = "e2e_v180_sql_mcp_sdk_algebra_analytics.rs"]
 mod e2e_v180_sql_mcp_sdk_algebra_analytics;
 #[path = "e2e_v190_sql_engine_integration.rs"]
 mod e2e_v190_sql_engine_integration;
+#[path = "e2e_vectorized_h2o_and_shredded_minmax_parity.rs"]
+mod e2e_vectorized_h2o_and_shredded_minmax_parity;
 #[path = "eval_purge_versions.rs"]
 mod eval_purge_versions;
 #[path = "exact_rank_selection.rs"]
 mod exact_rank_selection;
 #[path = "flat_boolean_filters.rs"]
 mod flat_boolean_filters;
+#[path = "e2e_unversioned_span_rewrites_and_temporal_pgwire.rs"]
+mod e2e_unversioned_span_rewrites_and_temporal_pgwire;
 #[path = "function_inventory.rs"]
 mod function_inventory;
 #[path = "group_by_attr_agg_memory_budget.rs"]
@@ -191,6 +205,8 @@ mod span_ingest_validation;
 mod sql_tuple_in_orderby_window_double_precision;
 #[path = "statement_function_validation.rs"]
 mod statement_function_validation;
+#[path = "streaming_export_memory_budget.rs"]
+mod streaming_export_memory_budget;
 #[path = "tra195_create_retry.rs"]
 mod tra195_create_retry;
 #[path = "tra287_mv_ingest.rs"]

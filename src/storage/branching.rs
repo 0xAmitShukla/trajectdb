@@ -450,6 +450,18 @@ fn span_to_catalog_json(span: &SpanRecord, include_alert_override: bool) -> Json
     }
     if include_alert_override {
         span.insert_rls_alert_tenant_override_json(&mut obj);
+        if let Some(epoch_val) = span.attributes.get(crate::model::ids::ATTR_WRITE_EPOCH) {
+            match obj.get_mut("attributes") {
+                Some(JsonValue::Object(attrs)) => {
+                    attrs.insert(crate::model::ids::ATTR_WRITE_EPOCH.into(), epoch_val.clone());
+                }
+                _ => {
+                    let mut attrs = BTreeMap::new();
+                    attrs.insert(crate::model::ids::ATTR_WRITE_EPOCH.into(), epoch_val.clone());
+                    obj.insert("attributes".into(), JsonValue::Object(attrs));
+                }
+            }
+        }
     }
     JsonValue::Object(obj)
 }
@@ -462,8 +474,40 @@ fn parse_opt_hash256(v: &JsonValue, key: &str) -> Result<Option<Hash256>> {
 }
 
 fn span_from_catalog_json(v: &JsonValue) -> Result<SpanRecord> {
-    let mut span = Span::from_json(v)?;
+    let mut span = Span::from_internal_json(v)?;
+    // Preserve legacy stored branch-catalog event timestamps that were serialized as wrapped
+    // negative `i64` (`timestamp_ns as i64`) before lossless decimal-string encoding.
+    if let Some(raw_events) = v.get("events").and_then(|x| x.as_array()) {
+        let mut parsed_idx = 0usize;
+        for raw_ev in raw_events {
+            if raw_ev.get("name").and_then(|x| x.as_str()).is_none() {
+                continue;
+            }
+            if let Some(ev) = span.events.get_mut(parsed_idx) {
+                match raw_ev.get("timestamp_ns") {
+                    Some(JsonValue::Int(i)) if *i < 0 => {
+                        ev.timestamp_ns = *i as u64;
+                    }
+                    Some(JsonValue::String(s)) => {
+                        if let Ok(u) = s.trim().parse::<u64>() {
+                            ev.timestamp_ns = u;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            parsed_idx += 1;
+        }
+    }
     span.rls_alert_tenant_override = Span::parse_rls_alert_tenant_override_json(v);
+    if let Some(epoch_val) = v
+        .get("attributes")
+        .and_then(|a| a.get(crate::model::ids::ATTR_WRITE_EPOCH))
+        .cloned()
+    {
+        span.attributes
+            .insert(crate::model::ids::ATTR_WRITE_EPOCH.into(), epoch_val);
+    }
     span.context_dag_head = parse_opt_hash256(v, "context_dag_head")?;
     if let Some(depth) = v.get("context_depth").and_then(|x| x.as_u64()) {
         span.context_depth = depth as u32;
@@ -2111,6 +2155,29 @@ impl std::fmt::Debug for BranchCatalog {
     }
 }
 
+/// Lightweight read-only branch operation used by Multi-Raft propose-time preview
+/// ([`BranchCatalog::preview_branch_ops_onto_main`]) to simulate chained branch DDL/merge
+/// statements in a single request without mutating catalog state or persisting to disk.
+#[derive(Debug, Clone)]
+pub enum BranchPreviewOp {
+    Create {
+        name: String,
+        parent: Option<String>,
+        tenant_id: String,
+    },
+    Drop {
+        name: String,
+        if_exists: bool,
+        tenant_id: String,
+    },
+    Merge {
+        source: String,
+        target: String,
+        tenant_id: String,
+        policy: MergeConflictPolicy,
+    },
+}
+
 impl BranchCatalog {
     /// Create a pure in-memory `BranchCatalog` (no disk persistence).
     pub fn in_memory() -> Self {
@@ -2400,8 +2467,36 @@ impl BranchCatalog {
         merkle_root_pin: [u8; 32],
         description: impl Into<String>,
     ) -> Result<BranchMeta> {
+        self.create_branch_with_parent_tenant(
+            name,
+            parent,
+            tenant_id,
+            tenant_id,
+            fork_seq,
+            pinned_segments,
+            merkle_root_pin,
+            description,
+        )
+    }
+
+    /// Create a new branch in `tenant_id`, resolving an optional non-main `parent` inside
+    /// `parent_tenant_id` (used when forking an unambiguous pre-upgrade bare-key branch into a
+    /// column-qualified tenant namespace).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_branch_with_parent_tenant(
+        &self,
+        name: &str,
+        parent: Option<&str>,
+        tenant_id: &str,
+        parent_tenant_id: &str,
+        fork_seq: u64,
+        pinned_segments: Vec<u64>,
+        merkle_root_pin: [u8; 32],
+        description: impl Into<String>,
+    ) -> Result<BranchMeta> {
         validate_branch_name(name)?;
         validate_tenant_id(tenant_id)?;
+        validate_tenant_id(parent_tenant_id)?;
         if name == MAIN_BRANCH {
             return Err(DbError::InvalidArgument(
                 "cannot create reserved root branch 'main' (it always exists)".into(),
@@ -2447,14 +2542,14 @@ impl BranchCatalog {
             )));
         }
 
-        // Resolve parent strictly within `tenant_id` (zero cross-tenant leakage!).
+        // Resolve parent strictly within `parent_tenant_id` for strict tenant isolation.
         let parent_name = parent.unwrap_or(MAIN_BRANCH);
         let parent_snapshot: Option<BranchMeta> = if parent_name == MAIN_BRANCH {
-            g.main_overlays.get(tenant_id).cloned()
+            g.main_overlays.get(parent_tenant_id).cloned()
         } else {
             let pmeta = g
                 .branches
-                .get(&(tenant_id.to_string(), parent_name.to_string()))
+                .get(&(parent_tenant_id.to_string(), parent_name.to_string()))
                 .ok_or_else(|| {
                     DbError::NotFound(format!(
                         "parent branch '{parent_name}' not found for tenant '{tenant_id}'"
@@ -2567,6 +2662,17 @@ impl BranchCatalog {
         Ok(meta)
     }
 
+    /// Check whether a non-main branch `(tenant_id, name)` currently exists in the catalog.
+    pub fn has_branch(&self, name: &str, tenant_id: &str) -> bool {
+        if name == MAIN_BRANCH {
+            return true;
+        }
+        self.inner
+            .read()
+            .map(|g| g.branches.contains_key(&(tenant_id.to_string(), name.to_string())))
+            .unwrap_or(false)
+    }
+
     /// Retrieve a cloned snapshot of `BranchMeta` strictly scoped to `tenant_id`.
     pub fn get_branch(&self, name: &str, tenant_id: &str) -> Result<BranchMeta> {
         validate_branch_name(name)?;
@@ -2591,6 +2697,29 @@ impl BranchCatalog {
             .filter(|m| tenant_filter.is_none_or(|t| m.tenant_id == t))
             .map(BranchMeta::summary)
             .collect()
+    }
+
+    /// List active branches belonging to an ordered list of tenant keys (deduplicated by branch
+    /// name, with earlier tenant keys taking precedence over later legacy fallback keys).
+    pub fn list_branches_for_tenants(&self, tenants: &[&str]) -> Vec<BranchSummary> {
+        let Ok(g) = self.inner.read() else {
+            return Vec::new();
+        };
+        let mut seen_names: HashSet<String> = HashSet::new();
+        let mut out = Vec::new();
+        for &t in tenants {
+            for ((bt, bname), meta) in g
+                .branches
+                .range((t.to_string(), String::new())..)
+                .take_while(|((bt, _), _)| bt == t)
+            {
+                let _ = bt;
+                if seen_names.insert(bname.clone()) {
+                    out.push(meta.summary());
+                }
+            }
+        }
+        out
     }
 
     /// Return the total number of active non-main branches across all tenants.
@@ -3111,19 +3240,35 @@ impl BranchCatalog {
         target_branch: &str,
         tenant_id: &str,
     ) -> Result<(HashSet<TraceId>, bool)> {
+        self.diff_touched_trace_ids_tenants(base_branch, tenant_id, target_branch, tenant_id)
+    }
+
+    /// Variant of [`Self::diff_touched_trace_ids`] allowing `base_branch` and `target_branch`
+    /// to resolve across a caller's canonical key and unambiguous legacy bare key.
+    pub fn diff_touched_trace_ids_tenants(
+        &self,
+        base_branch: &str,
+        base_tenant_id: &str,
+        target_branch: &str,
+        target_tenant_id: &str,
+    ) -> Result<(HashSet<TraceId>, bool)> {
         validate_branch_name(base_branch)?;
         validate_branch_name(target_branch)?;
-        validate_tenant_id(tenant_id)?;
+        validate_tenant_id(base_tenant_id)?;
+        validate_tenant_id(target_tenant_id)?;
 
         let g = self
             .inner
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let default_main = BranchMeta::new_main(tenant_id);
-        let base_meta = g.get_branch_ref(base_branch, tenant_id)?.unwrap_or(&default_main);
+        let default_base_main = BranchMeta::new_main(base_tenant_id);
+        let default_target_main = BranchMeta::new_main(target_tenant_id);
+        let base_meta = g
+            .get_branch_ref(base_branch, base_tenant_id)?
+            .unwrap_or(&default_base_main);
         let target_meta = g
-            .get_branch_ref(target_branch, tenant_id)?
-            .unwrap_or(&default_main);
+            .get_branch_ref(target_branch, target_tenant_id)?
+            .unwrap_or(&default_target_main);
 
         let mut trace_ids = HashSet::new();
         let mut needs_full_scan = false;
@@ -3212,20 +3357,49 @@ impl BranchCatalog {
         base_spans: &[SpanRecord],
         base_evals: &[EvalRecord],
     ) -> Result<BranchDiff> {
+        self.diff_branches_with_base_tenants(
+            base_branch,
+            tenant_id,
+            target_branch,
+            tenant_id,
+            tenant_id,
+            base_spans,
+            base_evals,
+        )
+    }
+
+    /// Variant of [`Self::diff_branches_with_base`] allowing `base_branch` and `target_branch`
+    /// to resolve across a caller's canonical key and unambiguous legacy bare key.
+    #[allow(clippy::too_many_arguments)]
+    pub fn diff_branches_with_base_tenants(
+        &self,
+        base_branch: &str,
+        base_tenant_id: &str,
+        target_branch: &str,
+        target_tenant_id: &str,
+        report_tenant_id: &str,
+        base_spans: &[SpanRecord],
+        base_evals: &[EvalRecord],
+    ) -> Result<BranchDiff> {
         validate_branch_name(base_branch)?;
         validate_branch_name(target_branch)?;
-        validate_tenant_id(tenant_id)?;
+        validate_tenant_id(base_tenant_id)?;
+        validate_tenant_id(target_tenant_id)?;
+        validate_tenant_id(report_tenant_id)?;
 
         let g = self
             .inner
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
 
-        let default_main = BranchMeta::new_main(tenant_id);
-        let base_meta = g.get_branch_ref(base_branch, tenant_id)?.unwrap_or(&default_main);
+        let default_base_main = BranchMeta::new_main(base_tenant_id);
+        let default_target_main = BranchMeta::new_main(target_tenant_id);
+        let base_meta = g
+            .get_branch_ref(base_branch, base_tenant_id)?
+            .unwrap_or(&default_base_main);
         let target_meta = g
-            .get_branch_ref(target_branch, tenant_id)?
-            .unwrap_or(&default_main);
+            .get_branch_ref(target_branch, target_tenant_id)?
+            .unwrap_or(&default_target_main);
 
         // Materialize resolved span maps for both sides.
         let base_tombs = resolved_tombstones(base_meta, base_spans.iter())?;
@@ -3283,7 +3457,7 @@ impl BranchCatalog {
         Ok(BranchDiff {
             base_branch: base_branch.to_string(),
             target_branch: target_branch.to_string(),
-            tenant_id: tenant_id.to_string(),
+            tenant_id: report_tenant_id.to_string(),
             added_spans,
             modified_spans,
             deleted_spans,
@@ -3319,6 +3493,439 @@ impl BranchCatalog {
             .map(|applied| applied.report)
     }
 
+    /// Pure read-only preview of Phase 1 of [`Self::merge_branch_with_applied`]: returns ONLY the
+    /// pending spans and eval scores that would actually be staged for write onto `target` under
+    /// `policy` (skipping entries already merged in an earlier forward merge, convergent writes,
+    /// and `TargetWins` conflicts, and returning empty vectors when `FailOnConflict` would abort).
+    pub fn preview_merge_staged(
+        &self,
+        source: &str,
+        target: &str,
+        tenant_id: &str,
+        policy: MergeConflictPolicy,
+    ) -> Result<(Vec<SpanRecord>, Vec<EvalRecord>)> {
+        validate_branch_name(source)?;
+        validate_branch_name(target)?;
+        validate_tenant_id(tenant_id)?;
+        if source == target {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let op = BranchPreviewOp::Merge {
+            source: source.to_string(),
+            target: target.to_string(),
+            tenant_id: tenant_id.to_string(),
+            policy,
+        };
+        self.preview_branch_ops_staged(std::slice::from_ref(&op), false)
+    }
+
+    /// Pure read-only simulation of a sequence of branch operations (`CREATE BRANCH`,
+    /// `DROP BRANCH`, `MERGE BRANCH`) in request order, returning ONLY the pending spans and
+    /// eval scores that would actually be materialized onto `main` across all merges in the
+    /// sequence. Handles chained merges (e.g. `MERGE BRANCH a INTO b; MERGE BRANCH b INTO main`
+    /// or `CREATE BRANCH tmp FROM a; MERGE BRANCH tmp INTO main`) without mutating catalog state.
+    pub fn preview_branch_ops_onto_main(
+        &self,
+        ops: &[BranchPreviewOp],
+    ) -> Result<(Vec<SpanRecord>, Vec<EvalRecord>)> {
+        self.preview_branch_ops_staged(ops, true)
+    }
+
+    fn preview_branch_ops_staged(
+        &self,
+        ops: &[BranchPreviewOp],
+        only_main_target: bool,
+    ) -> Result<(Vec<SpanRecord>, Vec<EvalRecord>)> {
+        if ops.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
+        let g = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+
+        let mut sim_seq = g.catalog_seq;
+        let mut sim_branches: BTreeMap<(String, String), BranchMeta> = BTreeMap::new();
+        let mut sim_mains: BTreeMap<String, BranchMeta> = BTreeMap::new();
+        let mut sim_dropped: BTreeSet<(String, String)> = BTreeSet::new();
+
+        let mut total_spans: Vec<SpanRecord> = Vec::new();
+        let mut total_evals: Vec<EvalRecord> = Vec::new();
+
+        let load_branch = |name: &str,
+                           tenant_id: &str,
+                           sim_branches: &BTreeMap<(String, String), BranchMeta>,
+                           sim_mains: &BTreeMap<String, BranchMeta>,
+                           sim_dropped: &BTreeSet<(String, String)>|
+         -> Option<BranchMeta> {
+            if name == MAIN_BRANCH {
+                Some(
+                    sim_mains
+                        .get(tenant_id)
+                        .cloned()
+                        .or_else(|| g.main_overlays.get(tenant_id).cloned())
+                        .unwrap_or_else(|| BranchMeta::new_main(tenant_id)),
+                )
+            } else {
+                let key = (tenant_id.to_string(), name.to_string());
+                if sim_dropped.contains(&key) {
+                    return None;
+                }
+                sim_branches
+                    .get(&key)
+                    .cloned()
+                    .or_else(|| g.branches.get(&key).cloned())
+            }
+        };
+
+        for op in ops {
+            match op {
+                BranchPreviewOp::Create {
+                    name,
+                    parent,
+                    tenant_id,
+                } => {
+                    if validate_branch_name(name).is_err()
+                        || validate_tenant_id(tenant_id).is_err()
+                        || name == MAIN_BRANCH
+                    {
+                        break;
+                    }
+                    if let Some(p) = parent
+                        && validate_branch_name(p).is_err()
+                    {
+                        break;
+                    }
+                    let key = (tenant_id.clone(), name.clone());
+                    let exists = !sim_dropped.contains(&key)
+                        && (sim_branches.contains_key(&key) || g.branches.contains_key(&key));
+                    if exists {
+                        break;
+                    }
+                    let parent_name = parent.as_deref().unwrap_or(MAIN_BRANCH);
+                    let parent_snapshot = if parent_name == MAIN_BRANCH {
+                        sim_mains
+                            .get(tenant_id)
+                            .cloned()
+                            .or_else(|| g.main_overlays.get(tenant_id).cloned())
+                    } else {
+                        let Some(pm) = load_branch(
+                            parent_name,
+                            tenant_id,
+                            &sim_branches,
+                            &sim_mains,
+                            &sim_dropped,
+                        ) else {
+                            break;
+                        };
+                        Some(pm)
+                    };
+                    let next_depth = parent_snapshot
+                        .as_ref()
+                        .map_or(1, |pm| pm.lineage.len() + 1);
+                    if next_depth > MAX_BRANCH_NESTING_DEPTH {
+                        break;
+                    }
+                    sim_seq = sim_seq.saturating_add(1);
+                    let internal_fork_seq = sim_seq;
+                    let (
+                        overlay_span_ids,
+                        overlay_spans,
+                        tombstone_span_ids,
+                        overlay_evals,
+                        overlay_table_rows,
+                        span_write_seqs,
+                        eval_write_seqs,
+                        table_row_seqs,
+                        merge_sources,
+                        lineage,
+                    ) = if let Some(pm) = parent_snapshot {
+                        let mut lin = pm.lineage;
+                        lin.push((parent_name.to_string(), internal_fork_seq));
+                        (
+                            pm.overlay_span_ids,
+                            pm.overlay_spans,
+                            pm.tombstone_span_ids,
+                            pm.overlay_evals,
+                            pm.overlay_table_rows,
+                            pm.span_write_seqs,
+                            pm.eval_write_seqs,
+                            pm.table_row_seqs,
+                            pm.merge_sources,
+                            lin,
+                        )
+                    } else {
+                        (
+                            BTreeSet::new(),
+                            BTreeMap::new(),
+                            BTreeSet::new(),
+                            BTreeMap::new(),
+                            BTreeMap::new(),
+                            BTreeMap::new(),
+                            BTreeMap::new(),
+                            BTreeMap::new(),
+                            BTreeMap::new(),
+                            vec![(MAIN_BRANCH.to_string(), internal_fork_seq)],
+                        )
+                    };
+                    let meta = BranchMeta {
+                        name: name.clone(),
+                        branch_id: generate_branch_id(),
+                        tenant_id: tenant_id.clone(),
+                        parent_branch: parent.clone(),
+                        fork_seq: 0,
+                        created_at_ns: 0,
+                        updated_at_ns: 0,
+                        base_segment_ids: Vec::new(),
+                        merkle_root_pin: [0u8; 32],
+                        overlay_span_ids,
+                        overlay_spans,
+                        tombstone_span_ids,
+                        overlay_evals,
+                        overlay_table_rows,
+                        description: String::new(),
+                        internal_fork_seq,
+                        lineage,
+                        span_write_seqs,
+                        eval_write_seqs,
+                        table_row_seqs,
+                        merged_into_seqs: BTreeMap::new(),
+                        merge_sources,
+                    };
+                    sim_dropped.remove(&key);
+                    sim_branches.insert(key, meta);
+                }
+                BranchPreviewOp::Drop {
+                    name,
+                    if_exists,
+                    tenant_id,
+                } => {
+                    if validate_branch_name(name).is_err()
+                        || validate_tenant_id(tenant_id).is_err()
+                        || name == MAIN_BRANCH
+                    {
+                        break;
+                    }
+                    let key = (tenant_id.clone(), name.clone());
+                    let exists = !sim_dropped.contains(&key)
+                        && (sim_branches.contains_key(&key) || g.branches.contains_key(&key));
+                    if !exists {
+                        if *if_exists {
+                            continue;
+                        }
+                        break;
+                    }
+                    sim_branches.remove(&key);
+                    sim_dropped.insert(key);
+                }
+                BranchPreviewOp::Merge {
+                    source,
+                    target,
+                    tenant_id,
+                    policy,
+                } => {
+                    if validate_branch_name(source).is_err()
+                        || validate_branch_name(target).is_err()
+                        || validate_tenant_id(tenant_id).is_err()
+                        || source == target
+                    {
+                        break;
+                    }
+                    let Some(mut src_meta) = load_branch(
+                        source,
+                        tenant_id,
+                        &sim_branches,
+                        &sim_mains,
+                        &sim_dropped,
+                    ) else {
+                        break;
+                    };
+                    let Some(mut dst_meta) = load_branch(
+                        target,
+                        tenant_id,
+                        &sim_branches,
+                        &sim_mains,
+                        &sim_dropped,
+                    ) else {
+                        break;
+                    };
+                    if bind_merge_tombstones(&mut src_meta, &dst_meta).is_err()
+                        || bind_merge_tombstones(&mut dst_meta, &src_meta).is_err()
+                    {
+                        break;
+                    }
+                    let dst_id_key = branch_id_key(&dst_meta);
+                    let src_id_key = branch_id_key(&src_meta);
+
+                    let source_after = fork_lca_seq(&src_meta, &dst_meta)
+                        .max(src_meta.merged_into_seqs.get(&dst_id_key).copied().unwrap_or(0));
+                    let last_reverse = dst_meta.merged_into_seqs.get(&src_id_key).copied();
+                    let target_after = source_after.max(last_reverse.unwrap_or(0));
+                    let is_pending = |seq: u64| {
+                        seq > source_after
+                            && Some(seq) != last_reverse
+                            && src_meta.merge_sources.get(&seq) != Some(&dst_id_key)
+                    };
+
+                    let mut staged_span_upserts: Vec<(String, SpanRecord)> = Vec::new();
+                    let mut staged_span_tombstones: Vec<String> = Vec::new();
+                    let mut staged_eval_upserts: Vec<(String, EvalRecord)> = Vec::new();
+                    let mut has_conflict = false;
+
+                    let mut src_touched_spans: BTreeSet<&str> = BTreeSet::new();
+                    for (sid, &wseq) in &src_meta.span_write_seqs {
+                        if is_pending(wseq) {
+                            src_touched_spans.insert(sid.as_str());
+                        }
+                    }
+                    for sid in src_meta.overlay_spans.keys() {
+                        if !src_meta.span_write_seqs.contains_key(sid) {
+                            src_touched_spans.insert(sid.as_str());
+                        }
+                    }
+                    for sid in &src_meta.tombstone_span_ids {
+                        if !src_meta.span_write_seqs.contains_key(sid) {
+                            src_touched_spans.insert(sid.as_str());
+                        }
+                    }
+
+                    for sid in src_touched_spans {
+                        let src_live = src_meta.overlay_spans.get(sid);
+                        let src_tomb = src_meta.tombstone_span_ids.contains(sid);
+                        if src_live.is_none() && !src_tomb {
+                            continue;
+                        }
+                        let dst_wseq = dst_meta.span_write_seqs.get(sid).copied().unwrap_or(0);
+                        let dst_changed = dst_wseq > target_after;
+                        if !dst_changed {
+                            if let Some(sp) = src_live {
+                                staged_span_upserts.push((sid.to_string(), sp.clone()));
+                            } else {
+                                staged_span_tombstones.push(sid.to_string());
+                            }
+                            continue;
+                        }
+                        let dst_live = dst_meta.overlay_spans.get(sid);
+                        let dst_tomb = dst_meta.tombstone_span_ids.contains(sid);
+                        match (src_live, src_tomb, dst_live, dst_tomb) {
+                            (Some(sl), _, Some(dl), _) if spans_semantically_equal(sl, dl) => {
+                                continue;
+                            }
+                            (None, true, None, true) => continue,
+                            (Some(_), _, Some(_), _)
+                            | (Some(_), _, _, true)
+                            | (None, true, Some(_), _) => {
+                                has_conflict = true;
+                                if *policy == MergeConflictPolicy::SourceWins {
+                                    if let Some(sp) = src_live {
+                                        staged_span_upserts.push((sid.to_string(), sp.clone()));
+                                    } else {
+                                        staged_span_tombstones.push(sid.to_string());
+                                    }
+                                }
+                            }
+                            _ => {
+                                if let Some(sp) = src_live {
+                                    staged_span_upserts.push((sid.to_string(), sp.clone()));
+                                } else {
+                                    staged_span_tombstones.push(sid.to_string());
+                                }
+                            }
+                        }
+                    }
+
+                    for (ekey, src_eval) in &src_meta.overlay_evals {
+                        let src_wseq = src_meta
+                            .eval_write_seqs
+                            .get(ekey)
+                            .copied()
+                            .unwrap_or(src_meta.internal_fork_seq.saturating_add(1));
+                        if !is_pending(src_wseq) {
+                            continue;
+                        }
+                        let dst_wseq = dst_meta.eval_write_seqs.get(ekey).copied().unwrap_or(0);
+                        let dst_changed = dst_wseq > target_after;
+                        if !dst_changed {
+                            staged_eval_upserts.push((ekey.clone(), src_eval.clone()));
+                            continue;
+                        }
+                        if dst_meta.overlay_evals.get(ekey) == Some(src_eval) {
+                            continue;
+                        }
+                        has_conflict = true;
+                        if *policy == MergeConflictPolicy::SourceWins {
+                            staged_eval_upserts.push((ekey.clone(), src_eval.clone()));
+                        }
+                    }
+
+                    if *policy == MergeConflictPolicy::FailOnConflict && has_conflict {
+                        break;
+                    }
+
+                    sim_seq = sim_seq.saturating_add(1);
+                    let merge_seq = sim_seq;
+                    let spans_merged = staged_span_upserts.len();
+                    let tombstones_merged = staged_span_tombstones.len();
+                    let evals_merged = staged_eval_upserts.len();
+
+                    if !only_main_target || target.trim() == MAIN_BRANCH {
+                        total_spans.extend(staged_span_upserts.iter().map(|(_, sp)| sp.clone()));
+                        total_evals.extend(staged_eval_upserts.iter().map(|(_, ev)| ev.clone()));
+                    }
+
+                    let mut new_target = dst_meta;
+                    if let Some(&previous) = src_meta.merged_into_seqs.get(&dst_id_key) {
+                        new_target
+                            .merge_sources
+                            .entry(previous)
+                            .or_insert_with(|| src_id_key.clone());
+                    }
+                    for (sid, sp) in staged_span_upserts {
+                        new_target.tombstone_span_ids.remove(&sid);
+                        new_target.overlay_span_ids.insert(sid.clone());
+                        new_target.overlay_spans.insert(sid.clone(), sp);
+                        new_target.span_write_seqs.insert(sid, merge_seq);
+                    }
+                    for sid in staged_span_tombstones {
+                        new_target.overlay_spans.remove(&sid);
+                        new_target.overlay_span_ids.remove(&sid);
+                        new_target.tombstone_span_ids.insert(sid.clone());
+                        new_target.span_write_seqs.insert(sid, merge_seq);
+                    }
+                    for (ekey, ev) in staged_eval_upserts {
+                        new_target.overlay_evals.insert(ekey.clone(), ev);
+                        new_target.eval_write_seqs.insert(ekey, merge_seq);
+                    }
+                    if spans_merged + tombstones_merged + evals_merged > 0 {
+                        new_target.merge_sources.insert(merge_seq, src_id_key);
+                    }
+                    let merged_span_entries =
+                        new_target.overlay_spans.len() + new_target.tombstone_span_ids.len();
+                    if merged_span_entries > MAX_OVERLAY_SPANS_PER_BRANCH
+                        || new_target.overlay_evals.len() > MAX_OVERLAY_EVALS_PER_BRANCH
+                    {
+                        break;
+                    }
+
+                    if target == MAIN_BRANCH {
+                        sim_mains.insert(tenant_id.clone(), new_target);
+                    } else {
+                        sim_branches.insert((tenant_id.clone(), target.clone()), new_target);
+                    }
+                    src_meta.merged_into_seqs.insert(dst_id_key, merge_seq);
+                    if source == MAIN_BRANCH {
+                        sim_mains.insert(tenant_id.clone(), src_meta);
+                    } else {
+                        sim_branches.insert((tenant_id.clone(), source.clone()), src_meta);
+                    }
+                }
+            }
+        }
+
+        Ok((total_spans, total_evals))
+    }
+
     /// Atomically 3-way merge `source` into `target` and return both [`MergeReport`] and the
     /// delta payload applied by this commit (for materializing merges onto live `main`).
     pub fn merge_branch_with_applied(
@@ -3328,9 +3935,23 @@ impl BranchCatalog {
         tenant_id: &str,
         policy: MergeConflictPolicy,
     ) -> Result<BranchMergeApplied> {
+        self.merge_branch_with_applied_tenants(source, tenant_id, target, tenant_id, policy)
+    }
+
+    /// Variant of [`Self::merge_branch_with_applied`] allowing `source` and `target` to resolve
+    /// across a caller's canonical key and unambiguous legacy bare key.
+    pub fn merge_branch_with_applied_tenants(
+        &self,
+        source: &str,
+        source_tenant_id: &str,
+        target: &str,
+        target_tenant_id: &str,
+        policy: MergeConflictPolicy,
+    ) -> Result<BranchMergeApplied> {
         validate_branch_name(source)?;
         validate_branch_name(target)?;
-        validate_tenant_id(tenant_id)?;
+        validate_tenant_id(source_tenant_id)?;
+        validate_tenant_id(target_tenant_id)?;
         if source == target {
             return Err(DbError::InvalidArgument(format!(
                 "cannot merge branch '{source}' into itself"
@@ -3342,15 +3963,15 @@ impl BranchCatalog {
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
 
-        // Snapshot both source and target strictly within `tenant_id`.
-        let prev_source_opt = g.get_branch_ref(source, tenant_id)?.cloned();
+        // Snapshot both source and target within their resolved tenant namespaces.
+        let prev_source_opt = g.get_branch_ref(source, source_tenant_id)?.cloned();
         let mut src_meta = prev_source_opt
             .clone()
-            .unwrap_or_else(|| BranchMeta::new_main(tenant_id));
-        let prev_target_opt = g.get_branch_ref(target, tenant_id)?.cloned();
+            .unwrap_or_else(|| BranchMeta::new_main(source_tenant_id));
+        let prev_target_opt = g.get_branch_ref(target, target_tenant_id)?.cloned();
         let mut dst_meta = prev_target_opt
             .clone()
-            .unwrap_or_else(|| BranchMeta::new_main(tenant_id));
+            .unwrap_or_else(|| BranchMeta::new_main(target_tenant_id));
         bind_merge_tombstones(&mut src_meta, &dst_meta)?;
         bind_merge_tombstones(&mut dst_meta, &src_meta)?;
         let dst_id_key = branch_id_key(&dst_meta);
@@ -3621,22 +4242,23 @@ impl BranchCatalog {
         }
 
         if target == MAIN_BRANCH {
-            g.main_overlays.insert(tenant_id.to_string(), new_target);
+            g.main_overlays
+                .insert(target_tenant_id.to_string(), new_target);
         } else {
             g.branches
-                .insert((tenant_id.to_string(), target.to_string()), new_target);
+                .insert((target_tenant_id.to_string(), target.to_string()), new_target);
         }
 
         // Record `merged_into_seqs` keyed by target's unique `branch_id_hex` (or sentinel for "main").
         // Materializes "main" overlay if `source == MAIN_BRANCH` so reverse `exp -> main` merges see exact LCA!
-        g.get_branch_mut(source, tenant_id)?
+        g.get_branch_mut(source, source_tenant_id)?
             .merged_into_seqs
             .insert(dst_id_key, merge_seq);
 
         if let Err(e) = self.maybe_persist_locked(&mut g) {
             // Full rollback on persist failure!
-            restore_branch_snapshot(&mut g, target, tenant_id, prev_target_opt);
-            restore_branch_snapshot(&mut g, source, tenant_id, prev_source_opt);
+            restore_branch_snapshot(&mut g, target, target_tenant_id, prev_target_opt);
+            restore_branch_snapshot(&mut g, source, source_tenant_id, prev_source_opt);
             if !newly_pinned_segs.is_empty() {
                 g.unpin_segments(&newly_pinned_segs);
             }
@@ -3648,7 +4270,7 @@ impl BranchCatalog {
             report: MergeReport {
                 source_branch: source.to_string(),
                 target_branch: target.to_string(),
-                tenant_id: tenant_id.to_string(),
+                tenant_id: target_tenant_id.to_string(),
                 policy,
                 merge_seq,
                 spans_merged,

@@ -38,7 +38,7 @@ use crate::codec::lz4 as traject_lz4;
 use crate::crypto::tls::ensure_tls_provider;
 use crate::engine::{AuthenticatedPrincipal, HttpAuthFailure, TrajectDb};
 use crate::error::DbError;
-use crate::model::ids::is_internal_raw_id_attr;
+use crate::model::ids::{is_hidden_span_attr, is_internal_raw_id_attr};
 use crate::model::span::Span;
 use crate::query::executor::QueryResult;
 
@@ -4239,16 +4239,21 @@ fn is_valid_sql_ident(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-fn principal_caller_tenant(principal: &AuthenticatedPrincipal) -> Option<&str> {
-    principal.tenant_scopes.iter().find_map(|s| {
-        if s == "*" || s.starts_with("scope:") {
-            None
-        } else if let Some((_, v)) = s.split_once('=') {
-            Some(v)
-        } else {
-            Some(s.as_str())
-        }
-    })
+fn principal_caller_tenant_for_db(
+    db: &TrajectDb,
+    principal: &AuthenticatedPrincipal,
+) -> Option<String> {
+    db.effective_media_scopes(principal)
+        .into_iter()
+        .find_map(|s| {
+            if s == "*" || s.starts_with("scope:") {
+                None
+            } else if let Some((_, v)) = s.split_once('=') {
+                Some(v.to_string())
+            } else {
+                Some(s)
+            }
+        })
 }
 
 fn resolve_local_insert_target(
@@ -4394,8 +4399,9 @@ fn resolve_local_insert_target(
     if let Ok(Some(dict_def)) = db.dictionaries().get_dictionary(table) {
         // Enforce write grants and ownership before exposing dictionary column schema.
         db.validate_row_write_scope(table, &mut [], role, Some(&dict_def))?;
-        let caller_tenant = principal_caller_tenant(principal);
-        dict_def.check_owner_access(role, principal.is_admin, caller_tenant)?;
+        let caller_tenant = principal_caller_tenant_for_db(db, principal);
+        let unscoped_admin = db.principal_is_unscoped_admin(principal)?;
+        dict_def.check_owner_access(role, unscoped_admin, caller_tenant.as_deref())?;
         let mut schema_map: BTreeMap<String, ChType> = BTreeMap::new();
         let mut all_cols = Vec::new();
         let pk_default_ty = match dict_def.layout {
@@ -4428,29 +4434,30 @@ fn resolve_local_insert_target(
         return Ok((InsertTargetKind::Dictionary, typed));
     }
 
-    // Check generic legacy user table via stateless DESCRIBE so uncommitted DDL on `__default__`
-    // cannot leak into or block ClickHouse Native TCP streaming inserts (`TRA-23`).
+    // Check generic legacy user table directly without stateless DESCRIBE fallback so missing
+    // tables return NotFound (ClickHouse exception code 60) before sending a sample header block.
     if !db.role_can_write(role, &[table]) {
         return Err(DbError::PermissionDenied(format!("missing WRITE on '{table}'")));
     }
-    let quoted_table = table
-        .split('.')
-        .map(|seg| format!("`{}`", seg.replace('`', "``")))
-        .collect::<Vec<_>>()
-        .join(".");
-    let desc = db.query_stateless_as_role(&format!("DESCRIBE {quoted_table}"), role)?;
-    if desc.rows.is_empty() {
-        return Err(DbError::NotFound(format!("Table {table} does not exist")));
+    let Some(user_cols) = db.describe_user_table_stateless(table) else {
+        return Err(DbError::NotFound(format!(
+            "Table {database}.{table} does not exist"
+        )));
+    };
+    if user_cols.is_empty() {
+        return Err(DbError::NotFound(format!(
+            "Table {database}.{table} does not exist"
+        )));
     }
     let mut schema_map: BTreeMap<String, ChType> = BTreeMap::new();
-    let mut all_cols = Vec::new();
-    for row in &desc.rows {
-        if let Some(cname) = row.first().and_then(|v| v.as_str()) {
-            let ctype_str = row.get(1).and_then(|v| v.as_str()).unwrap_or("TEXT");
-            let ch_ty = parse_sql_type_to_ch(ctype_str);
-            schema_map.insert(cname.to_string(), ch_ty);
-            all_cols.push(cname.to_string());
-        }
+    let mut all_cols = Vec::with_capacity(user_cols.len());
+    for (cname, ctype_str) in user_cols {
+        let normalized = crate::storage::custom_tables::CustomColType::parse_ch_type(&ctype_str)
+            .map(|ct| ct.to_ch_type_str())
+            .unwrap_or_else(|_| ctype_str.clone());
+        let ch_ty = parse_sql_type_to_ch(&normalized);
+        schema_map.insert(cname.clone(), ch_ty);
+        all_cols.push(cname);
     }
     let cols = if requested_cols.is_empty() {
         all_cols
@@ -4514,14 +4521,14 @@ fn apply_span_builtin_extensions(
         let is_declared_ext = exts.iter().any(|e| e.name.eq_ignore_ascii_case(k));
         if !is_declared_ext
             && !is_known_span_top_level_key(k)
-            && !is_internal_raw_id_attr(k)
+            && !is_hidden_span_attr(k)
             && !matches!(val, JsonValue::Null)
             && !sp.attributes.contains_key(k)
         {
             sp.attributes.insert(k.clone(), val.clone());
         }
     }
-    // 3. Defense-in-depth anti-spoofing: remove any `__trajectdb_raw_*` keys smuggled via
+    // 3. Defense-in-depth reserved-key enforcement: remove any internal span keys supplied via
     //    JSON-stringified `metadata`/`resource_attrs`/`attributes_extra` when the corresponding
     //    top-level ID was NOT provided by the client!
     let has_non_empty = |keys: &[&str]| {
@@ -4535,7 +4542,7 @@ fn apply_span_builtin_extensions(
     let has_span_id = has_non_empty(&["span_id", "id"]);
     let has_parent_id = has_non_empty(&["parent_span_id", "parent_id"]);
     sp.attributes.retain(|k, _| {
-        if !is_internal_raw_id_attr(k) {
+        if !is_hidden_span_attr(k) {
             return true;
         }
         match k.as_str() {
@@ -4569,6 +4576,7 @@ fn execute_local_insert_in_session(
                 spans.push(sp);
             }
             if !principal.is_superuser {
+                db.validate_span_json_write_scope(&rows_json, &mut spans, role)?;
                 db.ingest_spans_lww_as_role(spans, role)?;
             } else {
                 db.ingest_spans_lww(spans)?;
@@ -4613,8 +4621,9 @@ fn execute_local_insert_in_session(
             let dict_def = db.dictionaries().get_dictionary(table)?.ok_or_else(|| {
                 DbError::NotFound(format!("dictionary '{table}' not found"))
             })?;
-            let caller_tenant = principal_caller_tenant(principal);
-            dict_def.check_owner_access(role, principal.is_admin, caller_tenant)?;
+            let caller_tenant = principal_caller_tenant_for_db(db, principal);
+            let unscoped_admin = db.principal_is_unscoped_admin(principal)?;
+            dict_def.check_owner_access(role, unscoped_admin, caller_tenant.as_deref())?;
             if rows_json.is_empty() {
                 return Ok(0);
             }
@@ -4625,7 +4634,7 @@ fn execute_local_insert_in_session(
                     check_rows.push(map.clone());
                 }
             }
-            if !principal.is_admin {
+            if !unscoped_admin {
                 db.validate_row_write_scope(table, &mut check_rows, role, Some(&dict_def))?;
             }
             use crate::storage::dictionaries::DictValue;
@@ -4958,8 +4967,13 @@ fn json_value_to_sql_literal(v: &JsonValue) -> String {
         JsonValue::Null => "NULL".into(),
         JsonValue::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
         JsonValue::Int(i) => i.to_string(),
-        JsonValue::Float(f) if f.is_finite() => format!("{f}"),
-        JsonValue::Float(_) => "NULL".into(),
+        JsonValue::Float(f) => {
+            if f.is_nan() && f.is_sign_negative() {
+                "-nan".into()
+            } else {
+                crate::codec::json::format_f64_shortest(*f)
+            }
+        }
         JsonValue::String(s) => format!("'{}'", s.replace('\'', "''")),
         other => format!("'{}'", other.to_canonical_string().replace('\'', "''")),
     }
@@ -5492,6 +5506,9 @@ fn infer_clickhouse_type(col_name: &str, rows: &[Vec<JsonValue>], col_idx: usize
                     has_neg_int = true;
                 }
             }
+            Some(JsonValue::UInt(_)) => {
+                has_int = true;
+            }
             Some(JsonValue::Float(_)) => has_float = true,
             Some(JsonValue::Bool(_)) => has_bool = true,
             Some(JsonValue::String(s)) => {
@@ -5941,15 +5958,78 @@ fn write_block_uncompressed<W: Write>(
 /// Encode `(cols, rows)` as a ClickHouse HTTP `FORMAT Native` (`rev = 0`, no BlockInfo /
 /// custom-serialization header) binary columnar block for `clickhouse-connect` & `dbt-clickhouse`.
 pub fn encode_http_native_block(cols: &[String], rows: &[RowMap]) -> Vec<u8> {
-    encode_http_native_block_with_hints(cols, rows, &[])
+    encode_http_native_block_with_hints_and_rev(cols, rows, &[], 0)
+}
+
+/// Resolve ClickHouse Native wire column specs once for a positional row set so multi-block
+/// chunked streaming encodes every block with identical wire types.
+pub(crate) fn resolve_http_native_col_specs(
+    cols: &[String],
+    rows: &[Vec<JsonValue>],
+    type_hints: &[String],
+) -> Vec<(String, ChType)> {
+    cols.iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let hint = type_hints.get(i).map(String::as_str);
+            (
+                name.clone(),
+                resolve_column_ch_type(name, hint, rows, i, false),
+            )
+        })
+        .collect()
+}
+
+/// Encode a single positional-row slice as a ClickHouse HTTP `FORMAT Native` (`rev = 0`) block
+/// using pre-resolved `col_specs`.
+pub(crate) fn encode_http_native_chunk(
+    col_specs: &[(String, ChType)],
+    rows: &[Vec<JsonValue>],
+) -> Vec<u8> {
+    let cap = rows
+        .len()
+        .saturating_mul(col_specs.len())
+        .saturating_mul(16)
+        .min(4 * 1024 * 1024)
+        .saturating_add(64);
+    let mut out = Vec::with_capacity(cap);
+    let _ = write_block_uncompressed(&mut out, 0, col_specs, rows);
+    out
+}
+
+pub(crate) fn encode_http_native_block_rows_with_hints_and_rev(
+    cols: &[String],
+    rows: &[Vec<JsonValue>],
+    type_hints: &[String],
+    rev: u64,
+) -> Vec<u8> {
+    let col_specs = resolve_http_native_col_specs(cols, rows, type_hints);
+    if rev == 0 {
+        return encode_http_native_chunk(&col_specs, rows);
+    }
+    let mut out = Vec::with_capacity(rows.len().saturating_mul(cols.len()).saturating_mul(16) + 64);
+    let _ = write_block_uncompressed(&mut out, rev, &col_specs, rows);
+    out
 }
 
 /// Schema-aware ClickHouse HTTP `FORMAT Native` encoder using declared column type hints when
-/// available (`TRA-36`), matching Native TCP `:9000` wire types identically.
+/// available (`rev = 0`), matching Native TCP `:9000` wire types identically.
 pub fn encode_http_native_block_with_hints(
     cols: &[String],
     rows: &[RowMap],
     type_hints: &[String],
+) -> Vec<u8> {
+    encode_http_native_block_with_hints_and_rev(cols, rows, type_hints, 0)
+}
+
+/// Schema-aware ClickHouse HTTP `FORMAT Native` encoder respecting a client-negotiated
+/// `?client_protocol_version=<rev>` parameter (`BlockInfo` for `rev >= REV_BLOCK_INFO`,
+/// custom-serialization flag byte for `rev >= REV_CUSTOM_SERIALIZATION`).
+pub fn encode_http_native_block_with_hints_and_rev(
+    cols: &[String],
+    rows: &[RowMap],
+    type_hints: &[String],
+    rev: u64,
 ) -> Vec<u8> {
     let row_vecs: Vec<Vec<JsonValue>> = rows
         .iter()
@@ -5959,19 +6039,26 @@ pub fn encode_http_native_block_with_hints(
                 .collect()
         })
         .collect();
-    let col_specs: Vec<(String, ChType)> = cols
-        .iter()
-        .enumerate()
-        .map(|(i, name)| {
-            let hint = type_hints.get(i).map(String::as_str);
-            (
-                name.clone(),
-                resolve_column_ch_type(name, hint, &row_vecs, i, false),
-            )
-        })
-        .collect();
-    let mut out = Vec::with_capacity(rows.len().saturating_mul(cols.len()).saturating_mul(16) + 64);
-    let _ = write_block_uncompressed(&mut out, 0, &col_specs, &row_vecs);
+    encode_http_native_block_rows_with_hints_and_rev(cols, &row_vecs, type_hints, rev)
+}
+
+/// Wrap raw ClickHouse HTTP `FORMAT Native` bytes in ClickHouse compressed block frames
+/// (`CityHash128` + LZ4 or ZSTD) when the client requests `?compress=1`.
+pub fn encode_http_native_compressed_frames(raw: &[u8], method: &str) -> Vec<u8> {
+    const CHUNK_BYTES: usize = 1024 * 1024;
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let use_zstd = method.eq_ignore_ascii_case("zstd");
+    let mut out = Vec::with_capacity(raw.len() + 32);
+    for chunk in raw.chunks(CHUNK_BYTES) {
+        let frame = if use_zstd {
+            encode_clickhouse_zstd_frame(chunk)
+        } else {
+            encode_clickhouse_lz4_frame(chunk)
+        };
+        out.extend_from_slice(&frame);
+    }
     out
 }
 
@@ -7211,6 +7298,65 @@ pub(crate) fn ch_date_text_cell(v: &JsonValue, col_type: &str) -> Option<String>
     Some(format!("{y:04}-{m:02}-{d:02}"))
 }
 
+/// Format an integer epoch value stored in a custom-table `DateTime` / `DateTime64(p)` column
+/// into canonical UTC `YYYY-MM-DD HH:MM:SS[.frac]` text using the column's declared precision.
+/// Leaves direct `DateTime64(9)` columns as integer nanoseconds unless `allow_p9` is set.
+pub(crate) fn ch_datetime_text_cell(
+    v: &JsonValue,
+    ct: &crate::storage::custom_tables::CustomColType,
+) -> Option<String> {
+    ch_datetime_text_cell_inner(v, ct, false)
+}
+
+pub(crate) fn ch_datetime_text_cell_allow_p9(
+    v: &JsonValue,
+    ct: &crate::storage::custom_tables::CustomColType,
+) -> Option<String> {
+    ch_datetime_text_cell_inner(v, ct, true)
+}
+
+fn ch_datetime_text_cell_inner(
+    v: &JsonValue,
+    ct: &crate::storage::custom_tables::CustomColType,
+    allow_p9: bool,
+) -> Option<String> {
+    use crate::storage::custom_tables::{CtTemporalKind, CustomColType};
+    let JsonValue::Int(i) = v else {
+        return None;
+    };
+    let mut base = ct;
+    while let CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) = base {
+        base = inner;
+    }
+    let prec = match base {
+        CustomColType::DateTime(_) => 0u8,
+        CustomColType::DateTime64(p) | CustomColType::DateTime64Tz(p, _)
+            if *p < 9 || allow_p9 =>
+        {
+            (*p).min(9)
+        }
+        _ => return None,
+    };
+    let ns = CtTemporalKind::DateTimePrec(prec).i64_to_ns_signed(*i)?;
+    let unix_secs = ns.div_euclid(1_000_000_000);
+    let rem_ns = ns.rem_euclid(1_000_000_000);
+    let (y, m, d) = ch_civil_from_days(unix_secs.div_euclid(86_400));
+    let sod = unix_secs.rem_euclid(86_400);
+    let hh = sod / 3600;
+    let mm = (sod % 3600) / 60;
+    let ss = sod % 60;
+    if rem_ns == 0 || prec == 0 {
+        Some(format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}"))
+    } else {
+        let frac = format!("{rem_ns:09}");
+        let width = usize::from(prec).clamp(1, 9);
+        Some(format!(
+            "{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}.{}",
+            &frac[..width]
+        ))
+    }
+}
+
 /// `prefix` (ASCII case-insensitive, ending in `(`) ... `)` around `s`: the text between them.
 fn strip_ascii_ci_wrapper<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     let head = s.get(..prefix.len())?;
@@ -7328,7 +7474,7 @@ fn parse_iso8601_to_ns(s: &str) -> Option<i64> {
         let doy = (153 * mp + 2) / 5 + day - 1;
         let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
         let days = era * 146_097 + doe - 719_468;
-        return Some(days.saturating_mul(86_400_000_000_000));
+        return i64::try_from((days as i128) * 86_400_000_000_000).ok();
     }
     if t.len() < 19 || !t.as_bytes()[..19].is_ascii() {
         return None;
@@ -7370,8 +7516,9 @@ fn parse_iso8601_to_ns(s: &str) -> Option<i64> {
     let doy = (153 * mp + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
-    let secs = days * 86_400 + hour * 3600 + min * 60 + sec;
-    Some(secs.saturating_mul(1_000_000_000).saturating_add(frac_ns))
+    let secs = (days as i128) * 86_400 + (hour * 3600 + min * 60 + sec) as i128;
+    let total_ns = secs.checked_mul(1_000_000_000)?.checked_add(frac_ns as i128)?;
+    i64::try_from(total_ns).ok()
 }
 
 fn format_uuid_bytes(b: &[u8; 16]) -> String {
@@ -7890,15 +8037,15 @@ fn split_ch_array_elements(inner: &str) -> std::result::Result<Vec<(String, bool
 fn format_clickhouse_param_value(
     raw: &str,
     ch_type: &str,
-    inside_parens: bool,
+    array_ctx: crate::server::routes::ArrayParamContext,
 ) -> std::result::Result<String, String> {
-    format_clickhouse_param_value_depth(raw, ch_type, inside_parens, false, 0)
+    format_clickhouse_param_value_depth(raw, ch_type, array_ctx, false, 0)
 }
 
 fn format_clickhouse_param_value_depth(
     raw: &str,
     ch_type: &str,
-    inside_parens: bool,
+    array_ctx: crate::server::routes::ArrayParamContext,
     already_unquoted: bool,
     depth: usize,
 ) -> std::result::Result<String, String> {
@@ -7924,7 +8071,7 @@ fn format_clickhouse_param_value_depth(
         return format_clickhouse_param_value_depth(
             raw,
             inner,
-            inside_parens,
+            array_ctx,
             already_unquoted,
             depth + 1,
         );
@@ -7937,7 +8084,7 @@ fn format_clickhouse_param_value_depth(
         return format_clickhouse_param_value_depth(
             raw,
             inner,
-            inside_parens,
+            array_ctx,
             already_unquoted,
             depth + 1,
         );
@@ -7973,7 +8120,7 @@ fn format_clickhouse_param_value_depth(
                     out.push(format_clickhouse_param_value_depth(
                         &s,
                         inner,
-                        false,
+                        crate::server::routes::ArrayParamContext::ArrayLiteral,
                         unq,
                         depth + 1,
                     )?);
@@ -7987,7 +8134,7 @@ fn format_clickhouse_param_value_depth(
                     out.push(format_clickhouse_param_value_depth(
                         &elem,
                         inner,
-                        false,
+                        crate::server::routes::ArrayParamContext::ArrayLiteral,
                         was_quoted,
                         depth + 1,
                     )?);
@@ -8003,7 +8150,7 @@ fn format_clickhouse_param_value_depth(
                 out.push(format_clickhouse_param_value_depth(
                     &elem,
                     inner,
-                    false,
+                    crate::server::routes::ArrayParamContext::ArrayLiteral,
                     was_quoted,
                     depth + 1,
                 )?);
@@ -8011,10 +8158,10 @@ fn format_clickhouse_param_value_depth(
             out
         };
         let body = elems.join(", ");
-        return Ok(if inside_parens {
-            body
-        } else {
-            format!("({body})")
+        return Ok(match array_ctx {
+            crate::server::routes::ArrayParamContext::InListParens => body,
+            crate::server::routes::ArrayParamContext::InListTuple => format!("({body})"),
+            crate::server::routes::ArrayParamContext::ArrayLiteral => format!("[{body}]"),
         });
     }
 
@@ -8101,7 +8248,11 @@ const MAX_EXPANDED_SQL_BYTES: usize = 16 * 1024 * 1024;
 fn json_value_approx_bytes(v: &JsonValue) -> usize {
     const BASE: usize = std::mem::size_of::<JsonValue>();
     match v {
-        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::Float(_) => BASE,
+        JsonValue::Null
+        | JsonValue::Bool(_)
+        | JsonValue::Int(_)
+        | JsonValue::UInt(_)
+        | JsonValue::Float(_) => BASE,
         JsonValue::String(s) => BASE.saturating_add(s.len()),
         JsonValue::Array(arr) => arr
             .iter()
@@ -8238,9 +8389,9 @@ pub fn substitute_clickhouse_params(
                         let raw = params
                             .get(pname)
                             .ok_or_else(|| format!("Query parameter '{pname}' was not set"))?;
-                        let prev_is_lparen = out.trim_end().ends_with('(');
-                        let formatted =
-                            format_clickhouse_param_value(raw, ch_type, prev_is_lparen)?;
+                        let array_ctx =
+                            crate::server::routes::detect_array_param_context(&out, &sql[k + 1..]);
+                        let formatted = format_clickhouse_param_value(raw, ch_type, array_ctx)?;
                         push_ch_sql_bounded(&mut out, &formatted)?;
                         i = k + 1;
                         continue;

@@ -2,15 +2,16 @@
 //! Aligns with OpenTelemetry GenAI, MCP, and OpenInference semantic conventions.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::codec::json::{self, JsonValue};
 use crate::codec::varint;
 use crate::error::{DbError, Result};
 pub use crate::model::ids::{
-    is_internal_raw_id_attr, ATTR_RAW_PARENT_SPAN_ID, ATTR_RAW_SPAN_ID, ATTR_RAW_TRACE_ID,
-    ATTR_RLS_TENANT_SCOPE,
+    is_hidden_span_attr, is_internal_raw_id_attr, ATTR_PARTIAL_MASK, ATTR_RAW_PARENT_SPAN_ID,
+    ATTR_RAW_SPAN_ID, ATTR_RAW_TRACE_ID, ATTR_RLS_TENANT_SCOPE, ATTR_WAN_TENANT_PROVENANCE,
+    ATTR_WRITE_EPOCH,
 };
 use crate::model::ids::{Hash256, SpanId, TraceId};
 
@@ -137,6 +138,563 @@ pub fn lww_winner_replaces(
     incoming_rank: usize,
 ) -> bool {
     (incoming_ver, incoming_del, incoming_rank) > (existing_ver, existing_del, existing_rank)
+}
+
+#[inline]
+pub fn lww_winner_replaces_u128(
+    existing_ver: u64,
+    existing_del: bool,
+    existing_rank: u128,
+    incoming_ver: u64,
+    incoming_del: bool,
+    incoming_rank: u128,
+) -> bool {
+    (incoming_ver, incoming_del, incoming_rank) > (existing_ver, existing_del, existing_rank)
+}
+
+/// Versioned, deterministic per-field presence bitmask and attribute-clear set for partial span
+/// updates.
+///
+/// Each bit in `present` records whether the corresponding mutable [`Span`] field was explicitly
+/// supplied in the write payload (whether set to a value or explicitly cleared to `0`/`0.0`/`""`/
+/// `null`/`[]`), distinguishing explicit clears from omitted fields. Merging is strictly
+/// associative across arbitrary compaction/replication groupings:
+/// `(v3 ⊕ v2) ⊕ v1 == v3 ⊕ (v2 ⊕ v1)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartialSpanMask {
+    pub present: u64,
+    pub clear_all_attrs: bool,
+    pub cleared_attrs: BTreeSet<String>,
+}
+
+impl PartialSpanMask {
+    pub const SCHEMA_VERSION: i64 = 1;
+
+    pub const BIT_PARENT_SPAN_ID: u64 = 1 << 0;
+    pub const BIT_SESSION_ID: u64 = 1 << 1;
+    pub const BIT_CONVERSATION_ID: u64 = 1 << 2;
+    pub const BIT_USER_ID: u64 = 1 << 3;
+    pub const BIT_AGENT_NAME: u64 = 1 << 4;
+    pub const BIT_AGENT_VERSION: u64 = 1 << 5;
+    pub const BIT_GENERATION_ID: u64 = 1 << 6;
+    pub const BIT_ROLLOUT_GROUP_ID: u64 = 1 << 7;
+    pub const BIT_EMBODIMENT_ID: u64 = 1 << 8;
+    pub const BIT_NAME: u64 = 1 << 9;
+    pub const BIT_OPERATION_NAME: u64 = 1 << 10;
+    pub const BIT_KIND: u64 = 1 << 11;
+    pub const BIT_PROVIDER: u64 = 1 << 12;
+    pub const BIT_MODEL: u64 = 1 << 13;
+    pub const BIT_START_NS: u64 = 1 << 14;
+    pub const BIT_END_NS: u64 = 1 << 15;
+    pub const BIT_STATUS: u64 = 1 << 16;
+    pub const BIT_STATUS_MESSAGE: u64 = 1 << 17;
+    pub const BIT_FINISH_REASON: u64 = 1 << 18;
+    pub const BIT_INPUT_TOKENS: u64 = 1 << 19;
+    pub const BIT_OUTPUT_TOKENS: u64 = 1 << 20;
+    pub const BIT_CACHE_READ_TOKENS: u64 = 1 << 21;
+    pub const BIT_CACHE_WRITE_TOKENS: u64 = 1 << 22;
+    pub const BIT_REASONING_TOKENS: u64 = 1 << 23;
+    pub const BIT_COST_USD: u64 = 1 << 24;
+    pub const BIT_STEP_INDEX: u64 = 1 << 25;
+    pub const BIT_TOOL_NAME: u64 = 1 << 26;
+    pub const BIT_TOOL_ARGS: u64 = 1 << 27;
+    pub const BIT_TOOL_RESULT: u64 = 1 << 28;
+    pub const BIT_MCP_METHOD: u64 = 1 << 29;
+    pub const BIT_MCP_RESOURCE_URI: u64 = 1 << 30;
+    pub const BIT_INPUT: u64 = 1 << 31;
+    pub const BIT_OUTPUT_TEXT: u64 = 1 << 32;
+    pub const BIT_EXPERIMENT_ID: u64 = 1 << 33;
+    pub const BIT_DATASET_ITEM_ID: u64 = 1 << 34;
+    pub const BIT_FORKED_FROM_TRACE: u64 = 1 << 35;
+    pub const BIT_FORKED_FROM_STEP: u64 = 1 << 36;
+    pub const BIT_EMBEDDING: u64 = 1 << 37;
+    pub const BIT_TAGS: u64 = 1 << 38;
+    pub const BIT_EVENTS: u64 = 1 << 39;
+    pub const ALL_FIELD_BITS: u64 = (1u64 << 40) - 1;
+
+    /// Full wholesale mask: every field present and all older attributes replaced.
+    #[inline]
+    pub fn full() -> Self {
+        Self {
+            present: Self::ALL_FIELD_BITS,
+            clear_all_attrs: true,
+            cleared_attrs: BTreeSet::new(),
+        }
+    }
+
+    /// Returns `true` when every field bit is set and `clear_all_attrs` is enabled, so no older
+    /// version can contribute any field or attribute.
+    #[inline]
+    pub fn is_complete(&self) -> bool {
+        (self.present & Self::ALL_FIELD_BITS) == Self::ALL_FIELD_BITS && self.clear_all_attrs
+    }
+
+    #[inline]
+    pub fn has(&self, bit: u64) -> bool {
+        (self.present & bit) != 0
+    }
+
+    /// Canonical, deterministic JSON string encoding (`BTreeMap` + sorted `BTreeSet` array,
+    /// immune to comma-splitting and hash-seed ordering).
+    pub fn encode(&self) -> String {
+        let mut obj = BTreeMap::new();
+        obj.insert("v".into(), JsonValue::Int(Self::SCHEMA_VERSION));
+        obj.insert(
+            "m".into(),
+            JsonValue::Int((self.present & Self::ALL_FIELD_BITS) as i64),
+        );
+        if self.clear_all_attrs {
+            obj.insert("a".into(), JsonValue::Int(1));
+        } else if !self.cleared_attrs.is_empty() {
+            obj.insert(
+                "c".into(),
+                JsonValue::Array(
+                    self.cleared_attrs
+                        .iter()
+                        .map(|k| JsonValue::String(k.clone()))
+                        .collect(),
+                ),
+            );
+        }
+        JsonValue::Object(obj).to_canonical_string()
+    }
+
+    /// Decode a canonical `ATTR_PARTIAL_MASK` string.
+    pub fn decode(raw: &str) -> Option<Self> {
+        let parsed = json::parse(raw).ok()?;
+        let obj = parsed.as_object()?;
+        let ver = obj.get("v").and_then(|x| x.as_i64())?;
+        if ver != Self::SCHEMA_VERSION {
+            return None;
+        }
+        let present = obj.get("m").and_then(|x| x.as_u64())? & Self::ALL_FIELD_BITS;
+        let clear_all_attrs = obj
+            .get("a")
+            .is_some_and(|x| x.as_i64() == Some(1) || x.as_bool() == Some(true));
+        let mut cleared_attrs = BTreeSet::new();
+        if !clear_all_attrs
+            && let Some(arr) = obj.get("c").and_then(|x| x.as_array())
+        {
+            for item in arr {
+                if let Some(k) = item.as_str()
+                    && !k.is_empty()
+                {
+                    cleared_attrs.insert(k.to_string());
+                }
+            }
+        }
+        Some(Self {
+            present,
+            clear_all_attrs,
+            cleared_attrs,
+        })
+    }
+
+    /// Derive a [`PartialSpanMask`] from the raw client JSON object before any field defaults or
+    /// fast-path key removals occur.
+    pub fn from_json_object(v: &JsonValue) -> Option<Self> {
+        let obj = v.as_object()?;
+        Some(Self::from_json_map(obj))
+    }
+
+    /// Zero-clone counterpart of [`Self::from_json_object`] operating directly on a JSON map.
+    pub fn from_json_map(obj: &BTreeMap<String, JsonValue>) -> Self {
+        let has_any = |keys: &[&str]| keys.iter().any(|k| obj.contains_key(*k));
+        let mut present = 0u64;
+
+        if has_any(&["parent_span_id", "parent_id"]) {
+            present |= Self::BIT_PARENT_SPAN_ID;
+        }
+        if has_any(&["session_id", "trace_session_id"]) {
+            present |= Self::BIT_SESSION_ID;
+        }
+        if has_any(&["conversation_id"]) {
+            present |= Self::BIT_CONVERSATION_ID;
+        }
+        if has_any(&["user_id", "end_user_id"]) {
+            present |= Self::BIT_USER_ID;
+        }
+        if has_any(&["agent_name", "service_name"]) {
+            present |= Self::BIT_AGENT_NAME;
+        }
+        if has_any(&["agent_version"]) {
+            present |= Self::BIT_AGENT_VERSION;
+        }
+        if has_any(&["generation_id"]) {
+            present |= Self::BIT_GENERATION_ID;
+        }
+        if has_any(&["rollout_group_id"]) {
+            present |= Self::BIT_ROLLOUT_GROUP_ID;
+        }
+        if has_any(&["embodiment_id"]) {
+            present |= Self::BIT_EMBODIMENT_ID;
+        }
+        if has_any(&["name"]) {
+            present |= Self::BIT_NAME;
+        }
+        if has_any(&["operation_name"]) {
+            present |= Self::BIT_OPERATION_NAME;
+        }
+        if has_any(&["kind", "observation_type", "type"]) {
+            present |= Self::BIT_KIND;
+        }
+        if has_any(&["provider", "llm_provider"]) {
+            present |= Self::BIT_PROVIDER;
+        }
+        if has_any(&["model", "model_name"]) {
+            present |= Self::BIT_MODEL;
+        }
+        // Treat `start_ns: 0` (unset sentinel) or `start_ns: null` as omitted unless another
+        // start timestamp alias carries a concrete value.
+        let has_explicit_start = ["start_ns", "start_time", "start_time_unix_nano", "timestamp"]
+            .iter()
+            .any(|&k| match obj.get(k) {
+                None | Some(JsonValue::Null) => false,
+                Some(val) if k == "start_ns" && val.as_u64() == Some(0) => false,
+                Some(_) => true,
+            });
+        if has_explicit_start {
+            present |= Self::BIT_START_NS;
+        }
+        let has_explicit_end = [
+            "end_ns",
+            "end_time",
+            "end_time_unix_nano",
+            "latency_ms",
+            "duration_ms",
+        ]
+        .iter()
+        .any(|&k| obj.get(k).is_some_and(|val| !matches!(val, JsonValue::Null)));
+        if has_explicit_end {
+            present |= Self::BIT_END_NS;
+        }
+        if has_any(&["status", "status_code"]) {
+            present |= Self::BIT_STATUS;
+        }
+        if has_any(&["status_message"]) {
+            present |= Self::BIT_STATUS_MESSAGE;
+        }
+        if has_any(&["finish_reason"]) {
+            present |= Self::BIT_FINISH_REASON;
+        }
+        if has_any(&["input_tokens", "prompt_tokens"]) {
+            present |= Self::BIT_INPUT_TOKENS;
+        }
+        if has_any(&["output_tokens", "completion_tokens"]) {
+            present |= Self::BIT_OUTPUT_TOKENS;
+        }
+        if has_any(&["cache_read_tokens"]) {
+            present |= Self::BIT_CACHE_READ_TOKENS;
+        }
+        if has_any(&["cache_write_tokens"]) {
+            present |= Self::BIT_CACHE_WRITE_TOKENS;
+        }
+        if has_any(&["reasoning_tokens"]) {
+            present |= Self::BIT_REASONING_TOKENS;
+        }
+        if has_any(&["cost_usd", "cost", "total_cost"]) {
+            present |= Self::BIT_COST_USD;
+        }
+        if has_any(&["step_index"]) {
+            present |= Self::BIT_STEP_INDEX;
+        }
+        if has_any(&["tool_name"]) {
+            present |= Self::BIT_TOOL_NAME;
+        }
+        if has_any(&["tool_args"]) {
+            present |= Self::BIT_TOOL_ARGS;
+        }
+        if has_any(&["tool_result"]) {
+            present |= Self::BIT_TOOL_RESULT;
+        }
+        if has_any(&["mcp_method"]) {
+            present |= Self::BIT_MCP_METHOD;
+        }
+        if has_any(&["mcp_resource_uri"]) {
+            present |= Self::BIT_MCP_RESOURCE_URI;
+        }
+        if has_any(&["input", "input_text", "input_messages"]) {
+            present |= Self::BIT_INPUT;
+        }
+        if has_any(&["output_text", "output"]) {
+            present |= Self::BIT_OUTPUT_TEXT;
+        }
+        if has_any(&["experiment_id"]) {
+            present |= Self::BIT_EXPERIMENT_ID;
+        }
+        if has_any(&["dataset_item_id"]) {
+            present |= Self::BIT_DATASET_ITEM_ID;
+        }
+        if has_any(&["forked_from_trace"]) {
+            present |= Self::BIT_FORKED_FROM_TRACE;
+        }
+        if has_any(&["forked_from_step"]) {
+            present |= Self::BIT_FORKED_FROM_STEP;
+        }
+        if has_any(&["embedding"]) {
+            present |= Self::BIT_EMBEDDING;
+        }
+        if has_any(&["tags"]) {
+            present |= Self::BIT_TAGS;
+        }
+        if has_any(&["events"]) {
+            present |= Self::BIT_EVENTS;
+        }
+
+        let mut clear_all_attrs = false;
+        let mut cleared_attrs = BTreeSet::new();
+        let is_attr_control_key = |k: &str| {
+            is_internal_raw_id_attr(k)
+                || matches!(
+                    k,
+                    "_version" | "_peerdb_version" | "is_deleted" | "_peerdb_is_deleted"
+                )
+        };
+
+        // Explicit `attributes: {}` or `attributes: null` (and likewise `metadata: {}` / `null`)
+        // signals an explicit clear of all older user attributes.
+        for container_key in ["attributes", "metadata"] {
+            if let Some(val) = obj.get(container_key) {
+                match val {
+                    JsonValue::Null => clear_all_attrs = true,
+                    JsonValue::Object(map) => {
+                        if map.is_empty() {
+                            clear_all_attrs = true;
+                        } else {
+                            for (k, av) in map {
+                                if matches!(av, JsonValue::Null) && !is_attr_control_key(k) {
+                                    cleared_attrs.insert(k.clone());
+                                }
+                            }
+                        }
+                    }
+                    JsonValue::String(s) if container_key == "metadata" => {
+                        if let Ok(JsonValue::Object(map)) = json::parse(s) {
+                            if map.is_empty() {
+                                clear_all_attrs = true;
+                            } else {
+                                for (k, av) in map {
+                                    if matches!(av, JsonValue::Null) && !is_attr_control_key(&k) {
+                                        cleared_attrs.insert(k);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for container_key in [
+            "attrs_string",
+            "attrs_number",
+            "attrs_bool",
+            "resource_attrs",
+            "attributes_extra",
+        ] {
+            if let Some(JsonValue::Object(map)) = obj.get(container_key) {
+                for (k, av) in map {
+                    if matches!(av, JsonValue::Null) && !is_attr_control_key(k) {
+                        cleared_attrs.insert(k.clone());
+                    }
+                }
+            }
+        }
+        for (src_key, dst_key) in [
+            ("project_id", "project_id"),
+            ("tracer_project_id", "project_id"),
+            ("tenant_id", "tenant_id"),
+            ("org_id", "org_id"),
+            ("organization_id", "org_id"),
+            ("workspace_id", "workspace_id"),
+            ("customer_id", "customer_id"),
+            ("service_name", "service_name"),
+            ("environment", "environment"),
+            ("prompt_name", "prompt_name"),
+            ("prompt_version", "prompt_version"),
+            ("prompt_version_id", "prompt_version"),
+            ("trace_name", "trace_name"),
+            ("ttft_ms", "ttft_ms"),
+            ("guardrail_triggered", "guardrail_triggered"),
+            ("guardrail_policy", "guardrail_policy"),
+            ("cache_hit", "cache_hit"),
+            ("fallback_used", "fallback_used"),
+        ] {
+            if matches!(obj.get(src_key), Some(JsonValue::Null)) {
+                cleared_attrs.insert(dst_key.to_string());
+            }
+        }
+        if clear_all_attrs {
+            cleared_attrs.clear();
+        }
+        Self {
+            present,
+            clear_all_attrs,
+            cleared_attrs,
+        }
+    }
+}
+
+/// Deterministic, version-ordered, associative LWW + partial-span merger for one [`SpanLwwKey`].
+///
+/// Fast path: when a key has only one version, or when the winning version is a delete tombstone
+/// or a full/wholesale span (no incomplete [`PartialSpanMask`]), zero older spans are retained.
+/// When the winning span is a live partial update, older candidate rows are retained and folded
+/// in strictly descending `(version, is_deleted, rank)` order upon [`Self::finalize`], stopping
+/// at the first delete tombstone barrier or once the merged mask becomes complete.
+#[derive(Debug, Clone)]
+pub struct SpanLwwMerger {
+    best: (u64, bool, u128, u64, Span),
+    older: Vec<(u64, bool, u128, u64, Span)>,
+    next_seq: u64,
+}
+
+impl SpanLwwMerger {
+    #[inline]
+    pub fn new(ver: u64, deleted: bool, rank: u128, span: Span) -> Self {
+        Self {
+            best: (ver, deleted, rank, 0, span),
+            older: Vec::new(),
+            next_seq: 1,
+        }
+    }
+
+    #[inline]
+    pub fn best_ver(&self) -> u64 {
+        self.best.0
+    }
+
+    #[inline]
+    pub fn best_deleted(&self) -> bool {
+        self.best.1
+    }
+
+    #[inline]
+    pub fn best_rank(&self) -> u128 {
+        self.best.2
+    }
+
+    #[inline]
+    pub fn best_span(&self) -> &Span {
+        &self.best.4
+    }
+
+    /// Returns `true` when the current winning span is live and still has an incomplete partial
+    /// mask (so older versions may still backfill omitted fields).
+    #[inline]
+    pub fn needs_older_backfill(&self) -> bool {
+        !self.best.1 && self.best.4.has_incomplete_partial_mask()
+    }
+
+    /// Push another candidate row for the same [`SpanLwwKey`] in arbitrary scan order.
+    /// Returns `true` if this row became the new highest-precedence winner.
+    pub fn push(&mut self, ver: u64, deleted: bool, rank: u128, span: Span) -> bool {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        let replaces = (ver, deleted, rank, seq)
+            > (self.best.0, self.best.1, self.best.2, self.best.3);
+        if replaces {
+            let new_needs_backfill = !deleted && span.has_incomplete_partial_mask();
+            let prev = std::mem::replace(&mut self.best, (ver, deleted, rank, seq, span));
+            if new_needs_backfill {
+                self.older.push(prev);
+            } else {
+                self.older.clear();
+            }
+            true
+        } else {
+            if !self.best.1 && self.best.4.has_incomplete_partial_mask() {
+                self.older.push((ver, deleted, rank, seq, span));
+            }
+            false
+        }
+    }
+
+    /// Like [`Self::push`], appending Merkle-DAG hashes of any immediately discarded rows to
+    /// `superseded_refs`. Pair with [`Self::finalize_with_superseded_refs`] for exact Merkle GC.
+    pub fn push_tracking_refs(
+        &mut self,
+        ver: u64,
+        deleted: bool,
+        rank: u128,
+        span: Span,
+        superseded_refs: &mut Vec<Hash256>,
+    ) -> bool {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        let replaces = (ver, deleted, rank, seq)
+            > (self.best.0, self.best.1, self.best.2, self.best.3);
+        if replaces {
+            let new_needs_backfill = !deleted && span.has_incomplete_partial_mask();
+            let prev = std::mem::replace(&mut self.best, (ver, deleted, rank, seq, span));
+            if new_needs_backfill {
+                self.older.push(prev);
+            } else {
+                superseded_refs.extend(crate::storage::merkle_dag::span_merkle_refs(&prev.4));
+                for (_, _, _, _, old_sp) in self.older.drain(..) {
+                    superseded_refs.extend(crate::storage::merkle_dag::span_merkle_refs(&old_sp));
+                }
+            }
+            true
+        } else {
+            if !self.best.1 && self.best.4.has_incomplete_partial_mask() {
+                self.older.push((ver, deleted, rank, seq, span));
+            } else {
+                superseded_refs.extend(crate::storage::merkle_dag::span_merkle_refs(&span));
+            }
+            false
+        }
+    }
+
+    /// Finalize into `(winning_version, winning_deleted, winning_rank, merged_span)` with
+    /// strictly version-DESC partial-field resolution independent of input scan order.
+    pub fn finalize(mut self) -> (u64, bool, u128, Span) {
+        if self.best.1 || self.older.is_empty() || !self.best.4.has_incomplete_partial_mask() {
+            return (self.best.0, self.best.1, self.best.2, self.best.4);
+        }
+        self.older.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| b.3.cmp(&a.3))
+        });
+        for (_, del, _, _, older_sp) in &self.older {
+            if *del {
+                // Tombstone barrier: never resurrect fields from versions at or before a delete.
+                break;
+            }
+            self.best.4.merge_partial_from(older_sp);
+            if !self.best.4.has_incomplete_partial_mask() {
+                break;
+            }
+        }
+        (self.best.0, self.best.1, self.best.2, self.best.4)
+    }
+
+    /// Like [`Self::finalize`], also returning all Merkle-DAG hashes referenced by any input row
+    /// that are NO LONGER referenced by the finalized live span (or all input hashes if deleted).
+    pub fn finalize_with_superseded_refs(
+        self,
+        extra_refs: &mut Vec<Hash256>,
+    ) -> (u64, bool, u128, Span) {
+        let mut all_input_refs = crate::storage::merkle_dag::span_merkle_refs(&self.best.4);
+        for (_, _, _, _, sp) in &self.older {
+            all_input_refs.extend(crate::storage::merkle_dag::span_merkle_refs(sp));
+        }
+        let had_older = !self.older.is_empty();
+        let res = self.finalize();
+        if res.1 {
+            extra_refs.extend(all_input_refs);
+        } else if had_older && !all_input_refs.is_empty() {
+            let kept = crate::storage::merkle_dag::span_merkle_refs(&res.3);
+            for h in all_input_refs {
+                if !kept.contains(&h) {
+                    extra_refs.push(h);
+                }
+            }
+        }
+        res
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -502,6 +1060,214 @@ const INLINE_MESSAGES: &[u8; 4] = b"MSG1";
 // Older readers ignore suffixes after the last MSG1 message. Append a sparse
 // parts table only when necessary, leaving every flat row byte-identical.
 const INLINE_PARTS: &[u8; 4] = b"PRT1";
+// Optional trailing 4-byte provenance markers appended after `embedding` (and any `MSG1`/`PRT1`
+// suffix) for every live span written at apply level >= 2 (or standalone):
+// - `CAE1`: auto-priceable span with omitted incoming `0.0` filled by `auto_cost_estimation`
+//   (`CostProvenance::AutoEstimated`).
+// - `CEV2`: explicit non-zero `cost_usd` supplied by caller, or a non-auto-priceable live span
+//   (`CostProvenance::ExplicitLevel2`).
+// - `COM2`: auto-priceable span with omitted incoming `0.0` kept as `0.0`
+//   (`CostProvenance::OmittedLevel2`).
+// Pre-level-2 / level-1 rows and tombstones (`CostProvenance::Legacy`) write NO trailer, staying
+// byte-identical to earlier builds; earlier decoders ignore trailing suffixes.
+const COST_AUTO_MARKER: &[u8; 4] = b"CAE1";
+const COST_EXPLICIT_L2_MARKER: &[u8; 4] = b"CEV2";
+const COST_OMITTED_L2_MARKER: &[u8; 4] = b"COM2";
+
+/// Internal provenance of [`Span::cost_usd`] used for deterministic replicated equal-`_version`
+/// comparisons at apply level 2 and above. Never exposed in public JSON/SQL responses or accepted
+/// from untrusted input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CostProvenance {
+    /// Pre-level-2 / legacy row (written by earlier builds, at apply level 1, or on a tombstone):
+    /// no binary trailer is written.
+    #[default]
+    Legacy,
+    /// Auto-priceable live span written at apply level >= 2 (or standalone) whose omitted (`0.0`)
+    /// incoming cost was filled by `auto_cost_estimation` (`CAE1` trailer).
+    AutoEstimated,
+    /// Live span written at apply level >= 2 (or standalone) whose cost is replica-independent
+    /// (either an explicit non-zero `cost_usd` supplied by the caller or a non-auto-priceable
+    /// live span, `CEV2` trailer).
+    ExplicitLevel2,
+    /// Auto-priceable live span written at apply level >= 2 (or standalone) whose omitted (`0.0`)
+    /// incoming cost remained `0.0` (`COM2` trailer).
+    OmittedLevel2,
+}
+
+impl CostProvenance {
+    /// Encode as 2-bit MV `SeenSpanRecord` flags value (bits 2..=3; `0` = Legacy).
+    #[inline]
+    pub const fn to_mv_flags_bits(self) -> u8 {
+        match self {
+            Self::Legacy => 0,
+            Self::AutoEstimated => 4,
+            Self::ExplicitLevel2 => 8,
+            Self::OmittedLevel2 => 12,
+        }
+    }
+
+    /// Decode from MV `SeenSpanRecord` flags byte (bits 2..=3).
+    #[inline]
+    pub const fn from_mv_flags(flags: u8) -> Self {
+        match (flags >> 2) & 0x3 {
+            1 => Self::AutoEstimated,
+            2 => Self::ExplicitLevel2,
+            3 => Self::OmittedLevel2,
+            _ => Self::Legacy,
+        }
+    }
+
+    /// Encode as `RollupSeenRecord` non-`None` contribution tag (`1..=4`, all decoded as `Some`
+    /// by older builds).
+    #[inline]
+    pub const fn to_rollup_tag(self) -> u8 {
+        match self {
+            Self::Legacy => 1,
+            Self::AutoEstimated => 2,
+            Self::ExplicitLevel2 => 3,
+            Self::OmittedLevel2 => 4,
+        }
+    }
+
+    /// Decode from `RollupSeenRecord` contribution tag (`1..=4`).
+    #[inline]
+    pub const fn from_rollup_tag(tag: u8) -> Self {
+        match tag {
+            2 => Self::AutoEstimated,
+            3 => Self::ExplicitLevel2,
+            4 => Self::OmittedLevel2,
+            _ => Self::Legacy,
+        }
+    }
+}
+
+/// Returns `true` when `span` is a live span eligible for `auto_cost_estimation` (non-empty
+/// `model` and at least one non-zero token counter).
+#[inline]
+pub fn span_is_auto_priceable(span: &Span) -> bool {
+    !span.model.is_empty()
+        && !span.is_lww_deleted()
+        && (span.input_tokens > 0
+            || span.output_tokens > 0
+            || span.cache_read_tokens > 0
+            || span.cache_write_tokens > 0
+            || span.reasoning_tokens > 0)
+}
+
+#[inline]
+fn f64_cost_bit_equal(a: f64, b: f64) -> bool {
+    (a == 0.0 && b == 0.0) || a.to_bits() == b.to_bits()
+}
+
+/// Returns `true` when `span` is auto-priceable and `span.cost_usd` matches either of the pure
+/// deterministic pre-level-2 auto-estimated prices (`estimate_cost_usd_v1` for level-1 entries or
+/// `estimate_cost_usd_v1120` for rows written by `v1.12.0`).
+pub fn span_cost_matches_pre_level2_estimate(span: &Span) -> bool {
+    if !span_is_auto_priceable(span) || span.cost_usd == 0.0 {
+        return false;
+    }
+    let v1 = crate::model::pricing::estimate_cost_usd_v1(
+        &span.model,
+        span.input_tokens,
+        span.output_tokens,
+        span.cache_read_tokens,
+        span.cache_write_tokens,
+        span.reasoning_tokens,
+    );
+    if v1 > 0.0 && f64_cost_bit_equal(span.cost_usd, v1) {
+        return true;
+    }
+    let v1120 = crate::model::pricing::estimate_cost_usd_v1120(
+        &span.model,
+        span.input_tokens,
+        span.output_tokens,
+        span.cache_read_tokens,
+        span.cache_write_tokens,
+        span.reasoning_tokens,
+    );
+    v1120 > 0.0 && f64_cost_bit_equal(span.cost_usd, v1120)
+}
+
+/// Deterministic 64-bit fingerprint of a span's pricing-relevant inputs (`model` and all token
+/// counters). Persisted on level-2 omitted-cost MV/rollup seen records (`AutoEstimated` and
+/// `OmittedLevel2`) so identical WAL replays and stateless-S3 Append retries remain strict no-ops
+/// while equal-`_version` token-count or model rewrites with omitted cost retract identically
+/// across `auto_on` and `auto_off` replicas.
+pub fn span_pricing_inputs_hash(span: &Span) -> u64 {
+    let mut buf = Vec::with_capacity(4 + span.model.len() + 40);
+    buf.extend_from_slice(&(span.model.len() as u32).to_le_bytes());
+    buf.extend_from_slice(span.model.as_bytes());
+    buf.extend_from_slice(&span.input_tokens.to_le_bytes());
+    buf.extend_from_slice(&span.output_tokens.to_le_bytes());
+    buf.extend_from_slice(&span.cache_read_tokens.to_le_bytes());
+    buf.extend_from_slice(&span.cache_write_tokens.to_le_bytes());
+    buf.extend_from_slice(&span.reasoning_tokens.to_le_bytes());
+    let out = crate::crypto::blake3::hash(&buf);
+    u64::from_le_bytes(out[..8].try_into().unwrap())
+}
+
+/// Returns `Some(span_pricing_inputs_hash(span))` for post-level-2 omitted auto-priceable spans
+/// (`AutoEstimated` / `OmittedLevel2`), and `None` otherwise (keeping level-1 and explicit seen
+/// records at zero extra bytes).
+#[inline]
+pub fn span_omitted_pricing_hash(span: &Span) -> Option<u64> {
+    matches!(
+        span.cost_provenance,
+        CostProvenance::AutoEstimated | CostProvenance::OmittedLevel2
+    )
+    .then(|| span_pricing_inputs_hash(span))
+}
+
+/// Returns `true` when `existing` is a live span whose stored `cost_usd` depends on node-local
+/// `auto_cost_estimation` (post-level-2 `AutoEstimated`/`OmittedLevel2`, or a pre-level-2
+/// `Legacy` auto-priceable row whose cost is `0.0` or matches `estimate_cost_usd_v1` /
+/// `estimate_cost_usd_v1120`). Evaluates identically on `auto_on` and `auto_off` replicas.
+pub fn span_existing_cost_is_replica_dependent(existing: &Span) -> bool {
+    if existing.is_lww_deleted() {
+        return false;
+    }
+    match existing.cost_provenance {
+        CostProvenance::AutoEstimated | CostProvenance::OmittedLevel2 => true,
+        CostProvenance::ExplicitLevel2 => false,
+        CostProvenance::Legacy => {
+            span_is_auto_priceable(existing)
+                && (existing.cost_usd == 0.0 || span_cost_matches_pre_level2_estimate(existing))
+        }
+    }
+}
+
+/// Returns `true` when an equal-`_version` MV/rollup update with matching preview still requires
+/// checking whether the view reads `cost_usd` so replicas with different `auto_cost_estimation`
+/// settings reach identical `has_retraction` and HLL rollup outcomes on both unfiltered views
+/// (including threshold/conditional aggregates such as `countIfState(cost_usd > 5.0)`, token-count
+/// rewrites, and non-auto-priceable rewrites) and `cost_usd`-filtered views, while keeping
+/// identical WAL replays and stateless-S3 Append retries of omitted-cost spans strict no-ops.
+///
+/// At apply level 2, every live span receives a non-`Legacy` provenance (`AutoEstimated`,
+/// `OmittedLevel2`, or `ExplicitLevel2` — including non-auto-priceable spans):
+/// - `(ExplicitLevel2, ExplicitLevel2)` and direct unit-level `(Legacy, Legacy)` return `false`.
+/// - `(AutoEstimated, AutoEstimated)` and `(OmittedLevel2, OmittedLevel2)` return `false` when
+///   `prev_input_hash == Some(incoming_input_hash)` (identical replay/retry or rewrite of fields
+///   unreferenced by the view and pricing table) and `true` when pricing inputs or cost-filtered
+///   view-referenced inputs changed.
+/// - Every other provenance transition returns `true`.
+pub fn view_cost_provenance_needs_independence_check(
+    prev: CostProvenance,
+    prev_input_hash: Option<u64>,
+    incoming_provenance: CostProvenance,
+    incoming_input_hash: u64,
+) -> bool {
+    match (prev, incoming_provenance) {
+        (CostProvenance::ExplicitLevel2, CostProvenance::ExplicitLevel2)
+        | (CostProvenance::Legacy, CostProvenance::Legacy) => false,
+        (CostProvenance::AutoEstimated, CostProvenance::AutoEstimated)
+        | (CostProvenance::OmittedLevel2, CostProvenance::OmittedLevel2) => {
+            prev_input_hash != Some(incoming_input_hash)
+        }
+        _ => true,
+    }
+}
 
 fn write_inline_messages(messages: &[ChatMessage], out: &mut Vec<u8>) {
     out.extend_from_slice(INLINE_MESSAGES);
@@ -530,14 +1296,14 @@ fn write_inline_messages(messages: &[ChatMessage], out: &mut Vec<u8>) {
         for (index, msg) in messages.iter().enumerate() {
             if let Some(parts) = &msg.parts {
                 varint::encode_u64(index as u64, out);
-                write_str(&JsonValue::Array(parts.to_vec()).to_canonical_string(), out);
+                write_str(&JsonValue::Array(parts.to_vec()).to_tagged_internal_string(), out);
             }
         }
     }
 }
 
-fn read_inline_messages(data: &[u8]) -> Result<Vec<ChatMessage>> {
-    let mut pos = INLINE_MESSAGES.len();
+fn read_inline_messages(data: &[u8], out_pos: &mut usize) -> Result<Vec<ChatMessage>> {
+    let mut pos = *out_pos + INLINE_MESSAGES.len();
     let count = varint::decode_u64(data, &mut pos)?;
     // At least two string lengths, a flags byte and a tool count per message.
     if count > ((data.len() - pos) / 4) as u64 {
@@ -575,12 +1341,13 @@ fn read_inline_messages(data: &[u8]) -> Result<Vec<ChatMessage>> {
             if index >= count || messages[index as usize].parts.is_some() {
                 return Err(DbError::Codec("invalid inline parts index".into()));
             }
-            let JsonValue::Array(parts) = json::parse(&read_str(data, &mut pos)?)? else {
+            let JsonValue::Array(parts) = json::parse_tagged_internal(&read_str(data, &mut pos)?)? else {
                 return Err(DbError::Codec("invalid inline parts array".into()));
             };
             messages[index as usize].parts = Some(Arc::from(parts));
         }
     }
+    *out_pos = pos;
     Ok(messages)
 }
 
@@ -595,14 +1362,22 @@ impl SpanEvent {
     pub fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
         m.insert("name".into(), JsonValue::String(self.name.clone()));
-        m.insert("timestamp_ns".into(), JsonValue::Int(self.timestamp_ns as i64));
+        let ts_val = if self.timestamp_ns <= i64::MAX as u64 {
+            JsonValue::Int(self.timestamp_ns as i64)
+        } else {
+            JsonValue::String(self.timestamp_ns.to_string())
+        };
+        m.insert("timestamp_ns".into(), ts_val);
         m.insert("attributes".into(), JsonValue::Object(self.attributes.clone()));
         JsonValue::Object(m)
     }
 
     pub fn from_json(v: &JsonValue) -> Option<Self> {
         let name = v.get("name").and_then(|x| x.as_str())?.to_string();
-        let timestamp_ns = v.get("timestamp_ns").and_then(|x| x.as_u64()).unwrap_or(0);
+        let timestamp_ns = v
+            .get("timestamp_ns")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0);
         let attributes = v
             .get("attributes")
             .and_then(|x| x.as_object())
@@ -613,6 +1388,42 @@ impl SpanEvent {
             timestamp_ns,
             attributes,
         })
+    }
+
+    pub(crate) fn from_json_checked(v: &JsonValue, enforce_i64_max: bool) -> Result<Option<Self>> {
+        if !enforce_i64_max {
+            return Ok(Self::from_json(v));
+        }
+        let Some(name) = v.get("name").and_then(|x| x.as_str()).map(str::to_string) else {
+            return Ok(None);
+        };
+        let mut timestamp_ns: u64 = 0;
+        let mut chosen = false;
+        for field in ["timestamp_ns", "time_unix_nano", "timeUnixNano"] {
+            let Some(raw) = v.get(field) else { continue };
+            if matches!(raw, JsonValue::Null) {
+                continue;
+            }
+            let ts = parse_raw_ns_or_timestamp_bounded(raw, true).ok_or_else(|| {
+                DbError::InvalidArgument(format!(
+                    "invalid event {field}: expected timestamp in signed 64-bit nanosecond range (0..=i64::MAX)"
+                ))
+            })?;
+            if !chosen {
+                timestamp_ns = ts;
+                chosen = true;
+            }
+        }
+        let attributes = v
+            .get("attributes")
+            .and_then(|x| x.as_object())
+            .cloned()
+            .unwrap_or_default();
+        Ok(Some(Self {
+            name,
+            timestamp_ns,
+            attributes,
+        }))
     }
 }
 
@@ -646,6 +1457,17 @@ pub struct Span {
     pub cache_write_tokens: u64,
     pub reasoning_tokens: u64,
     pub cost_usd: f64,
+    /// Internal provenance of `cost_usd` for deterministic replicated equal-`_version` semantics
+    /// at apply level >= 2. Never exposed in public JSON/SQL responses or accepted from untrusted
+    /// input; persisted via optional 4-byte trailers (`CAE1`/`CEV2`/`COM2`) in [`Self::encode_bin`].
+    pub cost_provenance: CostProvenance,
+    /// Transient in-memory hint (never serialized or accepted from external input) set by
+    /// `TrajectDb` during level-2 equal-version replacement/tombstoning of a stored live row whose
+    /// cost depended on node-local `auto_cost_estimation` (e.g. a pre-level-2 `Legacy` omitted row
+    /// that was filtered out of a `WHERE cost_usd ...` view on an `auto_off` replica while present
+    /// on an `auto_on` replica).
+    #[doc(hidden)]
+    pub replaced_eqver_ambiguous_cost: bool,
     pub step_index: u32,
     pub tool_name: String,
     pub mcp_method: String,
@@ -713,6 +1535,8 @@ impl Default for Span {
             cache_write_tokens: 0,
             reasoning_tokens: 0,
             cost_usd: 0.0,
+            cost_provenance: CostProvenance::Legacy,
+            replaced_eqver_ambiguous_cost: false,
             step_index: 0,
             tool_name: String::new(),
             mcp_method: String::new(),
@@ -972,6 +1796,26 @@ impl Span {
             .filter(|s| !s.is_empty())
     }
 
+    /// Stamp the monotonic table clear epoch active when this span was committed.
+    #[inline]
+    pub fn stamp_write_epoch(&mut self, epoch: u64) {
+        if epoch == 0 {
+            self.attributes.remove(ATTR_WRITE_EPOCH);
+        } else {
+            self.attributes
+                .insert(ATTR_WRITE_EPOCH.to_string(), JsonValue::Int(epoch as i64));
+        }
+    }
+
+    /// Return the server-stamped write epoch recorded at commit time (0 if absent).
+    #[inline]
+    pub fn write_epoch(&self) -> u64 {
+        self.attributes
+            .get(ATTR_WRITE_EPOCH)
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0)
+    }
+
     /// Bare metadata used by legacy rows and project-facing APIs. An integer
     /// identifier is formatted in decimal without passing through a float.
     pub fn tenant_scope(&self) -> String {
@@ -1217,10 +2061,11 @@ impl Span {
         for t in &self.tags {
             write_str(t, &mut out);
         }
-        let attrs_json = JsonValue::Object(self.attributes.clone()).to_canonical_string();
+        let attrs_json = JsonValue::Object(self.attributes.clone()).to_tagged_internal_string();
         write_str(&attrs_json, &mut out);
         let events_json =
-            JsonValue::Array(self.events.iter().map(|e| e.to_json()).collect()).to_canonical_string();
+            JsonValue::Array(self.events.iter().map(|e| e.to_json()).collect())
+                .to_tagged_internal_string();
         write_str(&events_json, &mut out);
         match &self.embedding {
             Some(emb) => {
@@ -1236,7 +2081,43 @@ impl Span {
         if !self.input_messages.is_empty() {
             write_inline_messages(&self.input_messages, &mut out);
         }
+        match self.cost_provenance {
+            CostProvenance::Legacy => {}
+            CostProvenance::AutoEstimated => out.extend_from_slice(COST_AUTO_MARKER),
+            CostProvenance::ExplicitLevel2 => out.extend_from_slice(COST_EXPLICIT_L2_MARKER),
+            CostProvenance::OmittedLevel2 => out.extend_from_slice(COST_OMITTED_L2_MARKER),
+        }
         out
+    }
+
+    /// Replace every non-finite IEEE-754 float (`NaN`, `+inf`, `-inf`) in JSON-serialized span
+    /// fields (attributes, events, and message parts) with `JsonValue::Null`. Leaves binary
+    /// `f64` columns such as `cost_usd` untouched so level-1 apply preserves exact `dev`/v1.12.0
+    /// behavior (including skipping auto-cost estimation when `cost_usd` is `NaN`, and keeping
+    /// `dev`'s existing snapshot behavior where a canonical level-1 snapshot turns `NaN`
+    /// `cost_usd` into `0.0`). Used during level-1 Multi-Raft apply before `non_finite_float_v1`
+    /// activates so JSON-serialized span fields agree identically across replicas, WAL replay,
+    /// segment flushes, and canonical level-1 snapshots.
+    pub fn canonicalize_non_finite_floats(&mut self) {
+        for v in self.attributes.values_mut() {
+            v.canonicalize_non_finite_in_place();
+        }
+        for ev in &mut self.events {
+            for v in ev.attributes.values_mut() {
+                v.canonicalize_non_finite_in_place();
+            }
+        }
+        for msg in &mut self.input_messages {
+            if let Some(ref mut parts) = msg.parts
+                && parts.iter().any(JsonValue::needs_internal_encoding)
+            {
+                let mut cloned: Vec<JsonValue> = parts.iter().cloned().collect();
+                for p in &mut cloned {
+                    p.canonicalize_non_finite_in_place();
+                }
+                *parts = std::sync::Arc::from(cloned);
+            }
+        }
     }
 
     pub fn decode_bin(data: &[u8]) -> Result<Self> {
@@ -1323,7 +2204,7 @@ impl Span {
         let attributes = if attrs_str.is_empty() || attrs_str == "{}" {
             BTreeMap::new()
         } else {
-            json::parse(&attrs_str)?
+            json::parse_tagged_internal(&attrs_str)?
                 .as_object()
                 .cloned()
                 .unwrap_or_default()
@@ -1332,7 +2213,7 @@ impl Span {
         let events = if events_str.is_empty() || events_str == "[]" {
             Vec::new()
         } else {
-            json::parse(&events_str)?
+            json::parse_tagged_internal(&events_str)?
                 .as_array()
                 .map(|a| a.iter().filter_map(SpanEvent::from_json).collect())
                 .unwrap_or_default()
@@ -1350,6 +2231,21 @@ impl Span {
             Some(v)
         } else {
             None
+        };
+
+        let input_messages = if data[pos..].starts_with(INLINE_MESSAGES) {
+            read_inline_messages(data, &mut pos)?
+        } else {
+            Vec::new()
+        };
+        let cost_provenance = if data[pos..].starts_with(COST_AUTO_MARKER) {
+            CostProvenance::AutoEstimated
+        } else if data[pos..].starts_with(COST_EXPLICIT_L2_MARKER) {
+            CostProvenance::ExplicitLevel2
+        } else if data[pos..].starts_with(COST_OMITTED_L2_MARKER) {
+            CostProvenance::OmittedLevel2
+        } else {
+            CostProvenance::Legacy
         };
 
         Ok(Self {
@@ -1380,6 +2276,8 @@ impl Span {
             cache_write_tokens,
             reasoning_tokens,
             cost_usd,
+            cost_provenance,
+            replaced_eqver_ambiguous_cost: false,
             step_index,
             tool_name,
             mcp_method,
@@ -1389,11 +2287,7 @@ impl Span {
             output_blob_ref,
             tool_args_ref,
             tool_result_ref,
-            input_messages: if data[pos..].starts_with(INLINE_MESSAGES) {
-                read_inline_messages(&data[pos..])?
-            } else {
-                Vec::new()
-            },
+            input_messages,
             output_text: String::new(),
             tool_args: String::new(),
             tool_result: String::new(),
@@ -1505,12 +2399,12 @@ impl Span {
             );
         }
         if !self.attributes.is_empty() {
-            let has_internal = self.attributes.keys().any(|k| is_internal_raw_id_attr(k));
+            let has_internal = self.attributes.keys().any(|k| is_hidden_span_attr(k));
             if has_internal {
                 let public_attrs: BTreeMap<String, JsonValue> = self
                     .attributes
                     .iter()
-                    .filter(|(k, _)| !is_internal_raw_id_attr(k))
+                    .filter(|(k, _)| !is_hidden_span_attr(k))
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
                 if !public_attrs.is_empty() {
@@ -1592,28 +2486,90 @@ impl Span {
     }
 
     /// Serialize for trusted internal replication hops (Multi-Raft, WAL follower, shard rebalance
-    /// export/import, geo-replication), preserving the server-stamped [`ATTR_RLS_TENANT_SCOPE`]
-    /// and any in-memory [`Self::rls_alert_tenant_override`] that [`Self::to_json`] intentionally
-    /// hides from public API responses.
+    /// export/import, geo-replication), preserving server-stamped [`ATTR_RLS_TENANT_SCOPE`],
+    /// [`ATTR_PARTIAL_MASK`], any stored [`ATTR_WRITE_EPOCH`] attribute verbatim (independent of
+    /// the current thread's apply-level state, so level-1 user-supplied values survive snapshot
+    /// transfer and rebalance intact), verbatim [`ATTR_WAN_TENANT_PROVENANCE`], and any in-memory
+    /// [`Self::rls_alert_tenant_override`] while [`Self::to_json`] continues hiding internal span
+    /// attributes from public API responses.
     pub fn to_internal_json(&self) -> JsonValue {
         let mut val = self.to_json();
+        let rls_scope = self.rls_tenant_scope().map(str::to_string);
+        let write_epoch_val = self.attributes.get(ATTR_WRITE_EPOCH).cloned();
+        let partial_mask = self
+            .attributes
+            .get(ATTR_PARTIAL_MASK)
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let wan_prov = self.attributes.get(ATTR_WAN_TENANT_PROVENANCE).cloned();
         if let JsonValue::Object(ref mut m) = val {
-            if let Some(rls_scope) = self.rls_tenant_scope() {
-                match m.get_mut("attributes") {
-                    Some(JsonValue::Object(attrs)) => {
-                        attrs.insert(
-                            ATTR_RLS_TENANT_SCOPE.into(),
-                            JsonValue::String(rls_scope.to_string()),
-                        );
-                    }
+            if self.start_ns > i64::MAX as u64 {
+                m.insert("start_ns".into(), JsonValue::String(self.start_ns.to_string()));
+            }
+            if self.end_ns > i64::MAX as u64 {
+                m.insert("end_ns".into(), JsonValue::String(self.end_ns.to_string()));
+            }
+            if !self.events.is_empty()
+                && self.events.iter().any(|e| e.timestamp_ns > i64::MAX as u64)
+            {
+                let evs = self
+                    .events
+                    .iter()
+                    .map(|e| {
+                        let mut em = BTreeMap::new();
+                        em.insert("name".into(), JsonValue::String(e.name.clone()));
+                        if e.timestamp_ns > i64::MAX as u64 {
+                            em.insert(
+                                "timestamp_ns".into(),
+                                JsonValue::String(e.timestamp_ns.to_string()),
+                            );
+                        } else {
+                            em.insert("timestamp_ns".into(), JsonValue::Int(e.timestamp_ns as i64));
+                        }
+                        em.insert("attributes".into(), JsonValue::Object(e.attributes.clone()));
+                        JsonValue::Object(em)
+                    })
+                    .collect();
+                m.insert("events".into(), JsonValue::Array(evs));
+            }
+            if rls_scope.is_some()
+                || write_epoch_val.is_some()
+                || partial_mask.is_some()
+                || wan_prov.is_some()
+            {
+                let attrs = match m.get_mut("attributes") {
+                    Some(JsonValue::Object(attrs)) => attrs,
                     _ => {
-                        let mut attrs = BTreeMap::new();
-                        attrs.insert(
-                            ATTR_RLS_TENANT_SCOPE.into(),
-                            JsonValue::String(rls_scope.to_string()),
-                        );
-                        m.insert("attributes".into(), JsonValue::Object(attrs));
+                        m.insert("attributes".into(), JsonValue::Object(BTreeMap::new()));
+                        match m.get_mut("attributes") {
+                            Some(JsonValue::Object(attrs)) => attrs,
+                            _ => unreachable!(),
+                        }
                     }
+                };
+                if let Some(scope) = rls_scope {
+                    attrs.insert(ATTR_RLS_TENANT_SCOPE.into(), JsonValue::String(scope));
+                }
+                if let Some(epoch_val) = write_epoch_val {
+                    attrs.insert(ATTR_WRITE_EPOCH.into(), epoch_val);
+                }
+                if let Some(mask) = partial_mask {
+                    attrs.insert(ATTR_PARTIAL_MASK.into(), JsonValue::String(mask));
+                }
+                if let Some(prov) = wan_prov {
+                    attrs.insert(ATTR_WAN_TENANT_PROVENANCE.into(), prov);
+                }
+            }
+            match self.cost_provenance {
+                CostProvenance::Legacy => {}
+                CostProvenance::AutoEstimated => {
+                    m.insert("_tdb_cost_auto".into(), JsonValue::Bool(true));
+                }
+                CostProvenance::ExplicitLevel2 => {
+                    m.insert("_tdb_cost_prov".into(), JsonValue::String("explicit_l2".into()));
+                }
+                CostProvenance::OmittedLevel2 => {
+                    m.insert("_tdb_cost_prov".into(), JsonValue::String("omitted_l2".into()));
                 }
             }
             self.insert_rls_alert_tenant_override_json(m);
@@ -1622,8 +2578,14 @@ impl Span {
     }
 
     /// Deserialize a span from a trusted internal replication hop, preserving server-stamped
-    /// [`ATTR_RLS_TENANT_SCOPE`] and any [`Self::rls_alert_tenant_override`] while public
-    /// [`Self::from_json`] continues to strip or ignore them.
+    /// [`ATTR_RLS_TENANT_SCOPE`], [`ATTR_PARTIAL_MASK`] (present OR absent!), any stored
+    /// [`ATTR_WRITE_EPOCH`] value verbatim (independent of the current thread's apply-level
+    /// state), verbatim [`ATTR_WAN_TENANT_PROVENANCE`] (including any non-string, empty, or
+    /// padded value emitted by a pre-upgrade peer during mixed-version level-1 apply), internal
+    /// cost provenance metadata, and any [`Self::rls_alert_tenant_override`] while skipping
+    /// untrusted-ingress timestamp upper-bound checks so legacy committed spans always replay
+    /// identically across versions (and public [`Self::from_json`] continues to strip or ignore
+    /// them).
     pub fn from_internal_json(v: &JsonValue) -> Result<Self> {
         let rls_stamp = v
             .get("attributes")
@@ -1632,17 +2594,360 @@ impl Span {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let write_epoch_val = v
+            .get("attributes")
+            .and_then(|a| a.get(ATTR_WRITE_EPOCH))
+            .cloned();
+        let partial_mask = v
+            .get("attributes")
+            .and_then(|a| a.get(ATTR_PARTIAL_MASK))
+            .and_then(|x| x.as_str())
+            .map(str::to_string);
+        let wan_prov = v
+            .get("attributes")
+            .and_then(|a| a.get(ATTR_WAN_TENANT_PROVENANCE))
+            .cloned();
+        let cost_provenance = match v.get("_tdb_cost_prov").and_then(|x| x.as_str()) {
+            Some("explicit_l2") => CostProvenance::ExplicitLevel2,
+            Some("omitted_l2") => CostProvenance::OmittedLevel2,
+            Some("auto") => CostProvenance::AutoEstimated,
+            _ if v
+                .get("_tdb_cost_auto")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false) =>
+            {
+                CostProvenance::AutoEstimated
+            }
+            _ => CostProvenance::Legacy,
+        };
         let alert_override = Self::parse_rls_alert_tenant_override_json(v);
-        let mut sp = Self::from_json(v)?;
+        let mut sp = Self::from_json_inner(v, None, None, None, false)?;
         if let Some(stamp) = rls_stamp {
             sp.stamp_rls_tenant_scope(&stamp);
         }
+        if let Some(epoch_val) = write_epoch_val {
+            sp.attributes.insert(ATTR_WRITE_EPOCH.into(), epoch_val);
+        }
+        if let Some(mask) = partial_mask {
+            sp.attributes
+                .insert(ATTR_PARTIAL_MASK.into(), JsonValue::String(mask));
+        } else {
+            sp.attributes.remove(ATTR_PARTIAL_MASK);
+        }
+        if let Some(prov) = wan_prov {
+            sp.attributes
+                .insert(ATTR_WAN_TENANT_PROVENANCE.into(), prov);
+        }
+        sp.cost_provenance = cost_provenance;
         sp.rls_alert_tenant_override = alert_override;
         Ok(sp)
     }
 
+    /// Decode this span's explicit [`PartialSpanMask`], if present.
+    #[inline]
+    pub fn partial_mask(&self) -> Option<PartialSpanMask> {
+        self.attributes
+            .get(ATTR_PARTIAL_MASK)
+            .and_then(|v| v.as_str())
+            .and_then(PartialSpanMask::decode)
+    }
+
+    /// Returns `true` when this span carries an explicit [`PartialSpanMask`] with at least one
+    /// omitted field or without `clear_all_attrs` set.
+    #[inline]
+    pub fn has_incomplete_partial_mask(&self) -> bool {
+        self.partial_mask().is_some_and(|m| !m.is_complete())
+    }
+
+    /// Stamp or remove [`ATTR_PARTIAL_MASK`] on `self` based on `mask`.
+    pub fn set_partial_mask(&mut self, mask: Option<&PartialSpanMask>) {
+        match mask {
+            Some(m) if !m.is_complete() => {
+                self.attributes
+                    .insert(ATTR_PARTIAL_MASK.into(), JsonValue::String(m.encode()));
+            }
+            _ => {
+                self.attributes.remove(ATTR_PARTIAL_MASK);
+            }
+        }
+    }
+
+    /// Merge omitted fields and attributes from `older` into `self` using explicit presence masks.
+    ///
+    /// - If `self` has NO [`ATTR_PARTIAL_MASK`] (e.g. a legacy wholesale span or struct literal),
+    ///   this is a strict NO-OP (wholesale replacement preserved for backward compatibility).
+    /// - If `self` HAS a [`PartialSpanMask`], ONLY fields whose presence bit is `0` inherit from
+    ///   `older` (if `older`'s mask has that bit set, or `older` is a full span without a mask).
+    ///   Explicit zeros (`0`, `0.0`), empty strings (`""`), `null`s, `SpanKind::Custom`, and
+    ///   `SpanStatus::Unset` have their presence bit set to `1` and are NEVER overwritten!
+    /// - Merged masks record `self.present | older.present`, `self.clear_all || older.clear_all`,
+    ///   and `self.cleared ∪ (older.cleared \ keys(self.attrs))`, making repeated merges strictly
+    ///   associative across partial compaction and arbitrary scan groupings.
+    pub fn merge_partial_from(&mut self, older: &Span) {
+        let Some(mut cur_mask) = self.partial_mask() else {
+            return;
+        };
+        if cur_mask.is_complete() {
+            self.attributes.remove(ATTR_PARTIAL_MASK);
+            return;
+        }
+        let old_mask = older.partial_mask().unwrap_or_else(PartialSpanMask::full);
+
+        macro_rules! inherit_field {
+            ($bit:expr, $field:ident) => {
+                if !cur_mask.has($bit) && old_mask.has($bit) {
+                    self.$field = older.$field.clone();
+                    cur_mask.present |= $bit;
+                }
+            };
+        }
+
+        if !cur_mask.has(PartialSpanMask::BIT_PARENT_SPAN_ID)
+            && old_mask.has(PartialSpanMask::BIT_PARENT_SPAN_ID)
+        {
+            self.parent_span_id = older.parent_span_id;
+            if let Some(raw_pid) = older.attributes.get(ATTR_RAW_PARENT_SPAN_ID) {
+                self.attributes
+                    .insert(ATTR_RAW_PARENT_SPAN_ID.into(), raw_pid.clone());
+            } else {
+                self.attributes.remove(ATTR_RAW_PARENT_SPAN_ID);
+            }
+            cur_mask.present |= PartialSpanMask::BIT_PARENT_SPAN_ID;
+        }
+        inherit_field!(PartialSpanMask::BIT_SESSION_ID, session_id);
+        inherit_field!(PartialSpanMask::BIT_CONVERSATION_ID, conversation_id);
+        inherit_field!(PartialSpanMask::BIT_USER_ID, user_id);
+        inherit_field!(PartialSpanMask::BIT_AGENT_NAME, agent_name);
+        inherit_field!(PartialSpanMask::BIT_AGENT_VERSION, agent_version);
+        inherit_field!(PartialSpanMask::BIT_GENERATION_ID, generation_id);
+        inherit_field!(PartialSpanMask::BIT_ROLLOUT_GROUP_ID, rollout_group_id);
+        inherit_field!(PartialSpanMask::BIT_EMBODIMENT_ID, embodiment_id);
+        inherit_field!(PartialSpanMask::BIT_NAME, name);
+        inherit_field!(PartialSpanMask::BIT_OPERATION_NAME, operation_name);
+        if !cur_mask.has(PartialSpanMask::BIT_KIND) && old_mask.has(PartialSpanMask::BIT_KIND) {
+            self.kind = older.kind;
+            cur_mask.present |= PartialSpanMask::BIT_KIND;
+        }
+        inherit_field!(PartialSpanMask::BIT_PROVIDER, provider);
+        inherit_field!(PartialSpanMask::BIT_MODEL, model);
+
+        if !cur_mask.has(PartialSpanMask::BIT_START_NS)
+            && old_mask.has(PartialSpanMask::BIT_START_NS)
+        {
+            self.start_ns = older.start_ns;
+            cur_mask.present |= PartialSpanMask::BIT_START_NS;
+        }
+        if !cur_mask.has(PartialSpanMask::BIT_END_NS) && old_mask.has(PartialSpanMask::BIT_END_NS) {
+            self.end_ns = older.end_ns;
+            cur_mask.present |= PartialSpanMask::BIT_END_NS;
+        }
+        if cur_mask.has(PartialSpanMask::BIT_START_NS) && cur_mask.has(PartialSpanMask::BIT_END_NS)
+        {
+            if self.end_ns < self.start_ns {
+                self.end_ns = self.start_ns;
+            }
+        } else if cur_mask.has(PartialSpanMask::BIT_END_NS) {
+            // `start_ns` is still omitted (synthetic fallback); keep `start_ns == end_ns` without
+            // setting `BIT_START_NS` so an older span can backfill the real `start_ns`.
+            self.start_ns = self.end_ns;
+        } else if cur_mask.has(PartialSpanMask::BIT_START_NS) {
+            // `end_ns` is still omitted; keep `end_ns == start_ns` without setting `BIT_END_NS`.
+            self.end_ns = self.start_ns;
+        }
+
+        if !cur_mask.has(PartialSpanMask::BIT_STATUS) && old_mask.has(PartialSpanMask::BIT_STATUS) {
+            self.status = older.status;
+            cur_mask.present |= PartialSpanMask::BIT_STATUS;
+        }
+        inherit_field!(PartialSpanMask::BIT_STATUS_MESSAGE, status_message);
+        inherit_field!(PartialSpanMask::BIT_FINISH_REASON, finish_reason);
+
+        if !cur_mask.has(PartialSpanMask::BIT_INPUT_TOKENS)
+            && old_mask.has(PartialSpanMask::BIT_INPUT_TOKENS)
+        {
+            self.input_tokens = older.input_tokens;
+            cur_mask.present |= PartialSpanMask::BIT_INPUT_TOKENS;
+        }
+        if !cur_mask.has(PartialSpanMask::BIT_OUTPUT_TOKENS)
+            && old_mask.has(PartialSpanMask::BIT_OUTPUT_TOKENS)
+        {
+            self.output_tokens = older.output_tokens;
+            cur_mask.present |= PartialSpanMask::BIT_OUTPUT_TOKENS;
+        }
+        if !cur_mask.has(PartialSpanMask::BIT_CACHE_READ_TOKENS)
+            && old_mask.has(PartialSpanMask::BIT_CACHE_READ_TOKENS)
+        {
+            self.cache_read_tokens = older.cache_read_tokens;
+            cur_mask.present |= PartialSpanMask::BIT_CACHE_READ_TOKENS;
+        }
+        if !cur_mask.has(PartialSpanMask::BIT_CACHE_WRITE_TOKENS)
+            && old_mask.has(PartialSpanMask::BIT_CACHE_WRITE_TOKENS)
+        {
+            self.cache_write_tokens = older.cache_write_tokens;
+            cur_mask.present |= PartialSpanMask::BIT_CACHE_WRITE_TOKENS;
+        }
+        if !cur_mask.has(PartialSpanMask::BIT_REASONING_TOKENS)
+            && old_mask.has(PartialSpanMask::BIT_REASONING_TOKENS)
+        {
+            self.reasoning_tokens = older.reasoning_tokens;
+            cur_mask.present |= PartialSpanMask::BIT_REASONING_TOKENS;
+        }
+        if !cur_mask.has(PartialSpanMask::BIT_COST_USD)
+            && old_mask.has(PartialSpanMask::BIT_COST_USD)
+        {
+            self.cost_usd = older.cost_usd;
+            cur_mask.present |= PartialSpanMask::BIT_COST_USD;
+        }
+        if !cur_mask.has(PartialSpanMask::BIT_STEP_INDEX)
+            && old_mask.has(PartialSpanMask::BIT_STEP_INDEX)
+        {
+            self.step_index = older.step_index;
+            cur_mask.present |= PartialSpanMask::BIT_STEP_INDEX;
+        }
+
+        inherit_field!(PartialSpanMask::BIT_TOOL_NAME, tool_name);
+        if !cur_mask.has(PartialSpanMask::BIT_TOOL_ARGS)
+            && old_mask.has(PartialSpanMask::BIT_TOOL_ARGS)
+        {
+            self.tool_args = older.tool_args.clone();
+            self.tool_args_ref = older.tool_args_ref;
+            if let Some(v) = older.attributes.get("tool_args") {
+                self.attributes
+                    .entry("tool_args".into())
+                    .or_insert_with(|| v.clone());
+            }
+            cur_mask.present |= PartialSpanMask::BIT_TOOL_ARGS;
+        }
+        if !cur_mask.has(PartialSpanMask::BIT_TOOL_RESULT)
+            && old_mask.has(PartialSpanMask::BIT_TOOL_RESULT)
+        {
+            self.tool_result = older.tool_result.clone();
+            self.tool_result_ref = older.tool_result_ref;
+            if let Some(v) = older.attributes.get("tool_result") {
+                self.attributes
+                    .entry("tool_result".into())
+                    .or_insert_with(|| v.clone());
+            }
+            cur_mask.present |= PartialSpanMask::BIT_TOOL_RESULT;
+        }
+        inherit_field!(PartialSpanMask::BIT_MCP_METHOD, mcp_method);
+        inherit_field!(PartialSpanMask::BIT_MCP_RESOURCE_URI, mcp_resource_uri);
+
+        if !cur_mask.has(PartialSpanMask::BIT_INPUT) && old_mask.has(PartialSpanMask::BIT_INPUT) {
+            self.context_dag_head = older.context_dag_head;
+            self.context_depth = older.context_depth;
+            self.input_messages = older.input_messages.clone();
+            if let Some(v) = older.attributes.get("input") {
+                self.attributes
+                    .entry("input".into())
+                    .or_insert_with(|| v.clone());
+            }
+            cur_mask.present |= PartialSpanMask::BIT_INPUT;
+        }
+        if !cur_mask.has(PartialSpanMask::BIT_OUTPUT_TEXT)
+            && old_mask.has(PartialSpanMask::BIT_OUTPUT_TEXT)
+        {
+            self.output_text = older.output_text.clone();
+            self.output_blob_ref = older.output_blob_ref;
+            if let Some(v) = older.attributes.get("output_text") {
+                self.attributes
+                    .entry("output_text".into())
+                    .or_insert_with(|| v.clone());
+            }
+            cur_mask.present |= PartialSpanMask::BIT_OUTPUT_TEXT;
+        }
+        inherit_field!(PartialSpanMask::BIT_EXPERIMENT_ID, experiment_id);
+        inherit_field!(PartialSpanMask::BIT_DATASET_ITEM_ID, dataset_item_id);
+        if !cur_mask.has(PartialSpanMask::BIT_FORKED_FROM_TRACE)
+            && old_mask.has(PartialSpanMask::BIT_FORKED_FROM_TRACE)
+        {
+            self.forked_from_trace = older.forked_from_trace;
+            cur_mask.present |= PartialSpanMask::BIT_FORKED_FROM_TRACE;
+        }
+        if !cur_mask.has(PartialSpanMask::BIT_FORKED_FROM_STEP)
+            && old_mask.has(PartialSpanMask::BIT_FORKED_FROM_STEP)
+        {
+            self.forked_from_step = older.forked_from_step;
+            cur_mask.present |= PartialSpanMask::BIT_FORKED_FROM_STEP;
+        }
+        inherit_field!(PartialSpanMask::BIT_EMBEDDING, embedding);
+        inherit_field!(PartialSpanMask::BIT_TAGS, tags);
+        inherit_field!(PartialSpanMask::BIT_EVENTS, events);
+
+        // Merge user attributes associatively while respecting explicit clears and clear-all.
+        let is_attr_control_key = |k: &str| {
+            is_internal_raw_id_attr(k)
+                || matches!(
+                    k,
+                    "_version"
+                        | "_peerdb_version"
+                        | "is_deleted"
+                        | "_peerdb_is_deleted"
+                        | "input"
+                        | "output_text"
+                        | "tool_args"
+                        | "tool_result"
+                )
+        };
+        if !cur_mask.clear_all_attrs {
+            for (k, v) in &older.attributes {
+                if is_attr_control_key(k) {
+                    continue;
+                }
+                if !self.attributes.contains_key(k) && !cur_mask.cleared_attrs.contains(k) {
+                    self.attributes.insert(k.clone(), v.clone());
+                }
+            }
+            if old_mask.clear_all_attrs {
+                cur_mask.clear_all_attrs = true;
+                cur_mask.cleared_attrs.clear();
+            } else {
+                for k in &old_mask.cleared_attrs {
+                    if !self.attributes.contains_key(k) {
+                        cur_mask.cleared_attrs.insert(k.clone());
+                    }
+                }
+            }
+        }
+
+        // Persist updated mask (or drop it once completely materialized).
+        self.set_partial_mask(Some(&cur_mask));
+    }
+
     #[allow(clippy::field_reassign_with_default)]
     pub fn from_json(v: &JsonValue) -> Result<Self> {
+        let enforce_i64_max_ts = !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_STRICT_SPAN_UINT64_TIMESTAMP,
+        );
+        Self::from_json_inner(v, None, None, None, enforce_i64_max_ts)
+    }
+
+    pub fn from_json_with_defaults(
+        v: &JsonValue,
+        default_trace_id: TraceId,
+        default_span_id: SpanId,
+        default_now_ns: u64,
+    ) -> Result<Self> {
+        let enforce_i64_max_ts = !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_STRICT_SPAN_UINT64_TIMESTAMP,
+        );
+        Self::from_json_inner(
+            v,
+            Some(default_trace_id),
+            Some(default_span_id),
+            Some(default_now_ns),
+            enforce_i64_max_ts,
+        )
+    }
+
+    #[allow(clippy::field_reassign_with_default)]
+    fn from_json_inner(
+        v: &JsonValue,
+        default_trace_id: Option<TraceId>,
+        default_span_id: Option<SpanId>,
+        default_now_ns: Option<u64>,
+        enforce_i64_max_ts: bool,
+    ) -> Result<Self> {
         let mut s = Span::default();
         let first_non_empty_str = |keys: &[&str]| -> Option<&str> {
             keys.iter()
@@ -1656,12 +2961,12 @@ impl Span {
         };
         let (trace_id, raw_trace_id) = match first_non_empty_str(&["trace_id"]) {
             Some(ts) => TraceId::parse_lossless(ts),
-            None => (TraceId::new_random(), None),
+            None => (default_trace_id.unwrap_or_else(TraceId::new_random), None),
         };
         s.trace_id = trace_id;
         let (span_id, raw_span_id) = match first_non_empty_str(&["span_id", "id"]) {
             Some(ss) => SpanId::parse_lossless(ss),
-            None => (SpanId::new_random(), None),
+            None => (default_span_id.unwrap_or_else(SpanId::new_random), None),
         };
         s.span_id = span_id;
         let mut raw_parent_span_id: Option<String> = None;
@@ -1718,18 +3023,32 @@ impl Span {
             s.model = x.to_string();
         }
         // Validate even lower-priority aliases before applying any defaults.
-        s.start_ns = parse_span_time(
+        let parsed_start_ns = parse_span_time(
             v,
             &["start_ns", "start_time", "start_time_unix_nano", "timestamp"],
-        )?
-        .unwrap_or_else(crate::model::ids::now_unix_nanos);
-        s.end_ns = parse_span_time(v, &["end_ns", "end_time", "end_time_unix_nano"])?
+            enforce_i64_max_ts,
+        )?;
+        let parsed_end_ns = parse_span_time(
+            v,
+            &["end_ns", "end_time", "end_time_unix_nano"],
+            enforce_i64_max_ts,
+        )?;
+        s.start_ns = parsed_start_ns
+            .or(parsed_end_ns)
+            .unwrap_or_else(|| default_now_ns.unwrap_or_else(crate::model::ids::now_unix_nanos));
+        s.end_ns = parsed_end_ns
             .or_else(|| {
                 first_non_null(&["latency_ms", "duration_ms"])
                     .and_then(|x| x.as_f64())
                     .map(|ms| s.start_ns.saturating_add((ms.max(0.0) * 1e6) as u64))
             })
             .unwrap_or(s.start_ns);
+        if enforce_i64_max_ts && s.end_ns > i64::MAX as u64 {
+            return Err(DbError::InvalidArgument(format!(
+                "invalid end_ns: span end timestamp {} exceeds maximum supported signed 64-bit nanosecond range (i64::MAX)",
+                s.end_ns
+            )));
+        }
         if let Some(st_val) = first_non_null(&["status", "status_code"]) {
             if let Some(x) = st_val.as_str() {
                 s.status = SpanStatus::from_str_loose(x);
@@ -1854,16 +3173,17 @@ impl Span {
             }
         }
         if let Some(obj) = v.get("attrs_number").and_then(|x| x.as_object()) {
+            let allow_nf = crate::cluster::apply_level::non_finite_float_semantics_enabled();
             for (k, val) in obj {
                 if !matches!(val, JsonValue::Null) && !s.attributes.contains_key(k) {
                     let nv = match val {
                         JsonValue::Int(i) => JsonValue::Int(*i),
-                        JsonValue::Float(f) if f.is_finite() => JsonValue::Float(*f),
+                        JsonValue::Float(f) if allow_nf || f.is_finite() => JsonValue::Float(*f),
                         JsonValue::String(st) => {
                             if let Ok(i) = st.trim().parse::<i64>() {
                                 JsonValue::Int(i)
                             } else if let Ok(f) = st.trim().parse::<f64>()
-                                && f.is_finite()
+                                && (allow_nf || f.is_finite())
                             {
                                 JsonValue::Float(f)
                             } else {
@@ -1886,12 +3206,9 @@ impl Span {
                 }
             }
         }
-        merge_object_or_json_str(&mut s.attributes, v.get("attributes_extra"), Some("attributes_extra"));
-        merge_object_or_json_str(&mut s.attributes, v.get("resource_attrs"), None);
-        merge_object_or_json_str(&mut s.attributes, v.get("metadata"), None);
-
-        // Promote FutureAGI / Langfuse / Multi-Tenant scope, prompt & gateway top-level JSON fields
-        // into canonical shredded attributes (zero breaking .tseg format change, full zonemap/RLS support!)
+        // Promote explicit top-level scope columns BEFORE merging nested `attributes_extra` /
+        // `resource_attrs` / `metadata` payloads so explicit top-level scope columns are not
+        // silently overridden by nested JSON strings or objects.
         for (src_key, dst_key) in [
             ("project_id", "project_id"),
             ("tracer_project_id", "project_id"),
@@ -1900,6 +3217,21 @@ impl Span {
             ("organization_id", "org_id"),
             ("workspace_id", "workspace_id"),
             ("customer_id", "customer_id"),
+        ] {
+            if let Some(val) = v.get(src_key)
+                && !matches!(val, JsonValue::Null)
+                && !s.attributes.contains_key(dst_key)
+            {
+                s.attributes.insert(dst_key.into(), val.clone());
+            }
+        }
+        merge_object_or_json_str(&mut s.attributes, v.get("attributes_extra"), Some("attributes_extra"));
+        merge_object_or_json_str(&mut s.attributes, v.get("resource_attrs"), None);
+        merge_object_or_json_str(&mut s.attributes, v.get("metadata"), None);
+
+        // Promote remaining top-level prompt, service & gateway JSON fields into canonical
+        // shredded attributes (zero breaking .tseg format change, full zonemap/RLS support).
+        for (src_key, dst_key) in [
             ("service_name", "service_name"),
             ("environment", "environment"),
             ("prompt_name", "prompt_name"),
@@ -1938,10 +3270,15 @@ impl Span {
             let deleted = lww_deleted_from_fields(native, peer);
             s.attributes.insert("is_deleted".into(), JsonValue::Bool(deleted));
         }
-        // Defense-in-depth anti-spoofing: strip any client-supplied internal `__trajectdb_raw_*`
-        // keys regardless of whether they came from `attributes`, `attrs_string`, `metadata`,
-        // `resource_attrs`, or `attributes_extra` before stamping authentic non-canonical raw IDs.
-        s.attributes.retain(|k, _| !is_internal_raw_id_attr(k));
+        // Defense-in-depth reserved-key enforcement: strip any client-supplied internal span attributes
+        // regardless of whether they came from `attributes`, `attrs_string`, `metadata`,
+        // `resource_attrs`, or `attributes_extra` before stamping authentic non-canonical raw IDs
+        // and the explicit partial-update presence mask.
+        s.attributes
+            .retain(|k, val| !is_hidden_span_attr(k) && !matches!(val, JsonValue::Null));
+        if let Some(mask) = PartialSpanMask::from_json_object(v) {
+            s.set_partial_mask(Some(&mask));
+        }
         // Store lossless original raw IDs ONLY when non-canonical (ZERO overhead for OTel hex!).
         if let Some(raw_tid) = raw_trace_id {
             s.attributes
@@ -1962,7 +3299,13 @@ impl Span {
             s.attributes.remove(ATTR_RAW_PARENT_SPAN_ID);
         }
         if let Some(arr) = v.get("events").and_then(|x| x.as_array()) {
-            s.events = arr.iter().filter_map(SpanEvent::from_json).collect();
+            let mut parsed_events = Vec::with_capacity(arr.len());
+            for ev in arr {
+                if let Some(parsed) = SpanEvent::from_json_checked(ev, enforce_i64_max_ts)? {
+                    parsed_events.push(parsed);
+                }
+            }
+            s.events = parsed_events;
         }
         Ok(s)
     }
@@ -1984,6 +3327,11 @@ impl Span {
             return Self::from_json(v);
         };
 
+        // Compute the explicit partial-update presence mask BEFORE moving non-null payload keys
+        // out of `map` so explicit clears like `"output": ""` or `"tool_args": ""` stay recorded
+        // with zero cloning of multi-MB payloads!
+        let precomputed_mask = PartialSpanMask::from_json_map(map);
+
         let moved_output = take_first_non_null(map, &["output_text", "output"]);
         let moved_tool_args = take_first_non_null(map, &["tool_args"]);
         let moved_tool_result = take_first_non_null(map, &["tool_result"]);
@@ -1995,6 +3343,7 @@ impl Span {
         };
 
         let mut s = Self::from_json(v)?;
+        s.set_partial_mask(Some(&precomputed_mask));
 
         if let Some(inp) = moved_input {
             let (raw_input_str, parsed_msgs) = match inp {
@@ -2094,7 +3443,59 @@ pub(crate) fn parse_optional_embedding(row: &JsonValue) -> Result<Option<Vec<f32
 }
 
 /// The first non-null alias wins, but a malformed value is always an ingest error.
-fn parse_span_time(row: &JsonValue, fields: &[&str]) -> Result<Option<u64>> {
+/// Return `true` when `v` does not carry an explicit start timestamp (`start_ns`, `start_time`,
+/// `start_time_unix_nano`, or `timestamp`), matching [`Span::from_json`]'s fallback to
+/// `now_unix_nanos()`.
+pub fn json_omits_span_start_time(v: &JsonValue) -> bool {
+    v.get("start_ns")
+        .is_none_or(|x| matches!(x, JsonValue::Null) || x.as_u64() == Some(0))
+        && v.get("start_time")
+            .is_none_or(|x| matches!(x, JsonValue::Null))
+        && v.get("start_time_unix_nano")
+            .is_none_or(|x| matches!(x, JsonValue::Null))
+        && v.get("timestamp")
+            .is_none_or(|x| matches!(x, JsonValue::Null))
+}
+
+/// Return `true` when `v` carries an explicit non-zero end timestamp (`end_ns`, `end_time`, or
+/// `end_time_unix_nano`).
+pub fn json_has_explicit_span_end_time(v: &JsonValue) -> bool {
+    v.get("end_ns")
+        .is_some_and(|x| !matches!(x, JsonValue::Null) && x.as_u64() != Some(0))
+        || v.get("end_time")
+            .is_some_and(|x| !matches!(x, JsonValue::Null))
+        || v.get("end_time_unix_nano")
+            .is_some_and(|x| !matches!(x, JsonValue::Null))
+}
+
+/// Normalize a `Span` parsed from `v` for pre-propose equal-version comparison when `v` omitted
+/// its start timestamp: sets `start_ns` to `0` and preserves either the relative duration
+/// (`latency_ms`/`duration_ms`) or an explicit future `end_ns` (clamped to `0` when
+/// `end_ns <= start_ns`, matching ingest clamping).
+pub fn normalize_omitted_start_for_lww_gate(v: &JsonValue, sp: &mut Span) {
+    if !json_omits_span_start_time(v) {
+        return;
+    }
+    let has_explicit_end = json_has_explicit_span_end_time(v);
+    let duration = sp.end_ns.saturating_sub(sp.start_ns);
+    let clamped_explicit_end = if sp.end_ns > sp.start_ns {
+        sp.end_ns
+    } else {
+        0
+    };
+    sp.start_ns = 0;
+    sp.end_ns = if has_explicit_end {
+        clamped_explicit_end
+    } else {
+        duration
+    };
+}
+
+fn parse_span_time(
+    row: &JsonValue,
+    fields: &[&str],
+    enforce_i64_max: bool,
+) -> Result<Option<u64>> {
     let mut chosen = None;
     for &field in fields {
         let Some(value) = row.get(field) else { continue };
@@ -2108,14 +3509,31 @@ fn parse_span_time(row: &JsonValue, fields: &[&str]) -> Result<Option<u64>> {
         }
         let ns = match field {
             "start_ns" | "end_ns" | "start_time_unix_nano" | "end_time_unix_nano" => {
-                parse_raw_ns_or_timestamp(value)
+                parse_raw_ns_or_timestamp_bounded(value, enforce_i64_max)
             }
-            _ => parse_timestamp_to_ns(value),
+            _ => {
+                if enforce_i64_max {
+                    match value {
+                        JsonValue::Float(f) if !f.is_finite() || *f >= 9223372036854775808.0 => {
+                            None
+                        }
+                        _ => parse_timestamp_to_ns(value).filter(|&u| u <= i64::MAX as u64),
+                    }
+                } else {
+                    parse_timestamp_to_ns(value)
+                }
+            }
         }
         .ok_or_else(|| {
-            DbError::InvalidArgument(format!(
-                "invalid {field}: expected a timestamp at or after the Unix epoch in u64 nanosecond range"
-            ))
+            if enforce_i64_max {
+                DbError::InvalidArgument(format!(
+                    "invalid {field}: expected a timestamp at or after the Unix epoch within signed 64-bit nanosecond range (<= i64::MAX)"
+                ))
+            } else {
+                DbError::InvalidArgument(format!(
+                    "invalid {field}: expected a timestamp at or after the Unix epoch in u64 nanosecond range"
+                ))
+            }
         })?;
         // The engine replaces a zero start with the ingest clock. Reject an
         // explicit Unix epoch instead of letting it reach that fallback.
@@ -2142,8 +3560,8 @@ fn parse_span_time(row: &JsonValue, fields: &[&str]) -> Result<Option<u64>> {
 /// - Numeric epoch seconds / milliseconds / microseconds / nanoseconds (JSON number or numeric string)
 pub fn parse_timestamp_to_ns(v: &JsonValue) -> Option<u64> {
     match v {
-        JsonValue::Int(i) if *i >= 0 => scale_epoch_u64_to_ns(*i as u64),
-        JsonValue::Float(f) if f.is_finite() && *f >= 0.0 => scale_epoch_f64_to_ns(*f),
+        JsonValue::Int(i) => epoch_i64_to_ns(*i),
+        JsonValue::Float(f) => epoch_f64_to_ns(*f),
         JsonValue::String(s) => parse_timestamp_str_to_ns(s),
         _ => None,
     }
@@ -2171,10 +3589,10 @@ pub fn parse_timestamp_str_to_ns(raw: &str) -> Option<u64> {
             }
             // Sub-millisecond/microsecond decimal epoch fallback
             let f = s.parse::<f64>().ok()?;
-            return scale_epoch_f64_to_ns(f);
+            return epoch_f64_to_ns(f);
         } else {
             let u = s.parse::<u64>().ok()?;
-            return scale_epoch_u64_to_ns(u);
+            return epoch_u64_to_ns(u);
         }
     }
 
@@ -2287,10 +3705,19 @@ pub fn parse_timestamp_str_to_ns(raw: &str) -> Option<u64> {
         .checked_add(extra_leap)
 }
 
-fn parse_raw_ns_or_timestamp(val: &JsonValue) -> Option<u64> {
-    match val {
+fn parse_raw_ns_or_timestamp_bounded(val: &JsonValue, enforce_i64_max: bool) -> Option<u64> {
+    let parsed = match val {
         JsonValue::Int(i) if *i >= 0 => Some(*i as u64),
-        JsonValue::Float(f) if *f >= 0.0 && *f < u64::MAX as f64 => Some(*f as u64),
+        JsonValue::Float(f) if f.is_finite() && *f >= 0.0 => {
+            if enforce_i64_max && *f >= 9223372036854775808.0 {
+                return None;
+            }
+            if *f < u64::MAX as f64 {
+                Some(*f as u64)
+            } else {
+                None
+            }
+        }
         JsonValue::String(s) => {
             let t = s.trim();
             if t.is_empty() {
@@ -2303,10 +3730,20 @@ fn parse_raw_ns_or_timestamp(val: &JsonValue) -> Option<u64> {
             }
         }
         _ => None,
+    }?;
+    if enforce_i64_max && parsed > i64::MAX as u64 {
+        return None;
     }
+    Some(parsed)
 }
 
-fn scale_epoch_u64_to_ns(u: u64) -> Option<u64> {
+/// Single canonical magnitude-based epoch scaler using exact integer arithmetic (`checked_mul`).
+///
+/// Maps epoch seconds (`< 10^10`), milliseconds (`< 10^13`), microseconds (`< 10^16`), and
+/// nanoseconds (`>= 10^16`) to Unix nanoseconds. Shared across direct evaluation, pushdown,
+/// vectorized attribute predicates, `IN` lists / `IN (subquery)`, and custom-table scans.
+#[inline]
+pub(crate) fn epoch_u64_to_ns(u: u64) -> Option<u64> {
     if u == 0 {
         Some(0)
     } else if u < 10_000_000_000 {
@@ -2324,7 +3761,21 @@ fn scale_epoch_u64_to_ns(u: u64) -> Option<u64> {
     }
 }
 
-fn scale_epoch_f64_to_ns(f: f64) -> Option<u64> {
+/// Exact signed-integer epoch scaler delegating non-negative values to [`epoch_u64_to_ns`].
+#[inline]
+pub(crate) fn epoch_i64_to_ns(v: i64) -> Option<u64> {
+    if v < 0 {
+        None
+    } else {
+        epoch_u64_to_ns(v as u64)
+    }
+}
+
+/// Float epoch scaler matching the baseline `(f * scale).round()` formula across apply levels
+/// so `parse_span_time`, `bulk_convert`, decimal ms/us string parsing, and temporal zone-map/top-k
+/// paths produce identical nanoseconds on every build.
+#[inline]
+pub(crate) fn epoch_f64_to_ns(f: f64) -> Option<u64> {
     if !(0.0..u64::MAX as f64).contains(&f) {
         return None;
     }
@@ -2338,6 +3789,55 @@ fn scale_epoch_f64_to_ns(f: f64) -> Option<u64> {
         Some((f * 1e3).round() as u64)
     } else {
         Some(f.round() as u64)
+    }
+}
+
+/// Scale a numeric `JsonValue` epoch value to Unix nanoseconds using [`epoch_i64_to_ns`] or
+/// [`epoch_f64_to_ns`].
+#[inline]
+pub(crate) fn epoch_json_to_ns(v: &JsonValue) -> Option<u64> {
+    match v {
+        JsonValue::Int(i) => epoch_i64_to_ns(*i),
+        JsonValue::Float(f) => epoch_f64_to_ns(*f),
+        _ => None,
+    }
+}
+
+/// Compare a finite float epoch value against an exact Unix-nanosecond timestamp.
+/// Values in `[0.0, u64::MAX)` scale via [`epoch_f64_to_ns`]; negative finite floats order
+/// strictly less than any non-negative Unix nanosecond, and finite floats `>= u64::MAX` order
+/// strictly greater. Returns `None` for non-finite floats (`NaN`, `±Inf`).
+#[inline]
+pub(crate) fn cmp_epoch_f64_with_ns(f: f64, ts_ns: u64) -> Option<std::cmp::Ordering> {
+    if let Some(lhs) = epoch_f64_to_ns(f) {
+        Some(i128::from(lhs).cmp(&i128::from(ts_ns)))
+    } else if f.is_finite() {
+        Some(if f < 0.0 {
+            std::cmp::Ordering::Less
+        } else {
+            std::cmp::Ordering::Greater
+        })
+    } else {
+        None
+    }
+}
+
+/// Compare a numeric `JsonValue` epoch value against an exact Unix-nanosecond timestamp.
+/// Integers scale via exact integer arithmetic (never `f64`); negative integers compare unscaled
+/// in `i128` space; finite floats use [`cmp_epoch_f64_with_ns`]. Returns `None` for non-numeric
+/// values or non-finite floats.
+#[inline]
+pub(crate) fn cmp_epoch_json_with_ns(
+    number: &JsonValue,
+    ts_ns: u64,
+) -> Option<std::cmp::Ordering> {
+    match number {
+        JsonValue::Int(i) => {
+            let lhs = epoch_i64_to_ns(*i).map(i128::from).unwrap_or(i128::from(*i));
+            Some(lhs.cmp(&i128::from(ts_ns)))
+        }
+        JsonValue::Float(f) => cmp_epoch_f64_with_ns(*f, ts_ns),
+        _ => None,
     }
 }
 
@@ -2509,7 +4009,7 @@ fn merge_object_or_json_str_small_only(dst: &mut BTreeMap<String, JsonValue>, va
     let is_small_scalar = |v: &JsonValue| match v {
         JsonValue::Null | JsonValue::Object(_) | JsonValue::Array(_) => false,
         JsonValue::String(s) => s.len() < 2048,
-        JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::Float(_) => true,
+        JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_) => true,
     };
     match val {
         JsonValue::Object(obj) => {
@@ -2634,4 +4134,86 @@ pub(crate) fn read_opt_hash(data: &[u8], pos: &mut usize) -> Result<Option<Hash2
     arr.copy_from_slice(&data[*pos..*pos + 32]);
     *pos += 32;
     Ok(Some(Hash256(arr)))
+}
+
+#[cfg(test)]
+mod cost_auto_tests {
+    use super::*;
+
+    #[test]
+    fn cost_auto_estimated_binary_trailer_and_json_isolation() -> Result<()> {
+        // 1. Plain row with `CostProvenance::Legacy` writes no trailer.
+        let mut plain = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            model: "gpt-4o".into(),
+            cost_usd: 10.0,
+            ..Span::default()
+        };
+        let plain_bin = plain.encode_bin();
+        assert!(!plain_bin.ends_with(COST_AUTO_MARKER));
+        assert!(!plain_bin.ends_with(COST_EXPLICIT_L2_MARKER));
+        assert!(!plain_bin.ends_with(COST_OMITTED_L2_MARKER));
+        let plain_dec = Span::decode_bin(&plain_bin)?;
+        assert_eq!(plain_dec.cost_provenance, CostProvenance::Legacy);
+
+        // 2. Empty `input_messages` + `AutoEstimated`, `ExplicitLevel2`, and `OmittedLevel2`.
+        for (prov, marker) in [
+            (CostProvenance::AutoEstimated, COST_AUTO_MARKER),
+            (CostProvenance::ExplicitLevel2, COST_EXPLICIT_L2_MARKER),
+            (CostProvenance::OmittedLevel2, COST_OMITTED_L2_MARKER),
+        ] {
+            plain.cost_provenance = prov;
+            let bin = plain.encode_bin();
+            assert!(bin.ends_with(marker));
+            let dec = Span::decode_bin(&bin)?;
+            assert_eq!(dec.cost_provenance, prov);
+            assert!(dec.input_messages.is_empty());
+        }
+
+        // 3. Inline `MSG1` messages + `AutoEstimated`.
+        plain.cost_provenance = CostProvenance::AutoEstimated;
+        let mut with_msgs = plain.clone();
+        with_msgs.input_messages.push(ChatMessage {
+            role: "user".into(),
+            content: "hello".into(),
+            parts: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+        });
+        let msg_dec = Span::decode_bin(&with_msgs.encode_bin())?;
+        assert_eq!(msg_dec.cost_provenance, CostProvenance::AutoEstimated);
+        assert_eq!(msg_dec.input_messages.len(), 1);
+        assert_eq!(msg_dec.input_messages[0].content, "hello");
+
+        // 4. Inline `MSG1` + `PRT1` parts + `ExplicitLevel2`.
+        let mut with_parts = with_msgs.clone();
+        with_parts.cost_provenance = CostProvenance::ExplicitLevel2;
+        with_parts.input_messages[0].parts = Some(Arc::from(vec![JsonValue::String("p1".into())]));
+        let parts_dec = Span::decode_bin(&with_parts.encode_bin())?;
+        assert_eq!(parts_dec.cost_provenance, CostProvenance::ExplicitLevel2);
+        assert_eq!(parts_dec.input_messages[0].parts.as_ref().map(|p| p.len()), Some(1));
+
+        // 5. Public JSON hides and strips `_tdb_cost_auto` and `_tdb_cost_prov`; internal JSON preserves all variants.
+        for prov in [
+            CostProvenance::AutoEstimated,
+            CostProvenance::ExplicitLevel2,
+            CostProvenance::OmittedLevel2,
+        ] {
+            plain.cost_provenance = prov;
+            let pub_json = plain.to_json();
+            assert!(pub_json.get("_tdb_cost_auto").is_none());
+            assert!(pub_json.get("_tdb_cost_prov").is_none());
+            let mut spoofed = pub_json.clone();
+            if let JsonValue::Object(ref mut m) = spoofed {
+                m.insert("_tdb_cost_auto".into(), JsonValue::Bool(true));
+                m.insert("_tdb_cost_prov".into(), JsonValue::String("explicit_l2".into()));
+            }
+            assert_eq!(Span::from_json(&spoofed)?.cost_provenance, CostProvenance::Legacy);
+            let int_json = plain.to_internal_json();
+            assert_eq!(Span::from_internal_json(&int_json)?.cost_provenance, prov);
+        }
+        Ok(())
+    }
 }

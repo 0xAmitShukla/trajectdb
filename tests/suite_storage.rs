@@ -20,8 +20,12 @@ mod e2e_seg_stats_and_bloom;
 mod e2e_backup_tape_and_query_regressions;
 #[path = "e2e_embedded_memory_symlink_and_cli_jsonl.rs"]
 mod e2e_embedded_memory_symlink_and_cli_jsonl;
+#[path = "e2e_lww_equal_version_tiebreak.rs"]
+mod e2e_lww_equal_version_tiebreak;
 #[path = "e2e_merkle_lww_reclaim.rs"]
 mod e2e_merkle_lww_reclaim;
+#[path = "e2e_non_finite_float_preservation.rs"]
+mod e2e_non_finite_float_preservation;
 #[path = "e2e_object_store_timed_publisher.rs"]
 mod e2e_object_store_timed_publisher;
 #[path = "e2e_optimize_spans_under_lww_updates.rs"]
@@ -38,10 +42,14 @@ mod e2e_span_hydration_errors;
 mod e2e_stateless_custom_insert_durability;
 #[path = "e2e_stateless_retired_segment_queue.rs"]
 mod e2e_stateless_retired_segment_queue;
+#[path = "e2e_stateless_s3_versioned_rollback.rs"]
+mod e2e_stateless_s3_versioned_rollback;
 #[path = "e2e_stateless_vector_insert_defaults_and_unpack.rs"]
 mod e2e_stateless_vector_insert_defaults_and_unpack;
 #[path = "e2e_storage_pack_manifest_and_compression.rs"]
 mod e2e_storage_pack_manifest_and_compression;
+#[path = "e2e_storage_retention_mv_migrations.rs"]
+mod e2e_storage_retention_mv_migrations;
 #[path = "e2e_tra09_custom_table_ttl.rs"]
 mod e2e_tra09_custom_table_ttl;
 #[path = "e2e_tra125_fsync_power_loss.rs"]
@@ -188,6 +196,8 @@ mod e2e_v160_vectorized_ctseg;
 mod e2e_v170_pipelined_ctseg_joins;
 #[path = "e2e_join_kernel_parity.rs"]
 mod e2e_join_kernel_parity;
+#[path = "e2e_storage_manifest_chunk_zidx_hardening.rs"]
+mod e2e_storage_manifest_chunk_zidx_hardening;
 #[path = "e2e_v181_lww_compaction_flag.rs"]
 mod e2e_v181_lww_compaction_flag;
 #[path = "e2e_v181_lww_full_reconcile_operator_only.rs"]
@@ -220,5 +230,7 @@ mod tra359_media_slice_cap_and_lock;
 mod tra53_replay;
 #[path = "e2e_object_store_primary_manifest_refresh.rs"]
 mod e2e_object_store_primary_manifest_refresh;
+#[path = "e2e_vector_hnsw_ivf_lww_erasure.rs"]
+mod e2e_vector_hnsw_ivf_lww_erasure;
 #[path = "whole_row_lww_property.rs"]
 mod whole_row_lww_property;

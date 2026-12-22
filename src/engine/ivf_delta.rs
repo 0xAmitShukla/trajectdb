@@ -12,14 +12,16 @@
 //! turn, media asset or computer action still names: HNSW can keep that record's vector under the
 //! ID, so the delete paths drop the ID here themselves (`forget`, `forget_erased`). The set and
 //! sidecar are held in memory and filled as updates with an explicit embedding are indexed while
-//! an IVF index is attached; they are not rebuilt after a restart or a remote reattach (the next
-//! IVF build covers those spans again).
+//! an IVF index is attached. On reopen and remote re-attach, excluded span IDs whose current live
+//! LWW winner in local storage still carries a matching-dimension explicit embedding are restored
+//! into the delta (up to `MAX_IVF_DELTA_IDS`), so updated vectors stay searchable until the next
+//! IVF build while deleted spans are never restored.
 //!
 //! Scoring is bounded per search: at most `MAX_IVF_DELTA_IDS` distances, with the query
 //! prepared once and no allocation per ID, keeping only the best `limit` hits.
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 
 use super::pack_ivf_id;
 use crate::model::ids::{SpanId, TraceId};
@@ -38,7 +40,7 @@ pub(super) const TENANT_ATTR_KEYS: [&str; 5] = [
     "tenant_id",
 ];
 
-fn unpack(id: &[u8; 24]) -> (TraceId, SpanId) {
+pub(super) fn unpack(id: &[u8; 24]) -> (TraceId, SpanId) {
     let mut trace = [0u8; 16];
     trace.copy_from_slice(&id[..16]);
     let mut span = [0u8; 8];
@@ -55,6 +57,16 @@ pub(crate) struct DeltaTenantHashes {
 }
 
 impl DeltaTenantHashes {
+    pub(crate) fn from_span(sp: &crate::model::span::Span) -> Self {
+        let mut tags = Self::default();
+        for key in TENANT_ATTR_KEYS {
+            if let Some(val) = sp.attributes.get(key).and_then(|v| v.as_str()) {
+                tags.push_str(val);
+            }
+        }
+        tags
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -75,10 +87,53 @@ impl DeltaTenantHashes {
     pub(crate) fn contains_hash(&self, h: u64) -> bool {
         self.hashes[..self.len as usize].contains(&h)
     }
+
+    pub(crate) fn as_slice(&self) -> &[u64] {
+        &self.hashes[..self.len as usize]
+    }
+
+    pub(crate) fn from_hashes(raw: &[u64]) -> Self {
+        let mut out = Self::default();
+        let n = raw.len().min(out.hashes.len());
+        out.hashes[..n].copy_from_slice(&raw[..n]);
+        out.len = n as u8;
+        out
+    }
+}
+
+/// Record `(trace_id, span_id)` in `delta` when the live update belongs to an attached or
+/// persisted remote IVF index of width `target_dim`. Returns `true` if the cap was exceeded and
+/// the entry could not be inserted (signaling that the IVF index should fall back to exact /
+/// partition scoring until rebuilt).
+pub(super) fn note_indexed_for_dim(
+    delta: &mut HashSet<[u8; 24]>,
+    delta_tenants: &mut HashMap<[u8; 24], DeltaTenantHashes>,
+    target_dim: usize,
+    trace_id: TraceId,
+    span_id: SpanId,
+    vector_len: usize,
+    tenant_tags: DeltaTenantHashes,
+) -> bool {
+    if target_dim != vector_len {
+        return false;
+    }
+    let id = pack_ivf_id(trace_id, span_id);
+    if delta.contains(&id) || delta.len() < MAX_IVF_DELTA_IDS {
+        delta.insert(id);
+        if tenant_tags.is_empty() {
+            delta_tenants.remove(&id);
+        } else {
+            delta_tenants.insert(id, tenant_tags);
+        }
+        false
+    } else {
+        true
+    }
 }
 
 /// Record `(trace_id, span_id)` after its explicit embedding was indexed, when the attached IVF
 /// index masks that ID (the indexed vector is an older version).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn note_indexed(
     delta: &mut HashSet<[u8; 24]>,
@@ -127,6 +182,7 @@ pub(super) fn prune_tenants(
 }
 
 /// Drop IDs whose vector left HNSW (a delete, or the first half of an update).
+#[cfg(test)]
 pub(super) fn forget(delta: &mut HashSet<[u8; 24]>, ids: &[(TraceId, SpanId)]) {
     if delta.is_empty() {
         return;
@@ -154,6 +210,7 @@ pub(super) fn forget_erased(
 /// index. The sidecar needs the same filtering as `delta`: HNSW can still hold a linked record's
 /// vector under an erased span ID, and `retain_with_vectors` cannot distinguish that vector from a
 /// live update on its own.
+#[cfg(test)]
 pub(super) fn forget_excluded_with_vectors(
     delta: &mut HashSet<[u8; 24]>,
     delta_vectors: &mut HashMap<[u8; 24], Vec<f32>>,
@@ -168,6 +225,60 @@ pub(super) fn forget_excluded_with_vectors(
 /// previous ones: those HNSW still holds a full-precision vector for, when an IVF index of
 /// HNSW's dimension is attached. With `masked_only`, also only those `ivf` masks (a freshly
 /// built index holds current vectors for every ID it does not mask).
+/// Retain delta IDs that still have a full-precision vector in the primary HNSW or the
+/// matching per-dimension HNSW partition for `target_dim`. When `masked_only` is true and an
+/// IVF index is attached, keep only IDs the IVF index masks.
+pub(super) fn retain_with_partitions(
+    delta: HashSet<[u8; 24]>,
+    ivf: Option<&IvfVectorIndex>,
+    target_dim: Option<usize>,
+    hnsw: &HnswIndex,
+    partitions: &BTreeMap<usize, HnswIndex>,
+    masked_only: bool,
+) -> HashSet<[u8; 24]> {
+    let dim = match ivf {
+        Some(index) => index.dim(),
+        None => match target_dim {
+            Some(d) => d,
+            None => return HashSet::new(),
+        },
+    };
+    let part = if dim == hnsw.dim() {
+        Some(hnsw)
+    } else {
+        partitions.get(&dim)
+    };
+    let Some(part) = part else {
+        return HashSet::new();
+    };
+    delta
+        .into_iter()
+        .filter(|id| {
+            let (trace_id, span_id) = unpack(id);
+            part.get_exact_vector_for_span(trace_id, span_id).is_some()
+                && (!masked_only || ivf.is_none_or(|index| index.is_deleted(trace_id, span_id)))
+        })
+        .collect()
+}
+
+/// Drop erased IDs and traces, then retain delta IDs backed by the primary HNSW or matching
+/// per-dimension HNSW partition.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn retain_after_rebuild_with_partitions(
+    mut delta: HashSet<[u8; 24]>,
+    explicit_excluded_ids: &HashSet<[u8; 24]>,
+    excluded_traces: &HashSet<TraceId>,
+    ivf: Option<&IvfVectorIndex>,
+    target_dim: Option<usize>,
+    hnsw: &HnswIndex,
+    partitions: &BTreeMap<usize, HnswIndex>,
+    masked_only: bool,
+) -> HashSet<[u8; 24]> {
+    forget_erased(&mut delta, explicit_excluded_ids, excluded_traces);
+    retain_with_partitions(delta, ivf, target_dim, hnsw, partitions, masked_only)
+}
+
+#[cfg(test)]
 pub(super) fn retain(
     delta: HashSet<[u8; 24]>,
     ivf: Option<&IvfVectorIndex>,
@@ -191,9 +302,11 @@ pub(super) fn retain(
 }
 
 /// The IVF delta IDs and the explicit vectors kept for IDs whose width differs from HNSW.
+#[cfg(test)]
 pub(super) type DeltaWithVectors = (HashSet<[u8; 24]>, HashMap<[u8; 24], Vec<f32>>);
 
 /// Retain both HNSW-backed and dimension-mismatched explicit-vector deltas after an IVF swap.
+#[cfg(test)]
 pub(super) fn retain_with_vectors(
     delta: HashSet<[u8; 24]>,
     delta_vectors: HashMap<[u8; 24], Vec<f32>>,
@@ -221,6 +334,7 @@ pub(super) fn retain_with_vectors(
 /// Remove erased IDs from both IVF delta stores before retaining entries across a secondary-index
 /// rebuild. A linked multimodal row can leave an erased span ID in HNSW, so filtering the delta
 /// alone is not enough to keep its sidecar vector from becoming searchable again.
+#[cfg(test)]
 pub(super) fn retain_after_rebuild(
     mut delta: HashSet<[u8; 24]>,
     mut delta_vectors: HashMap<[u8; 24], Vec<f32>>,
@@ -285,10 +399,76 @@ pub(super) fn hits(
     hits_with_vectors(delta, &HashMap::new(), &HashMap::new(), hnsw, limit, None, distance)
 }
 
+/// Score delta entries using exact full-precision vectors from the primary HNSW (when
+/// `target_dim == hnsw.dim()`) or the matching per-dimension HNSW partition.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn hits_with_partitions(
+    delta: &HashSet<[u8; 24]>,
+    delta_tenants: &HashMap<[u8; 24], DeltaTenantHashes>,
+    hnsw: &HnswIndex,
+    partitions: &BTreeMap<usize, HnswIndex>,
+    target_dim: usize,
+    limit: usize,
+    tenant_id: Option<&str>,
+    mut distance: impl FnMut(&[f32]) -> Option<(f32, f32)>,
+) -> Vec<VectorHit> {
+    if limit == 0 || delta.is_empty() {
+        return Vec::new();
+    }
+    let part = if target_dim == hnsw.dim() {
+        Some(hnsw)
+    } else {
+        partitions.get(&target_dim)
+    };
+    let Some(part) = part else {
+        return Vec::new();
+    };
+    let want_hash = tenant_id.map(crate::storage::ivf_vector::tenant_hash_u64);
+    let mut best: BinaryHeap<Ranked> =
+        BinaryHeap::with_capacity(limit.min(delta.len()).saturating_add(1));
+    for id in delta {
+        if let Some(wh) = want_hash {
+            let matches = delta_tenants
+                .get(id)
+                .is_some_and(|tags| tags.contains_hash(wh));
+            if !matches {
+                continue;
+            }
+        }
+        let (trace_id, span_id) = unpack(id);
+        if let Some(vector) = part.get_exact_vector_for_span(trace_id, span_id)
+            && let Some((dist, similarity)) = distance(vector)
+        {
+            let hit = VectorHit {
+                node_id: u32::MAX,
+                trace_id,
+                span_id,
+                raw_trace_id: None,
+                raw_span_id: None,
+                distance: dist,
+                similarity,
+            };
+            if best.len() < limit {
+                best.push(Ranked(hit));
+            } else if best
+                .peek()
+                .is_some_and(|worst| cmp_hits(&hit, &worst.0) == Ordering::Less)
+            {
+                best.pop();
+                best.push(Ranked(hit));
+            }
+        }
+    }
+    let mut out: Vec<VectorHit> = best.into_iter().map(|r| r.0).collect();
+    out.sort_by(cmp_hits);
+    out
+}
+
 /// Like [`hits`], also scoring explicit vectors whose dimension does not match HNSW's.
 /// When `tenant_id` is `Some(want)`, entries are pre-filtered via `delta_tenants` before scoring
 /// and before cutting the top-`limit` shortlist so other tenants' updates never starve or alter
 /// the caller's top-`limit`.
+#[cfg(test)]
 pub(super) fn hits_with_vectors(
     delta: &HashSet<[u8; 24]>,
     delta_vectors: &HashMap<[u8; 24], Vec<f32>>,
@@ -325,6 +505,8 @@ pub(super) fn hits_with_vectors(
                 node_id: u32::MAX,
                 trace_id,
                 span_id,
+                raw_trace_id: None,
+                raw_span_id: None,
                 distance: dist,
                 similarity,
             };
@@ -380,6 +562,8 @@ mod tests {
             node_id: n as u32,
             trace_id,
             span_id,
+            raw_trace_id: None,
+            raw_span_id: None,
             distance,
             similarity: 1.0 - distance,
         }
@@ -580,6 +764,87 @@ mod tests {
 
         drop(ivf);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn production_partition_delta_note_retain_and_hits_cover_overflow_and_tenant_filter() {
+        let mut hnsw = HnswIndex::new(128, DistanceMetric::Cosine);
+        let mut parts: BTreeMap<usize, HnswIndex> = BTreeMap::new();
+        let mut p3 = HnswIndex::new(3, DistanceMetric::Cosine);
+        let (t1, s1) = id(21);
+        let (t2, s2) = id(22);
+        let (t3, s3) = id(23);
+        p3.insert(t1, s1, &[1.0, 0.0, 0.0]);
+        p3.insert(t2, s2, &[0.0, 1.0, 0.0]);
+        p3.insert(t3, s3, &[0.0, 0.0, 1.0]);
+        parts.insert(3, p3);
+        hnsw.insert(t1, s1, &[0.0f32; 128]);
+
+        let mut delta = HashSet::new();
+        let mut tenants = HashMap::new();
+        let mut tags_a = DeltaTenantHashes::default();
+        tags_a.push_str("tenant_a");
+        let mut tags_b = DeltaTenantHashes::default();
+        tags_b.push_str("tenant_b");
+
+        assert!(!note_indexed_for_dim(&mut delta, &mut tenants, 3, t1, s1, 3, tags_a));
+        assert!(!note_indexed_for_dim(&mut delta, &mut tenants, 3, t2, s2, 3, tags_b));
+        assert!(!note_indexed_for_dim(&mut delta, &mut tenants, 3, t3, s3, 3, tags_a));
+        // Wrong dim is ignored without overflowing.
+        assert!(!note_indexed_for_dim(&mut delta, &mut tenants, 3, id(24).0, id(24).1, 4, tags_a));
+        assert_eq!(delta.len(), 3);
+
+        // Tenant-filtered scoring through `hits_with_partitions`.
+        let hits_a = hits_with_partitions(
+            &delta,
+            &tenants,
+            &hnsw,
+            &parts,
+            3,
+            5,
+            Some("tenant_a"),
+            |v| Some((1.0 - v[0], v[0])),
+        );
+        assert_eq!(hits_a.len(), 2);
+        assert_eq!(hits_a[0].span_id, s1);
+        assert!(hits_a.iter().all(|h| h.span_id != s2));
+
+        // `retain_after_rebuild_with_partitions` drops erased ID/trace and keeps partition-backed live IDs.
+        let retained = retain_after_rebuild_with_partitions(
+            delta.clone(),
+            &HashSet::from([pack_ivf_id(t3, s3)]),
+            &HashSet::from([t2]),
+            None,
+            Some(3),
+            &hnsw,
+            &parts,
+            false,
+        );
+        assert_eq!(retained, HashSet::from([pack_ivf_id(t1, s1)]));
+
+        // Overflow detection at `MAX_IVF_DELTA_IDS`.
+        let mut full = HashSet::with_capacity(MAX_IVF_DELTA_IDS);
+        for n in 0..MAX_IVF_DELTA_IDS {
+            let mut key = [0u8; 24];
+            key[..8].copy_from_slice(&(n as u64).to_le_bytes());
+            full.insert(key);
+        }
+        assert!(
+            note_indexed_for_dim(&mut full, &mut tenants, 3, t1, s1, 3, tags_a),
+            "exceeding MAX_IVF_DELTA_IDS must signal overflow"
+        );
+        // Existing tracked ID still updates without signaling overflow.
+        let existing_t = TraceId([0u8; 16]);
+        let existing_s = SpanId([0u8; 8]);
+        assert!(!note_indexed_for_dim(
+            &mut full,
+            &mut tenants,
+            3,
+            existing_t,
+            existing_s,
+            3,
+            tags_a
+        ));
     }
 
     #[test]

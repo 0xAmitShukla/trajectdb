@@ -79,7 +79,7 @@ DEFAULTS = {
     "auto-split-max-spans": "50,000,000 spans when enabled",
     "wan-max-retained-bytes": "1,073,741,824 bytes per peer (0 = no cap)",
     "http-max-queue": "RAM / 128 KiB, clamped to 4,096–32,768, at most 3/4 of the open-file limit, the serving share of the connection descriptor budget and RAM / 16 KiB (RAM is host memory, or a quarter of a lower cgroup memory limit)",
-    "http-max-connections": "RAM / 64 KiB, clamped to 4,096–65,536, at most 3/4 of the open-file limit (RAM is host memory, or a quarter of a lower cgroup memory limit)",
+    "http-max-connections": "RAM / 64 KiB, clamped to 64–65,536, at most 3/4 of the open-file limit (RAM is host memory, or a quarter of a lower cgroup memory limit)",
     "http-max-pending-per-ip": "0 (no cap). Applies on Unix only; other targets accept it and apply no cap",
 }
 OVERRIDES = {
@@ -92,6 +92,7 @@ OVERRIDES = {
     "serve": {"gc-grace-secs": "3,600 s (minimum 60 s)",
               "pii-redact": "Off. Filters [span fields and SQL previews](../operations/production-deployment.md#span-redaction).",
               "copy-allowed-dir": "`backups/`, `exports/` and `dlpack/` under the data directory",
+              "dictionary-allowed-file-dirs": "Unset (standalone servers only; refused with Multi-Raft; new FILE dictionary creation disabled when unset)",
               "stateless-s3-max-cas-retries": "32 attempts", "stateless-s3-durability": "sync",
               "stateless-s3-snapshot-every": "64 commits",
               "exit-on-storage-fault": "On for Multi-Raft replicas, otherwise off. `TRAJECTDB_EXIT_ON_STORAGE_FAULT=0` turns it off",
@@ -261,7 +262,7 @@ def command_specs():
 def cli_and_config(binary):
     cli = ["""# Command-line reference
 
-This page describes the development build. Check `trajectdb --version` and `trajectdb --help` on the installed binary. A package with a matching version string can have a different command set. The Unix-only `embedded-open` and `embedded-pack` actions are internal SDK helpers. The [dispatcher](https://github.com/future-agi/trajectdb/blob/main/src/bin/trajectdb.rs) also accepts `help` and `version`. Follow each command link for the parser’s flag table.
+This page describes the development build. Check `trajectdb --version` and `trajectdb --help` on the installed binary. A package with a matching version string can have a different command set. The Unix-only `embedded-open`, `embedded-pack`, and `embedded-retire` actions are internal SDK helpers. The [dispatcher](https://github.com/future-agi/trajectdb/blob/main/src/bin/trajectdb.rs) also accepts `help` and `version`. Follow each command link for the parser’s flag table.
 
 The `trajectdb` single binary serves every runtime role — standalone storage node, stateless read-only replica (`reader`), distributed query coordinator, Raft control-plane peer, stateless S3 compactor, PostgreSQL logical CDC mirror (`pg-mirror`), object-store garbage collector — as well as all operational, schema-migration, backup/restore, health diagnostic, and interactive SQL/ATQL commands.
 
@@ -842,7 +843,7 @@ Offline evidence verification requires a trusted public key. The `reader` comman
 | `TRAJECTDB_HEDGE_MIN_MS`, `TRAJECTDB_HEDGE_MAX_MS` | [`HedgeConfig::from_env`](https://github.com/future-agi/trajectdb/blob/main/src/storage/object_store.rs) defaults to 180 and 1,500 ms. The minimum is at least 1 ms and the maximum cannot fall below it. |
 | `TRAJECTDB_HEDGE_MAX_RATIO_PCT` | Default 15 percent concurrent hedge budget, capped at 100 percent. |
 | `TRAJECTDB_DISABLE_IO_URING` | Set to `1` to disable [Linux io_uring](https://github.com/future-agi/trajectdb/blob/main/src/storage/io_uring_io.rs). |
-| `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` | Set to `1` or `true` on every shard node to keep Multi-Raft leaders from activating [replicated-entry features](../operations/upgrades.md#replicated-entry-features) or adopting higher [Multi-Raft apply levels](../operations/upgrades.md#order), so shard groups stay at apply level 1 and keep writing entries that the previous release applies the same way. Also keeps custom-table flushes, compactions, and publishes in canonical `v1.12.0`-compatible V1 dictionary encoding without Compact V2 blocks or `CTS1` directory trailers. It does not undo an activation or adoption. |
+| `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` | Set to `1` or `true` on every shard node to keep Multi-Raft leaders from activating [replicated-entry features](../operations/upgrades.md#replicated-entry-features) or adopting higher [Multi-Raft apply levels](../operations/upgrades.md#order), so shard groups stay at apply level 1 and keep writing entries that the previous release applies the same way, and to keep legacy plaintext or fresh empty Multi-Raft shard directories without `raft_tde.marker` or `raft_tde_migrating.marker` running with plaintext Raft state files (`raft_log.bin`, `raft_snapshot.bin`, snapshot stream chunks, `owned_traces.state`, and `owned_keys.state`) even when `--kms-key-file` is set, until the setting is removed and the node restarts. Also keeps custom-table flushes, compactions, and publishes in canonical `v1.12.0`-compatible V1 encoding without Compact V2 dictionary blocks, `INT64_BP128` pow10 scale flags, tiled string `0x08` flags, or `CTS1` directory trailers. It does not undo an activation, an adoption, or an already started or completed Raft encryption migration. |
 
 ## Other environment inputs {#environment}
 
@@ -881,6 +882,8 @@ LIMITS = [
     ("engine", "ttl", "Completed response retention", "s", "A later retry can execute again. Restart clears the cache."),
     ("engine", "MAX_INMEM_FULLTEXT_DOCS", "Hot full-text index", "documents", "An incomplete index can require a scan."),
     ("engine", "MAX_AUTO_SKETCH_HNSW_NODES", "Automatic sketch index", "nodes", "Automatic indexing stops. Explicit vectors have separate behavior."),
+    ("engine", "MAX_EXPLICIT_PARTITION_DIMS", "Explicit HNSW dimension partitions", "dimensions", "Distinct non-default explicit vector dimensions indexed in HNSW; REST searches for skipped dimensions return HTTP 400."),
+    ("engine", "MAX_EXPLICIT_VECTOR_DIM", "Explicit HNSW vector width", "dimensions", "Maximum explicit vector width indexed in HNSW partitions; wider REST queries return HTTP 400."),
     ("storage/materialized_views", "SEEN_MEM_SPILL_THRESHOLD", "Materialized view seen spans", "entries", "Spill to sorted storage, not a fixed deduplication window."),
     ("storage/iceberg", "ICEBERG_SEEN_CACHE_CAP", "Iceberg refresh seen fingerprints", "entries", "Fails incremental ticks cleanly before export once 65,536 unpruned entries are reached (~64 B RAM / 16 B disk per row); narrow the query or use a plain FROM spans incremental query so flushed entries prune below the WAL watermark."),
     ("engine", "max_query_ms", "Query deadline", "ms", "Cooperative cancellation at a deadline check."),

@@ -1115,7 +1115,10 @@ impl MetricState {
             (MetricState::UniqHll(hll), CompiledMetric::UniqHll(field)) => {
                 if let Some(h) = field.hash_span(span) {
                     hll.insert_hash(h);
-                    Some(1.0)
+                    // Store a deterministic 52-bit exact finite fingerprint (>= 2.0) in the
+                    // existing `Option<f64>` slot so identical equal-version retries stay
+                    // no-ops without altering the `RLWW02` binary format.
+                    Some(((h >> 12) + 2) as f64)
                 } else {
                     None
                 }
@@ -1557,6 +1560,12 @@ struct RollupGroupEntry {
 struct RollupSeenRecord {
     version: u64,
     is_deleted: bool,
+    /// Cost provenance of the recorded span (persisted via contrib tags `1..=4`, which older
+    /// builds all decode identically as `Some(v)`).
+    cost_provenance: crate::model::span::CostProvenance,
+    /// Optional 64-bit pricing-inputs hash for level-2 omitted auto-priceable spans (`AutoEstimated`
+    /// / `OmittedLevel2`, persisted in the 18-byte run-record extension; `None` at level 1).
+    pricing_hash: Option<u64>,
     bucket_start_ns: u64,
     group_key: Box<[u8]>,
     contribs: Vec<Option<f64>>,
@@ -1574,11 +1583,41 @@ impl RollupSeenRecord {
         Self {
             version,
             is_deleted,
+            cost_provenance: crate::model::span::CostProvenance::Legacy,
+            pricing_hash: None,
             bucket_start_ns,
             group_key: Box::new([]),
             contribs: Vec::new(),
             reclaim_bucket_ns: bucket_start_ns,
         }
+    }
+
+    fn without_contribution_with_cost_meta(
+        version: u64,
+        is_deleted: bool,
+        bucket_start_ns: u64,
+        cost_provenance: crate::model::span::CostProvenance,
+        pricing_hash: Option<u64>,
+    ) -> Self {
+        Self {
+            version,
+            is_deleted,
+            cost_provenance,
+            pricing_hash,
+            bucket_start_ns,
+            group_key: Box::new([]),
+            contribs: Vec::new(),
+            reclaim_bucket_ns: bucket_start_ns,
+        }
+    }
+
+    /// Whether this record carries metadata (`pricing_hash` or non-`Legacy` provenance on an
+    /// empty-contribution filtered-out record) that requires the 18-byte run-file extension.
+    #[inline]
+    fn needs_extended_run_record(&self) -> bool {
+        self.pricing_hash.is_some()
+            || (self.contribs.is_empty()
+                && self.cost_provenance != crate::model::span::CostProvenance::Legacy)
     }
 
     /// Same layout as one record of the `RLWW01`/`RLWW02` snapshot tail, after its key.
@@ -1589,10 +1628,11 @@ impl RollupSeenRecord {
         out.extend_from_slice(&(self.group_key.len() as u32).to_le_bytes());
         out.extend_from_slice(&self.group_key);
         out.extend_from_slice(&(self.contribs.len() as u32).to_le_bytes());
+        let some_tag = self.cost_provenance.to_rollup_tag();
         for c in &self.contribs {
             match c {
                 Some(v) => {
-                    out.push(1);
+                    out.push(some_tag);
                     out.extend_from_slice(&v.to_le_bytes());
                 }
                 None => out.push(0),
@@ -1612,8 +1652,13 @@ impl RollupSeenRecord {
             )));
         }
         let mut contribs = Vec::with_capacity(n);
+        let mut cost_provenance = crate::model::span::CostProvenance::Legacy;
         for _ in 0..n {
-            if read_u8(data, pos)? != 0 {
+            let tag = read_u8(data, pos)?;
+            if tag != 0 {
+                if tag != 1 {
+                    cost_provenance = crate::model::span::CostProvenance::from_rollup_tag(tag);
+                }
                 contribs.push(Some(read_f64_le(data, pos)?));
             } else {
                 contribs.push(None);
@@ -1622,6 +1667,8 @@ impl RollupSeenRecord {
         Ok(Self {
             version,
             is_deleted,
+            cost_provenance,
+            pricing_hash: None,
             bucket_start_ns,
             group_key,
             contribs,
@@ -1633,7 +1680,12 @@ impl RollupSeenRecord {
 impl StoreRecord for RollupSeenRecord {
     fn encode(&self, out: &mut Vec<u8>) {
         self.encode_body(out);
-        if self.reclaim_bucket_ns > self.bucket_start_ns {
+        if self.needs_extended_run_record() {
+            out.extend_from_slice(&self.reclaim_bucket_ns.to_le_bytes());
+            out.push(self.cost_provenance.to_rollup_tag());
+            out.extend_from_slice(&self.pricing_hash.unwrap_or(0).to_le_bytes());
+            out.push(u8::from(self.pricing_hash.is_some()));
+        } else if self.reclaim_bucket_ns > self.bucket_start_ns {
             out.extend_from_slice(&self.reclaim_bucket_ns.to_le_bytes());
         }
     }
@@ -1645,6 +1697,15 @@ impl StoreRecord for RollupSeenRecord {
             0 => {}
             8 => {
                 rec.reclaim_bucket_ns = read_u64_le(bytes, &mut pos)?.max(rec.bucket_start_ns);
+            }
+            18 => {
+                rec.reclaim_bucket_ns = read_u64_le(bytes, &mut pos)?.max(rec.bucket_start_ns);
+                let prov_tag = read_u8(bytes, &mut pos)?;
+                rec.cost_provenance =
+                    crate::model::span::CostProvenance::from_rollup_tag(prov_tag);
+                let hash_val = read_u64_le(bytes, &mut pos)?;
+                let has_hash = read_u8(bytes, &mut pos)? != 0;
+                rec.pricing_hash = has_hash.then_some(hash_val);
             }
             _ => return Err(DbError::Corruption("trailing bytes in rollup record".into())),
         }
@@ -1709,6 +1770,11 @@ struct ViewMutableState {
     /// still fills, a snapshot saves only its fill flag, so a crash before the `CREATE`
     /// returns still drops it at load.
     fill_misses_spans: bool,
+    /// Set on a `CREATE ROLLUP VIEW` fill whose DDL has already committed and runs in the
+    /// background (under replicated apply). A snapshot saved while the fill is in progress
+    /// records `needs_rebuild` so a crash before completion rebuilds the view at open instead
+    /// of dropping the committed view.
+    fill_durable: bool,
     /// Goes up whenever `buckets` changes, so a save can tell whether the aggregate pages
     /// listed before still hold the current buckets.
     agg_generation: u64,
@@ -1795,6 +1861,162 @@ impl CompiledRollupView {
         }
     }
 
+    fn where_reads_cost_usd(&self) -> bool {
+        self.filters.iter().any(|f| {
+            matches!(
+                f,
+                CompiledFilter::Gt(NumField::CostUsd, _)
+                    | CompiledFilter::Gte(NumField::CostUsd, _)
+                    | CompiledFilter::Lt(NumField::CostUsd, _)
+                    | CompiledFilter::Lte(NumField::CostUsd, _)
+            )
+        })
+    }
+
+    fn has_non_retractable_metric(&self) -> bool {
+        self.metrics.iter().any(|m| {
+            matches!(
+                m,
+                CompiledMetric::Min(_)
+                    | CompiledMetric::Max(_)
+                    | CompiledMetric::QuantileDDSketch { .. }
+                    | CompiledMetric::UniqHll(_)
+            )
+        })
+    }
+
+    fn reads_cost_usd(&self) -> bool {
+        self.where_reads_cost_usd()
+            || self.metrics.iter().any(|m| {
+                matches!(
+                    m,
+                    CompiledMetric::Sum(NumField::CostUsd)
+                        | CompiledMetric::Min(NumField::CostUsd)
+                        | CompiledMetric::Max(NumField::CostUsd)
+                        | CompiledMetric::Avg(NumField::CostUsd)
+                        | CompiledMetric::QuantileDDSketch {
+                            field: NumField::CostUsd,
+                            ..
+                        }
+                )
+            })
+    }
+
+    fn omitted_view_input_hash(
+        &self,
+        span: &Span,
+        bucket_start_ns: u64,
+        where_reads_cost: bool,
+        key_scratch: &mut Vec<u8>,
+    ) -> u64 {
+        let base_hash = crate::model::span::span_pricing_inputs_hash(span);
+        if !where_reads_cost {
+            return base_hash;
+        }
+        let mut buf = Vec::with_capacity(96);
+        buf.extend_from_slice(b"rv_cf_v1");
+        buf.extend_from_slice(&base_hash.to_le_bytes());
+        buf.extend_from_slice(&bucket_start_ns.to_le_bytes());
+        self.encode_group_key(span, key_scratch);
+        buf.extend_from_slice(&(key_scratch.len() as u32).to_le_bytes());
+        buf.extend_from_slice(key_scratch.as_slice());
+        for f in &self.filters {
+            if !matches!(
+                f,
+                CompiledFilter::Gt(NumField::CostUsd, _)
+                    | CompiledFilter::Gte(NumField::CostUsd, _)
+                    | CompiledFilter::Lt(NumField::CostUsd, _)
+                    | CompiledFilter::Lte(NumField::CostUsd, _)
+            ) {
+                buf.push(u8::from(f.matches(span)));
+            }
+        }
+        for cm in &self.metrics {
+            match cm {
+                CompiledMetric::Count => buf.push(0),
+                CompiledMetric::Sum(f)
+                | CompiledMetric::Min(f)
+                | CompiledMetric::Max(f)
+                | CompiledMetric::Avg(f)
+                | CompiledMetric::QuantileDDSketch { field: f, .. } => {
+                    if matches!(f, NumField::CostUsd) {
+                        buf.push(2);
+                    } else if let Some(v) = f.extract(span) {
+                        let bits = if v == 0.0 {
+                            0.0_f64.to_bits()
+                        } else {
+                            v.to_bits()
+                        };
+                        buf.push(1);
+                        buf.extend_from_slice(&bits.to_le_bytes());
+                    } else {
+                        buf.push(3);
+                    }
+                }
+                CompiledMetric::UniqHll(field) => match field.hash_span(span) {
+                    Some(h) => {
+                        buf.push(4);
+                        buf.extend_from_slice(&h.to_le_bytes());
+                    }
+                    None => buf.push(5),
+                },
+            }
+        }
+        let out = crate::crypto::blake3::hash(&buf);
+        u64::from_le_bytes(out[..8].try_into().unwrap())
+    }
+
+    fn preview_matches_seen(
+        &self,
+        st: &ViewMutableState,
+        span: &Span,
+        bucket_start_ns: u64,
+        prev: &RollupSeenRecord,
+        key_scratch: &mut Vec<u8>,
+    ) -> bool {
+        let filtered_out = self.filters.iter().any(|f| !f.matches(span))
+            || st
+                .retained_from_bucket_ns
+                .is_some_and(|rf| bucket_start_ns < rf);
+        if filtered_out {
+            return prev.group_key.is_empty() && prev.contribs.is_empty();
+        }
+        if prev.bucket_start_ns != bucket_start_ns || self.metrics.len() != prev.contribs.len() {
+            return false;
+        }
+        self.encode_group_key(span, key_scratch);
+        if key_scratch.as_slice() != prev.group_key.as_ref() {
+            return false;
+        }
+        for (cm, prev_c) in self.metrics.iter().zip(prev.contribs.iter()) {
+            let cur_c = match cm {
+                CompiledMetric::Count => Some(1.0),
+                CompiledMetric::Sum(f)
+                | CompiledMetric::Min(f)
+                | CompiledMetric::Max(f)
+                | CompiledMetric::Avg(f)
+                | CompiledMetric::QuantileDDSketch { field: f, .. } => f.extract(span),
+                CompiledMetric::UniqHll(field) => {
+                    field.hash_span(span).map(|h| ((h >> 12) + 2) as f64)
+                }
+            };
+            // Pre-upgrade `UniqHll` records stored `Some(1.0)` while this build stores exact
+            // 52-bit fingerprints (`>= 2.0`), so `a.to_bits() == b.to_bits()` naturally fails
+            // closed on legacy `Some(1.0)` records whenever a changed write reaches the rollup
+            // (identical retries of stored pre-upgrade spans are filtered by `spans_logically_equal`
+            // in `TrajectDb` before feeding rollups).
+            let same = match (cur_c, *prev_c) {
+                (Some(a), Some(b)) => (a == 0.0 && b == 0.0) || a.to_bits() == b.to_bits(),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                return false;
+            }
+        }
+        true
+    }
+
     #[inline(always)]
     fn ingest_one_locked(
         &self,
@@ -1806,19 +2028,53 @@ impl CompiledRollupView {
         let in_ver = span.lww_version();
         let in_del = span.is_lww_deleted();
         let bucket_start_ns = (span.start_ns / self.def.time_bucket_ns) * self.def.time_bucket_ns;
+        let allow_equal_ver_replace =
+            crate::cluster::apply_level::equal_version_span_replace_active();
 
         // Latest bucket of the record this span replaces and of the versions that record
         // replaced, if any. Once a record is replaced, every exit below records the new
         // version, so a replay of this version or an older one can never retract the replaced
         // contribution a second time.
         let mut replaced_bucket: Option<u64> = None;
+        let where_reads_cost = self.where_reads_cost_usd();
+        let incoming_input_hash = if matches!(
+            span.cost_provenance,
+            crate::model::span::CostProvenance::AutoEstimated
+                | crate::model::span::CostProvenance::OmittedLevel2
+        ) {
+            Some(self.omitted_view_input_hash(span, bucket_start_ns, where_reads_cost, key_scratch))
+        } else {
+            None
+        };
         if let Some(ref lk) = lww_key
             && let Some(prev) = st.seen.get(lk).cloned()
         {
-            if in_ver == prev.version && in_del == prev.is_deleted {
+            let incoming_rank = usize::from(allow_equal_ver_replace || in_del);
+            if !lww_winner_replaces(
+                prev.version,
+                prev.is_deleted,
+                0,
+                in_ver,
+                in_del,
+                incoming_rank,
+            ) {
                 return;
             }
-            if !lww_winner_replaces(prev.version, prev.is_deleted, 0, in_ver, in_del, 0) {
+            if in_ver == prev.version && in_del && prev.is_deleted {
+                return;
+            }
+            if in_ver == prev.version
+                && !in_del
+                && !prev.is_deleted
+                && self.preview_matches_seen(st, span, bucket_start_ns, &prev, key_scratch)
+                && (!self.reads_cost_usd()
+                    || !crate::model::span::view_cost_provenance_needs_independence_check(
+                        prev.cost_provenance,
+                        prev.pricing_hash,
+                        span.cost_provenance,
+                        incoming_input_hash.unwrap_or(0),
+                    ))
+            {
                 return;
             }
             replaced_bucket = Some(prev.bucket_start_ns.max(prev.reclaim_bucket_ns));
@@ -1858,6 +2114,39 @@ impl CompiledRollupView {
                     }
                 }
             }
+            if allow_equal_ver_replace
+                && in_ver == prev.version
+                && !prev.is_deleted
+                && where_reads_cost
+                && self.has_non_retractable_metric()
+                && (matches!(
+                    prev.cost_provenance,
+                    crate::model::span::CostProvenance::AutoEstimated
+                        | crate::model::span::CostProvenance::OmittedLevel2
+                        | crate::model::span::CostProvenance::Legacy
+                ) || span.replaced_eqver_ambiguous_cost)
+            {
+                // On a peer with the opposite `auto_cost_estimation` setting, `prev` may have
+                // matched or missed the `cost_usd` WHERE filter; keep `stale_non_retractable`
+                // identical across replicas (even when an HLL field was empty on the prior row).
+                // Gated on `allow_equal_ver_replace` so level-1 apply and level-1 open-time
+                // replay preserve exact v1.12.0/dev behavior.
+                st.stale_non_retractable = true;
+            }
+        }
+        if replaced_bucket.is_none()
+            && allow_equal_ver_replace
+            && span.replaced_eqver_ambiguous_cost
+            && where_reads_cost
+        {
+            // Pre-level-2 omitted row that failed this replica's `cost_usd` WHERE filter (leaving
+            // no prior seen record here) while passing on a peer with the opposite
+            // `auto_cost_estimation` setting: keep `stale_non_retractable` and seen-record
+            // promotion identical across replicas.
+            if self.has_non_retractable_metric() {
+                st.stale_non_retractable = true;
+            }
+            replaced_bucket = Some(bucket_start_ns);
         }
         // A record without a contribution carries the later of the span's bucket and the
         // replaced record's bucket, so bucket eviction never reclaims it before the
@@ -1875,9 +2164,28 @@ impl CompiledRollupView {
             return;
         }
 
+        let pricing_hash = incoming_input_hash;
         for f in &self.filters {
             if !f.matches(span) {
-                keep_replacement(st, &lww_key, replaced_bucket, in_ver, marker_bucket);
+                let record_filtered = replaced_bucket.is_some()
+                    || (where_reads_cost
+                        && matches!(
+                            span.cost_provenance,
+                            crate::model::span::CostProvenance::AutoEstimated
+                                | crate::model::span::CostProvenance::OmittedLevel2
+                        ));
+                if record_filtered && let Some(lk) = lww_key {
+                    st.seen.insert(
+                        lk,
+                        RollupSeenRecord::without_contribution_with_cost_meta(
+                            in_ver,
+                            false,
+                            marker_bucket,
+                            span.cost_provenance,
+                            pricing_hash,
+                        ),
+                    );
+                }
                 return;
             }
         }
@@ -1904,6 +2212,8 @@ impl CompiledRollupView {
                     RollupSeenRecord {
                         version: in_ver,
                         is_deleted: false,
+                        cost_provenance: span.cost_provenance,
+                        pricing_hash,
                         bucket_start_ns,
                         group_key: key_scratch.as_slice().into(),
                         contribs,
@@ -1977,6 +2287,8 @@ impl CompiledRollupView {
                 RollupSeenRecord {
                     version: in_ver,
                     is_deleted: false,
+                    cost_provenance: span.cost_provenance,
+                    pricing_hash,
                     bucket_start_ns,
                     group_key: key_box,
                     contribs,
@@ -2063,8 +2375,10 @@ impl CompiledRollupView {
     }
 }
 
-/// Keep the new version of a span whose record was replaced on an exit that adds no
-/// contribution, so a replay never retracts the replaced contribution a second time.
+/// Keep the version of a span on an exit that adds no contribution — both when it replaced
+/// a previous record (so a replay never retracts the replaced contribution a second time)
+/// and when an explicit LWW version (`version > 0`) arrives before an older version that
+/// would otherwise match the view.
 fn keep_replacement(
     st: &mut ViewMutableState,
     lww_key: &Option<Vec<u8>>,
@@ -2072,7 +2386,7 @@ fn keep_replacement(
     version: u64,
     bucket_start_ns: u64,
 ) {
-    if replaced_bucket.is_some()
+    if (replaced_bucket.is_some() || version > 0)
         && let Some(lk) = lww_key
     {
         st.seen.insert(
@@ -2745,6 +3059,36 @@ impl IncrementalRollupEngine {
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             st.backfilling = false;
             st.needs_rebuild = false;
+            st.fill_durable = false;
+        }
+        Ok(())
+    }
+
+    /// Return `true` while `fill` is still the active registered instance of its view (neither
+    /// dropped nor replaced by a full rebuild).
+    pub(crate) fn is_fill_current(&self, fill: &RollupBackfill) -> bool {
+        let key = (fill.view.def.tenant_id.clone(), fill.view.def.name.clone());
+        self.registry
+            .read()
+            .is_ok_and(|reg| reg.views.get(&key).is_some_and(|v| Arc::ptr_eq(v, &fill.view)))
+    }
+
+    /// Mark a `CREATE ROLLUP VIEW` fill whose DDL has already committed and runs in the
+    /// background so snapshots saved while it fills persist `needs_rebuild`. On a crash before
+    /// the background fill completes, open rebuilds the view from stored spans instead of
+    /// dropping the committed view.
+    pub(crate) fn mark_fill_durable(&self, fill: &RollupBackfill) -> Result<()> {
+        let key = (fill.view.def.tenant_id.clone(), fill.view.def.name.clone());
+        {
+            let mut st = fill
+                .view
+                .state
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            st.fill_durable = true;
+        }
+        if let Ok(mut marks) = self.rebuild_marks.lock() {
+            marks.insert(key);
         }
         Ok(())
     }
@@ -2794,6 +3138,7 @@ impl IncrementalRollupEngine {
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                 st.backfilling = false;
                 st.needs_rebuild = true;
+                st.fill_durable = false;
             }
             same
         };
@@ -2806,24 +3151,37 @@ impl IncrementalRollupEngine {
     /// Remove a view whose `CREATE ROLLUP VIEW` fill failed, unless it was already dropped
     /// or replaced.
     pub(crate) fn abandon_backfill(&self, fill: &RollupBackfill) {
-        let Ok(mut reg) = self.registry.write() else {
-            return;
-        };
         let key = (fill.view.def.tenant_id.clone(), fill.view.def.name.clone());
-        if reg.views.get(&key).is_some_and(|v| Arc::ptr_eq(v, &fill.view)) {
-            reg.views.remove(&key);
-            if let Some(list) = reg.by_tenant.get_mut(&key.0) {
-                list.retain(|v| !Arc::ptr_eq(v, &fill.view));
+        let removed = {
+            let Ok(mut reg) = self.registry.write() else {
+                return;
+            };
+            if reg.views.get(&key).is_some_and(|v| Arc::ptr_eq(v, &fill.view)) {
+                reg.views.remove(&key);
+                if let Some(list) = reg.by_tenant.get_mut(&key.0) {
+                    list.retain(|v| !Arc::ptr_eq(v, &fill.view));
+                }
+                true
+            } else {
+                false
             }
+        };
+        if removed && let Ok(mut marks) = self.rebuild_marks.lock() {
+            marks.remove(&key);
         }
     }
 
     /// Leave a view whose rebuild failed in place with its reads still refused, so a later
     /// rebuild retries it.
     pub(crate) fn fail_rebuild(&self, fill: &RollupBackfill) {
+        let key = (fill.view.def.tenant_id.clone(), fill.view.def.name.clone());
         if let Ok(mut st) = fill.view.state.write() {
             st.backfilling = false;
             st.needs_rebuild = true;
+            st.fill_durable = false;
+        }
+        if let Ok(mut marks) = self.rebuild_marks.lock() {
+            marks.insert(key);
         }
     }
 
@@ -2889,7 +3247,11 @@ impl IncrementalRollupEngine {
             .map(|reg| {
                 reg.views
                     .iter()
-                    .filter(|(_, v)| v.state.read().is_ok_and(|st| st.needs_rebuild))
+                    .filter(|(_, v)| {
+                        v.state
+                            .read()
+                            .is_ok_and(|st| st.needs_rebuild || (st.backfilling && st.fill_durable))
+                    })
                     .map(|(k, _)| k.clone())
                     .collect()
             })
@@ -3541,6 +3903,107 @@ impl IncrementalRollupEngine {
         })
     }
 
+    /// Return indices in `spans` for which every matching rollup view already holds a live
+    /// `RollupSeenRecord` at the exact same `span.lww_version()`.
+    pub(crate) fn spans_with_live_seen_in_all_rollups(&self, spans: &[Span]) -> HashSet<usize> {
+        let mut eligible: HashSet<usize> = spans
+            .iter()
+            .enumerate()
+            .filter_map(|(i, sp)| (is_trackable(sp) && !sp.is_lww_deleted()).then_some(i))
+            .collect();
+        if eligible.is_empty() {
+            return eligible;
+        }
+        let views: Vec<Arc<CompiledRollupView>> = {
+            let Ok(reg) = self.registry.read() else {
+                return HashSet::new();
+            };
+            reg.views.values().cloned().collect()
+        };
+        if views.is_empty() {
+            return HashSet::new();
+        }
+        let raw_keys: Vec<Option<Vec<u8>>> = spans
+            .iter()
+            .map(|sp| is_trackable(sp).then(|| encode_rollup_lww_key(sp)))
+            .collect();
+        for view in &views {
+            let Ok(st) = view.state.read() else {
+                return HashSet::new();
+            };
+            let bucket_ns = view.def.time_bucket_ns;
+            eligible.retain(|&idx| {
+                let sp = &spans[idx];
+                if !view.def.tenant_id.is_empty() && sp.routing_tenant() != view.def.tenant_id {
+                    return true;
+                }
+                let bstart = (sp.start_ns / bucket_ns) * bucket_ns;
+                let filtered_out = view.filters.iter().any(|f| !f.matches(sp))
+                    || st
+                        .retained_from_bucket_ns
+                        .is_some_and(|rf| bstart < rf);
+                if filtered_out {
+                    return true;
+                }
+                let Some(ref k) = raw_keys[idx] else {
+                    return false;
+                };
+                st.seen
+                    .get(k)
+                    .is_some_and(|rec| !rec.is_deleted && rec.version == sp.lww_version())
+            });
+            if eligible.is_empty() {
+                return eligible;
+            }
+        }
+        eligible
+    }
+
+    /// Test helper: rewrite every `UniqHll` contribution slot in `seen` for `spans` to the
+    /// pre-upgrade `Some(1.0)` sentinel so upgrade/restart behavior can be tested end-to-end.
+    #[cfg(test)]
+    pub(crate) fn downgrade_hll_seen_records_to_pre_upgrade(
+        &self,
+        tenant_id: &str,
+        view_name: &str,
+        spans: &[Span],
+    ) -> usize {
+        let view = {
+            let Ok(reg) = self.registry.read() else {
+                return 0;
+            };
+            let Some(v) = reg.views.get(&(tenant_id.to_string(), view_name.to_string())) else {
+                return 0;
+            };
+            Arc::clone(v)
+        };
+        let hll_slots: Vec<usize> = view
+            .metrics
+            .iter()
+            .enumerate()
+            .filter_map(|(i, cm)| matches!(cm, CompiledMetric::UniqHll(_)).then_some(i))
+            .collect();
+        let Ok(mut st) = view.state.write() else {
+            return 0;
+        };
+        let mut downgraded = 0usize;
+        for sp in spans {
+            let lk = encode_rollup_lww_key(sp);
+            if let Some(mut rec) = st.seen.get(&lk).cloned() {
+                rec.cost_provenance = crate::model::span::CostProvenance::Legacy;
+                rec.pricing_hash = None;
+                for &slot in &hll_slots {
+                    if rec.contribs.get(slot).is_some_and(Option::is_some) {
+                        rec.contribs[slot] = Some(1.0);
+                    }
+                }
+                st.seen.insert(lk, rec);
+                downgraded += 1;
+            }
+        }
+        downgraded
+    }
+
     /// [`Self::save_snapshot`] with the payload cap and the inline record budget as
     /// parameters.
     fn save_snapshot_with_caps(
@@ -3700,11 +4163,14 @@ impl IncrementalRollupEngine {
                 .state
                 .write()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            // A `CREATE ROLLUP VIEW` fill already marked for rebuild saves only its fill flag, so
-            // a crash before the statement returns still drops it at load.
+            // A synchronous `CREATE ROLLUP VIEW` fill already marked for rebuild saves only its
+            // fill flag so a crash before the statement returns still drops it at load. A
+            // durable background fill (whose DDL already committed under replicated apply) saves
+            // `needs_rebuild` as well so open rebuilds it instead of dropping the committed view.
             let (backfilling, needs_rebuild) = (
                 st.backfilling,
-                st.needs_rebuild && !(st.backfilling && st.fill_misses_spans),
+                (st.needs_rebuild && !(st.backfilling && st.fill_misses_spans))
+                    || (st.backfilling && st.fill_durable),
             );
             raw.extend_from_slice(&st.ingested_spans.to_le_bytes());
             raw.extend_from_slice(&st.cardinality_overflow_drops.to_le_bytes());
@@ -3794,7 +4260,8 @@ impl IncrementalRollupEngine {
                         write_len_bytes(&mut inline, lk)?;
                         rec.encode_body(&mut inline);
                         inline_count = inline_count.saturating_add(1);
-                        needs_run |= rec.reclaim_bucket_ns > rec.bucket_start_ns;
+                        needs_run |= rec.reclaim_bucket_ns > rec.bucket_start_ns
+                            || rec.needs_extended_run_record();
                     }
                     if (needs_run || inline_bytes.saturating_add(inline.len()) > max_inline)
                         && let Some(p) = st.seen.begin_spill(keyring, false)
@@ -3817,14 +4284,12 @@ impl IncrementalRollupEngine {
             drop(st);
 
             // Write the run without the view lock; ingest keeps going and reads the frozen
-            // records from memory until the run is installed.
+            // records from memory until the run is installed. Never reclaim records of evicted
+            // buckets: keeping complete per-span LWW versions ensures an out-of-order older
+            // version arriving later for a retained bucket is never counted.
             if let Some(plan) = plan {
                 let name = records_store_name(records_id.unwrap_or_default());
-                let reclaim = |r: &RollupSeenRecord| {
-                    retained_from.is_some_and(|rf| r.bucket_start_ns.max(r.reclaim_bucket_ns) < rf)
-                };
-                let reclaim: &dyn Fn(&RollupSeenRecord) -> bool = &reclaim;
-                let written = plan.write(runs_dir, &name, keyring, Some(reclaim));
+                let written = plan.write(runs_dir, &name, keyring, None);
                 let mut st = view
                     .state
                     .write()
@@ -4188,6 +4653,7 @@ impl IncrementalRollupEngine {
                     let group_key: Box<[u8]> = read_len_bytes(&raw, &mut pos)?.into();
                     let c_cnt = read_u32_le(&raw, &mut pos)? as usize;
                     let mut contribs = Vec::with_capacity(c_cnt);
+                    let mut cost_provenance = crate::model::span::CostProvenance::Legacy;
                     for _ in 0..c_cnt {
                         if pos >= raw.len() {
                             return Err(DbError::Corruption("truncated RLWW01 contrib tag".into()));
@@ -4195,6 +4661,10 @@ impl IncrementalRollupEngine {
                         let tag = raw[pos];
                         pos += 1;
                         if tag != 0 {
+                            if tag != 1 {
+                                cost_provenance =
+                                    crate::model::span::CostProvenance::from_rollup_tag(tag);
+                            }
                             if pos + 8 > raw.len() {
                                 return Err(DbError::Corruption("truncated RLWW01 contrib f64".into()));
                             }
@@ -4217,6 +4687,8 @@ impl IncrementalRollupEngine {
                         RollupSeenRecord {
                             version,
                             is_deleted,
+                            cost_provenance,
+                            pricing_hash: None,
                             bucket_start_ns,
                             group_key,
                             contribs,
@@ -4836,6 +5308,7 @@ mod record_store_tests {
                     let group_key: Box<[u8]> = read_len_bytes(&raw, &mut pos)?.into();
                     let c_cnt = read_u32_le(&raw, &mut pos)? as usize;
                     let mut contribs = Vec::with_capacity(c_cnt);
+                    let mut cost_provenance = crate::model::span::CostProvenance::Legacy;
                     for _ in 0..c_cnt {
                         if pos >= raw.len() {
                             return Err(DbError::Corruption("truncated RLWW01 contrib tag".into()));
@@ -4843,6 +5316,10 @@ mod record_store_tests {
                         let tag = raw[pos];
                         pos += 1;
                         if tag != 0 {
+                            if tag != 1 {
+                                cost_provenance =
+                                    crate::model::span::CostProvenance::from_rollup_tag(tag);
+                            }
                             if pos + 8 > raw.len() {
                                 return Err(DbError::Corruption("truncated RLWW01 contrib f64".into()));
                             }
@@ -4858,6 +5335,8 @@ mod record_store_tests {
                         RollupSeenRecord {
                             version,
                             is_deleted,
+                            cost_provenance,
+                            pricing_hash: None,
                             bucket_start_ns,
                             group_key,
                             contribs,
@@ -5113,9 +5592,23 @@ mod record_store_tests {
             .collect();
         feed(&eng, &batch);
         eng.save_snapshot(&dir.snapshot(), None).unwrap();
-        let runs = run_files(&rollup_record_runs_dir(&dir.snapshot()));
-        assert!(!runs.is_empty());
-        for run in runs {
+        let big_id = view(&eng, "big")
+            .state
+            .read()
+            .unwrap()
+            .records_id
+            .expect("big spilled to a run");
+        let big_prefix = format!("{}.", records_store_name(big_id));
+        let big_runs: Vec<PathBuf> = run_files(&rollup_record_runs_dir(&dir.snapshot()))
+            .into_iter()
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(&big_prefix))
+            })
+            .collect();
+        assert!(!big_runs.is_empty());
+        for run in big_runs {
             std::fs::remove_file(run).unwrap();
         }
         let eng = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
@@ -5195,8 +5688,33 @@ mod record_store_tests {
         feed(&eng, &[span(1_000_000, 0, "m2", 2.0, 1, false)]);
         eng.save_snapshot(&dir.snapshot(), None).unwrap();
         let runs_dir = rollup_record_runs_dir(&dir.snapshot());
-        assert_eq!(run_files(&runs_dir).len(), 1);
-        damage_data_blocks(&runs_dir);
+        let big_id = view(&eng, "big")
+            .state
+            .read()
+            .unwrap()
+            .records_id
+            .expect("big spilled to a run");
+        let big_prefix = format!("{}.", records_store_name(big_id));
+        let big_runs: Vec<PathBuf> = run_files(&runs_dir)
+            .into_iter()
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(&big_prefix))
+            })
+            .collect();
+        assert_eq!(big_runs.len(), 1);
+        for run in &big_runs {
+            let mut bytes = std::fs::read(run).unwrap();
+            let len = bytes.len();
+            let mut index_len = [0u8; 8];
+            index_len.copy_from_slice(&bytes[len - 16..len - 8]);
+            let data_end = len - 24 - u64::from_le_bytes(index_len) as usize;
+            for b in &mut bytes[16..data_end] {
+                *b ^= 0xFF;
+            }
+            std::fs::write(run, &bytes).unwrap();
+        }
 
         // The new keys sort after the damaged run, so ingest never reads it. The next save
         // merges the new records with that run and cannot read it.
@@ -5207,7 +5725,15 @@ mod record_store_tests {
         assert!(eng.query_rollup("big", "", None, &[]).is_ok(), "ingest did not read the run");
         feed(&eng, &[span(1_000_001, 0, "m2", 3.0, 1, false)]);
         eng.save_snapshot(&dir.snapshot(), None).unwrap();
-        assert!(run_files(&runs_dir).is_empty(), "the damaged run is no longer listed");
+        let remaining_big_runs: Vec<PathBuf> = run_files(&runs_dir)
+            .into_iter()
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(&big_prefix))
+            })
+            .collect();
+        assert!(remaining_big_runs.is_empty(), "the damaged run is no longer listed");
         assert_eq!(view(&eng, "big").state.read().unwrap().seen.hot_len(), 0);
         let err = eng.query_rollup("big", "", None, &[]).unwrap_err();
         assert!(err.to_string().contains("per-span LWW records"), "got: {err}");
@@ -5268,12 +5794,12 @@ mod record_store_tests {
         assert_eq!(totals(&eng, "v"), (200, 202.0));
     }
 
-    /// Records of buckets that retention evicted are reclaimed when a merge rewrites every run
-    /// of the view, so they do not pile up. A tombstone of a retained bucket survives that
-    /// merge and still stops a replay of the deleted span, before and after a reopen.
+    /// Full run merges retain every per-span LWW record even after its bucket is evicted,
+    /// so an out-of-order older version arriving later for a still-retained bucket is never
+    /// counted (both for live winners and tombstones), before and after a reopen.
     #[test]
-    fn a_full_merge_reclaims_records_of_evicted_buckets_and_keeps_retained_tombstones() {
-        let dir = TempDir::new("reclaim_evicted");
+    fn a_full_merge_retains_evicted_bucket_records_and_blocks_older_versions_in_retained_buckets() {
+        let dir = TempDir::new("preserve_evicted_lww");
         // No inline budget: every in-memory record moves to a run.
         let save = |eng: &IncrementalRollupEngine| {
             eng.save_snapshot_with_caps(&dir.snapshot(), None, MAX_SNAPSHOT_PAYLOAD_BYTES, 0)
@@ -5285,7 +5811,11 @@ mod record_store_tests {
             st.seen.runs().iter().map(|r| r.total_entries()).sum()
         };
         let eng = engine_with(view_def("v", &["model"], Vec::new(), 2));
-        let old: Vec<Span> = (1_000..1_200).map(|i| span(i, 0, "m1", 1.0, 1, false)).collect();
+        // Bucket 0 holds live v2 spans plus a v2 tombstone (span 1_199).
+        let old: Vec<Span> = (1_000..1_199)
+            .map(|i| span(i, 0, "m1", 1.0, 2, false))
+            .chain(std::iter::once(span(1_199, 0, "m1", 0.0, 2, true)))
+            .collect();
         feed(&eng, &old);
         feed(&eng, &[span(S, 5, "m1", 10.0, 1, false), span(T, 5, "m1", 4.0, 1, false)]);
         feed(&eng, &[span(S, 5, "m1", 0.0, 2, true)]);
@@ -5296,22 +5826,79 @@ mod record_store_tests {
         let newer: Vec<Span> = (2_000..2_300).map(|i| span(i, 6, "m1", 1.0, 1, false)).collect();
         feed(&eng, &newer);
         assert_eq!(eng.retained_from_bucket_ns("v", "").unwrap(), Some(BASE_NS + SEC));
-        // More in-memory records than the run holds: the save merges every run and reclaims
-        // the 200 records of bucket 0.
+        // Full merge rewrites every run and keeps all 502 per-span LWW records intact.
         save(&eng);
         assert_eq!(view(&eng, "v").state.read().unwrap().seen.runs().len(), 1);
-        assert_eq!(run_entries(&eng), 2 + 300);
+        assert_eq!(run_entries(&eng), 202 + 300);
         assert_eq!(totals(&eng, "v"), (301, 304.0));
 
-        // Replays change nothing: the deleted span meets its tombstone, and the span of the
-        // evicted bucket falls before `retained_from`.
-        let replays = [span(S, 5, "m1", 10.0, 1, false), span(1_000, 0, "m1", 1.0, 1, false)];
-        feed(&eng, &replays);
+        // Out-of-order older versions arriving in retained bucket 5 for keys whose v2 lived
+        // (or was tombstoned) in evicted bucket 0 must NOT be counted!
+        let late_older = [
+            span(S, 5, "m1", 10.0, 1, false),
+            span(1_000, 5, "m1", 9.0, 1, false),
+            span(1_199, 5, "m1", 7.0, 1, false),
+        ];
+        feed(&eng, &late_older);
         assert_eq!(totals(&eng, "v"), (301, 304.0));
         let eng = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
-        feed(&eng, &replays);
+        feed(&eng, &late_older);
         assert_eq!(totals(&eng, "v"), (301, 304.0));
         assert!(eng.query_rollup("v", "", None, &[]).is_ok());
+    }
+
+    /// An explicit newer LWW version that is not counted on first arrival (outside the view's
+    /// WHERE filter, before `retained_from`, or dropped in a full view) still records its
+    /// version so an out-of-order older version arriving later in a retained bucket matching
+    /// the filter is never counted, before and after save/reopen.
+    #[test]
+    fn uncounted_first_arrival_lww_version_blocks_later_older_version() {
+        let dir = TempDir::new("uncounted_first_lww");
+        // Case 1: WHERE filter rejects v2 on first arrival; later v1 matches WHERE.
+        {
+            let eng = engine_with(view_def("v_where", &["model"], only_model("m1"), 10));
+            feed(&eng, &[span(S, 5, "m2", 50.0, 2, false)]);
+            assert_eq!(totals(&eng, "v_where"), (0, 0.0));
+            feed(&eng, &[span(S, 5, "m1", 10.0, 1, false)]);
+            assert_eq!(totals(&eng, "v_where"), (0, 0.0));
+            eng.save_snapshot(&dir.snapshot(), None).unwrap();
+            let eng = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+            feed(&eng, &[span(S, 5, "m1", 10.0, 1, false)]);
+            assert_eq!(totals(&eng, "v_where"), (0, 0.0));
+        }
+
+        // Case 2: v2 arrives before `retained_from` on first arrival; later v1 falls in a
+        // retained bucket.
+        {
+            let eng = engine_with(view_def("v_ret", &["model"], Vec::new(), 2));
+            feed(&eng, &[span(1, 1, "m1", 1.0, 1, false)]);
+            feed(&eng, &[span(T, 5, "m1", 4.0, 1, false)]);
+            feed(&eng, &[span(2, 6, "m1", 2.0, 1, false)]);
+            assert_eq!(
+                eng.retained_from_bucket_ns("v_ret", "").unwrap(),
+                Some(BASE_NS + 2 * SEC)
+            );
+            // First version seen for S is v2 in evicted bucket 0 (< retained_from).
+            feed(&eng, &[span(S, 0, "m1", 99.0, 2, false)]);
+            assert_eq!(totals(&eng, "v_ret"), (2, 6.0));
+            // Out-of-order v1 arrives in retained bucket 5: must be ignored.
+            feed(&eng, &[span(S, 5, "m1", 10.0, 1, false)]);
+            assert_eq!(totals(&eng, "v_ret"), (2, 6.0));
+        }
+
+        // Case 3: v2 arrives in an evicted oldest bucket of a full view; later v1 falls in a
+        // retained bucket.
+        {
+            let eng = engine_with(view_def("v_full", &["model"], Vec::new(), 2));
+            feed(&eng, &[span(T, 5, "m1", 4.0, 1, false)]);
+            feed(&eng, &[span(2, 6, "m1", 2.0, 1, false)]);
+            // New group m2 in oldest bucket 5 evicts bucket 5 and drops S v2.
+            feed(&eng, &[span(S, 5, "m2", 99.0, 2, false)]);
+            assert_eq!(totals(&eng, "v_full"), (1, 2.0));
+            // Out-of-order v1 arrives in retained bucket 6: must be ignored.
+            feed(&eng, &[span(S, 6, "m1", 10.0, 1, false)]);
+            assert_eq!(totals(&eng, "v_full"), (1, 2.0));
+        }
     }
 
     /// An update that moves a span to an earlier bucket keeps its record while the bucket of
@@ -5821,8 +6408,20 @@ mod aggregate_page_tests {
     #[test]
     fn a_snapshot_that_fits_keeps_its_layout_and_the_previous_release_refuses_a_paged_view() {
         let dir = TempDir::new("previous");
-        let eng = engine();
-        eng.ingest_batch(&[span(OTHER, 0, "m", 1.0, 1), span(OTHER + 1, 0, "s", 5.0, 1)])
+        let eng = IncrementalRollupEngine::new();
+        let not_s = RollupFilter::NotEq {
+            field: "model".into(),
+            value: "s".into(),
+        };
+        let mut small_def = def("small", Vec::new());
+        small_def.tenant_id = "small_tenant".into();
+        eng.create_view(def("big", vec![not_s])).unwrap();
+        eng.create_view(small_def).unwrap();
+        let mut small_span = span(OTHER + 1, 0, "s", 5.0, 1);
+        small_span
+            .attributes
+            .insert("tenant_id".into(), JsonValue::String("small_tenant".into()));
+        eng.ingest_batch(&[span(OTHER, 0, "m", 1.0, 1), small_span])
             .unwrap();
         save(&eng, &dir);
         assert!(!has_pages_section(&dir), "buckets that fit stay inline");
@@ -5838,7 +6437,12 @@ mod aggregate_page_tests {
             previous.query_rollup("big", "", None, &[]).is_err(),
             "the previous release cannot see the pages, so it refuses the view"
         );
-        assert_eq!(count_and_sum(&previous, "small"), (1, 5.0));
+        let res = previous
+            .query_rollup("small", "small_tenant", None, &[])
+            .unwrap();
+        let count: u64 = res.rows.iter().filter_map(|r| r.count("count")).sum();
+        let sum: f64 = res.rows.iter().filter_map(|r| r.sum("sum_cost_usd")).sum();
+        assert_eq!((count, sum), (1, 5.0));
     }
 
     #[test]
@@ -6040,5 +6644,92 @@ mod aggregate_page_tests {
         eng.finish_backfill_needing_rebuild(&fill).unwrap();
         assert_eq!(count_and_sum(&eng, "v"), (2, 5.0));
         assert!(!eng.has_views_needing_rebuild());
+    }
+
+    #[test]
+    fn identical_equal_version_retry_keeps_hll_rollup_readable_and_changed_write_marks_stale() {
+        let eng = IncrementalRollupEngine::new();
+        let mut hll_def = def("rv_hll", Vec::new());
+        hll_def.metrics = vec![
+            RollupMetricSpec::count(),
+            RollupMetricSpec::sum("cost_usd"),
+            RollupMetricSpec::uniq_hll("user_id"),
+            RollupMetricSpec::min("cost_usd"),
+            RollupMetricSpec::max("cost_usd"),
+        ];
+        eng.create_view(hll_def).unwrap();
+
+        let mut sp1 = span(1, 0, "m", 10.0, 7);
+        sp1.user_id = "alice".into();
+        let mut sp2 = span(2, 0, "m", 25.0, 7);
+        sp2.user_id = "bob".into();
+        eng.ingest_batch(&[sp1.clone(), sp2]).unwrap();
+
+        // Identical equal-version retry MUST be a strict no-op: HLL rollup stays readable and exact.
+        for _ in 0..3 {
+            eng.ingest_batch(std::slice::from_ref(&sp1)).unwrap();
+        }
+        let qr = eng
+            .query_rollup("rv_hll", "", None, &[])
+            .expect("identical retry must not mark HLL rollup stale");
+        assert_eq!(qr.rows.len(), 1);
+        assert_eq!(qr.rows[0].count("count"), Some(2));
+        assert!((qr.rows[0].sum("sum_cost_usd").unwrap() - 35.0).abs() < 1e-9);
+        assert_eq!(qr.rows[0].uniq("uniq_user_id"), Some(2));
+        assert!((qr.rows[0].min("min_cost_usd").unwrap() - 10.0).abs() < 1e-9);
+        assert!((qr.rows[0].max("max_cost_usd").unwrap() - 25.0).abs() < 1e-9);
+
+        // A genuinely changed equal-version write (different user_id) retracts and marks stale.
+        let mut sp1_changed = sp1;
+        sp1_changed.user_id = "charlie".into();
+        eng.ingest_batch(&[sp1_changed]).unwrap();
+        assert!(
+            eng.query_rollup("rv_hll", "", None, &[]).is_err(),
+            "changed equal-version write on HLL metric must invalidate stale non-retractable rollup"
+        );
+    }
+
+    #[test]
+    fn pre_upgrade_dev_hll_rollup_detects_changed_user_id_after_restart() {
+        let dir = TempDir::new("preupgrade_hll_change");
+        let mut sp1 = span(1, 0, "m", 10.0, 7);
+        sp1.user_id = "alice".into();
+        let mut sp2 = span(2, 0, "m", 25.0, 7);
+        sp2.user_id = "bob".into();
+
+        {
+            let eng = IncrementalRollupEngine::new();
+            let mut hll_def = def("rv_hll", Vec::new());
+            hll_def.metrics = vec![
+                RollupMetricSpec::count(),
+                RollupMetricSpec::sum("cost_usd"),
+                RollupMetricSpec::uniq_hll("user_id"),
+            ];
+            eng.create_view(hll_def).unwrap();
+            eng.ingest_batch(&[sp1.clone(), sp2]).unwrap();
+
+            // Simulate pre-upgrade on-disk `RLWW02` record where `UniqHll` stored `Some(1.0)`.
+            let v = view(&eng, "rv_hll");
+            let lk = encode_rollup_lww_key(&sp1);
+            {
+                let mut st = v.state.write().unwrap();
+                let mut rec = st.seen.get(&lk).expect("sp1 seen record").clone();
+                rec.contribs[2] = Some(1.0);
+                st.seen.insert(lk, rec);
+            }
+            eng.save_snapshot(&dir.snapshot(), None).unwrap();
+        }
+
+        // Reload snapshot after upgrade and apply an equal-version write that changes ONLY
+        // `user_id` ("alice" -> "charlie") while keeping group, bucket, count, and sum identical:
+        // legacy `Some(1.0)` must fail closed and mark the HLL rollup stale (never serve stale HLL!).
+        let loaded = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+        let mut sp1_changed = sp1;
+        sp1_changed.user_id = "charlie".into();
+        loaded.ingest_batch(&[sp1_changed]).unwrap();
+        assert!(
+            loaded.query_rollup("rv_hll", "", None, &[]).is_err(),
+            "changed user_id on pre-upgrade HLL span must invalidate stale rollup"
+        );
     }
 }

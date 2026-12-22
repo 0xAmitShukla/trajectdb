@@ -26,7 +26,7 @@ use crate::error::{DbError, Result};
 use crate::model::ids::{
     now_unix_nanos, SpanId, TraceId, ATTR_RAW_SPAN_ID, ATTR_RLS_TENANT_SCOPE,
 };
-use crate::model::span::{lww_winner_replaces, Span, SpanLwwKey};
+use crate::model::span::{lww_winner_replaces, Span, SpanLwwKey, SpanLwwMerger};
 use crate::storage::catalog_v3::{CatalogV3, SegmentCatalogInput, DEFAULT_MAX_CACHED_LEAVES};
 use crate::storage::columnar_seg::{ColMask, ColumnarSegment, ColumnarStore};
 use crate::storage::eval_lsm::EvalLsmStore;
@@ -253,6 +253,14 @@ pub struct ObjectStoreManifest {
     /// Optional object-store custom tables manifest key (`{prefix}/custom_tables/...`) protected from GC
     /// while referenced by surviving epochs within the reader grace window.
     pub custom_tables_manifest_key: Option<String>,
+    /// Whether segments under this manifest may require read-time span deduplication (LWW versions,
+    /// tombstones, or unversioned duplicate `(trace_id, span_id)` rewrites).
+    /// - `Some(false)`: every writer publishing to this manifest tracked unversioned rewrites and
+    ///   observed zero duplicates or LWW rows.
+    /// - `Some(true)`: at least one writer observed an LWW row or unversioned duplicate rewrite;
+    ///   stateless readers must enable read-time dedup.
+    /// - `None`: legacy manifest written before this field existed (unknown duplicate state).
+    pub span_dedup_needed: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -311,6 +319,27 @@ impl ObjectStoreManifest {
             retired_segments: Vec::new(),
             catalog_v3_root_key: None,
             custom_tables_manifest_key: None,
+            span_dedup_needed: Some(false),
+        }
+    }
+
+    /// Combine this manifest's `span_dedup_needed` state with a newly appended batch whose writer
+    /// reports `writer_dedup_needed`:
+    /// - `Some(true)` if either side needs dedup.
+    /// - `Some(false)` only when `self` is empty or `Some(false)` and `writer_dedup_needed` is
+    ///   `Some(false)`.
+    /// - `None` otherwise (preserving unknown status for legacy non-empty manifests or unchecked
+    ///   writers).
+    pub fn merge_span_dedup_needed(&self, writer_dedup_needed: Option<bool>) -> Option<bool> {
+        if self.span_dedup_needed == Some(true) || writer_dedup_needed == Some(true) {
+            return Some(true);
+        }
+        let base_known_clean = self.span_dedup_needed == Some(false)
+            || (self.segments.is_empty() && self.segment_list_refs.is_empty());
+        if base_known_clean && writer_dedup_needed == Some(false) {
+            Some(false)
+        } else {
+            None
         }
     }
 
@@ -436,6 +465,9 @@ impl ObjectStoreManifest {
                 JsonValue::String(ct_key.clone()),
             );
         }
+        if let Some(dedup) = self.span_dedup_needed {
+            m.insert("span_dedup_needed".into(), JsonValue::Bool(dedup));
+        }
         JsonValue::Object(m).to_canonical_string().into_bytes()
     }
 
@@ -523,6 +555,7 @@ impl ObjectStoreManifest {
             .and_then(|x| x.as_str())
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let span_dedup_needed = v.get("span_dedup_needed").and_then(|x| x.as_bool());
         Ok(Self {
             epoch,
             parent_epoch,
@@ -539,6 +572,7 @@ impl ObjectStoreManifest {
             retired_segments,
             catalog_v3_root_key,
             custom_tables_manifest_key,
+            span_dedup_needed,
         })
     }
 }
@@ -548,6 +582,8 @@ impl ObjectStoreManifest {
 pub struct ManifestCatalog {
     /// Pending writer checkpoint and whether custom tables still need to be published.
     pub(crate) raft_publish: Option<(RaftCheckpoint, bool)>,
+    /// Writer-reported span deduplication status for the segments appended in the next commit.
+    pub(crate) span_dedup_needed: Option<bool>,
     store: Arc<dyn ObjectStore>,
     prefix: String,
     key_ring: Option<KeyRing>,
@@ -559,6 +595,7 @@ impl ManifestCatalog {
         let clean = prefix.into().trim_matches('/').to_string();
         Self {
             raft_publish: None,
+            span_dedup_needed: None,
             store,
             prefix: if clean.is_empty() {
                 "trajectdb".into()
@@ -1158,6 +1195,7 @@ impl ManifestCatalog {
                 base.catalog_v3_root_key.clone()
             };
 
+            let span_dedup_needed = base.merge_span_dedup_needed(self.span_dedup_needed);
             let next = ObjectStoreManifest {
                 epoch: next_epoch,
                 parent_epoch: base.epoch,
@@ -1174,6 +1212,7 @@ impl ManifestCatalog {
                 retired_segments: base.retired_segments,
                 catalog_v3_root_key,
                 custom_tables_manifest_key: base.custom_tables_manifest_key,
+                span_dedup_needed,
             };
             if self.try_commit(&next)? {
                 if let Some((ref cat, _)) = published_catv3 {
@@ -1355,6 +1394,7 @@ impl ManifestCatalog {
                 retired_segments: next_retired,
                 catalog_v3_root_key,
                 custom_tables_manifest_key: base.custom_tables_manifest_key,
+                span_dedup_needed: base.span_dedup_needed,
             };
             if self.try_commit(&next)? {
                 if let Some((ref cat, _)) = published_catv3 {
@@ -2154,7 +2194,8 @@ impl StatelessCompactor {
         }
 
         let mut seg_base_rank = vec![0usize; cursors.len()];
-        let global_lww_winners: Option<HashMap<SpanLwwKey, (u64, bool, usize)>> = if has_any_lww {
+        let global_lww_winners: Option<HashMap<SpanLwwKey, (u64, bool, usize, bool)>> =
+            if has_any_lww {
             let mut order: Vec<(u64, usize)> = cursor_seg_ids
                 .iter()
                 .enumerate()
@@ -2175,8 +2216,9 @@ impl StatelessCompactor {
                 "org_id".to_string(),
                 "workspace_id".to_string(),
                 ATTR_RAW_SPAN_ID.to_string(),
+                crate::model::ids::ATTR_PARTIAL_MASK.to_string(),
             ];
-            let mut winners: HashMap<SpanLwwKey, (u64, bool, usize)> =
+            let mut winners: HashMap<SpanLwwKey, (u64, bool, usize, bool)> =
                 HashMap::with_capacity(selected_rows);
 
             for (idx, c) in cursors.iter().enumerate() {
@@ -2201,6 +2243,16 @@ impl StatelessCompactor {
                 let col_org = extra_cols.get("org_id");
                 let col_ws = extra_cols.get("workspace_id");
                 let col_raw_sid = extra_cols.get(ATTR_RAW_SPAN_ID);
+                let col_partial_mask = extra_cols.get(crate::model::ids::ATTR_PARTIAL_MASK);
+                // If `ATTR_PARTIAL_MASK` could live in unindexed overflow attributes (segments
+                // exceeding `DEFAULT_MAX_DYNAMIC_PATHS` or truncated attribute indexes), treat
+                // live rows as potential partial-mask carriers so streaming resolution never drops
+                // older fields on overflowed segments.
+                let partial_mask_may_overflow = col_partial_mask.is_none()
+                    && !matches!(
+                        c.seg.has_any_shredded_attr_key(&[crate::model::ids::ATTR_PARTIAL_MASK]),
+                        Ok(Some(false))
+                    );
 
                 let mut live_ord = 0usize;
                 let row_count = trace_ids.len().min(span_ids.len());
@@ -2218,6 +2270,10 @@ impl StatelessCompactor {
                             JsonValue::String(s) if !s.is_empty() => Some(s),
                             _ => None,
                         });
+                    let has_partial = partial_mask_may_overflow
+                        || col_partial_mask
+                            .and_then(|col| col.get_row(r))
+                            .is_some_and(|v| matches!(v, JsonValue::String(s) if !s.is_empty()));
                     // Projected columns follow the same precedence and parsing as reads.
                     let ver = crate::model::span::lww_version_from_fields(
                         col_ver.and_then(|col| col.get_row(r)).as_ref(),
@@ -2241,10 +2297,10 @@ impl StatelessCompactor {
                         .entry(key)
                         .and_modify(|cur| {
                             if lww_winner_replaces(cur.0, cur.1, cur.2, ver, is_del, rank) {
-                                *cur = (ver, is_del, rank);
+                                *cur = (ver, is_del, rank, has_partial);
                             }
                         })
-                        .or_insert((ver, is_del, rank));
+                        .or_insert((ver, is_del, rank, has_partial));
                 }
             }
             Some(winners)
@@ -2252,6 +2308,83 @@ impl StatelessCompactor {
             None
         };
         drop(seg_lww_probe);
+
+        // Pre-resolve partial-span winners across all selected segments in strictly version-DESC
+        // order using projected `(trace_id, span_id)` + chunked `read_spans_at_rows` so memory
+        // stays strictly bounded by the partial-update keys rather than full segment size.
+        let mut resolved_streaming_partials: HashMap<SpanLwwKey, Span> = HashMap::new();
+        if let Some(ref winners) = global_lww_winners {
+            let partial_keys: HashSet<SpanLwwKey> = winners
+                .iter()
+                .filter(|&(_, &(_, del, _, has_p))| !del && has_p)
+                .map(|(k, _)| k.clone())
+                .collect();
+            if !partial_keys.is_empty() {
+                let partial_id_pairs: HashSet<(TraceId, SpanId)> = partial_keys
+                    .iter()
+                    .map(|k| (k.trace_id, k.span_id))
+                    .collect();
+                let mut mergers: HashMap<SpanLwwKey, SpanLwwMerger> =
+                    HashMap::with_capacity(partial_keys.len());
+                for (idx, c) in cursors.iter().enumerate() {
+                    let any_bloom = partial_id_pairs.iter().any(|(tid, sid)| {
+                        c.seg.zonemap.may_match_trace(tid) && c.seg.zonemap.may_match_span(sid)
+                    });
+                    if !any_bloom {
+                        continue;
+                    }
+                    let cols = c
+                        .seg
+                        .read_projected_columns(ColMask(ColMask::TRACE_ID | ColMask::SPAN_ID))?;
+                    let (Some(tids), Some(sids)) =
+                        (cols.trace_ids.as_deref(), cols.span_ids.as_deref())
+                    else {
+                        continue;
+                    };
+                    let row_count = tids.len().min(sids.len());
+                    let mut live_ord = 0usize;
+                    let mut matched: Vec<(u32, usize)> = Vec::new();
+                    for row_idx in 0..row_count {
+                        if c.seg.is_row_deleted(row_idx) {
+                            continue;
+                        }
+                        let cur_ord = live_ord;
+                        live_ord += 1;
+                        if partial_id_pairs.contains(&(tids[row_idx], sids[row_idx])) {
+                            matched.push((row_idx as u32, cur_ord));
+                        }
+                    }
+                    for chunk in matched.chunks(1024) {
+                        let rids: Vec<u32> = chunk.iter().map(|&(r, _)| r).collect();
+                        let spans = c.seg.read_spans_at_rows(&rids)?;
+                        for (&(_, cur_ord), sp) in chunk.iter().zip(spans) {
+                            let key = sp.lww_key();
+                            if !partial_keys.contains(&key) {
+                                continue;
+                            }
+                            let rank = seg_base_rank[idx] + cur_ord;
+                            let ver = sp.lww_version();
+                            let del = sp.is_lww_deleted();
+                            match mergers.get_mut(&key) {
+                                Some(m) => {
+                                    m.push(ver, del, rank as u128, sp);
+                                }
+                                None => {
+                                    mergers
+                                        .insert(key, SpanLwwMerger::new(ver, del, rank as u128, sp));
+                                }
+                            }
+                        }
+                    }
+                }
+                for (k, m) in mergers {
+                    let (_, del, _, merged_sp) = m.finalize();
+                    if !del {
+                        resolved_streaming_partials.insert(k, merged_sp);
+                    }
+                }
+            }
+        }
 
         // Determine whether OTHER uncompacted segments / time buckets exist outside `selected`:
         // whenever ANY segment remains outside `selected` (another time bucket, a large segment
@@ -2448,7 +2581,7 @@ impl StatelessCompactor {
                 // or pinned segments regardless of event-time age!
                 if let Some(ref winners) = global_lww_winners {
                     let rank = seg_base_rank[idx] + row_ord;
-                    let Some(&(win_ver, win_del, win_rank)) = winners.get(&k) else {
+                    let Some(&(win_ver, win_del, win_rank, _)) = winners.get(&k) else {
                         continue;
                     };
                     if ver != win_ver || rank != win_rank {
@@ -2460,6 +2593,8 @@ impl StatelessCompactor {
                         } else {
                             continue;
                         }
+                    } else if let Some(merged_sp) = resolved_streaming_partials.remove(&k) {
+                        merged_sp
                     } else {
                         sp
                     };
@@ -2731,6 +2866,7 @@ impl StatelessCompactor {
             retired_segments: next_retired,
             catalog_v3_root_key: Some(catv3_root_key.clone()),
             custom_tables_manifest_key: base.custom_tables_manifest_key,
+            span_dedup_needed: base.span_dedup_needed,
         };
 
         // Atomic S3 Conditional CAS commit with commit_nonce ambiguity resolution!
@@ -2818,6 +2954,7 @@ impl StatelessCompactor {
             retired_segments: keep_retired,
             catalog_v3_root_key: base.catalog_v3_root_key,
             custom_tables_manifest_key: base.custom_tables_manifest_key,
+            span_dedup_needed: base.span_dedup_needed,
         };
         if !self.catalog.try_commit(&next)? {
             return Ok(Vec::new());
@@ -3261,6 +3398,13 @@ where
     const MAX_SPANS_PER_COMPACTED_SEG: usize = 131_072;
     const MAX_SPANS_PER_COMPACTION_BATCH: usize = 262_144;
     const MAX_DISK_BYTES_PER_COMPACTED_SEG: u64 = 96 * 1024 * 1024;
+    let tidx_batch_budget =
+        (crate::storage::fst_index::max_tidx_file_bytes() / 4).saturating_mul(3).max(1);
+    let seg_tidx_bytes = |s: &ColumnarSegment| -> u64 {
+        std::fs::metadata(crate::storage::fst_index::tidx_path_for_segment(&s.path))
+            .map(|m| m.len())
+            .unwrap_or(0)
+    };
 
     let snapshot = columnar.snapshot_segments();
     let total_segments_before = snapshot.len();
@@ -3272,6 +3416,7 @@ where
             && !is_pinned(s.zonemap.segment_id)
             && (s.zonemap.row_count as usize) < MAX_SPANS_PER_COMPACTED_SEG
             && s.file_size_bytes < MAX_DISK_BYTES_PER_COMPACTED_SEG
+            && seg_tidx_bytes(s) < tidx_batch_budget
             && let Some(bucket) = crate::storage::columnar_seg::segment_watermark_bucket(
                 s.zonemap.min_lsn,
                 s.zonemap.max_lsn,
@@ -3290,20 +3435,25 @@ where
         let mut curr_batch: Vec<usize> = Vec::new();
         let mut curr_rows = 0usize;
         let mut curr_bytes = 0u64;
+        let mut curr_tidx_bytes = 0u64;
         for idx in small_hot_indices {
             let rc = snapshot[idx].zonemap.row_count as usize;
             let sz = snapshot[idx].file_size_bytes;
+            let tidx_sz = seg_tidx_bytes(&snapshot[idx]);
             if !curr_batch.is_empty()
                 && (curr_rows + rc > MAX_SPANS_PER_COMPACTION_BATCH
-                    || curr_bytes.saturating_add(sz) > MAX_DISK_BYTES_PER_COMPACTED_SEG)
+                    || curr_bytes.saturating_add(sz) > MAX_DISK_BYTES_PER_COMPACTED_SEG
+                    || curr_tidx_bytes.saturating_add(tidx_sz) > tidx_batch_budget)
             {
                 batches.push(std::mem::take(&mut curr_batch));
                 curr_rows = 0;
                 curr_bytes = 0;
+                curr_tidx_bytes = 0;
             }
             curr_batch.push(idx);
             curr_rows += rc;
             curr_bytes = curr_bytes.saturating_add(sz);
+            curr_tidx_bytes = curr_tidx_bytes.saturating_add(tidx_sz);
         }
         if !curr_batch.is_empty() {
             batches.push(curr_batch);
@@ -3330,7 +3480,7 @@ where
             let retain_tombstones =
                 ordered_batch.len() < total_segments_before || has_pending_cold;
 
-            let mut merged: HashMap<SpanLwwKey, (u64, bool, usize, Span)> = HashMap::new();
+            let mut merged: HashMap<SpanLwwKey, SpanLwwMerger> = HashMap::new();
             let mut min_lsn = u64::MAX;
             let mut max_lsn = 0u64;
             let mut next_rank = 0usize;
@@ -3347,13 +3497,10 @@ where
                     next_rank += 1;
                     match merged.entry(key) {
                         std::collections::hash_map::Entry::Vacant(v) => {
-                            v.insert((ver, del, rank, sp));
+                            v.insert(SpanLwwMerger::new(ver, del, rank as u128, sp));
                         }
                         std::collections::hash_map::Entry::Occupied(mut o) => {
-                            let (cur_ver, cur_del, cur_rank, _) = o.get();
-                            if lww_winner_replaces(*cur_ver, *cur_del, *cur_rank, ver, del, rank) {
-                                o.insert((ver, del, rank, sp));
-                            }
+                            o.get_mut().push(ver, del, rank as u128, sp);
                         }
                     }
                 }
@@ -3365,7 +3512,8 @@ where
             }
             let mut spans: Vec<Span> = merged
                 .into_values()
-                .filter_map(|(_, del, _, sp)| {
+                .filter_map(|merger| {
+                    let (_, del, _, sp) = merger.finalize();
                     if del {
                         if retain_tombstones {
                             Some(sp.compact_tombstone_copy())
@@ -3399,20 +3547,20 @@ where
                     .then_with(|| a.span_id.cmp(&b.span_id))
             });
             for chunk in spans.chunks(MAX_SPANS_PER_COMPACTED_SEG) {
-                let (seg_id, allow_mmap) = columnar.reserve_offlock_flush_slot();
-                let new_seg = ColumnarSegment::write_with_options_handle_profile(
+                let segs = ColumnarSegment::write_bounded_segments(
                     &out_dir,
-                    seg_id,
                     min_lsn,
                     max_lsn,
                     chunk,
                     key_ring.clone(),
                     merkle_handle,
-                    allow_mmap,
                     compression_profile,
+                    || Ok(Some(columnar.reserve_offlock_flush_slot())),
                 )?;
-                created_paths.push(new_seg.path.clone());
-                new_segs.push(new_seg);
+                for new_seg in segs {
+                    created_paths.push(new_seg.path.clone());
+                    new_segs.push(new_seg);
+                }
             }
         }
         Ok(())
@@ -3851,7 +3999,7 @@ where
             .collect();
         ordered_selected.sort_by_key(|&(sid, _)| sid);
 
-        let mut global_lww: HashMap<SpanLwwKey, (u64, bool, usize)> = HashMap::new();
+        let mut global_lww: HashMap<SpanLwwKey, (u64, bool, usize, bool)> = HashMap::new();
         let mut global_rank = 0usize;
         for &(_, seg_idx) in &ordered_selected {
             let seg = &selected[seg_idx];
@@ -3866,18 +4014,69 @@ where
                     let k = sp.lww_key();
                     let v = sp.lww_version();
                     let del = sp.is_lww_deleted();
+                    let is_partial = !del && sp.has_incomplete_partial_mask();
                     match global_lww.get_mut(&k) {
-                        Some((ev, edel, erank)) => {
+                        Some((ev, edel, erank, epartial)) => {
                             if lww_winner_replaces(*ev, *edel, *erank, v, del, global_rank) {
                                 *ev = v;
                                 *edel = del;
                                 *erank = global_rank;
+                                *epartial = is_partial;
                             }
                         }
                         None => {
-                            global_lww.insert(k, (v, del, global_rank));
+                            global_lww.insert(k, (v, del, global_rank, is_partial));
                         }
                     }
+                }
+            }
+        }
+
+        // Resolve keys whose global winner is a partial span across ALL selected segments BEFORE
+        // per-group LWW suppression so older versions (in earlier segments or tenant groups) are
+        // folded in strictly version-DESC order instead of being dropped!
+        let partial_winner_keys: HashSet<SpanLwwKey> = global_lww
+            .iter()
+            .filter(|&(_, &(_, del, _, is_p))| !del && is_p)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut resolved_repack_partials: HashMap<SpanLwwKey, Span> = HashMap::new();
+        if !partial_winner_keys.is_empty() {
+            let mut partial_mergers: HashMap<SpanLwwKey, SpanLwwMerger> =
+                HashMap::with_capacity(partial_winner_keys.len());
+            let mut p_rank = 0usize;
+            for &(_, seg_idx) in &ordered_selected {
+                let seg = &selected[seg_idx];
+                let live_rows = seg.zonemap.row_count;
+                let all_rids: Vec<u32> = (0..live_rows)
+                    .filter(|&r| !seg.is_row_deleted(r as usize))
+                    .collect();
+                for chunk_rids in all_rids.chunks(8_192) {
+                    let spans = seg.read_spans_at_rows(chunk_rids)?;
+                    for sp in spans {
+                        p_rank += 1;
+                        let k = sp.lww_key();
+                        if !partial_winner_keys.contains(&k) {
+                            continue;
+                        }
+                        let v = sp.lww_version();
+                        let del = sp.is_lww_deleted();
+                        match partial_mergers.get_mut(&k) {
+                            Some(m) => {
+                                m.push_tracking_refs(v, del, p_rank as u128, sp, &mut superseded_refs);
+                            }
+                            None => {
+                                partial_mergers.insert(k, SpanLwwMerger::new(v, del, p_rank as u128, sp));
+                            }
+                        }
+                    }
+                }
+            }
+            for (k, m) in partial_mergers {
+                let (_, del, _, merged_sp) =
+                    m.finalize_with_superseded_refs(&mut superseded_refs);
+                if !del {
+                    resolved_repack_partials.insert(k, merged_sp);
                 }
             }
         }
@@ -3909,11 +4108,8 @@ where
             ordered_seg_rids.sort_by_key(|&(sid, _, _)| sid);
 
             struct RepackMergedRow {
-                ver: u64,
-                deleted: bool,
-                rank: usize,
+                merger: SpanLwwMerger,
                 source: (u64, u32),
-                span: Span,
             }
             let mut merged: HashMap<SpanLwwKey, RepackMergedRow> = HashMap::new();
             let mut rank = 0usize;
@@ -3927,42 +4123,47 @@ where
                         let v = sp.lww_version();
                         let del = sp.is_lww_deleted();
                         // Suppress any span shadowed by a newer version or tombstone in another tenant group!
-                        if let Some(&(gv, gdel, _)) = global_lww.get(&k)
+                        if let Some(&(gv, gdel, _, _)) = global_lww.get(&k)
                             && (gv > v || (gv == v && gdel && !del))
                         {
-                            superseded_refs.extend(
-                                crate::storage::merkle_dag::span_merkle_refs(&sp),
-                            );
+                            if !partial_winner_keys.contains(&k) {
+                                superseded_refs.extend(
+                                    crate::storage::merkle_dag::span_merkle_refs(&sp),
+                                );
+                            }
                             return;
                         }
                         let src = (src_seg_id, row_idx as u32);
+                        if partial_winner_keys.contains(&k) {
+                            if let Some(resolved_sp) = resolved_repack_partials.remove(&k) {
+                                merged.insert(
+                                    k,
+                                    RepackMergedRow {
+                                        merger: SpanLwwMerger::new(v, del, rank as u128, resolved_sp),
+                                        source: src,
+                                    },
+                                );
+                            }
+                            return;
+                        }
                         match merged.get_mut(&k) {
                             Some(cur) => {
-                                if lww_winner_replaces(cur.ver, cur.deleted, cur.rank, v, del, rank)
-                                {
-                                    let replaced = std::mem::replace(&mut cur.span, sp);
-                                    superseded_refs.extend(
-                                        crate::storage::merkle_dag::span_merkle_refs(&replaced),
-                                    );
-                                    cur.ver = v;
-                                    cur.deleted = del;
-                                    cur.rank = rank;
+                                if cur.merger.push_tracking_refs(
+                                    v,
+                                    del,
+                                    rank as u128,
+                                    sp,
+                                    &mut superseded_refs,
+                                ) {
                                     cur.source = src;
-                                } else {
-                                    superseded_refs.extend(
-                                        crate::storage::merkle_dag::span_merkle_refs(&sp),
-                                    );
                                 }
                             }
                             None => {
                                 merged.insert(
                                     k,
                                     RepackMergedRow {
-                                        ver: v,
-                                        deleted: del,
-                                        rank,
+                                        merger: SpanLwwMerger::new(v, del, rank as u128, sp),
                                         source: src,
-                                        span: sp,
                                     },
                                 );
                             }
@@ -3974,17 +4175,16 @@ where
             let mut entries: Vec<(Span, (u64, u32))> = merged
                 .into_values()
                 .filter_map(|row| {
-                    if row.deleted {
-                        superseded_refs.extend(
-                            crate::storage::merkle_dag::span_merkle_refs(&row.span),
-                        );
+                    let (_, del, _, sp) =
+                        row.merger.finalize_with_superseded_refs(&mut superseded_refs);
+                    if del {
                         if retain_tombstones {
-                            Some((row.span.compact_tombstone_copy(), row.source))
+                            Some((sp.compact_tombstone_copy(), row.source))
                         } else {
                             None
                         }
                     } else {
-                        Some((row.span, row.source))
+                        Some((sp, row.source))
                     }
                 })
                 .collect();

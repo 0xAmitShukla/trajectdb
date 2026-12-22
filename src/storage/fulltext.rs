@@ -130,6 +130,26 @@ impl FullTextIndex {
         removed_any
     }
 
+    /// Logical tombstone removal of all documents belonging to any trace in `traces`.
+    pub fn remove_traces(&mut self, traces: &HashSet<TraceId>) -> usize {
+        if traces.is_empty() || self.id_to_docs.is_empty() {
+            return 0;
+        }
+        let matching: Vec<(TraceId, SpanId)> = self
+            .id_to_docs
+            .keys()
+            .filter(|(tid, _)| traces.contains(tid))
+            .copied()
+            .collect();
+        let mut removed = 0usize;
+        for (tid, sid) in matching {
+            if self.remove_document(tid, sid) {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
     /// O(1) logical tombstone removal of a single tenant-scoped `(tenant_scope, trace_id, span_id)`.
     pub fn remove_document_scoped(
         &mut self,
@@ -861,8 +881,75 @@ impl FullTextIndex {
             .collect()
     }
 
+    /// Return all live `(TraceId, SpanId)` documents that hold an exact JSON-path posting
+    /// `jp:<attr_lower>=<v>` with integer `v` in `(min_exclusive, max_inclusive]`.
+    /// Uses exact lookup for narrow ranges (`<= 64`) and `BTreeMap::range` over the
+    /// `jp:<attr_lower>=` prefix for arbitrarily large ranges (zero cap).
+    pub fn matching_docs_for_attr_u64_range(
+        &self,
+        attr_name: &str,
+        min_exclusive: u64,
+        max_inclusive: u64,
+    ) -> Vec<(TraceId, SpanId)> {
+        if self.doc_count() == 0 || max_inclusive <= min_exclusive {
+            return Vec::new();
+        }
+        let prefix = format!("jp:{}=", attr_name.to_lowercase());
+        let mut seen: HashSet<u32> = HashSet::new();
+        let mut out: Vec<(TraceId, SpanId)> = Vec::new();
+        if max_inclusive - min_exclusive <= 64 {
+            for v in (min_exclusive + 1)..=max_inclusive {
+                let exact = format!("{prefix}{v}");
+                if let Some(list) = self.postings.get(&exact) {
+                    for &(doc_id, _) in list {
+                        if !self.deleted_docs.contains(&doc_id) && seen.insert(doc_id) {
+                            let d = &self.docs[doc_id as usize];
+                            out.push((d.trace_id, d.span_id));
+                        }
+                    }
+                }
+            }
+            return out;
+        }
+        for (term, list) in self.postings.range(prefix.clone()..) {
+            let Some(rest) = term.strip_prefix(&prefix) else {
+                break;
+            };
+            if let Ok(v) = rest.parse::<u64>()
+                && v > min_exclusive
+                && v <= max_inclusive
+            {
+                for &(doc_id, _) in list {
+                    if !self.deleted_docs.contains(&doc_id) && seen.insert(doc_id) {
+                        let d = &self.docs[doc_id as usize];
+                        out.push((d.trace_id, d.span_id));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Return ALL live matching `(TraceId, SpanId)` documents for `query` without any top-K cap
     /// (used by SQL `WHERE MATCHES '...'` when the in-memory index has complete corpus coverage — `TRA-11`).
+    /// Returns `true` if any live (non-deleted) document in this index contains a JSON-path
+    /// posting under `attr_key` (`jp:<attr_key>=...`, `jp:<attr_key>:...`, `jp:<attr_key>....`,
+    /// or `jp:<attr_key>[...`).
+    pub fn has_live_json_path_attr(&self, attr_key: &str) -> bool {
+        let pfx = format!("jp:{}", attr_key.to_ascii_lowercase());
+        for (term, list) in self.postings.range(pfx.clone()..) {
+            let Some(rest) = term.strip_prefix(pfx.as_str()) else {
+                break;
+            };
+            if matches!(rest.as_bytes().first(), Some(b'=' | b':' | b'.' | b'['))
+                && self.live_df(list) > 0
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn matching_docs(&self, query: &str) -> Vec<(TraceId, SpanId)> {
         if self.doc_count() == 0 || query.trim().is_empty() {
             return Vec::new();
