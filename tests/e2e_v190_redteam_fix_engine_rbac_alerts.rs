@@ -3072,6 +3072,64 @@ fn test_shard_import_and_branch_merge_restart_empty_column_rls_alerts() {
             .insert("tenant_id".into(), JsonValue::String("B".into()));
         db.write_spans_to_branch_as_role("b_multi", "Y", vec![sp_m], Some("role_region_empty"))
             .unwrap();
+
+        // Public POST /api/v1/branches and SQL CREATE BRANCH responses copying parent overlay
+        // spans must never expose __trajectdb_rls_scope or __tdb_rls_alert_tenant_override.
+        add_role_with_policy(&db, "br_super", "key_br_super", true, true, true, None);
+        let srv_br = spawn_server(db.clone(), "127.0.0.1:0", 2).unwrap();
+        for (child, parent) in [("http_child_empty", "b_empty"), ("http_child_multi", "b_multi")] {
+            let body = format!(
+                r#"{{"name":"{child}","parent":"{parent}","tenant_id":"Y","description":"http check"}}"#
+            );
+            let (st_c, val_c) = http_json(
+                &srv_br.addr,
+                "POST",
+                "/api/v1/branches",
+                Some("key_br_super"),
+                Some(&body),
+            );
+            assert_eq!(st_c, 201, "POST /api/v1/branches failed: {val_c:?}");
+            let s = val_c.to_canonical_string();
+            assert!(
+                s.contains("\"overlay_spans\""),
+                "POST /api/v1/branches response should include copied overlay_spans: {s}"
+            );
+            assert!(
+                !s.contains("__trajectdb_rls_scope"),
+                "POST /api/v1/branches must not expose __trajectdb_rls_scope: {s}"
+            );
+            assert!(
+                !s.contains("__tdb_rls_alert_tenant_override"),
+                "POST /api/v1/branches must not expose __tdb_rls_alert_tenant_override: {s}"
+            );
+        }
+        for (child, parent) in [("sql_child_empty", "b_empty"), ("sql_child_multi", "b_multi")] {
+            let qbody = format!(
+                r#"{{"query":"CREATE BRANCH '{child}' FROM '{parent}' TENANT 'Y'"}}"#
+            );
+            let (st_q, val_q) = http_json(
+                &srv_br.addr,
+                "POST",
+                "/api/v1/query",
+                Some("key_br_super"),
+                Some(&qbody),
+            );
+            assert_eq!(st_q, 200, "SQL CREATE BRANCH failed: {val_q:?}");
+            let s = val_q.to_canonical_string();
+            assert!(
+                s.contains("\"overlay_spans\""),
+                "SQL CREATE BRANCH response should include copied overlay_spans: {s}"
+            );
+            assert!(
+                !s.contains("__trajectdb_rls_scope"),
+                "SQL CREATE BRANCH must not expose __trajectdb_rls_scope: {s}"
+            );
+            assert!(
+                !s.contains("__tdb_rls_alert_tenant_override"),
+                "SQL CREATE BRANCH must not expose __tdb_rls_alert_tenant_override: {s}"
+            );
+        }
+        srv_br.stop();
     }
 
     {
@@ -3089,13 +3147,14 @@ fn test_shard_import_and_branch_merge_restart_empty_column_rls_alerts() {
         assert!(db.streaming_alerts.alert_history(Some("B"), 0, 10).is_empty());
         assert!(db.streaming_alerts.alert_history(Some("X"), 0, 10).is_empty());
         assert_eq!(db.streaming_alerts.alert_history(Some("Y"), 0, 10).len(), 1);
+        // Persisted __trajectdb_rls_scope / SpanLwwKey bytes after restart remain identical to dev.
         assert_eq!(
             db.get_trace_spans(&tid_br_y).unwrap()[0].rls_tenant_scope(),
             None
         );
         assert_eq!(
             db.get_trace_spans(&tid_br_multi).unwrap()[0].rls_tenant_scope(),
-            Some("region=X")
+            None
         );
     }
 

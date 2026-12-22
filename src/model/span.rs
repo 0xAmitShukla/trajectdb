@@ -1552,11 +1552,42 @@ impl Span {
     }
 
     /// Internal-only top-level JSON key carrying [`Self::rls_alert_tenant_override`] across
-    /// trusted internal replication hops without altering persisted `.tseg`/WAL bytes,
-    /// `attributes`, or `SpanLwwKey`. Never emitted by [`Self::to_json`] and ignored by
-    /// [`Self::from_json`].
+    /// trusted internal replication and branch-catalog hops without altering persisted
+    /// `.tseg`/WAL bytes, `attributes`, or `SpanLwwKey`. Never emitted by [`Self::to_json`] and
+    /// ignored by [`Self::from_json`].
     const INTERNAL_JSON_RLS_ALERT_TENANT_OVERRIDE: &'static str =
         "__tdb_rls_alert_tenant_override";
+
+    /// Attach [`Self::rls_alert_tenant_override`] to a trusted internal JSON object (never
+    /// exposed in public API responses).
+    pub(crate) fn insert_rls_alert_tenant_override_json(
+        &self,
+        obj: &mut BTreeMap<String, JsonValue>,
+    ) {
+        if let Some(ref alert_override) = self.rls_alert_tenant_override {
+            let wire_val = match alert_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(tenant) => JsonValue::String(tenant.to_string()),
+                None => JsonValue::Null,
+            };
+            obj.insert(Self::INTERNAL_JSON_RLS_ALERT_TENANT_OVERRIDE.into(), wire_val);
+        }
+    }
+
+    /// Decode [`Self::rls_alert_tenant_override`] from a trusted internal JSON value.
+    pub(crate) fn parse_rls_alert_tenant_override_json(v: &JsonValue) -> Option<Option<String>> {
+        v.get(Self::INTERNAL_JSON_RLS_ALERT_TENANT_OVERRIDE)
+            .map(|ov| match ov {
+                JsonValue::String(s) => {
+                    let trimmed = s.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                }
+                _ => None,
+            })
+    }
 
     /// Serialize for trusted internal replication hops (Multi-Raft, WAL follower, shard rebalance
     /// export/import, geo-replication), preserving the server-stamped [`ATTR_RLS_TENANT_SCOPE`]
@@ -1583,17 +1614,7 @@ impl Span {
                     }
                 }
             }
-            if let Some(ref alert_override) = self.rls_alert_tenant_override {
-                let wire_val = match alert_override
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    Some(tenant) => JsonValue::String(tenant.to_string()),
-                    None => JsonValue::Null,
-                };
-                m.insert(Self::INTERNAL_JSON_RLS_ALERT_TENANT_OVERRIDE.into(), wire_val);
-            }
+            self.insert_rls_alert_tenant_override_json(m);
         }
         val
     }
@@ -1609,15 +1630,7 @@ impl Span {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let alert_override = v
-            .get(Self::INTERNAL_JSON_RLS_ALERT_TENANT_OVERRIDE)
-            .map(|ov| match ov {
-                JsonValue::String(s) => {
-                    let trimmed = s.trim();
-                    (!trimmed.is_empty()).then(|| trimmed.to_string())
-                }
-                _ => None,
-            });
+        let alert_override = Self::parse_rls_alert_tenant_override_json(v);
         let mut sp = Self::from_json(v)?;
         if let Some(stamp) = rls_stamp {
             sp.stamp_rls_tenant_scope(&stamp);
