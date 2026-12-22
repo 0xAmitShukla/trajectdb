@@ -28,13 +28,29 @@ for arg in "$@"; do
   esac
 done
 
+if [ "$VERSION" = "latest" ]; then
+  LATEST_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
+  VERSION="${LATEST_URL##*/}"
+  if [ -z "$VERSION" ] || [ "$VERSION" = "latest" ] || [ "$VERSION" = "releases" ]; then
+    echo "ERROR: Could not resolve latest release tag for ${REPO} (got '${VERSION}'). Set TRAJECTDB_VERSION=vX.Y.Z explicitly." >&2
+    exit 1
+  fi
+fi
+
+case "$VERSION" in
+  ""|*[!A-Za-z0-9._+-]*)
+    echo "ERROR: Invalid TRAJECTDB_VERSION tag: '${VERSION}'" >&2
+    exit 1
+    ;;
+esac
+
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 
 case "${OS}-${ARCH}" in
-  Linux-x86_64)   PLATFORM="linux-amd64" ;;
-  Linux-aarch64)  PLATFORM="linux-arm64" ;;
-  Darwin-arm64)   PLATFORM="darwin-arm64" ;;
+  Linux-x86_64)                PLATFORM="linux-amd64" ;;
+  Linux-aarch64|Linux-arm64)   PLATFORM="linux-arm64" ;;
+  Darwin-arm64)                PLATFORM="darwin-arm64" ;;
   *)
     echo "Prebuilt binaries support linux-amd64, linux-arm64, and darwin-arm64 (got ${OS}-${ARCH})." >&2
     echo "Build locally with: cargo build --locked --release" >&2
@@ -156,8 +172,20 @@ install -m 0755 "${TMP_DIR}/trajectdb" "${INSTALL_DIR}/trajectdb"
 install_studio_if_requested
 
 echo ""
-echo "TrajectDB installed to ${INSTALL_DIR}/trajectdb"
-echo "Quick start:"
+echo "TrajectDB ${VERSION} installed to ${INSTALL_DIR}/trajectdb"
+case ":${PATH:-}:" in
+  *":${INSTALL_DIR}:"*) ;;
+  *)
+    echo ""
+    echo "NOTE: ${INSTALL_DIR} is not on your PATH. Add it to your shell profile:"
+    echo "  export PATH=\"${INSTALL_DIR}:\$PATH\""
+    ;;
+esac
+echo ""
+echo "Quick start (instant pre-seeded demo + Observatory UI):"
+echo "  ${INSTALL_DIR}/trajectdb quickstart"
+echo ""
+echo "Or start a full multi-protocol server:"
 echo "  ${INSTALL_DIR}/trajectdb serve --data ./tdb_data --bind 127.0.0.1:4318 --pg-bind 127.0.0.1:5432 --clickhouse-tcp-port 9000"
 if [ "$WITH_STUDIO" -eq 1 ]; then
   echo "  ${INSTALL_DIR}/trajectdb-studio --target http://127.0.0.1:4318 --open"
