@@ -67,7 +67,7 @@ jobs:
             target: x86_64-unknown-linux-gnu
             platform: linux-amd64
             archive_ext: tar.gz
-            codegen_units: "1"
+            codegen_units: "16"
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             platform: linux-arm64
@@ -85,7 +85,7 @@ jobs:
             target: x86_64-pc-windows-msvc
             platform: windows-amd64
             archive_ext: zip
-            codegen_units: "1"
+            codegen_units: "16"
     runs-on: ${{ matrix.os }}
     steps:
       - name: Free runner disk space
