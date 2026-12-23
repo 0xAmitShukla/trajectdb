@@ -2,18 +2,54 @@
 
 #[allow(dead_code)]
 mod view_lww;
+#[path = "support/require.rs"]
+mod require;
 
 #[cfg(feature = "full")]
 #[path = "columnar_open_ranges.rs"]
 mod columnar_open_ranges;
 #[path = "crash_recovery.rs"]
 mod crash_recovery;
+#[path = "custom_table_delete_rows_and_cleanup.rs"]
+mod custom_table_delete_rows_and_cleanup;
 #[path = "custom_table_recovery_fail_closed.rs"]
 mod custom_table_recovery_fail_closed;
+#[path = "e2e_seg_stats_and_bloom.rs"]
+mod e2e_seg_stats_and_bloom;
 #[path = "e2e_backup_tape_and_query_regressions.rs"]
 mod e2e_backup_tape_and_query_regressions;
+#[path = "e2e_embedded_memory_symlink_and_cli_jsonl.rs"]
+mod e2e_embedded_memory_symlink_and_cli_jsonl;
+#[path = "e2e_lww_equal_version_tiebreak.rs"]
+mod e2e_lww_equal_version_tiebreak;
+#[path = "e2e_merkle_lww_reclaim.rs"]
+mod e2e_merkle_lww_reclaim;
+#[path = "e2e_non_finite_float_preservation.rs"]
+mod e2e_non_finite_float_preservation;
 #[path = "e2e_object_store_timed_publisher.rs"]
 mod e2e_object_store_timed_publisher;
+#[path = "e2e_optimize_spans_under_lww_updates.rs"]
+mod e2e_optimize_spans_under_lww_updates;
+#[path = "e2e_relational_wal_row_delta.rs"]
+mod e2e_relational_wal_row_delta;
+#[path = "e2e_remote_ctseg_mount_round_trips.rs"]
+mod e2e_remote_ctseg_mount_round_trips;
+#[path = "e2e_remote_ctseg_refresh_parallel.rs"]
+mod e2e_remote_ctseg_refresh_parallel;
+#[path = "e2e_span_hydration_errors.rs"]
+mod e2e_span_hydration_errors;
+#[path = "e2e_stateless_custom_insert_durability.rs"]
+mod e2e_stateless_custom_insert_durability;
+#[path = "e2e_stateless_retired_segment_queue.rs"]
+mod e2e_stateless_retired_segment_queue;
+#[path = "e2e_stateless_s3_versioned_rollback.rs"]
+mod e2e_stateless_s3_versioned_rollback;
+#[path = "e2e_stateless_vector_insert_defaults_and_unpack.rs"]
+mod e2e_stateless_vector_insert_defaults_and_unpack;
+#[path = "e2e_storage_pack_manifest_and_compression.rs"]
+mod e2e_storage_pack_manifest_and_compression;
+#[path = "e2e_storage_retention_mv_migrations.rs"]
+mod e2e_storage_retention_mv_migrations;
 #[path = "e2e_tra09_custom_table_ttl.rs"]
 mod e2e_tra09_custom_table_ttl;
 #[path = "e2e_tra125_fsync_power_loss.rs"]
@@ -97,6 +133,8 @@ mod e2e_tra381_custom_table_compact_continues;
 mod e2e_tra37_columnar_ingest_crash;
 #[path = "e2e_tra38_compactor_tombstone_no_resurrection.rs"]
 mod e2e_tra38_compactor_tombstone_no_resurrection;
+#[path = "e2e_tra426_lww_tombstone_wal.rs"]
+mod e2e_tra426_lww_tombstone_wal;
 #[path = "e2e_tra60_pitr.rs"]
 mod e2e_tra60_pitr;
 #[path = "e2e_tra60_restore_pitr.rs"]
@@ -158,6 +196,8 @@ mod e2e_v160_vectorized_ctseg;
 mod e2e_v170_pipelined_ctseg_joins;
 #[path = "e2e_join_kernel_parity.rs"]
 mod e2e_join_kernel_parity;
+#[path = "e2e_storage_manifest_chunk_zidx_hardening.rs"]
+mod e2e_storage_manifest_chunk_zidx_hardening;
 #[path = "e2e_v181_lww_compaction_flag.rs"]
 mod e2e_v181_lww_compaction_flag;
 #[path = "e2e_v181_lww_full_reconcile_operator_only.rs"]
@@ -170,6 +210,8 @@ mod frontier_lab_hardening;
 mod frontier_v2_production_e2e;
 #[path = "frontier_v3_holistic_e2e.rs"]
 mod frontier_v3_holistic_e2e;
+#[path = "gdpr_purge_trace_linked_lsm.rs"]
+mod gdpr_purge_trace_linked_lsm;
 #[path = "manifest_wal_recovery.rs"]
 mod manifest_wal_recovery;
 #[path = "multimodal_tiering_enterprise.rs"]
@@ -186,3 +228,9 @@ mod tra326;
 mod tra359_media_slice_cap_and_lock;
 #[path = "tra53_replay.rs"]
 mod tra53_replay;
+#[path = "e2e_object_store_primary_manifest_refresh.rs"]
+mod e2e_object_store_primary_manifest_refresh;
+#[path = "e2e_vector_hnsw_ivf_lww_erasure.rs"]
+mod e2e_vector_hnsw_ivf_lww_erasure;
+#[path = "whole_row_lww_property.rs"]
+mod whole_row_lww_property;

@@ -798,3 +798,108 @@ fn test_two_lane_governor_prevents_heavy_starvation_of_fast_queries() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// PostgreSQL wire and ClickHouse native TCP serve one connection per thread, so a heavy query
+/// waiting for a permit blocks only its own client. The same 10-query burst that unclassified
+/// threads see refused above (6 of 10) queues here: no query is refused, the heavy lane stays
+/// capped at 2, the fast lane stays free, and every query runs once a slot frees.
+#[test]
+fn test_per_connection_heavy_waiters_queue_instead_of_rejecting() {
+    let gov = Arc::new(QueryConcurrencyGovernor::with_lanes(12, 2));
+    let active_heavy = Arc::new(AtomicUsize::new(0));
+    let peak_heavy = Arc::new(AtomicUsize::new(0));
+    let release_gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let handles: Vec<_> = (0..10)
+        .map(|i| {
+            let gov_c = Arc::clone(&gov);
+            let active_c = Arc::clone(&active_heavy);
+            let peak_c = Arc::clone(&peak_heavy);
+            let gate_c = Arc::clone(&release_gate);
+            thread::spawn(move || {
+                trajectdb::server::set_thread_wait_class(
+                    trajectdb::server::WaitClass::PerConnection,
+                );
+                let sql = format!("SELECT * FROM spans WHERE SEARCH_TEXT('per_conn_{i}')");
+                let Some(permit) = gov_c.acquire_for_sql_timeout(&sql, Duration::from_secs(20))
+                else {
+                    return false;
+                };
+                assert_eq!(permit.lane(), QueryLane::Heavy);
+                let cur = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+                peak_c.fetch_max(cur, Ordering::SeqCst);
+                while !gate_c.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                thread::sleep(Duration::from_millis(2));
+                active_c.fetch_sub(1, Ordering::SeqCst);
+                true
+            })
+        })
+        .collect();
+
+    let wait_start = Instant::now();
+    while gov.heavy_active() < 2 || gov.heavy_waiting() < 8 {
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(5),
+            "timed out waiting for 2 active + 8 queued heavy queries: {:?}",
+            gov.snapshot()
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(gov.snapshot().heavy_rejected_total, 0, "per-connection waits are never refused at the lane limit");
+
+    let fast = gov
+        .acquire_for_sql_timeout("SELECT count() FROM spans", Duration::from_secs(1))
+        .expect("the fast lane stays free while heavy queries queue");
+    assert_eq!(fast.lane(), QueryLane::Fast);
+    drop(fast);
+
+    // A ClickHouse native TCP connection thread queues behind them as well.
+    let dir = temp_dir("per_conn_ch_tcp");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let handler = LocalDbClickHouseHandler::new(db.clone())
+        .with_governor(Arc::clone(&gov), Duration::from_secs(20));
+    let admin = AuthenticatedPrincipal {
+        actor: "test".into(),
+        resolved_role: None,
+        is_admin: true,
+        is_superuser: true,
+        can_write: true,
+        tenant_scopes: vec!["*".into()],
+        unscoped_single_tenant: true,
+        auth_method: "anonymous",
+        forwarding_credential: None,
+    };
+    let ch = thread::spawn(move || {
+        trajectdb::server::set_thread_wait_class(trajectdb::server::WaitClass::PerConnection);
+        let res = handler.execute_query(
+            "SELECT * FROM spans WHERE SEARCH_TEXT('queued_ch_tcp_probe')",
+            &admin,
+        );
+        !matches!(res, Err(DbError::ResourceExhausted(ref m)) if m.contains("simultaneous"))
+    });
+    let wait_start = Instant::now();
+    while gov.heavy_waiting() < 9 {
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(5),
+            "timed out waiting for the ClickHouse TCP query to queue: {:?}",
+            gov.snapshot()
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(gov.snapshot().heavy_rejected_total, 0);
+
+    release_gate.store(true, Ordering::Release);
+    for h in handles {
+        assert!(h.join().unwrap(), "every queued per-connection query must get a permit");
+    }
+    assert!(ch.join().unwrap(), "the queued ClickHouse TCP query must not be refused by the governor");
+    assert_eq!(peak_heavy.load(Ordering::SeqCst), 2, "the heavy lane stays capped at 2");
+    let snap = gov.snapshot();
+    assert_eq!(snap.heavy_acquired_total, 11);
+    assert_eq!(snap.heavy_rejected_total, 0);
+    assert_eq!(snap.heavy_waiting, 0);
+    assert_eq!(snap.heavy_active, 0);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}

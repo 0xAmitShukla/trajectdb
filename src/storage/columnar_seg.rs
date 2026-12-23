@@ -1,7 +1,7 @@
 //! Immutable Columnar Analytical Segment Store (`.tseg`) with Zonemaps, Bloom Filters,
 //! Column Projection, Atomic Manifest Commits, and Size-Tiered Compaction.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -23,13 +23,13 @@ use crate::crypto::crc32c::crc32c;
 use crate::error::{DbError, Result};
 use crate::model::ids::{SpanId, TraceId};
 use crate::model::span::{
-    lww_winner_replaces, Span, SpanIdentity, SpanKind, SpanLwwKey, SpanStatus, OTLP_USER_ID_KEYS,
+    Span, SpanIdentity, SpanKind, SpanLwwKey, SpanLwwMerger, SpanStatus, OTLP_USER_ID_KEYS,
 };
 use crate::storage::attr_store::{
     DecodedAttrColumn, ShreddedAttrBlock, DEFAULT_MAX_DYNAMIC_PATHS,
 };
 use crate::storage::bloom::BloomFilter;
-use crate::storage::deletion_vec::{tdv_path_for_segment, DeletionVector};
+use crate::storage::deletion_vec::{DeletionVector, staged_tdv_path_for_segment, tdv_path_for_segment};
 use crate::storage::disk_index::LazySegmentCatalog;
 use crate::storage::fst_index::{
     intersect_sorted_u32, tidx_key_for_segment_key, tidx_path_for_segment, FstQueryScope,
@@ -60,6 +60,314 @@ const DEFERRED_GDPR_LEDGER_AAD: &[u8] = b"trajectdb:deferred_gdpr_purges:v1";
 
 mod tape_purges;
 use tape_purges::TapePurges;
+
+/// Section framing mode byte for Zstd-compressed `.tseg` sections (`[2u8][orig_len: 4B LE][zstd]`).
+/// Gated strictly behind explicit `CompressionProfile::MaxRatio` opt-in AND `.tseg` format version
+/// `SEG_VERSION_ZSTD` (`3`) so default `Balanced` and `Fast` `.tseg` segments stay format version `2`
+/// with mode `0`/`1` LZ4 framing readable by earlier releases, while older binaries fail immediately
+/// with an explicit `"unsupported .tseg version 3"` error on `MaxRatio` v3 segments.
+const SEG_VERSION_ZSTD: u32 = 3;
+const SECTION_CODEC_ZSTD: u8 = 2;
+const MAX_SECTION_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
+/// Fixed-length footer marker section names persisting the actual `CompressionProfile` used to
+/// encode a `.tseg` segment (identical byte length across all profiles; zero extra I/O on open).
+const CODEC_PROFILE_FAST_SECTION: &str = "codec_profile_0";
+const CODEC_PROFILE_BALANCED_SECTION: &str = "codec_profile_1";
+const CODEC_PROFILE_MAX_RATIO_SECTION: &str = "codec_profile_2";
+
+pub(crate) const MANIFEST_CHECKSUM_PREFIX: &str = "checksum_blake3=";
+
+fn compress_section_with_profile(raw: &[u8], profile: CompressionProfile) -> Vec<u8> {
+    let mut best = lz4::compress(raw);
+    if profile == CompressionProfile::Fast || raw.len() < 64 {
+        return best;
+    }
+    // `lz4_hc_compress` emits standard mode `0`/`1` framing readable by earlier releases while
+    // improving ratio over fast LZ4 on structured span row groups and ID/index sections.
+    let hc = crate::codec::compress::lz4_hc_compress(raw);
+    if hc.len() < best.len() {
+        best = hc;
+    }
+    if profile != CompressionProfile::MaxRatio {
+        return best;
+    }
+    let Ok(orig_len) = u32::try_from(raw.len()) else {
+        return best;
+    };
+    let mut try_zstd = |level: i32| {
+        if let Ok(z) = zstd::bulk::compress(raw, level)
+            && 5usize.saturating_add(z.len()) < best.len()
+        {
+            let mut framed = Vec::with_capacity(5 + z.len());
+            framed.push(SECTION_CODEC_ZSTD);
+            framed.extend_from_slice(&orig_len.to_le_bytes());
+            framed.extend_from_slice(&z);
+            best = framed;
+        }
+    };
+    try_zstd(3);
+    try_zstd(10);
+    best
+}
+
+fn decompress_section_bounded(input: &[u8], max_decompressed: usize) -> Result<Vec<u8>> {
+    if input.len() < 5 {
+        return Err(DbError::Codec("section frame too short".into()));
+    }
+    match input[0] {
+        0 | 1 => lz4::decompress_bounded(input, max_decompressed),
+        SECTION_CODEC_ZSTD => {
+            let orig_len = u32::from_le_bytes([input[1], input[2], input[3], input[4]]) as usize;
+            let cap = max_decompressed.min(MAX_SECTION_DECOMPRESSED_BYTES);
+            if orig_len > cap {
+                return Err(DbError::Codec(format!(
+                    "Zstd section declared output size {orig_len} exceeds safety limit {cap}"
+                )));
+            }
+            if orig_len == 0 {
+                return Ok(Vec::new());
+            }
+            let decoded = crate::codec::compress::zstd_decompress_bounded(&input[5..], orig_len)?;
+            if decoded.len() != orig_len {
+                return Err(DbError::Codec(format!(
+                    "Zstd section decoded length {} != expected {orig_len}",
+                    decoded.len()
+                )));
+            }
+            Ok(decoded)
+        }
+        other => Err(DbError::Codec(format!(
+            "unknown section compression mode {other}"
+        ))),
+    }
+}
+
+fn decompress_section(input: &[u8]) -> Result<Vec<u8>> {
+    decompress_section_bounded(input, MAX_SECTION_DECOMPRESSED_BYTES)
+}
+
+fn encode_u64_column_with_profile(values: &[u64], profile: CompressionProfile) -> Vec<u8> {
+    if profile == CompressionProfile::Fast {
+        encode_u64_column_fast(values)
+    } else {
+        let as_i64: Vec<i64> = values.iter().map(|&v| v as i64).collect();
+        encode_i64_column_with_profile(&as_i64, profile)
+    }
+}
+
+fn blake3_hex_lower(bytes: &[u8]) -> String {
+    let mut h = crate::crypto::blake3::Blake3Hasher::new();
+    h.update(bytes);
+    let digest = h.finalize();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Append a verifiable `checksum_blake3=<64-hex>\n` footer line over `body`.
+pub(crate) fn append_manifest_checksum(body: &str) -> String {
+    let digest = blake3_hex_lower(body.as_bytes());
+    let mut out = String::with_capacity(body.len() + MANIFEST_CHECKSUM_PREFIX.len() + 65);
+    out.push_str(body);
+    out.push_str(MANIFEST_CHECKSUM_PREFIX);
+    out.push_str(&digest);
+    out.push('\n');
+    out
+}
+
+/// Verify the optional trailing `checksum_blake3=<64-hex>` footer line on a plaintext manifest
+/// and return `(body_slice, has_valid_checksum)`.
+///
+/// Pre-checksum legacy manifests without a `checksum_blake3=` line return `(content, false)` so
+/// callers can still validate every line strictly while preserving backward compatibility. Any
+/// tampered, duplicated, misplaced, or malformed checksum line is rejected fail-closed with
+/// `DbError::Corruption`.
+pub(crate) fn verify_and_strip_manifest_checksum<'a>(
+    content: &'a str,
+    manifest_label: &str,
+) -> Result<(&'a str, bool)> {
+    let mut checksum_span: Option<(usize, &str)> = None;
+    let mut offset = 0usize;
+    for raw_line in content.split_inclusive('\n') {
+        let line_start = offset;
+        offset += raw_line.len();
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(hex) = trimmed.strip_prefix(MANIFEST_CHECKSUM_PREFIX) {
+            if checksum_span.is_some() {
+                return Err(DbError::Corruption(format!(
+                    "{manifest_label}: duplicate checksum_blake3 line"
+                )));
+            }
+            checksum_span = Some((line_start, hex));
+        } else if checksum_span.is_some() {
+            return Err(DbError::Corruption(format!(
+                "{manifest_label}: unexpected content after checksum_blake3 footer"
+            )));
+        }
+    }
+    let Some((checksum_offset, stored_hex)) = checksum_span else {
+        return Ok((content, false));
+    };
+    if stored_hex.len() != 64 || !stored_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(DbError::Corruption(format!(
+            "{manifest_label}: malformed checksum_blake3 value {stored_hex:?}"
+        )));
+    }
+    let body = &content[..checksum_offset];
+    let computed = blake3_hex_lower(body.as_bytes());
+    if !stored_hex.eq_ignore_ascii_case(&computed) {
+        return Err(DbError::Corruption(format!(
+            "{manifest_label}: BLAKE3 checksum mismatch (stored {stored_hex}, expected {computed})"
+        )));
+    }
+    Ok((body, true))
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ParsedSegmentsManifest {
+    pub flushed_lsn: u64,
+    pub next_segment_id: u64,
+    pub local_seg_fnames: Vec<String>,
+    pub pending_cold: Vec<(String, String, u64)>,
+    pub pending_remote_deletes: Vec<String>,
+    pub held_remote_deletes: Vec<String>,
+    pub pending_cold_purge_users: Vec<(String, u64)>,
+    pub pending_cold_purge_traces: Vec<(TraceId, u64)>,
+    pub legacy_manifest_deferred: bool,
+    pub has_valid_checksum: bool,
+}
+
+fn is_valid_manifest_filename(fname: &str) -> bool {
+    !fname.is_empty() && !fname.contains('/') && !fname.contains('\\') && fname != "." && fname != ".."
+}
+
+/// Strictly parse `segments/MANIFEST` (verifying `checksum_blake3=` when present and rejecting
+/// ANY unknown or malformed non-empty line fail-closed with `DbError::Corruption`).
+pub(crate) fn parse_segments_manifest_strict(content: &str) -> Result<ParsedSegmentsManifest> {
+    if content.trim().is_empty() {
+        return Err(DbError::Corruption(
+            "corrupt empty segments/MANIFEST: refusing to open store as empty; restore from backup or inspect segment files before restarting"
+                .into(),
+        ));
+    }
+    if !content.ends_with('\n') {
+        return Err(DbError::Corruption(
+            "corrupt truncated segments/MANIFEST: missing trailing newline; restore from backup or inspect segment files before restarting"
+                .into(),
+        ));
+    }
+    let (body, has_valid_checksum) =
+        verify_and_strip_manifest_checksum(content, "segments/MANIFEST")?;
+    let mut parsed = ParsedSegmentsManifest {
+        next_segment_id: 1,
+        has_valid_checksum,
+        ..ParsedSegmentsManifest::default()
+    };
+    let mut saw_flushed_lsn = false;
+    let mut saw_next_seg = false;
+    for (idx, raw_line) in body.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("flushed_lsn=") {
+            parsed.flushed_lsn = rest.parse::<u64>().map_err(|e| {
+                DbError::Corruption(format!(
+                    "segments/MANIFEST line {line_no}: invalid flushed_lsn {rest:?}: {e}"
+                ))
+            })?;
+            saw_flushed_lsn = true;
+        } else if let Some(rest) = line.strip_prefix("next_seg=") {
+            parsed.next_segment_id = rest.parse::<u64>().map_err(|e| {
+                DbError::Corruption(format!(
+                    "segments/MANIFEST line {line_no}: invalid next_seg {rest:?}: {e}"
+                ))
+            })?;
+            if parsed.next_segment_id == 0 {
+                return Err(DbError::Corruption(format!(
+                    "segments/MANIFEST line {line_no}: next_seg must be >= 1"
+                )));
+            }
+            saw_next_seg = true;
+        } else if let Some(fname) = line.strip_prefix("seg=") {
+            if !is_valid_manifest_filename(fname) {
+                return Err(DbError::Corruption(format!(
+                    "segments/MANIFEST line {line_no}: invalid segment filename {fname:?}"
+                )));
+            }
+            parsed.local_seg_fnames.push(fname.to_string());
+        } else if let Some(rest) = line.strip_prefix("cold_seg=") {
+            let parts: Vec<&str> = rest.split('|').collect();
+            if parts.len() != 3 || !is_valid_manifest_filename(parts[0]) || parts[1].is_empty() {
+                return Err(DbError::Corruption(format!(
+                    "segments/MANIFEST line {line_no}: malformed cold_seg entry {rest:?}"
+                )));
+            }
+            let sz = parts[2].parse::<u64>().map_err(|e| {
+                DbError::Corruption(format!(
+                    "segments/MANIFEST line {line_no}: invalid cold_seg size {:?}: {e}",
+                    parts[2]
+                ))
+            })?;
+            parsed
+                .pending_cold
+                .push((parts[0].to_string(), parts[1].to_string(), sz));
+        } else if let Some(key) = line.strip_prefix("retired_remote_tseg=") {
+            if key.is_empty() {
+                return Err(DbError::Corruption(format!(
+                    "segments/MANIFEST line {line_no}: empty retired_remote_tseg key"
+                )));
+            }
+            if !parsed.pending_remote_deletes.iter().any(|k| k == key) {
+                parsed.pending_remote_deletes.push(key.to_string());
+            }
+        } else if let Some(key) = line.strip_prefix("held_remote_tseg=") {
+            if key.is_empty() {
+                return Err(DbError::Corruption(format!(
+                    "segments/MANIFEST line {line_no}: empty held_remote_tseg key"
+                )));
+            }
+            if !parsed.held_remote_deletes.iter().any(|k| k == key) {
+                parsed.held_remote_deletes.push(key.to_string());
+            }
+        } else if let Some(uid) = line.strip_prefix("deferred_purge_user=") {
+            if uid.is_empty() {
+                return Err(DbError::Corruption(format!(
+                    "segments/MANIFEST line {line_no}: empty deferred_purge_user"
+                )));
+            }
+            parsed.legacy_manifest_deferred = true;
+            upsert_deferred_user(&mut parsed.pending_cold_purge_users, uid, u64::MAX);
+        } else if let Some(tid_hex) = line.strip_prefix("deferred_purge_trace=") {
+            let tid = TraceId::parse_flexible(tid_hex).map_err(|e| {
+                DbError::Corruption(format!(
+                    "segments/MANIFEST line {line_no}: invalid deferred_purge_trace {tid_hex:?}: {e}"
+                ))
+            })?;
+            parsed.legacy_manifest_deferred = true;
+            upsert_deferred_trace(&mut parsed.pending_cold_purge_traces, tid, u64::MAX);
+        } else {
+            return Err(DbError::Corruption(format!(
+                "segments/MANIFEST line {line_no}: unrecognized or malformed entry {line:?}"
+            )));
+        }
+    }
+    if !saw_flushed_lsn || !saw_next_seg {
+        return Err(DbError::Corruption(
+            "corrupt truncated segments/MANIFEST: missing required flushed_lsn= or next_seg= header; restore from backup or inspect segment files before restarting"
+                .into(),
+        ));
+    }
+    Ok(parsed)
+}
 
 /// Primary-key sparse index mark for one `8,192`-row granule inside a tenant-sorted `.tseg` segment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,8 +558,35 @@ impl RowGroupMeta {
 /// Refcounted deferred unlink guard: keeps a retired local `.tseg` file alive on disk while any
 /// concurrent lock-free reader still holds an `Arc<ColumnarSegment>`, and unlinks it immediately
 /// once the last reference drops!
+static ACTIVE_SEGMENT_GUARDS: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<(PathBuf, String), usize>>,
+> = std::sync::OnceLock::new();
+
+fn active_segment_guards() -> &'static std::sync::Mutex<HashMap<(PathBuf, String), usize>> {
+    ACTIVE_SEGMENT_GUARDS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn segment_guard_key(path: &Path) -> Option<(PathBuf, String)> {
+    let fname = path.file_name()?.to_str()?.to_string();
+    let parent = path.parent()?;
+    let canon_dir = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    Some((canon_dir, fname))
+}
+
+/// Return `true` if `fname` in `dir` is currently owned by a live, staged, or pending-unlink
+/// `ColumnarSegment` in this process (so live scrubbers never falsely flag in-flight merge
+/// outputs or deferred-unlink retired segments as orphaned `.tseg` files).
+pub(crate) fn is_active_segment_guard(dir: &Path, fname: &str) -> bool {
+    let canon_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let Ok(guard) = active_segment_guards().lock() else {
+        return false;
+    };
+    guard.get(&(canon_dir, fname.to_string())).is_some_and(|&n| n > 0)
+}
+
 struct SegmentDropGuard {
     path: PathBuf,
+    guard_key: Option<(PathBuf, String)>,
     unlink_on_drop: AtomicBool,
 }
 
@@ -265,9 +600,23 @@ impl Drop for SegmentDropGuard {
             if tdv.exists() {
                 let _ = fs::remove_file(&tdv);
             }
+            let staged_tdv = staged_tdv_path_for_segment(&self.path);
+            if staged_tdv.exists() {
+                let _ = fs::remove_file(&staged_tdv);
+            }
             let tidx = tidx_path_for_segment(&self.path);
             if tidx.exists() {
                 let _ = fs::remove_file(&tidx);
+            }
+        }
+        if let Some(ref key) = self.guard_key
+            && let Ok(mut reg) = active_segment_guards().lock()
+            && let Some(cnt) = reg.get_mut(key)
+        {
+            if *cnt <= 1 {
+                reg.remove(key);
+            } else {
+                *cnt -= 1;
             }
         }
     }
@@ -355,6 +704,16 @@ pub struct SegmentZoneMap {
     /// `true` on segments whose trigram/attr Bloom filters were built with Unicode case folding.
     /// Defaults to `false` on legacy segments without TLV tag 10.
     pub unicode_folded_blooms: bool,
+    /// `true` on segments whose `payload_trigram_bloom` indexes the text `input_text` reads for
+    /// each input message (`ChatMessage::effective_text`), not only its stored `content`.
+    /// Defaults to `false` on segments without TLV tag 11. Text filters that can match input
+    /// text are not pruned through the payload Bloom of such segments.
+    pub payload_bloom_effective_text: bool,
+    /// `true` if this segment may contain duplicate `(trace_id, span_id)` pairs internally.
+    /// Computed exactly at segment write time (`false` when all rows in this segment have
+    /// distinct `(trace_id, span_id)` pairs). Defaults to `true` on legacy segments without
+    /// TLV tag 12.
+    pub may_have_duplicate_span_ids: bool,
 }
 
 /// Returns `true` if `s` contains any non-ASCII character whose Unicode uppercase mapping expands
@@ -407,7 +766,11 @@ fn span_has_upper_case_expansion(sp: &Span) -> bool {
         || sp
             .input_messages
             .iter()
-            .any(|m| str_has_upper_case_expansion(&m.role) || str_has_upper_case_expansion(&m.content))
+            // The text `input_text` reads, as the payload Bloom indexes it.
+            .any(|m| {
+                str_has_upper_case_expansion(&m.role)
+                    || str_has_upper_case_expansion(&m.effective_text())
+            })
         || sp
             .attributes
             .iter()
@@ -437,6 +800,14 @@ fn span_has_offloaded_text(sp: &Span) -> bool {
 /// there are no retained integer users outside `col_user`. Rewrites of old data can still
 /// contain such rows, so index their original integers independently of attr skip limits.
 const LEGACY_USER_INDEX_TAG: u8 = 8;
+
+/// Zonemap TLV tag of [`SegmentZoneMap::payload_bloom_effective_text`] (one byte). Readers that
+/// predate it skip it, like any unknown tag.
+const PAYLOAD_EFFECTIVE_TEXT_TAG: u8 = 11;
+
+/// Zonemap TLV tag of [`SegmentZoneMap::may_have_duplicate_span_ids`] (one byte). Readers that
+/// predate it skip it, like any unknown tag.
+const MAY_HAVE_DUP_SPAN_IDS_TAG: u8 = 12;
 
 #[derive(Clone)]
 enum LegacyUserIndex {
@@ -610,7 +981,17 @@ impl SegmentZoneMap {
         }
     }
 
+    /// [`Self::may_match_payload_trigrams`] for a needle that can match input message text.
+    /// Always `true` on segments whose payload Bloom indexed only the stored `content` of input
+    /// messages (`!payload_bloom_effective_text`): `input_text` can read text from `parts` there.
+    pub fn may_match_input_text_payload_trigrams(&self, needle: &str) -> bool {
+        !self.payload_bloom_effective_text || self.may_match_payload_trigrams(needle)
+    }
+
     pub fn may_match_time_range(&self, min_ns: Option<u64>, max_ns: Option<u64>) -> bool {
+        if self.row_count > 0 && self.min_start_ns > self.max_start_ns {
+            return true;
+        }
         if let Some(lo) = min_ns
             && self.max_start_ns < lo {
                 return false;
@@ -702,6 +1083,12 @@ impl SegmentZoneMap {
             &[u8::from(self.has_upper_case_expansion), UPPER_FLAG_COVERS_OFFLOADED],
             &mut out,
         );
+        // Written before tag 11 and tag 10, which stay the last two TLVs.
+        out.push(MAY_HAVE_DUP_SPAN_IDS_TAG);
+        write_bytes(&[u8::from(self.may_have_duplicate_span_ids)], &mut out);
+        // Written before tag 10, which stays the last TLV.
+        out.push(PAYLOAD_EFFECTIVE_TEXT_TAG);
+        write_bytes(&[u8::from(self.payload_bloom_effective_text)], &mut out);
         out.push(10);
         write_bytes(&[u8::from(self.unicode_folded_blooms)], &mut out);
         out
@@ -755,6 +1142,8 @@ impl SegmentZoneMap {
         let mut legacy_users = LegacyUserIndex::Unknown(OnceLock::new());
         let mut has_upper_case_expansion = true;
         let mut unicode_folded_blooms = false;
+        let mut payload_bloom_effective_text = false;
+        let mut may_have_duplicate_span_ids = true;
         while pos < data.len() {
             let tag = data[pos];
             pos += 1;
@@ -795,6 +1184,14 @@ impl SegmentZoneMap {
                 10 => {
                     let bytes = read_bytes(data, &mut pos)?;
                     unicode_folded_blooms = bytes.first().copied().unwrap_or(0) != 0;
+                }
+                PAYLOAD_EFFECTIVE_TEXT_TAG => {
+                    let bytes = read_bytes(data, &mut pos)?;
+                    payload_bloom_effective_text = bytes.first().copied().unwrap_or(0) != 0;
+                }
+                MAY_HAVE_DUP_SPAN_IDS_TAG => {
+                    let bytes = read_bytes(data, &mut pos)?;
+                    may_have_duplicate_span_ids = bytes.first().copied().unwrap_or(1) != 0;
                 }
                 0 => break,
                 _ => {
@@ -841,6 +1238,8 @@ impl SegmentZoneMap {
             shredded_attr_keys,
             has_upper_case_expansion,
             unicode_folded_blooms,
+            payload_bloom_effective_text,
+            may_have_duplicate_span_ids,
         };
         Ok((zonemap, legacy_users))
     }
@@ -1077,12 +1476,60 @@ impl ColCacheKey {
     }
 
     #[inline]
+    fn proof_leaves(seg_fp: u64, tenant_id: &str) -> Self {
+        let mut h = crate::crypto::blake3::Blake3Hasher::new();
+        h.update(b"\0plv1\0");
+        h.update(tenant_id.as_bytes());
+        let digest = h.finalize();
+        let hi = (u64::from_le_bytes(digest[0..8].try_into().unwrap()) & !(1u64 << 63))
+            | (1u64 << 62);
+        Self {
+            seg_fp,
+            col_hash: hi,
+        }
+    }
+
+    #[inline]
     fn shard_idx(&self) -> usize {
         ((self.seg_fp ^ self.col_hash.rotate_left(17)) as usize) & (COL_CACHE_SHARDS - 1)
     }
 }
 
 pub type TraceIndexTable = Vec<([u8; 16], u32, u32)>;
+
+const PROOF_LEAVES_MAGIC: &[u8; 4] = b"PLV1";
+
+/// Pre-computed per-trace Merkle leaf summary stored inside a segment's optional `proof_leaves`
+/// section so `PROVE TRACE` can assemble a tenant's Merkle tree without decoding full span rows
+/// from interleaved multi-tenant segments.
+#[derive(Debug, Clone)]
+pub(crate) struct SegProofLeaf {
+    pub trace_id: TraceId,
+    pub display_trace_id: String,
+    pub start_row: u32,
+    pub row_count: u32,
+    pub span_count: u64,
+    pub sealed_at_ns: u64,
+    pub content_hash: [u8; 32],
+}
+
+thread_local! {
+    static THREAD_DECODED_SPAN_ROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn record_decoded_span_rows(count: usize) {
+    if count > 0 {
+        THREAD_DECODED_SPAN_ROWS.with(|c| c.set(c.get().wrapping_add(count as u64)));
+    }
+}
+
+/// Cumulative count of columnar segment span rows decoded on the current thread via
+/// `Span::decode_bin` (used by regression tests to verify targeted row decoding).
+#[doc(hidden)]
+pub fn thread_decoded_span_rows() -> u64 {
+    THREAD_DECODED_SPAN_ROWS.with(std::cell::Cell::get)
+}
 
 #[derive(Clone)]
 enum CachedCol {
@@ -1097,6 +1544,7 @@ enum CachedCol {
     TraceHll(Arc<crate::cluster::hll::HllSketch>),
     ShreddedAttr(Arc<DecodedAttrColumn>),
     Sa02Dir(Arc<crate::storage::attr_store::Sa02RemoteDir>),
+    ProofLeaves(String, Arc<Vec<SegProofLeaf>>),
     AttrAbsent,
 }
 
@@ -1304,6 +1752,10 @@ pub struct ColumnarSegment {
     /// Optional local row mask loaded from `<seg_path>.tdv`. The engine first scans
     /// candidate segments under its exclusive write lock to identify rows to mask.
     pub deletion_vec: Option<Arc<DeletionVector>>,
+    /// Monotonic in-memory revision incremented on non-LWW `.tdv` mutations (explicit
+    /// SQL/GDPR deletes, range deletes, reloads) so off-lock compactors abort and retry
+    /// for those deletes while carrying forward concurrent LWW supersession `.tdv` deltas.
+    non_lww_tdv_revision: u64,
     /// Optional Row-ID-aligned FST + 128-row Block-Bitpacked Inverted Index loaded from `.tidx`
     /// (`None` for legacy `.tseg` segments without a `.tidx` sidecar or AEAD-encrypted segments).
     pub fst_index: Option<Arc<SegmentFstIndex>>,
@@ -1338,10 +1790,21 @@ impl std::fmt::Debug for ColumnarSegment {
 
 impl ColumnarSegment {
     fn new_drop_guard(path: &Path) -> Arc<SegmentDropGuard> {
+        let guard_key = segment_guard_key(path);
+        if let Some(ref key) = guard_key
+            && let Ok(mut reg) = active_segment_guards().lock()
+        {
+            *reg.entry(key.clone()).or_insert(0) += 1;
+        }
         Arc::new(SegmentDropGuard {
             path: path.to_path_buf(),
+            guard_key,
             unlink_on_drop: AtomicBool::new(false),
         })
+    }
+
+    pub(crate) fn non_lww_tdv_revision(&self) -> u64 {
+        self.non_lww_tdv_revision
     }
 
     pub(crate) fn mark_unlink_on_drop(&self) {
@@ -1537,6 +2000,241 @@ impl ColumnarSegment {
         )
     }
 
+    /// Write `spans_in` into one or more segments whose `.tidx` sidecars each stay within the
+    /// shared [`crate::storage::fst_index::max_tidx_file_bytes`] reader/writer cap. When a chunk's
+    /// `.tidx` exceeds the cap, recursively splits the chunk in half while slots remain; if a
+    /// single span alone exceeds the cap (or no extra slot is available), writes the segment
+    /// without a `.tidx` sidecar so readers can always open it cleanly.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_bounded_segments<F>(
+        dir: &Path,
+        min_lsn: u64,
+        max_lsn: u64,
+        spans_in: &[Span],
+        key_ring: Option<KeyRing>,
+        merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
+        profile: CompressionProfile,
+        alloc_slot: F,
+    ) -> Result<Vec<Self>>
+    where
+        F: FnMut() -> Result<Option<(u64, bool)>>,
+    {
+        Self::write_bounded_segments_returning_order(
+            dir,
+            min_lsn,
+            max_lsn,
+            spans_in,
+            key_ring,
+            merkle_handle,
+            profile,
+            alloc_slot,
+        )
+        .map(|pairs| pairs.into_iter().map(|(seg, _)| seg).collect())
+    }
+
+    /// Like [`Self::write_bounded_segments`], also returning for each emitted segment the
+    /// index vector `order` mapping each physical output row back to its index in `spans_in`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_bounded_segments_returning_order<F>(
+        dir: &Path,
+        min_lsn: u64,
+        max_lsn: u64,
+        spans_in: &[Span],
+        key_ring: Option<KeyRing>,
+        merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
+        profile: CompressionProfile,
+        mut alloc_slot: F,
+    ) -> Result<Vec<(Self, Vec<usize>)>>
+    where
+        F: FnMut() -> Result<Option<(u64, bool)>>,
+    {
+        #[allow(clippy::too_many_arguments)]
+        fn write_rec(
+            dir: &Path,
+            min_lsn: u64,
+            max_lsn: u64,
+            spans: &[Span],
+            base_offset: usize,
+            key_ring: &Option<KeyRing>,
+            merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
+            profile: CompressionProfile,
+            alloc_slot: &mut dyn FnMut() -> Result<Option<(u64, bool)>>,
+            out: &mut Vec<(ColumnarSegment, Vec<usize>)>,
+        ) -> Result<()> {
+            if spans.is_empty() {
+                return Ok(());
+            }
+            let Some((seg_id, allow_mmap)) = alloc_slot()? else {
+                return Err(DbError::Storage(
+                    "segment ID reservation exhausted during bounded write".into(),
+                ));
+            };
+            match ColumnarSegment::write_with_options_handle_returning_order(
+                dir,
+                seg_id,
+                min_lsn,
+                max_lsn,
+                spans,
+                key_ring.clone(),
+                merkle_handle,
+                allow_mmap,
+                profile,
+            ) {
+                Ok((seg, mut order)) => {
+                    for idx in &mut order {
+                        *idx += base_offset;
+                    }
+                    out.push((seg, order));
+                    Ok(())
+                }
+                Err(e) if crate::storage::fst_index::is_tidx_cap_exceeded(&e) => {
+                    if spans.len() > 1 {
+                        let mid = spans.len() / 2;
+                        let (left, right) = spans.split_at(mid);
+                        // The failed write already unlinked its `.tseg` and `.tidx`, so `seg_id`
+                        // can be reused for the left split without consuming an extra ID.
+                        let mut reused = Some((seg_id, allow_mmap));
+                        let mut next_slot = || -> Result<Option<(u64, bool)>> {
+                            if let Some(slot) = reused.take() {
+                                Ok(Some(slot))
+                            } else {
+                                alloc_slot()
+                            }
+                        };
+                        let before_len = out.len();
+                        let split_res = write_rec(
+                            dir,
+                            min_lsn,
+                            max_lsn,
+                            left,
+                            base_offset,
+                            key_ring,
+                            merkle_handle,
+                            profile,
+                            &mut next_slot,
+                            out,
+                        )
+                        .and_then(|()| {
+                            write_rec(
+                                dir,
+                                min_lsn,
+                                max_lsn,
+                                right,
+                                base_offset + mid,
+                                key_ring,
+                                merkle_handle,
+                                profile,
+                                &mut next_slot,
+                                out,
+                            )
+                        });
+                        match split_res {
+                            Ok(()) => Ok(()),
+                            Err(split_err) => {
+                                for (seg, _) in out.drain(before_len..) {
+                                    seg.mark_unlink_on_drop();
+                                }
+                                // If slot reservation was exhausted, fall back to a no-FST segment
+                                // using the original slot so compaction still completes safely.
+                                if split_err.to_string().contains("reservation exhausted") {
+                                    let (seg, mut order) =
+                                        ColumnarSegment::write_with_options_handle_ext_with_order(
+                                            dir,
+                                            seg_id,
+                                            min_lsn,
+                                            max_lsn,
+                                            spans,
+                                            key_ring.clone(),
+                                            merkle_handle,
+                                            allow_mmap,
+                                            false,
+                                            profile,
+                                        )?;
+                                    for idx in &mut order {
+                                        *idx += base_offset;
+                                    }
+                                    out.push((seg, order));
+                                    Ok(())
+                                } else {
+                                    Err(split_err)
+                                }
+                            }
+                        }
+                    } else {
+                        let (seg, mut order) =
+                            ColumnarSegment::write_with_options_handle_ext_with_order(
+                                dir,
+                                seg_id,
+                                min_lsn,
+                                max_lsn,
+                                spans,
+                                key_ring.clone(),
+                                merkle_handle,
+                                allow_mmap,
+                                false,
+                                profile,
+                            )?;
+                        for idx in &mut order {
+                            *idx += base_offset;
+                        }
+                        out.push((seg, order));
+                        Ok(())
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        }
+
+        let mut out = Vec::new();
+        if let Err(e) = write_rec(
+            dir,
+            min_lsn,
+            max_lsn,
+            spans_in,
+            0,
+            &key_ring,
+            merkle_handle,
+            profile,
+            &mut alloc_slot,
+            &mut out,
+        ) {
+            for (seg, _) in out {
+                seg.mark_unlink_on_drop();
+            }
+            return Err(e);
+        }
+        Ok(out)
+    }
+
+    /// Lock-free segment writer that also returns `order`, where `order[out_row]` is the
+    /// index in `spans_in` written at physical row `out_row` of the resulting `.tseg`.
+    /// Honors an explicit [`CompressionProfile`] like [`Self::write_with_options_handle_profile`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_with_options_handle_returning_order(
+        dir: &Path,
+        segment_id: u64,
+        min_lsn: u64,
+        max_lsn: u64,
+        spans_in: &[Span],
+        key_ring: Option<KeyRing>,
+        merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
+        allow_mmap: bool,
+        profile: CompressionProfile,
+    ) -> Result<(Self, Vec<usize>)> {
+        Self::write_with_options_handle_ext_with_order(
+            dir,
+            segment_id,
+            min_lsn,
+            max_lsn,
+            spans_in,
+            key_ring,
+            merkle_handle,
+            allow_mmap,
+            true,
+            profile,
+        )
+    }
+
     /// Lock-free segment writer with explicit [`CompressionProfile`] control.
     #[allow(clippy::too_many_arguments)]
     pub fn write_with_options_handle_profile(
@@ -1577,6 +2275,34 @@ impl ColumnarSegment {
         build_fst: bool,
         profile: CompressionProfile,
     ) -> Result<Self> {
+        Self::write_with_options_handle_ext_with_order(
+            dir,
+            segment_id,
+            min_lsn,
+            max_lsn,
+            spans_in,
+            key_ring,
+            merkle_handle,
+            allow_mmap,
+            build_fst,
+            profile,
+        )
+        .map(|(seg, _)| seg)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_with_options_handle_ext_with_order(
+        dir: &Path,
+        segment_id: u64,
+        min_lsn: u64,
+        max_lsn: u64,
+        spans_in: &[Span],
+        key_ring: Option<KeyRing>,
+        merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
+        allow_mmap: bool,
+        build_fst: bool,
+        profile: CompressionProfile,
+    ) -> Result<(Self, Vec<usize>)> {
         if spans_in.is_empty() {
             return Err(DbError::InvalidArgument("cannot write empty segment".into()));
         }
@@ -1628,8 +2354,10 @@ impl ColumnarSegment {
                 })
                 .or_insert(tt);
         }
-        let mut sorted: Vec<&Span> = spans_in.iter().collect();
-        sorted.sort_by(|a, b| {
+        let mut order: Vec<usize> = (0..spans_in.len()).collect();
+        order.sort_by(|&ia, &ib| {
+            let a = &spans_in[ia];
+            let b = &spans_in[ib];
             let ta = trace_tenant
                 .get(&a.trace_id)
                 .copied()
@@ -1643,6 +2371,7 @@ impl ColumnarSegment {
                 .then_with(|| a.start_ns.cmp(&b.start_ns))
                 .then_with(|| a.span_id.cmp(&b.span_id))
         });
+        let sorted: Vec<&Span> = order.iter().map(|&i| &spans_in[i]).collect();
 
         let n = sorted.len();
         // Adaptive Bloom sizing: collect unique keys FIRST so low-cardinality columns (`tools`,
@@ -1724,8 +2453,23 @@ impl ColumnarSegment {
 
         // Trace index (trace_id -> (start_row, count))
         let mut trace_row_ranges: BTreeMap<TraceId, (u32, u32)> = BTreeMap::new();
+        // Because `sorted` groups all rows of each `trace_id` contiguously, tracking seen
+        // `span_id`s for the current `trace_id` detects intra-segment duplicates in O(n) time
+        // and O(spans-per-trace) memory.
+        let mut may_have_duplicate_span_ids = false;
+        let mut cur_dup_trace: Option<TraceId> = None;
+        let mut cur_dup_spans: HashSet<SpanId> = HashSet::new();
 
         for (idx, s) in sorted.iter().enumerate() {
+            if !may_have_duplicate_span_ids {
+                if cur_dup_trace != Some(s.trace_id) {
+                    cur_dup_trace = Some(s.trace_id);
+                    cur_dup_spans.clear();
+                    cur_dup_spans.insert(s.span_id);
+                } else if !cur_dup_spans.insert(s.span_id) {
+                    may_have_duplicate_span_ids = true;
+                }
+            }
             span_bloom.insert(&s.span_id.0);
             for field in [
                 s.name.as_str(),
@@ -1801,7 +2545,9 @@ impl ColumnarSegment {
                 if payload_trigram_ok {
                     if !s.input_messages.is_empty() {
                         for msg in &s.input_messages {
-                            if !add_payload_str(&msg.content) {
+                            // Index the text `input_text` reads: for an explicit empty
+                            // `content` next to `parts`, the parts' text.
+                            if !add_payload_str(&msg.effective_text()) {
                                 payload_trigram_ok = false;
                                 break;
                             }
@@ -1985,20 +2731,22 @@ impl ColumnarSegment {
                 for ch in rg_raw_blocks.chunks(chunk_sz) {
                     handles.push(scope.spawn(move || {
                         ch.iter()
-                            .map(|(name, raw)| (name.clone(), lz4::compress(raw)))
+                            .map(|(name, raw)| {
+                                (name.clone(), compress_section_with_profile(raw, profile))
+                            })
                             .collect::<Vec<_>>()
                     }));
                 }
                 let mut out = Vec::with_capacity(rg_raw_blocks.len());
                 for h in handles {
-                    out.extend(h.join().expect("parallel rg LZ4 worker panicked"));
+                    out.extend(h.join().expect("parallel rg compression worker panicked"));
                 }
                 out
             })
         } else {
             rg_raw_blocks
                 .into_iter()
-                .map(|(name, raw)| (name, lz4::compress(&raw)))
+                .map(|(name, raw)| (name, compress_section_with_profile(&raw, profile)))
                 .collect()
         };
 
@@ -2159,6 +2907,8 @@ impl ColumnarSegment {
             shredded_attr_keys: shredded_attrs.shredded_key_count,
             has_upper_case_expansion,
             unicode_folded_blooms: true,
+            payload_bloom_effective_text: true,
+            may_have_duplicate_span_ids,
         };
 
         // Encode trace index section + pre-computed O(1) `trace_id_hll` sketch (~6 KiB LZ4) so
@@ -2283,13 +3033,29 @@ impl ColumnarSegment {
         sections.extend([
             (
                 "granule_marks".into(),
-                lz4::compress(&GranuleMark::encode_list(&granule_marks)),
+                compress_section_with_profile(&GranuleMark::encode_list(&granule_marks), profile),
             ),
-            ("trace_index".into(), lz4::compress(&trace_idx_buf)),
+            (
+                "trace_index".into(),
+                compress_section_with_profile(&trace_idx_buf, profile),
+            ),
             ("trace_id_hll".into(), trace_hll.to_bytes()),
-            ("col_trace_ids".into(), lz4::compress(&col_trace_ids)),
-            ("col_span_ids".into(), lz4::compress(&col_span_ids)),
-            ("col_parent_span_ids".into(), lz4::compress(&col_parent_sec)),
+            (
+                "proof_leaves".into(),
+                Self::encode_proof_leaves_section(&sorted, &trace_row_ranges),
+            ),
+            (
+                "col_trace_ids".into(),
+                compress_section_with_profile(&col_trace_ids, profile),
+            ),
+            (
+                "col_span_ids".into(),
+                compress_section_with_profile(&col_span_ids, profile),
+            ),
+            (
+                "col_parent_span_ids".into(),
+                compress_section_with_profile(&col_parent_sec, profile),
+            ),
             ("col_name".into(), enc_str(&col_names)),
             ("col_user".into(), enc_str(&col_users)),
             ("col_conv".into(), enc_str(&col_convs)),
@@ -2309,25 +3075,46 @@ impl ColumnarSegment {
                 "col_status".into(),
                 encode_i64_column_with_profile(&col_statuses, profile),
             ),
-            ("col_start_ns".into(), encode_u64_column_fast(&col_start_ns)),
-            ("col_duration_ns".into(), encode_u64_column_fast(&col_duration_ns)),
-            ("col_input_tokens".into(), encode_u64_column_fast(&col_input_tokens)),
-            ("col_output_tokens".into(), encode_u64_column_fast(&col_output_tokens)),
+            (
+                "col_start_ns".into(),
+                encode_u64_column_with_profile(&col_start_ns, profile),
+            ),
+            (
+                "col_duration_ns".into(),
+                encode_u64_column_with_profile(&col_duration_ns, profile),
+            ),
+            (
+                "col_input_tokens".into(),
+                encode_u64_column_with_profile(&col_input_tokens, profile),
+            ),
+            (
+                "col_output_tokens".into(),
+                encode_u64_column_with_profile(&col_output_tokens, profile),
+            ),
             (
                 "col_cache_read_tokens".into(),
-                encode_u64_column_fast(&col_cache_read_tokens),
+                encode_u64_column_with_profile(&col_cache_read_tokens, profile),
             ),
             (
                 "col_cost_usd".into(),
                 encode_f64_column_with_profile(&col_cost_usd, profile),
             ),
-            ("col_step_index".into(), encode_u64_column_fast(&col_step_indices)),
+            (
+                "col_step_index".into(),
+                encode_u64_column_with_profile(&col_step_indices, profile),
+            ),
             ("shredded_attrs".into(), shredded_encoded),
             (
                 "rg_dir".into(),
-                lz4::compress(&RowGroupMeta::encode_list(&rg_metas)),
+                compress_section_with_profile(&RowGroupMeta::encode_list(&rg_metas), profile),
             ),
         ]);
+        let profile_marker = match profile {
+            CompressionProfile::Fast => CODEC_PROFILE_FAST_SECTION,
+            CompressionProfile::Balanced => CODEC_PROFILE_BALANCED_SECTION,
+            CompressionProfile::MaxRatio => CODEC_PROFILE_MAX_RATIO_SECTION,
+        };
+        sections.push((profile_marker.into(), vec![1]));
         // A missing value Bloom used to erase the hydration exceptions and
         // could also indicate truncated paths. Only a complete writer may
         // certify a Bloom-less directory, without reading it on remote open.
@@ -2342,13 +3129,32 @@ impl ColumnarSegment {
         }
         sections.extend(rg_sections);
 
+        let uses_zstd_section = sections.iter().any(|(name, raw_bytes)| {
+            let is_framed = name.starts_with("rg_")
+                || matches!(
+                    name.as_str(),
+                    "rg_dir"
+                        | "granule_marks"
+                        | "trace_index"
+                        | "col_trace_ids"
+                        | "col_span_ids"
+                        | "col_parent_span_ids"
+                );
+            is_framed && raw_bytes.first().copied() == Some(SECTION_CODEC_ZSTD)
+        });
+        let seg_version = if uses_zstd_section {
+            SEG_VERSION_ZSTD
+        } else {
+            SEG_VERSION
+        };
+
         fs::create_dir_all(dir)?;
         let final_path = dir.join(format!("seg_{segment_id:08}.tseg"));
         let tmp_path = dir.join(format!("seg_{segment_id:08}.tseg.tmp"));
 
         let mut file_buf = Vec::new();
         file_buf.extend_from_slice(SEG_MAGIC);
-        file_buf.extend_from_slice(&SEG_VERSION.to_le_bytes());
+        file_buf.extend_from_slice(&seg_version.to_le_bytes());
 
         let mut section_offsets = BTreeMap::new();
         let mut section_crcs = BTreeMap::new();
@@ -2410,6 +3216,9 @@ impl ColumnarSegment {
             f.write_all(&file_buf)?;
             f.sync_data()?;
         }
+        let drop_guard = Self::new_drop_guard(&final_path);
+        remove_file_ignoring_not_found(&tdv_path_for_segment(&final_path))?;
+        remove_file_ignoring_not_found(&staged_tdv_path_for_segment(&final_path))?;
         fs::rename(&tmp_path, &final_path)?;
         crate::storage::kernel_io::sync_dir(dir)?;
 
@@ -2432,7 +3241,6 @@ impl ColumnarSegment {
             None
         };
 
-        let drop_guard = Self::new_drop_guard(&final_path);
         let mmap = if allow_mmap {
             File::open(&final_path).ok().and_then(|f| {
                 crate::storage::kernel_io::hint_segment_read(&f);
@@ -2476,7 +3284,7 @@ impl ColumnarSegment {
             user_hashes: init_users.into_iter().collect(),
             conversation_hashes: init_convs.into_iter().collect(),
         });
-        Ok(Self {
+        let seg = Self {
             path: final_path,
             zonemap,
             file_size_bytes,
@@ -2493,12 +3301,14 @@ impl ColumnarSegment {
             drop_guard,
             key_ring,
             deletion_vec: None,
+            non_lww_tdv_revision: 0,
             fst_index,
             attr_catalog_cache: Arc::new(std::sync::OnceLock::new()),
             sa02_dir: sa02_dir_arc,
             granule_marks_cache: gm_cache,
             cardinality_cache: Arc::new(RwLock::new(Some(init_cardinality))),
-        })
+        };
+        Ok((seg, order))
     }
 
     /// Parse footer section directory & zonemap from raw footer + zonemap slices.
@@ -2582,7 +3392,7 @@ impl ColumnarSegment {
             return Err(DbError::Corruption(format!("invalid .tseg magic in {:?}", path)));
         }
         let ver = u32::from_le_bytes(head[4..8].try_into().unwrap());
-        if ver != SEG_VERSION {
+        if ver != SEG_VERSION && ver != SEG_VERSION_ZSTD {
             return Err(DbError::Corruption(format!("unsupported .tseg version {ver}")));
         }
         let mut tail = [0u8; 20];
@@ -2662,6 +3472,7 @@ impl ColumnarSegment {
             drop_guard,
             key_ring,
             deletion_vec,
+            non_lww_tdv_revision: 0,
             fst_index,
             attr_catalog_cache: Arc::new(std::sync::OnceLock::new()),
             sa02_dir: None,
@@ -2695,7 +3506,7 @@ impl ColumnarSegment {
         }
         let mut out = Vec::with_capacity(sections.len());
         for (name, base_row) in sections {
-            let raw = lz4::decompress(&self.read_section_cow(&name)?)?;
+            let raw = decompress_section(&self.read_section_cow(&name)?)?;
             let mut pos = 0usize;
             let count = varint::decode_u64(&raw, &mut pos)? as usize;
             Self::visit_span_rows(&raw, pos, count, base_row, None, |_, _| Ok(()))?;
@@ -2727,7 +3538,7 @@ impl ColumnarSegment {
             return Err(DbError::Corruption(format!("invalid .tseg magic in '{label}'")));
         }
         let ver = u32::from_le_bytes(data[4..8].try_into().unwrap());
-        if ver != SEG_VERSION {
+        if ver != SEG_VERSION && ver != SEG_VERSION_ZSTD {
             return Err(DbError::Corruption(format!(
                 "unsupported .tseg version {ver} in '{label}'"
             )));
@@ -2780,7 +3591,7 @@ impl ColumnarSegment {
             return Err(DbError::Corruption(format!("invalid .tseg magic in {:?}", path)));
         }
         let ver = u32::from_le_bytes(data[4..8].try_into().unwrap());
-        if ver != SEG_VERSION {
+        if ver != SEG_VERSION && ver != SEG_VERSION_ZSTD {
             return Err(DbError::Corruption(format!("unsupported .tseg version {ver}")));
         }
         let stored_crc = u32::from_le_bytes(data[data.len() - 8..data.len() - 4].try_into().unwrap());
@@ -2881,6 +3692,7 @@ impl ColumnarSegment {
             drop_guard,
             key_ring,
             deletion_vec,
+            non_lww_tdv_revision: 0,
             fst_index,
             attr_catalog_cache: Arc::new(std::sync::OnceLock::new()),
             sa02_dir: None,
@@ -3163,7 +3975,7 @@ impl ColumnarSegment {
                 Err(_) => None,
             };
             let decoded_gm = gplain
-                .and_then(|gp| lz4::decompress_bounded(&gp, 2 * 1024 * 1024).ok())
+                .and_then(|gp| decompress_section_bounded(&gp, 2 * 1024 * 1024).ok())
                 .and_then(|gr| GranuleMark::decode_list(&gr).ok())
                 .map(Arc::new);
             let _ = granule_marks_cache.set(decoded_gm);
@@ -3194,6 +4006,7 @@ impl ColumnarSegment {
             drop_guard,
             key_ring,
             deletion_vec,
+            non_lww_tdv_revision: 0,
             fst_index,
             attr_catalog_cache: Arc::new(std::sync::OnceLock::new()),
             sa02_dir,
@@ -3226,7 +4039,7 @@ impl ColumnarSegment {
             }
             return Ok(empty);
         }
-        let tid_bytes = lz4::decompress(&self.read_section("col_trace_ids")?)?;
+        let tid_bytes = decompress_section(&self.read_section("col_trace_ids")?)?;
         let user_ids = decode_string_column(&self.read_section("col_user")?)?;
         let conversation_ids = decode_string_column(&self.read_section("col_conv")?)?;
         let session_ids = decode_string_column(&self.read_section("col_session")?)?;
@@ -3471,6 +4284,60 @@ impl ColumnarSegment {
     /// Atomically mark `rows` as soft-deleted in `<seg_path>.tdv` WITHOUT modifying or rewriting
     /// the immutable `.tseg` file! Returns the count of newly deleted rows.
     pub fn mark_deleted_rows(&mut self, rows: &[u32]) -> Result<u64> {
+        self.mark_deleted_rows_inner(rows, false)
+    }
+
+    /// Atomically mark LWW-superseded `rows` in `<seg_path>.tdv` without bumping
+    /// `non_lww_tdv_revision`, allowing concurrent off-lock compactions to carry forward
+    /// the resulting delta mask onto newly built output segments.
+    pub(crate) fn mark_lww_superseded_rows(&mut self, rows: &[u32]) -> Result<u64> {
+        self.mark_deleted_rows_inner(rows, true)
+    }
+
+    /// Stage LWW-superseded `rows` for an unpublished compaction output segment under
+    /// `<seg_path>.tdv.staged` (leaving `<seg_path>.tdv` untouched until `MANIFEST` commits)
+    /// and update `self.deletion_vec` in memory.
+    pub(crate) fn stage_lww_superseded_rows(&mut self, rows: &[u32]) -> Result<u64> {
+        let total = self.zonemap.row_count;
+        for &r in rows {
+            if r >= total {
+                return Err(DbError::InvalidArgument(format!(
+                    "row index {r} out of bounds for segment {} (row_count={total})",
+                    self.zonemap.segment_id
+                )));
+            }
+        }
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let mut dv = match &self.deletion_vec {
+            Some(existing) => (**existing).clone(),
+            None => DeletionVector::new(self.zonemap.segment_id),
+        };
+        dv.seg_id = self.zonemap.segment_id;
+        let before = dv.cardinality();
+        for &r in rows {
+            dv.bitmap.insert(r);
+        }
+        let after = dv.cardinality();
+        let newly_deleted = after.saturating_sub(before);
+        let staged_path = staged_tdv_path_for_segment(&self.path);
+        if newly_deleted > 0 || !staged_path.exists() {
+            let (seg_len, seg_fp) = segment_incarnation_fingerprint(&self.path)?
+                .ok_or_else(|| DbError::Storage(format!("missing staged segment {:?}", self.path)))?;
+            dv.revision = dv.revision.saturating_add(1);
+            dv.bitmap.run_optimize();
+            dv.save_staged_atomic(&staged_path, seg_len, seg_fp)?;
+        }
+        self.deletion_vec = Some(Arc::new(dv));
+        Ok(newly_deleted)
+    }
+
+    fn mark_deleted_rows_inner(
+        &mut self,
+        rows: &[u32],
+        is_lww_supersession: bool,
+    ) -> Result<u64> {
         let total = self.zonemap.row_count;
         for &r in rows {
             if r >= total {
@@ -3486,16 +4353,8 @@ impl ColumnarSegment {
         let tdv_path = self.tdv_path();
         let mut dv = match &self.deletion_vec {
             Some(existing) => (**existing).clone(),
-            None => match DeletionVector::load_optional(&tdv_path)? {
-                Some(existing) => {
-                    if existing.seg_id != 0 && existing.seg_id != self.zonemap.segment_id {
-                        return Err(DbError::Corruption(format!(
-                            "TDV1 seg_id mismatch for {:?}: file has {}, expected {}",
-                            self.path, existing.seg_id, self.zonemap.segment_id
-                        )));
-                    }
-                    existing
-                }
+            None => match load_segment_deletion_vec(&self.path, self.zonemap.segment_id)? {
+                Some(existing) => (*existing).clone(),
                 None => DeletionVector::new(self.zonemap.segment_id),
             },
         };
@@ -3510,6 +4369,15 @@ impl ColumnarSegment {
             dv.revision = dv.revision.saturating_add(1);
             dv.bitmap.run_optimize();
             dv.save_atomic(&tdv_path)?;
+            let staged_path = staged_tdv_path_for_segment(&self.path);
+            if staged_path.exists()
+                && crate::fault_hooks::fail_point("hot_merge_tdv_remove_staged").is_ok()
+            {
+                let _ = fs::remove_file(&staged_path);
+            }
+        }
+        if newly_deleted > 0 && !is_lww_supersession {
+            self.non_lww_tdv_revision = self.non_lww_tdv_revision.saturating_add(1);
         }
         self.deletion_vec = Some(Arc::new(dv));
         Ok(newly_deleted)
@@ -3535,8 +4403,8 @@ impl ColumnarSegment {
         let tdv_path = self.tdv_path();
         let mut dv = match &self.deletion_vec {
             Some(existing) => (**existing).clone(),
-            None => match DeletionVector::load_optional(&tdv_path)? {
-                Some(existing) => existing,
+            None => match load_segment_deletion_vec(&self.path, self.zonemap.segment_id)? {
+                Some(existing) => (*existing).clone(),
                 None => DeletionVector::new(self.zonemap.segment_id),
             },
         };
@@ -3549,6 +4417,15 @@ impl ColumnarSegment {
             dv.revision = dv.revision.saturating_add(1);
             dv.bitmap.run_optimize();
             dv.save_atomic(&tdv_path)?;
+            let staged_path = staged_tdv_path_for_segment(&self.path);
+            if staged_path.exists()
+                && crate::fault_hooks::fail_point("hot_merge_tdv_remove_staged").is_ok()
+            {
+                let _ = fs::remove_file(&staged_path);
+            }
+        }
+        if newly_deleted > 0 {
+            self.non_lww_tdv_revision = self.non_lww_tdv_revision.saturating_add(1);
         }
         self.deletion_vec = Some(Arc::new(dv));
         Ok(newly_deleted)
@@ -3557,6 +4434,7 @@ impl ColumnarSegment {
     /// Reload `<seg_path>.tdv` from disk (picks up external/compactor `.tdv` updates).
     pub fn reload_deletion_vec(&mut self) -> Result<()> {
         self.deletion_vec = load_segment_deletion_vec(&self.path, self.zonemap.segment_id)?;
+        self.non_lww_tdv_revision = self.non_lww_tdv_revision.saturating_add(1);
         Ok(())
     }
 
@@ -3581,6 +4459,15 @@ impl ColumnarSegment {
             (Some(dv), Ok(r)) => dv.contains(r),
             _ => false,
         }
+    }
+
+    /// Return `true` if any physical row in `[start_row .. start_row + count)` is marked deleted
+    /// in `<seg_path>.tdv`. Runs in O(1) when no deletion vector is present.
+    #[inline]
+    pub(crate) fn has_deleted_row_in_range(&self, start_row: u32, count: u32) -> bool {
+        self.deletion_vec
+            .as_ref()
+            .is_some_and(|dv| dv.has_any_in_range(start_row, count))
     }
 
     /// Clear bits in packed 64-row SIMD selection bitmask `mask` for any soft-deleted rows in
@@ -3615,6 +4502,18 @@ impl ColumnarSegment {
             return Ok(());
         }
         self.check_legacy_crc()
+    }
+
+    /// `true` while this legacy segment's deferred whole-file CRC is unverified. Reads no file,
+    /// and reports a poisoned check as still pending.
+    pub(crate) fn legacy_crc_pending(&self) -> bool {
+        let Some(pending) = &self.footer.pending_legacy_crc else {
+            return false;
+        };
+        match pending.lock() {
+            Ok(expected) => expected.is_some(),
+            Err(_) => true,
+        }
     }
 
     fn check_legacy_crc(&self) -> Result<()> {
@@ -3772,14 +4671,14 @@ impl ColumnarSegment {
 
     /// Read ONLY the compressed analytical columns (zero row-payload decompression or Merkle-DAG I/O!).
     pub fn read_analytical_projection(&self) -> Result<AnalyticalProjection> {
-        let tid_bytes = lz4::decompress(&self.read_section("col_trace_ids")?)?;
+        let tid_bytes = decompress_section(&self.read_section("col_trace_ids")?)?;
         let mut trace_ids = Vec::with_capacity(tid_bytes.len() / 16);
         for chunk in tid_bytes.as_chunks::<16>().0 {
             let mut a = [0u8; 16];
             a.copy_from_slice(chunk);
             trace_ids.push(TraceId(a));
         }
-        let sid_bytes = lz4::decompress(&self.read_section("col_span_ids")?)?;
+        let sid_bytes = decompress_section(&self.read_section("col_span_ids")?)?;
         let mut span_ids = Vec::with_capacity(sid_bytes.len() / 8);
         for chunk in sid_bytes.as_chunks::<8>().0 {
             let mut a = [0u8; 8];
@@ -3838,10 +4737,342 @@ impl ColumnarSegment {
         })
     }
 
-    fn incomplete_attr_index(&self) -> bool {
+    pub(crate) fn incomplete_attr_index(&self) -> bool {
         self.zonemap.unique_attr_keys != 0
             && self.zonemap.attr_val_bloom.is_none()
             && !self.footer.section_offsets.contains_key("attr_paths_complete")
+    }
+
+    #[inline]
+    pub(crate) fn has_typed_attr_values(&self) -> bool {
+        self.footer.section_offsets.contains_key("typed_attr_values")
+    }
+
+    #[inline]
+    pub(crate) fn has_indexed_trace_lookup(&self) -> bool {
+        self.footer.section_offsets.contains_key("trace_index") || self.has_row_groups()
+    }
+
+    #[inline]
+    pub(crate) fn has_proof_leaves(&self) -> bool {
+        self.footer.section_offsets.contains_key("proof_leaves")
+    }
+
+    /// Build the optional per-tenant `proof_leaves` section (`PLV1`) from `sorted` and
+    /// `trace_row_ranges` using the exact intra-segment LWW merge order and leaf commitment hash.
+    fn encode_proof_leaves_section(
+        sorted: &[&Span],
+        trace_row_ranges: &BTreeMap<TraceId, (u32, u32)>,
+    ) -> Vec<u8> {
+        let mut by_tenant: BTreeMap<String, Vec<SegProofLeaf>> = BTreeMap::new();
+        for (&tid, &(start_row, row_count)) in trace_row_ranges {
+            let start = start_row as usize;
+            let end = start.saturating_add(row_count as usize).min(sorted.len());
+            if start >= end {
+                continue;
+            }
+            let slice = &sorted[start..end];
+            if slice.len() == 1 {
+                let sp = slice[0];
+                if crate::engine::span_is_deleted(sp) {
+                    continue;
+                }
+                let tenant = crate::engine::span_tenant_id(sp).into_owned();
+                let disp = sp.display_trace_id().into_owned();
+                let mut single = [sp];
+                let (span_count, content_hash, sealed_at_ns) =
+                    crate::crypto::proofs::compute_trace_leaf_commitment(&mut single);
+                by_tenant.entry(tenant).or_default().push(SegProofLeaf {
+                    trace_id: tid,
+                    display_trace_id: disp,
+                    start_row,
+                    row_count,
+                    span_count,
+                    sealed_at_ns,
+                    content_hash,
+                });
+                continue;
+            }
+
+            let mut winners: HashMap<crate::model::span::SpanLwwKey, (u64, bool, usize, &Span)> =
+                HashMap::with_capacity(slice.len());
+            for (rank, &sp) in slice.iter().enumerate() {
+                let key = sp.lww_key();
+                let in_ver = crate::engine::span_lww_version(sp);
+                let in_del = crate::engine::span_is_deleted(sp);
+                match winners.get_mut(&key) {
+                    Some((ex_ver, ex_del, ex_rank, ex_sp)) => {
+                        if crate::model::span::lww_winner_replaces(
+                            *ex_ver, *ex_del, *ex_rank, in_ver, in_del, rank,
+                        ) {
+                            *ex_ver = in_ver;
+                            *ex_del = in_del;
+                            *ex_rank = rank;
+                            *ex_sp = sp;
+                        }
+                    }
+                    None => {
+                        winners.insert(key, (in_ver, in_del, rank, sp));
+                    }
+                }
+            }
+            let mut grouped: BTreeMap<(String, String), Vec<&Span>> = BTreeMap::new();
+            for (_, del, _, sp) in winners.into_values() {
+                if del {
+                    continue;
+                }
+                let tenant = crate::engine::span_tenant_id(sp).into_owned();
+                let disp = sp.display_trace_id().into_owned();
+                grouped.entry((tenant, disp)).or_default().push(sp);
+            }
+            for ((tenant, disp), mut t_spans) in grouped {
+                let (span_count, content_hash, sealed_at_ns) =
+                    crate::crypto::proofs::compute_trace_leaf_commitment(&mut t_spans);
+                by_tenant.entry(tenant).or_default().push(SegProofLeaf {
+                    trace_id: tid,
+                    display_trace_id: disp,
+                    start_row,
+                    row_count,
+                    span_count,
+                    sealed_at_ns,
+                    content_hash,
+                });
+            }
+        }
+
+        let mut dir_entries: Vec<(String, usize, u32, u32)> = Vec::with_capacity(by_tenant.len());
+        let mut payload = Vec::new();
+        for (tenant, mut leaves) in by_tenant {
+            leaves.sort_by(|a, b| {
+                a.display_trace_id
+                    .cmp(&b.display_trace_id)
+                    .then_with(|| a.trace_id.cmp(&b.trace_id))
+            });
+            let mut raw = Vec::with_capacity(leaves.len() * 68 + 8);
+            varint::encode_u64(leaves.len() as u64, &mut raw);
+            for leaf in &leaves {
+                raw.extend_from_slice(&leaf.trace_id.0);
+                raw.extend_from_slice(&leaf.start_row.to_le_bytes());
+                raw.extend_from_slice(&leaf.row_count.to_le_bytes());
+                varint::encode_u64(leaf.span_count, &mut raw);
+                raw.extend_from_slice(&leaf.sealed_at_ns.to_le_bytes());
+                raw.extend_from_slice(&leaf.content_hash);
+                let hex = leaf.trace_id.to_hex();
+                if leaf.display_trace_id == hex {
+                    varint::encode_u64(0, &mut raw);
+                } else {
+                    varint::encode_u64(leaf.display_trace_id.len() as u64, &mut raw);
+                    raw.extend_from_slice(leaf.display_trace_id.as_bytes());
+                }
+            }
+            let comp = lz4::compress(&raw);
+            let off = payload.len() as u32;
+            let len = comp.len() as u32;
+            payload.extend_from_slice(&comp);
+            dir_entries.push((tenant, leaves.len(), off, len));
+        }
+
+        let mut out = Vec::with_capacity(16 + dir_entries.len() * 32 + payload.len());
+        out.extend_from_slice(PROOF_LEAVES_MAGIC);
+        varint::encode_u64(dir_entries.len() as u64, &mut out);
+        for (tenant, entry_count, off, len) in &dir_entries {
+            varint::encode_u64(tenant.len() as u64, &mut out);
+            out.extend_from_slice(tenant.as_bytes());
+            varint::encode_u64(*entry_count as u64, &mut out);
+            out.extend_from_slice(&off.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+        }
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    /// Read ONLY `tenant_id`'s pre-computed [`SegProofLeaf`] partition from `"proof_leaves"`,
+    /// backed by the global bounded CLOCK-LRU column pool (zero `Span::decode_bin` calls).
+    pub(crate) fn read_proof_leaves_for_tenant_cached(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Arc<Vec<SegProofLeaf>>> {
+        self.check_legacy_crc()?;
+        let key = ColCacheKey::proof_leaves(self.cache_fingerprint(), tenant_id);
+        let pool = global_column_pool();
+        if let Some(CachedCol::ProofLeaves(cached_t, arc)) = pool.get(&key)
+            && cached_t == tenant_id
+        {
+            return Ok(arc);
+        }
+        let sec = self.read_section_cow("proof_leaves")?;
+        if sec.len() < 4 || &sec[..4] != PROOF_LEAVES_MAGIC {
+            return Err(DbError::Corruption("invalid proof_leaves magic".into()));
+        }
+        let mut pos = 4usize;
+        let num_tenants = varint::decode_u64(&sec, &mut pos)? as usize;
+        if num_tenants > crate::codec::columnar::MAX_COL_ROWS {
+            return Err(DbError::Corruption(
+                "proof_leaves tenant count exceeds cap".into(),
+            ));
+        }
+        let mut matched: Option<(usize, u32, u32)> = None;
+        for _ in 0..num_tenants {
+            let tlen = varint::decode_u64(&sec, &mut pos)? as usize;
+            let tend = pos
+                .checked_add(tlen)
+                .ok_or_else(|| DbError::Corruption("proof_leaves tenant len overflow".into()))?;
+            if tend > sec.len() {
+                return Err(DbError::Corruption("truncated proof_leaves directory".into()));
+            }
+            let tstr = std::str::from_utf8(&sec[pos..tend])
+                .map_err(|_| DbError::Corruption("invalid UTF-8 in proof_leaves tenant".into()))?;
+            pos = tend;
+            let entry_count = varint::decode_u64(&sec, &mut pos)? as usize;
+            let meta_end = pos
+                .checked_add(8)
+                .ok_or_else(|| DbError::Corruption("proof_leaves meta overflow".into()))?;
+            if meta_end > sec.len() {
+                return Err(DbError::Corruption("truncated proof_leaves offsets".into()));
+            }
+            let block_off = u32::from_le_bytes(sec[pos..pos + 4].try_into().unwrap());
+            let block_len = u32::from_le_bytes(sec[pos + 4..pos + 8].try_into().unwrap());
+            pos = meta_end;
+            if tstr == tenant_id {
+                matched = Some((entry_count, block_off, block_len));
+            }
+        }
+        let payload_base = pos;
+        let Some((expected_count, block_off, block_len)) = matched else {
+            let empty = Arc::new(Vec::new());
+            pool.insert(
+                key,
+                CachedCol::ProofLeaves(tenant_id.to_string(), empty.clone()),
+                64 + tenant_id.len(),
+            );
+            return Ok(empty);
+        };
+        let b_start = payload_base
+            .checked_add(block_off as usize)
+            .ok_or_else(|| DbError::Corruption("proof_leaves block offset overflow".into()))?;
+        let b_end = b_start
+            .checked_add(block_len as usize)
+            .ok_or_else(|| DbError::Corruption("proof_leaves block end overflow".into()))?;
+        if b_end > sec.len() {
+            return Err(DbError::Corruption(
+                "proof_leaves tenant block out of bounds".into(),
+            ));
+        }
+        let raw = lz4::decompress(&sec[b_start..b_end])?;
+        let mut rpos = 0usize;
+        let count = varint::decode_u64(&raw, &mut rpos)? as usize;
+        if count != expected_count || count > crate::codec::columnar::MAX_COL_ROWS {
+            return Err(DbError::Corruption(
+                "proof_leaves entry count mismatch".into(),
+            ));
+        }
+        let mut leaves = Vec::with_capacity(count.min(65_536));
+        let mut approx_bytes = 64 + tenant_id.len();
+        for _ in 0..count {
+            let fixed_end = rpos
+                .checked_add(24)
+                .ok_or_else(|| DbError::Corruption("proof_leaves entry overflow".into()))?;
+            if fixed_end > raw.len() {
+                return Err(DbError::Corruption("truncated proof_leaves entry".into()));
+            }
+            let mut tid_bytes = [0u8; 16];
+            tid_bytes.copy_from_slice(&raw[rpos..rpos + 16]);
+            let trace_id = TraceId(tid_bytes);
+            let start_row = u32::from_le_bytes(raw[rpos + 16..rpos + 20].try_into().unwrap());
+            let row_count = u32::from_le_bytes(raw[rpos + 20..rpos + 24].try_into().unwrap());
+            rpos = fixed_end;
+            let row_end = start_row
+                .checked_add(row_count)
+                .ok_or_else(|| DbError::Corruption("proof_leaves row range overflow".into()))?;
+            if row_end > self.zonemap.row_count {
+                return Err(DbError::Corruption(
+                    "proof_leaves row range exceeds segment row_count".into(),
+                ));
+            }
+            let span_count = varint::decode_u64(&raw, &mut rpos)?;
+            let tail_end = rpos
+                .checked_add(40)
+                .ok_or_else(|| DbError::Corruption("proof_leaves hash overflow".into()))?;
+            if tail_end > raw.len() {
+                return Err(DbError::Corruption("truncated proof_leaves hash".into()));
+            }
+            let sealed_at_ns = u64::from_le_bytes(raw[rpos..rpos + 8].try_into().unwrap());
+            let mut content_hash = [0u8; 32];
+            content_hash.copy_from_slice(&raw[rpos + 8..rpos + 40]);
+            rpos = tail_end;
+            let raw_disp_len = varint::decode_u64(&raw, &mut rpos)? as usize;
+            let display_trace_id = if raw_disp_len == 0 {
+                trace_id.to_hex()
+            } else {
+                let d_end = rpos
+                    .checked_add(raw_disp_len)
+                    .ok_or_else(|| DbError::Corruption("proof_leaves display len overflow".into()))?;
+                if d_end > raw.len() {
+                    return Err(DbError::Corruption(
+                        "truncated proof_leaves display_trace_id".into(),
+                    ));
+                }
+                let s = std::str::from_utf8(&raw[rpos..d_end])
+                    .map_err(|_| {
+                        DbError::Corruption("invalid UTF-8 in proof_leaves display_trace_id".into())
+                    })?
+                    .to_string();
+                rpos = d_end;
+                s
+            };
+            approx_bytes = approx_bytes
+                .saturating_add(std::mem::size_of::<SegProofLeaf>())
+                .saturating_add(display_trace_id.len());
+            leaves.push(SegProofLeaf {
+                trace_id,
+                display_trace_id,
+                start_row,
+                row_count,
+                span_count,
+                sealed_at_ns,
+                content_hash,
+            });
+        }
+        let arc = Arc::new(leaves);
+        pool.insert(
+            key,
+            CachedCol::ProofLeaves(tenant_id.to_string(), arc.clone()),
+            approx_bytes,
+        );
+        Ok(arc)
+    }
+
+    /// For legacy segments lacking `proof_leaves`, compute the exact sorted candidate physical
+    /// row IDs whose tenant attributes can match `tenant_id` (trimmed) using only shredded
+    /// attribute columns, so callers decode ONLY matching rows via `read_spans_at_rows` instead
+    /// of decoding unrelated interleaved tenants. Returns `Ok(None)` if the segment requires a
+    /// full row scan (e.g., incomplete attribute index, untyped legacy columns, or default scope).
+    pub(crate) fn read_tenant_candidate_rows_for_proof(
+        &self,
+        tenant_id: &str,
+        tenant_keys: &[&str],
+    ) -> Result<Option<Vec<u32>>> {
+        if tenant_id.is_empty()
+            || tenant_id == crate::storage::branching::DEFAULT_TENANT_ID
+            || !self.has_row_groups()
+            || self.incomplete_attr_index()
+            || !self.has_typed_attr_values()
+        {
+            return Ok(None);
+        }
+        self.verify_legacy_crc_before_prune()?;
+        if self.zonemap.unique_attr_keys == 0 || !self.zonemap.may_match_attr_trigrams(tenant_id) {
+            return Ok(Some(Vec::new()));
+        }
+        let keys: Vec<String> = tenant_keys.iter().map(|&k| k.to_string()).collect();
+        let cols = self.read_shredded_attributes_cached(&keys)?;
+        let mut rows: Vec<u32> = Vec::new();
+        for col in cols.values() {
+            col.collect_trimmed_tenant_rows(tenant_id, &mut rows);
+        }
+        rows.sort_unstable();
+        rows.dedup();
+        Ok(Some(rows))
     }
 
     fn needs_attr_rows(&self, keys: &[String]) -> bool {
@@ -4052,7 +5283,7 @@ impl ColumnarSegment {
                     Ok((CachedCol::U8(Arc::new(dec)), bytes))
                 }
                 CoreColKind::TraceIds => {
-                    let raw = lz4::decompress(raw_sec)?;
+                    let raw = decompress_section(raw_sec)?;
                     let (chunks, rem) = raw.as_chunks::<16>();
                     if !rem.is_empty() || chunks.len() != expected_rows {
                         return Err(DbError::Corruption(format!(
@@ -4069,7 +5300,7 @@ impl ColumnarSegment {
                     Ok((CachedCol::TraceIds(Arc::new(tids)), bytes))
                 }
                 CoreColKind::SpanIds => {
-                    let raw = lz4::decompress(raw_sec)?;
+                    let raw = decompress_section(raw_sec)?;
                     let (chunks, rem) = raw.as_chunks::<8>();
                     if !rem.is_empty() || chunks.len() != expected_rows {
                         return Err(DbError::Corruption(format!(
@@ -4086,7 +5317,7 @@ impl ColumnarSegment {
                     Ok((CachedCol::SpanIds(Arc::new(sids)), bytes))
                 }
                 CoreColKind::ParentSpanIds => {
-                    let raw = lz4::decompress(raw_sec)?;
+                    let raw = decompress_section(raw_sec)?;
                     let bm_bytes = expected_rows.div_ceil(8);
                     let expected_len = bm_bytes.saturating_add(expected_rows.saturating_mul(8));
                     if raw.len() != expected_len {
@@ -5061,6 +6292,37 @@ impl ColumnarSegment {
         ShreddedAttrBlock::read_catalog_from_bytes(&self.read_section_cow("shredded_attrs")?)
     }
 
+    /// Return the full attribute catalog for this segment, including mixed-type and overflow keys
+    /// stored in the shared tail. Returns `(catalog, paths_truncated)` so callers can fall back to
+    /// scanning live spans only when per-span path truncation occurred.
+    pub fn read_attribute_catalog_full(
+        &self,
+    ) -> Result<(
+        std::collections::BTreeMap<String, crate::storage::attr_store::AttrZoneMap>,
+        bool,
+    )> {
+        self.check_legacy_crc()?;
+        if self.zonemap.unique_attr_keys == 0 {
+            return Ok((std::collections::BTreeMap::new(), false));
+        }
+        if self.incomplete_attr_index() {
+            return Ok((std::collections::BTreeMap::new(), true));
+        }
+        let has_tail = self
+            .sa02_dir
+            .as_ref()
+            .is_some_and(|dir| dir.tail_section_len > 0);
+        if !has_tail {
+            let cat = self.read_attribute_catalog()?;
+            if cat.len() >= self.zonemap.unique_attr_keys as usize {
+                return Ok((cat, false));
+            }
+        }
+        ShreddedAttrBlock::read_catalog_with_tail_from_bytes(
+            &self.read_section_cow("shredded_attrs")?,
+        )
+    }
+
     /// Cached O(1) view of this segment's `SA02` shredded attribute catalog.
     pub fn cached_attribute_catalog(
         &self,
@@ -5157,11 +6419,37 @@ impl ColumnarSegment {
     }
 
     /// Read and decode the `8,192`-row primary-key sparse `granule_marks` section if present.
+    /// Return the actual [`CompressionProfile`] persisted in this `.tseg` segment's footer
+    /// metadata (defaults to `Balanced` for legacy segments written before profile markers existed).
+    pub fn compression_profile(&self) -> CompressionProfile {
+        if self
+            .footer
+            .section_offsets
+            .contains_key(CODEC_PROFILE_FAST_SECTION)
+        {
+            CompressionProfile::Fast
+        } else if self
+            .footer
+            .section_offsets
+            .contains_key(CODEC_PROFILE_MAX_RATIO_SECTION)
+        {
+            CompressionProfile::MaxRatio
+        } else {
+            // Explicit CODEC_PROFILE_BALANCED_SECTION or legacy pre-marker segments default to Balanced.
+            let _ = self
+                .footer
+                .section_offsets
+                .contains_key(CODEC_PROFILE_BALANCED_SECTION);
+            CompressionProfile::Balanced
+        }
+    }
+
     pub fn read_granule_marks(&self) -> Result<Option<Vec<GranuleMark>>> {
         if !self.has_granule_marks() {
             return Ok(None);
         }
-        let raw = lz4::decompress_bounded(&self.read_section_cow("granule_marks")?, 2 * 1024 * 1024)?;
+        let raw =
+            decompress_section_bounded(&self.read_section_cow("granule_marks")?, 2 * 1024 * 1024)?;
         Ok(Some(GranuleMark::decode_list(&raw)?))
     }
 
@@ -5178,7 +6466,7 @@ impl ColumnarSegment {
         if !self.has_row_groups() {
             return Ok(Vec::new());
         }
-        let raw = lz4::decompress(&self.read_section_cow("rg_dir")?)?;
+        let raw = decompress_section(&self.read_section_cow("rg_dir")?)?;
         RowGroupMeta::decode_list(&raw)
     }
 
@@ -5194,6 +6482,7 @@ impl ColumnarSegment {
             out.push(Span::decode_bin(row)?);
             Ok(())
         })?;
+        record_decoded_span_rows(out.len());
         Ok(out)
     }
 
@@ -5234,7 +6523,7 @@ impl ColumnarSegment {
         mut visit: impl FnMut(usize, &[u8]) -> Result<()>,
     ) -> Result<()> {
         let mut block = |section: &str, base| {
-            let raw = lz4::decompress(&self.read_section_cow(section)?)?;
+            let raw = decompress_section(&self.read_section_cow(section)?)?;
             let mut pos = 0;
             let count = varint::decode_u64(&raw, &mut pos)? as usize;
             Self::visit_span_rows(
@@ -5293,7 +6582,7 @@ impl ColumnarSegment {
                 .ok_or_else(|| DbError::Corruption("short span row group frame".into()))?;
             let size = u32::from_le_bytes(header.try_into().unwrap()) as usize;
             frame.reserve(size)?;
-            let raw = lz4::decompress_bounded(&compressed, size)?;
+            let raw = decompress_section_bounded(&compressed, size)?;
             let mut pos = 0;
             let count = varint::decode_u64(&raw, &mut pos)? as usize;
             for offset in 0..count {
@@ -5311,6 +6600,7 @@ impl ColumnarSegment {
                     let mut decoded = QueryScratch::new(qctx);
                     decoded.reserve(len.saturating_add(std::mem::size_of::<Span>()))?;
                     let span = Span::decode_bin(&raw[pos..end])?;
+                    record_decoded_span_rows(1);
                     let actual = crate::storage::stateless_ingest::span_memory_bytes(&span);
                     decoded.reserve(actual.saturating_sub(len + std::mem::size_of::<Span>()))?;
                     if !visit(row, span)? {
@@ -5353,7 +6643,7 @@ impl ColumnarSegment {
             .map(|m| m.start_row as usize)
             .unwrap_or_else(|| (rg_idx as usize).saturating_mul(ROW_GROUP_ROWS));
         let sec = format!("rg_{rg_idx}");
-        let raw = lz4::decompress(&self.read_section_cow(&sec)?)?;
+        let raw = decompress_section(&self.read_section_cow(&sec)?)?;
         Self::decode_span_block_filtered(&raw, base_row, self.deletion_vec.as_deref())
     }
 
@@ -5438,7 +6728,7 @@ impl ColumnarSegment {
                 while j < live_rows.len() && live_rows[j] < rg_end {
                     j += 1;
                 }
-                let raw = lz4::decompress(&self.read_section_cow(&format!("rg_{rg_idx}"))?)?;
+                let raw = decompress_section(&self.read_section_cow(&format!("rg_{rg_idx}"))?)?;
                 let mut rpos = 0usize;
                 let rg_total = varint::decode_u64(&raw, &mut rpos)? as usize;
                 if rg_total > crate::codec::columnar::MAX_COL_ROWS {
@@ -5446,6 +6736,7 @@ impl ColumnarSegment {
                 }
                 let last_local = (live_rows[j - 1] - rg_base).min(rg_total.saturating_sub(1));
                 let mut target_idx = i;
+                let mut decoded_in_rg = 0usize;
                 for local_row in 0..=last_local {
                     if local_row >= rg_total || target_idx >= j {
                         break;
@@ -5459,17 +6750,19 @@ impl ColumnarSegment {
                     }
                     if live_rows[target_idx] - rg_base == local_row {
                         visit(live_rows[target_idx], Span::decode_bin(&raw[rpos..row_end])?);
+                        decoded_in_rg += 1;
                         target_idx += 1;
                     }
                     rpos = row_end;
                 }
+                record_decoded_span_rows(decoded_in_rg);
                 i = j;
             }
             return Ok(());
         }
 
         // Legacy single-blob `rows` fallback
-        let raw = lz4::decompress(&self.read_section("rows")?)?;
+        let raw = decompress_section(&self.read_section("rows")?)?;
         let mut rpos = 0usize;
         let n = varint::decode_u64(&raw, &mut rpos)? as usize;
         if n > crate::codec::columnar::MAX_COL_ROWS {
@@ -5477,6 +6770,7 @@ impl ColumnarSegment {
         }
         let last_row = last.min(n.saturating_sub(1));
         let mut target_idx = 0usize;
+        let mut decoded_legacy = 0usize;
         for row_idx in 0..=last_row {
             if row_idx >= n || target_idx >= live_rows.len() {
                 break;
@@ -5490,10 +6784,12 @@ impl ColumnarSegment {
             }
             if live_rows[target_idx] == row_idx {
                 visit(row_idx, Span::decode_bin(&raw[rpos..row_end])?);
+                decoded_legacy += 1;
                 target_idx += 1;
             }
             rpos = row_end;
         }
+        record_decoded_span_rows(decoded_legacy);
         Ok(())
     }
 
@@ -5520,7 +6816,7 @@ impl ColumnarSegment {
             }
             Ok(true)
         } else {
-            let raw = lz4::decompress(&self.read_section("rows")?)?;
+            let raw = decompress_section(&self.read_section("rows")?)?;
             let spans =
                 Self::decode_span_block_filtered(&raw, 0, self.deletion_vec.as_deref())?;
             if spans.is_empty() {
@@ -5558,7 +6854,7 @@ impl ColumnarSegment {
             }
             return Ok(out);
         }
-        let raw = lz4::decompress(&self.read_section("rows")?)?;
+        let raw = decompress_section(&self.read_section("rows")?)?;
         Self::decode_span_block_filtered(&raw, 0, self.deletion_vec.as_deref())
     }
 
@@ -5587,7 +6883,7 @@ impl ColumnarSegment {
             return Ok(out);
         }
         // Legacy v2 single-blob `rows` fallback
-        let raw = lz4::decompress(&self.read_section("rows")?)?;
+        let raw = decompress_section(&self.read_section("rows")?)?;
         let mut rpos = 0usize;
         let n = varint::decode_u64(&raw, &mut rpos)? as usize;
         if n > crate::codec::columnar::MAX_COL_ROWS {
@@ -5608,6 +6904,7 @@ impl ColumnarSegment {
             }
             rpos = row_end;
         }
+        record_decoded_span_rows(out.len());
         Ok(out)
     }
 
@@ -5620,7 +6917,7 @@ impl ColumnarSegment {
         local_start: usize,
         local_end: usize,
     ) -> Result<Vec<Span>> {
-        let raw = lz4::decompress(&self.read_section_cow(&format!("rg_{rg_idx}"))?)?;
+        let raw = decompress_section(&self.read_section_cow(&format!("rg_{rg_idx}"))?)?;
         let mut rpos = 0usize;
         let total = varint::decode_u64(&raw, &mut rpos)? as usize;
         if total > crate::codec::columnar::MAX_COL_ROWS {
@@ -5644,6 +6941,7 @@ impl ColumnarSegment {
             }
             rpos = row_end;
         }
+        record_decoded_span_rows(out.len());
         Ok(out)
     }
 
@@ -5693,7 +6991,7 @@ impl ColumnarSegment {
         if let Some(CachedCol::TraceIndex(arc)) = pool.get(&key) {
             return Ok(arc);
         }
-        let idx_raw = lz4::decompress(&self.read_section_cow("trace_index")?)?;
+        let idx_raw = decompress_section(&self.read_section_cow("trace_index")?)?;
         let mut pos = 0usize;
         let entries = varint::decode_u64(&idx_raw, &mut pos)? as usize;
         if entries > crate::codec::columnar::MAX_COL_ROWS {
@@ -5727,6 +7025,121 @@ impl ColumnarSegment {
         let arc = Arc::new(out);
         pool.insert(key, CachedCol::TraceIndex(arc.clone()), bytes);
         Ok(arc)
+    }
+
+    /// Read spans matching a specific `trace_id` while enforcing per-query deadline and memory
+    /// budgets from `qctx`.
+    pub fn read_trace_spans_with_ctx(
+        &self,
+        trace_id: &TraceId,
+        qctx: &crate::query::executor::QueryExecutionContext,
+    ) -> Result<Vec<Span>> {
+        qctx.check()?;
+        self.verify_legacy_crc_before_prune()?;
+        if !self.zonemap.may_match_trace(trace_id) {
+            return Ok(Vec::new());
+        }
+        if self.footer.section_offsets.contains_key("trace_index") {
+            let idx = self.read_trace_index_cached()?;
+            let Ok(pos) = idx.binary_search_by(|(tid, _, _)| tid.cmp(&trace_id.0)) else {
+                return Ok(Vec::new());
+            };
+            let (_, start_u32, count_u32) = idx[pos];
+            let start_row = start_u32 as usize;
+            let count = count_u32 as usize;
+            if count == 0 {
+                return Ok(Vec::new());
+            }
+            let seg_total = self.zonemap.row_count as usize;
+            let end_row = start_row
+                .checked_add(count)
+                .ok_or_else(|| DbError::Corruption("trace_index row range overflow".into()))?;
+            if seg_total > crate::codec::columnar::MAX_COL_ROWS || end_row > seg_total {
+                return Err(DbError::Corruption(
+                    "trace_index row range exceeds segment row_count".into(),
+                ));
+            }
+            if self.has_row_groups() {
+                let dir = self.read_row_group_dir()?;
+                let mut out = Vec::with_capacity(count.min(4_096));
+                let mut seen = 0usize;
+                for rg in dir {
+                    qctx.check()?;
+                    let rg_base = rg.start_row as usize;
+                    let rg_end = rg_base.saturating_add(rg.row_count as usize);
+                    if rg_end <= start_row || rg_base >= end_row {
+                        continue;
+                    }
+                    let local_start = start_row.saturating_sub(rg_base);
+                    let local_end = end_row.saturating_sub(rg_base).min(rg.row_count as usize);
+                    for sp in self.read_row_group_slice(rg.rg_idx, rg_base, local_start, local_end)? {
+                        seen += 1;
+                        if seen.is_multiple_of(256) {
+                            qctx.check()?;
+                        }
+                        if sp.trace_id == *trace_id {
+                            qctx.reserve_memory(crate::storage::stateless_ingest::span_memory_bytes(&sp))?;
+                            out.push(sp);
+                        }
+                    }
+                }
+                return Ok(out);
+            }
+            let raw = lz4::decompress(&self.read_section("rows")?)?;
+            let mut rpos = 0;
+            let total = varint::decode_u64(&raw, &mut rpos)? as usize;
+            if total > crate::codec::columnar::MAX_COL_ROWS || end_row > total {
+                return Err(DbError::Corruption(
+                    "trace_index row range exceeds legacy rows count".into(),
+                ));
+            }
+            let mut out = Vec::with_capacity(count.min(4_096));
+            for row_idx in 0..total {
+                if row_idx.is_multiple_of(256) {
+                    qctx.check()?;
+                }
+                let slen = varint::decode_u64(&raw, &mut rpos)? as usize;
+                let row_end = rpos
+                    .checked_add(slen)
+                    .ok_or_else(|| DbError::Corruption("span row length overflow in .tseg".into()))?;
+                if row_end > raw.len() {
+                    return Err(DbError::Corruption("truncated span row in .tseg".into()));
+                }
+                if row_idx >= start_row && row_idx < end_row && !self.is_row_deleted(row_idx) {
+                    let sp = Span::decode_bin(&raw[rpos..row_end])?;
+                    qctx.reserve_memory(crate::storage::stateless_ingest::span_memory_bytes(&sp))?;
+                    out.push(sp);
+                }
+                rpos = row_end;
+                if row_idx + 1 >= end_row {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+        if self.has_row_groups() {
+            let dir = self.read_row_group_dir()?;
+            let mut out = Vec::new();
+            let mut seen = 0usize;
+            for rg in dir {
+                qctx.check()?;
+                if *trace_id < rg.min_trace_id || *trace_id > rg.max_trace_id {
+                    continue;
+                }
+                for sp in self.read_row_group(rg.rg_idx)? {
+                    seen += 1;
+                    if seen.is_multiple_of(256) {
+                        qctx.check()?;
+                    }
+                    if sp.trace_id == *trace_id {
+                        qctx.reserve_memory(crate::storage::stateless_ingest::span_memory_bytes(&sp))?;
+                        out.push(sp);
+                    }
+                }
+            }
+            return Ok(out);
+        }
+        Ok(Vec::new())
     }
 
     /// Read spans matching a specific `trace_id` using Split-Block Bloom pruning + O(log T) binary
@@ -5780,7 +7193,7 @@ impl ColumnarSegment {
                 return Ok(out);
             }
             // Legacy single-blob `rows` fallback
-            let raw = lz4::decompress(&self.read_section("rows")?)?;
+            let raw = decompress_section(&self.read_section("rows")?)?;
             let mut rpos = 0;
             let total = varint::decode_u64(&raw, &mut rpos)? as usize;
             if total > crate::codec::columnar::MAX_COL_ROWS || end_row > total {
@@ -5805,6 +7218,7 @@ impl ColumnarSegment {
                     break;
                 }
             }
+            record_decoded_span_rows(out.len());
             return Ok(out);
         }
         // Fallback for segments without `trace_index`
@@ -5819,6 +7233,29 @@ impl ColumnarSegment {
                     if sp.trace_id == *trace_id {
                         out.push(sp);
                     }
+                }
+            }
+            return Ok(out);
+        }
+        Ok(Vec::new())
+    }
+
+    /// Proof-path variant of [`Self::read_trace_spans`] that also scans legacy single-blob
+    /// `rows` segments lacking both `trace_index` and `row_group_dir`, keeping
+    /// [`Self::read_trace_spans`] unchanged for replication and snapshot reconcile callers.
+    pub(crate) fn read_trace_spans_for_proof(&self, trace_id: &TraceId) -> Result<Vec<Span>> {
+        self.verify_legacy_crc_before_prune()?;
+        if !self.zonemap.may_match_trace(trace_id) {
+            return Ok(Vec::new());
+        }
+        if self.has_indexed_trace_lookup() {
+            return self.read_trace_spans(trace_id);
+        }
+        if self.footer.section_offsets.contains_key("rows") {
+            let mut out = Vec::new();
+            for sp in self.read_all_spans()? {
+                if sp.trace_id == *trace_id {
+                    out.push(sp);
                 }
             }
             return Ok(out);
@@ -5887,6 +7324,7 @@ fn segment_to_catalog_input(
 /// Phase 2 uploads `.tseg` + `.tidx` files to `ObjectStore` in parallel and commits CAS manifest!
 pub struct OffLockColumnarPublishPlan {
     pub(crate) raft_publish: Option<(crate::storage::compactor::RaftCheckpoint, bool)>,
+    pub(crate) span_dedup_needed: Option<bool>,
     store: Arc<dyn ObjectStore>,
     prefix: String,
     flushed_lsn: u64,
@@ -5921,6 +7359,7 @@ impl OffLockColumnarPublishPlan {
 
         let mut catalog = ManifestCatalog::new(self.store.clone(), &self.prefix);
         catalog.raft_publish = self.raft_publish;
+        catalog.span_dedup_needed = self.span_dedup_needed;
         if !self.staged.is_empty() {
             let upload_res: Result<()> = if self.staged.len() == 1 {
                 let item = &self.staged[0];
@@ -5976,6 +7415,7 @@ impl OffLockColumnarPublishPlan {
         if no_uploads && !matches!(self.raft_publish, Some((_, false))) {
             return Ok(UploadedColumnarPublish {
                 has_custom_tables: false,
+                committed_manifest: None,
                 store: self.store,
                 next_id: self.next_id,
                 epoch: 0,
@@ -6005,12 +7445,16 @@ impl OffLockColumnarPublishPlan {
             }
         };
 
+        let has_custom_tables = committed.custom_tables_manifest_key.is_some();
+        let epoch = if no_uploads { 0 } else { committed.epoch };
+        let committed_manifest = if no_uploads { None } else { Some(committed) };
         Ok(UploadedColumnarPublish {
-            has_custom_tables: committed.custom_tables_manifest_key.is_some(),
+            has_custom_tables,
+            committed_manifest,
             store: self.store,
             next_id: self.next_id,
             // A checkpoint-only CAS needs no local MANIFEST rewrite or fsync.
-            epoch: if no_uploads { 0 } else { committed.epoch },
+            epoch,
             uploaded: self.staged,
             fully_deleted_paths: self.fully_deleted_paths,
         })
@@ -6020,11 +7464,46 @@ impl OffLockColumnarPublishPlan {
 /// Phase 2 receipt handed back to `ColumnarStore::commit_offlock_publish` under a brief write lock.
 pub struct UploadedColumnarPublish {
     pub(crate) has_custom_tables: bool,
+    pub(crate) committed_manifest: Option<crate::storage::compactor::ObjectStoreManifest>,
     store: Arc<dyn ObjectStore>,
     next_id: u64,
     pub epoch: u64,
     uploaded: Vec<StagedLocalUpload>,
     fully_deleted_paths: Vec<PathBuf>,
+}
+
+impl UploadedColumnarPublish {
+    /// Object keys and original local paths of all local segments uploaded in this publish batch.
+    pub(crate) fn uploaded_key_paths(&self) -> Vec<(String, PathBuf)> {
+        self.uploaded
+            .iter()
+            .map(|u| (u.entry.object_key.clone(), u.orig_path.clone()))
+            .collect()
+    }
+}
+
+/// Desired remote segment slot for [`ColumnarStore::swap_remote_segments`].
+///
+/// Reused remote keys are resolved from the live `self.segments` slice under the exclusive write
+/// lock rather than snapshotting `Arc<ColumnarSegment>` handles off-lock, so concurrent in-place
+/// soft-deletes (`.tdv` / `deletion_vec` updates) are never overwritten by stale `Arc` clones.
+pub(crate) enum RemoteSegmentSwapEntry {
+    /// Reuse the live mounted remote segment with this `object_key`.
+    KeepExisting(String),
+    /// Mount a newly opened remote segment, preferring an already-mounted live handle if the
+    /// same `remote_key` is already present in `self.segments`.
+    New(Arc<ColumnarSegment>),
+}
+
+/// Outcome of [`ColumnarStore::swap_remote_segments`].
+pub(crate) enum SwapRemoteSegmentsOutcome {
+    /// Remote segments were atomically swapped. `mounted_new` is `true` iff at least one remote
+    /// segment not previously mounted was installed.
+    Swapped { mounted_new: bool },
+    /// The set of mounted remote keys changed structurally while remote handles were prepared
+    /// off-lock (for example, a concurrent cold purge retired or replaced a remote segment).
+    /// `self.segments` was left untouched so the caller can retry or defer to the next refresh.
+    ConcurrentRemoteMutation,
 }
 
 mod hot_merge;
@@ -6086,6 +7565,17 @@ pub struct ColumnarStore {
     /// only once the caller's whole upgrade has succeeded, so a backup taken before the upgrade
     /// can still read them if a later step fails.
     tde_retired_cold_objects: Vec<(Arc<dyn ObjectStore>, String)>,
+    /// Keys of plaintext remote `.tseg` objects that a TDE re-encrypt replaced with sealed copies
+    /// under new keys. `MANIFEST` records them as `held_remote_tseg=` lines, which earlier
+    /// releases ignore, from the commit that names the sealed copies until the objects are
+    /// deleted. A key loaded at open means an upgrade stopped after that commit, or failed and
+    /// kept the objects. Such objects are reported at every writable open and never deleted
+    /// automatically, because a backup taken before the upgrade may still name them.
+    held_remote_deletes: Vec<String>,
+    /// Replaced plaintext remote `.tseg` object keys whose deletion started after a successful
+    /// upgrade but is not confirmed. `MANIFEST` records them as `retired_remote_tseg=` lines, so
+    /// [`Self::delete_pending_remote_segment_objects`] can finish the deletes after a crash.
+    pending_remote_deletes: Vec<String>,
 }
 
 impl ColumnarStore {
@@ -6148,37 +7638,49 @@ impl ColumnarStore {
         let mut pending_cold_purge_traces: Vec<(TraceId, u64)> = Vec::new();
         let mut legacy_manifest_deferred = false;
         let mut local_seg_fnames: Vec<String> = Vec::new();
+        let mut held_remote_deletes: Vec<String> = Vec::new();
+        let mut pending_remote_deletes: Vec<String> = Vec::new();
+        let mut manifest_has_checksum = false;
 
         if manifest_path.exists() {
-            let content = fs::read_to_string(&manifest_path)?;
-            for line in content.lines() {
-                let line = line.trim();
-                if let Some(rest) = line.strip_prefix("flushed_lsn=") {
-                    flushed_lsn = rest.parse().unwrap_or(0);
-                } else if let Some(rest) = line.strip_prefix("next_seg=") {
-                    next_segment_id = rest.parse().unwrap_or(1);
-                } else if let Some(fname) = line.strip_prefix("seg=") {
-                    local_seg_fnames.push(fname.to_string());
-                } else if let Some(rest) = line.strip_prefix("cold_seg=") {
-                    let parts: Vec<&str> = rest.split('|').collect();
-                    if parts.len() == 3
-                        && let Ok(sz) = parts[2].parse::<u64>()
-                    {
-                        pending_cold.push((parts[0].to_string(), parts[1].to_string(), sz));
-                    }
-                } else if let Some(uid) = line.strip_prefix("deferred_purge_user=") {
-                    legacy_manifest_deferred = true;
-                    if !uid.is_empty() {
-                        upsert_deferred_user(&mut pending_cold_purge_users, uid, u64::MAX);
-                    }
-                } else if let Some(tid_hex) = line.strip_prefix("deferred_purge_trace=")
-                    && let Ok(tid) = TraceId::parse_flexible(tid_hex)
-                {
-                    legacy_manifest_deferred = true;
-                    upsert_deferred_trace(&mut pending_cold_purge_traces, tid, u64::MAX);
+            let content = fs::read_to_string(&manifest_path).map_err(|e| {
+                DbError::Corruption(format!(
+                    "corrupt segments MANIFEST at '{}': {e}; restore from backup or inspect segment files before restarting",
+                    manifest_path.display()
+                ))
+            })?;
+            let parsed = parse_segments_manifest_strict(&content)?;
+            flushed_lsn = parsed.flushed_lsn;
+            next_segment_id = parsed.next_segment_id;
+            local_seg_fnames = parsed.local_seg_fnames;
+            pending_cold = parsed.pending_cold;
+            pending_remote_deletes = parsed.pending_remote_deletes;
+            held_remote_deletes = parsed.held_remote_deletes;
+            pending_cold_purge_users = parsed.pending_cold_purge_users;
+            pending_cold_purge_traces = parsed.pending_cold_purge_traces;
+            legacy_manifest_deferred = parsed.legacy_manifest_deferred;
+            manifest_has_checksum = parsed.has_valid_checksum;
+            // For pre-checksum legacy manifests (where crash-leftover sweeping is inactive),
+            // scan existing segment files on disk so we never reuse an existing segment ID and
+            // detect truncated legacy manifests that lost all segment entries.
+            if !manifest_has_checksum {
+                let max_disk_seg_id = max_seg_id_on_disk(&dir);
+                if local_seg_fnames.is_empty() && pending_cold.is_empty() && max_disk_seg_id > 0 {
+                    return Err(DbError::Corruption(format!(
+                        "corrupt truncated segments MANIFEST at '{}': lists no segments while seg_*.tseg files exist on disk (max id {max_disk_seg_id}); restore from backup or inspect segment files before restarting",
+                        manifest_path.display()
+                    )));
                 }
+                next_segment_id = next_segment_id.max(max_disk_seg_id.saturating_add(1));
+            }
+        } else {
+            let max_disk_seg_id = max_seg_id_on_disk(&dir);
+            if max_disk_seg_id > 0 {
+                next_segment_id = next_segment_id.max(max_disk_seg_id.saturating_add(1));
             }
         }
+        // A key whose delete has started is no longer held.
+        held_remote_deletes.retain(|k| !pending_remote_deletes.contains(k));
         let ((ledger_users, ledger_traces), ledger_was_encrypted) =
             load_deferred_gdpr_ledger(&dir, key_ring.as_ref())?;
         let tape_purges = TapePurges::load(&dir, key_ring.as_ref(), !read_only)?;
@@ -6199,12 +7701,64 @@ impl ColumnarStore {
                 max_cached_zonemaps.max(1),
             )?))
         } else {
+            if !read_only {
+                let _ = fs::remove_file(dir.join("catalog.zidx"));
+            }
             None
         };
+
+        if !read_only {
+            let mut manifest_seg_fnames: std::collections::HashSet<&str> = local_seg_fnames
+                .iter()
+                .map(String::as_str)
+                .collect();
+            for (local_placeholder, _, _) in &pending_cold {
+                manifest_seg_fnames.insert(local_placeholder.as_str());
+            }
+            let mut dir_mutated = false;
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if let Some(seg_fname) = name.strip_suffix(".tdv.staged") {
+                    if manifest_seg_fnames.contains(seg_fname) {
+                        let seg_path = dir.join(seg_fname);
+                        let final_tdv = dir.join(format!("{seg_fname}.tdv"));
+                        if promote_or_union_staged_tdv(&seg_path, &path, &final_tdv)? {
+                            dir_mutated = true;
+                        }
+                    } else {
+                        remove_file_ignoring_not_found(&path)?;
+                        dir_mutated = true;
+                    }
+                } else if let Some(seg_fname) = name.strip_suffix(".tdv") {
+                    if !manifest_seg_fnames.contains(seg_fname) {
+                        remove_file_ignoring_not_found(&path)?;
+                        dir_mutated = true;
+                    }
+                } else if name.contains(".tdv.tmp.") || name.contains(".tdv.staged.tmp.") {
+                    remove_file_ignoring_not_found(&path)?;
+                    dir_mutated = true;
+                }
+            }
+            if dir_mutated {
+                let _ = crate::storage::kernel_io::sync_dir(&dir);
+            }
+        }
 
         // Enforce `max_mmap_segments` during startup: map ONLY the newest `max_mmap_segments`
         // segments; older segments open with ZERO `mmap` mappings and serve reads via `pread`!
         let total_local = local_seg_fnames.len();
+        let mut tracked_fnames: std::collections::HashSet<String> =
+            local_seg_fnames.iter().cloned().collect();
+        for (fname, _, _) in &pending_cold {
+            tracked_fnames.insert(fname.clone());
+        }
         let mut catalog_dirty = false;
         for (idx, fname) in local_seg_fnames.into_iter().enumerate() {
             let p = dir.join(&fname);
@@ -6228,8 +7782,35 @@ impl ColumnarStore {
             }
             segments.push(Arc::new(seg));
         }
-        if catalog_dirty && let Some(ref cat) = lazy_catalog {
-            let _ = cat.sync();
+        if let Some(ref cat) = lazy_catalog {
+            if !read_only {
+                let compact_res = if pending_cold.is_empty() {
+                    let live_ids: HashSet<u64> =
+                        segments.iter().map(|s| s.zonemap.segment_id).collect();
+                    cat.retain_segments(&live_ids)
+                } else {
+                    cat.compact_if_dead()
+                };
+                let compacted = match compact_res {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("[WARN] catalog.zidx compaction skipped on open: {e}");
+                        false
+                    }
+                };
+                if catalog_dirty && !compacted {
+                    let _ = cat.sync();
+                }
+            } else if catalog_dirty {
+                let _ = cat.sync();
+            }
+        }
+        // Reclaim crash-leftover retired/staged `.tseg` (+ companion `.tdv`/`.tidx`) and `.tmp`
+        // files once a checksum-verified MANIFEST and every referenced segment opened cleanly, so
+        // crashes between MANIFEST commit and `SegmentDropGuard::drop` never cause permanent
+        // false-positive orphan reports on subsequent scrubs.
+        if !read_only && manifest_has_checksum {
+            sweep_segment_crash_leftovers(&dir, &tracked_fnames);
         }
 
         let mut store = Self {
@@ -6252,6 +7833,8 @@ impl ColumnarStore {
             merkle_handle: None,
             compression_profile: CompressionProfile::Balanced,
             tde_retired_cold_objects: Vec::new(),
+            held_remote_deletes,
+            pending_remote_deletes,
         };
         if legacy_manifest_deferred {
             // Migrate any legacy plaintext `deferred_purge_*` entries out of `MANIFEST` into the
@@ -6269,6 +7852,9 @@ impl ColumnarStore {
             let trace_map: HashMap<TraceId, u64> = traces.iter().copied().collect();
             store.purge_mounted_segments_matching(
                 |seg| {
+                    if seg.legacy_crc_pending() {
+                        return true;
+                    }
                     let is_cold = seg.is_cold_remote();
                     let seg_min_lsn = seg.zonemap.min_lsn;
                     users.iter().any(|(u, lsn)| {
@@ -6354,6 +7940,28 @@ impl ColumnarStore {
     /// Borrow the wired `LazySegmentCatalog` (`catalog.zidx`), if enabled (unencrypted mode).
     pub fn lazy_catalog(&self) -> Option<&Arc<LazySegmentCatalog>> {
         self.lazy_catalog.as_ref()
+    }
+
+    /// Reconcile and compact `catalog.zidx` if any retired/overwritten segment records remain.
+    /// On TDE-encrypted stores where `lazy_catalog` is disabled, removes any legacy plaintext
+    /// `catalog.zidx` left behind by an earlier release.
+    pub fn compact_lazy_catalog_if_dead(&self) -> Result<bool> {
+        let Some(ref cat) = self.lazy_catalog else {
+            if self.key_ring.is_some() {
+                let _ = fs::remove_file(self.dir.join("catalog.zidx"));
+            }
+            return Ok(false);
+        };
+        if self.pending_cold.is_empty() {
+            let live_ids: HashSet<u64> = self
+                .segments
+                .iter()
+                .map(|s| s.zonemap.segment_id)
+                .collect();
+            cat.retain_segments(&live_ids)
+        } else {
+            cat.compact_if_dead()
+        }
     }
 
     /// Retrieve a segment's full `SegmentZoneMap` via the bounded-RAM `LazySegmentCatalog`
@@ -6489,6 +8097,7 @@ impl ColumnarStore {
         }
         if key_ring.is_some() {
             self.lazy_catalog = None;
+            let _ = fs::remove_file(self.dir.join("catalog.zidx"));
         }
         for seg in &mut self.segments {
             Arc::make_mut(seg).key_ring = key_ring.clone();
@@ -6506,24 +8115,30 @@ impl ColumnarStore {
     /// object is never overwritten: after `MANIFEST` names the new key it is only queued for
     /// `delete_tde_retired_cold_objects`, and on any failure before that commit the new objects
     /// are deleted and the plaintext one is left as it was. A local segment that also has a
-    /// remote copy is still overwritten under its existing object key before the commit.
+    /// remote copy is handled the same way: its sealed copy is written under a new segment id,
+    /// uploaded under a new object key with a create-only put, and its plaintext object is never
+    /// overwritten in place but retired like a cold segment's. The `MANIFEST` commit that names
+    /// the new keys also records every replaced plaintext key as held (see
+    /// [`Self::held_remote_deletes`]), so a crash before those objects are deleted leaves them
+    /// recorded and reported, never silently in the object store.
     ///
     /// Refused before anything is written while this store follows a remote `ObjectStoreManifest`
-    /// and a plaintext cold-remote segment is mounted: that shared manifest still lists the old
-    /// object, and this path does not update it.
+    /// and a plaintext segment with a remote copy (cold, or local with a remote copy) is mounted:
+    /// that shared manifest still lists the old object, and this path does not update it.
     fn reencrypt_plaintext_segments(&mut self, ring: &KeyRing) -> Result<bool> {
         type RemoteReencryptUpload = (usize, String, Arc<dyn ObjectStore>, PathBuf);
-        if self.follows_remote_manifest() && self.has_plaintext_cold_remote_segments() {
+        if self.follows_remote_manifest() && self.has_plaintext_remote_backed_segments() {
             return Err(DbError::InvalidArgument(
-                "cannot re-encrypt plaintext cold segments listed in a shared object-store manifest"
+                "cannot re-encrypt plaintext segments with a remote copy listed in a shared object-store manifest"
                     .into(),
             ));
         }
         let mut replacements: HashMap<usize, Arc<ColumnarSegment>> = HashMap::new();
         let mut remote_uploads: Vec<RemoteReencryptUpload> = Vec::new();
         let mut created_paths: Vec<PathBuf> = Vec::new();
-        // New cold-segment objects this call uploaded (deleted again if it fails before the
-        // MANIFEST commit), and the plaintext objects they replace (deleted after the commit).
+        // New remote segment objects this call uploaded, for cold segments and for local segments
+        // with a remote copy (deleted again if it fails before the MANIFEST commit), and the
+        // plaintext objects they replace (deleted after the commit).
         let mut uploaded_keys: Vec<(Arc<dyn ObjectStore>, String)> = Vec::new();
         let mut retired_keys: Vec<(Arc<dyn ObjectStore>, String)> = Vec::new();
         let mut next_id = self.next_segment_id;
@@ -6551,7 +8166,7 @@ impl ColumnarStore {
                     let spans = seg.read_all_spans()?;
                     let stage_id = next_id;
                     next_id += 1;
-                    let ns = ColumnarSegment::write_with_options_handle(
+                    let ns = ColumnarSegment::write_with_options_handle_profile(
                         &self.dir,
                         stage_id,
                         seg.zonemap.min_lsn,
@@ -6560,6 +8175,7 @@ impl ColumnarStore {
                         Some(ring.clone()),
                         self.merkle_handle.as_ref(),
                         false,
+                        self.compression_profile,
                     )?;
                     let stage_path = ns.path.clone();
                     created_paths.push(stage_path.clone());
@@ -6570,7 +8186,7 @@ impl ColumnarStore {
                 let new_id = next_id;
                 next_id += 1;
                 let allow_mmap = self.max_mmap_segments > 0 && seg.is_mmapped();
-                let mut ns = ColumnarSegment::write_with_options_handle(
+                let mut ns = ColumnarSegment::write_with_options_handle_profile(
                     &self.dir,
                     new_id,
                     seg.zonemap.min_lsn,
@@ -6579,19 +8195,52 @@ impl ColumnarStore {
                     Some(ring.clone()),
                     self.merkle_handle.as_ref(),
                     allow_mmap,
+                    self.compression_profile,
                 )?;
-                if let (Some(rkey), Some(rstore)) = (&seg.remote_key, &seg.remote_store) {
-                    let enc_bytes = fs::read(&ns.path)?;
-                    rstore.put(rkey, &enc_bytes)?;
-                    let tidx_path = tidx_path_for_segment(&ns.path);
-                    if tidx_path.exists() {
-                        let tidx_bytes = fs::read(&tidx_path)?;
-                        rstore.put(&rkey.replace(".tseg", ".tidx"), &tidx_bytes)?;
-                    }
-                    ns.remote_key = Some(rkey.clone());
-                    ns.remote_store = Some(Arc::clone(rstore));
-                }
                 created_paths.push(ns.path.clone());
+                // A local segment that also has a remote copy in an attached store. Never
+                // overwrite that copy in place: upload the sealed copy under a new key next to it
+                // with a create-only put, name the new key in `MANIFEST`, and retire the plaintext
+                // object like a cold segment's. Without an attached store the sealed local copy
+                // is kept and the stale remote pointer is dropped, as before.
+                if let (Some(rkey), Some(rstore)) = (&seg.remote_key, &seg.remote_store) {
+                    let new_name = ns.path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+                        DbError::Storage(format!(
+                            "invalid re-encrypted segment path '{}'",
+                            ns.path.display()
+                        ))
+                    })?;
+                    let new_rkey = reencrypted_remote_segment_key(rkey, new_name);
+                    let tidx_path = tidx_path_for_segment(&ns.path);
+                    let mut uploads = vec![(new_rkey.clone(), fs::read(&ns.path)?)];
+                    if tidx_path.exists() {
+                        uploads.push((tidx_key_for_segment_key(&new_rkey), fs::read(&tidx_path)?));
+                    }
+                    for (key, bytes) in uploads {
+                        match rstore.put_if_none_match(&key, &bytes) {
+                            Ok(true) => uploaded_keys.push((Arc::clone(rstore), key)),
+                            Ok(false) => {
+                                return Err(DbError::Storage(format!(
+                                    "cannot upload re-encrypted segment '{rkey}': object '{key}' already exists"
+                                )));
+                            }
+                            Err(e) => {
+                                // The put may have created the object before it failed, but the
+                                // error does not show whether the object existed before this
+                                // call. Queue it for cleanup only when it holds exactly the bytes
+                                // just uploaded: an orphaned sealed object is safer than deleting
+                                // one this call did not create.
+                                if matches!(rstore.get(&key), Ok(existing) if existing == bytes) {
+                                    uploaded_keys.push((Arc::clone(rstore), key));
+                                }
+                                return Err(e);
+                            }
+                        }
+                    }
+                    ns.remote_key = Some(new_rkey);
+                    ns.remote_store = Some(Arc::clone(rstore));
+                    retired_keys.push((Arc::clone(rstore), rkey.clone()));
+                }
                 replacements.insert(idx, Arc::new(ns));
             }
             for (idx, rkey, rstore, stage_path) in &remote_uploads {
@@ -6652,6 +8301,15 @@ impl ColumnarStore {
             return Ok(false);
         }
 
+        // Record the replaced plaintext objects as held in the same commit that names their
+        // sealed copies, so they stay recorded if the process stops before the caller's upgrade
+        // deletes them.
+        let prev_held = self.held_remote_deletes.clone();
+        for (_, key) in &retired_keys {
+            if !self.held_remote_deletes.contains(key) {
+                self.held_remote_deletes.push(key.clone());
+            }
+        }
         let mut staged_refs: Vec<&ColumnarSegment> = Vec::with_capacity(self.segments.len());
         for (idx, seg) in self.segments.iter().enumerate() {
             if let Some(new_seg) = replacements.get(&idx) {
@@ -6661,6 +8319,8 @@ impl ColumnarStore {
             }
         }
         if let Err(e) = self.commit_manifest_refs(&staged_refs, next_id) {
+            drop(staged_refs);
+            self.held_remote_deletes = prev_held;
             for (store, key) in &uploaded_keys {
                 let _ = store.delete(key);
             }
@@ -6688,25 +8348,130 @@ impl ColumnarStore {
         }
         self.segments = final_segs;
         self.next_segment_id = next_id;
-        // MANIFEST now names the new cold-segment keys. The plaintext objects they replace are
-        // deleted by `delete_tde_retired_cold_objects` once the caller's whole upgrade succeeded.
+        // MANIFEST now names the new remote segment keys and holds the plaintext objects they
+        // replace. Those are deleted by `delete_tde_retired_cold_objects` once the caller's whole
+        // upgrade succeeded.
         self.tde_retired_cold_objects.extend(retired_keys);
         Ok(true)
     }
 
-    /// Delete, best effort, the plaintext cold-segment objects (and their `.tidx` sidecars) that
-    /// TDE re-encrypts replaced (`TRA-414`). Call only after the whole upgrade has succeeded.
+    /// Delete the plaintext remote segment objects (and their `.tidx` sidecars) that TDE
+    /// re-encrypts replaced. Call only after the whole upgrade has succeeded. One `MANIFEST`
+    /// commit first turns their held keys into pending deletes, so if the process stops before
+    /// every delete is confirmed, [`Self::delete_pending_remote_segment_objects`] finishes them
+    /// at a later open. If that commit fails, nothing is deleted and the keys stay held. A key
+    /// whose delete fails stays recorded as pending.
     pub fn delete_tde_retired_cold_objects(&mut self) {
-        for (store, key) in std::mem::take(&mut self.tde_retired_cold_objects) {
-            let _ = store.delete(&key);
-            let _ = store.delete(&tidx_key_for_segment_key(&key));
+        let retired = std::mem::take(&mut self.tde_retired_cold_objects);
+        if retired.is_empty() {
+            return;
         }
+        let prev_held = self.held_remote_deletes.clone();
+        let prev_pending = self.pending_remote_deletes.clone();
+        for (_, key) in &retired {
+            self.held_remote_deletes.retain(|k| k != key);
+            if !self.pending_remote_deletes.contains(key) {
+                self.pending_remote_deletes.push(key.clone());
+            }
+        }
+        if self.commit_manifest().is_err() {
+            // A delete that failed now would be recorded nowhere. Keep the objects held.
+            self.held_remote_deletes = prev_held;
+            self.pending_remote_deletes = prev_pending;
+            self.tde_retired_cold_objects = retired;
+            return;
+        }
+        for (store, key) in &retired {
+            if delete_remote_segment_object(&**store, key) {
+                self.pending_remote_deletes.retain(|k| k != key);
+            }
+        }
+        let _ = self.commit_manifest();
     }
 
-    /// Forget the replaced plaintext cold-segment objects without deleting them, after a failed
-    /// upgrade, so a backup taken before the upgrade still finds them (`TRA-414`).
+    /// Keep the plaintext remote segment objects that TDE re-encrypts replaced, after a later
+    /// step of the caller's upgrade failed, so a backup taken before the upgrade still finds
+    /// them. They are never deleted by this store. Their keys stay recorded as held in
+    /// `MANIFEST` on purpose: plaintext objects must not stay in the object store unrecorded,
+    /// so every later writable open reports them until they are removed (see
+    /// [`Self::forget_missing_held_remote_segments`]).
     pub fn keep_tde_retired_cold_objects(&mut self) {
         self.tde_retired_cold_objects.clear();
+    }
+
+    /// Replaced plaintext remote `.tseg` object keys that `MANIFEST` records as held: a TDE
+    /// upgrade committed their sealed copies and then stopped or failed before deleting them (or
+    /// is still running). Such objects are kept, because a backup taken before the upgrade may
+    /// still name them, and this store never deletes them on its own.
+    pub fn held_remote_deletes(&self) -> &[String] {
+        &self.held_remote_deletes
+    }
+
+    /// Replaced plaintext remote `.tseg` object keys that `MANIFEST` records as pending deletion
+    /// after a successful upgrade.
+    pub fn pending_remote_deletes(&self) -> &[String] {
+        &self.pending_remote_deletes
+    }
+
+    /// Remote object keys that a segment of this store reads, mounted or still pending attach.
+    fn live_remote_segment_keys(&self) -> std::collections::HashSet<String> {
+        self.segments
+            .iter()
+            .filter_map(|s| s.remote_key.clone())
+            .chain(self.pending_cold.iter().map(|(_, key, _)| key.clone()))
+            .collect()
+    }
+
+    /// Forget held keys (see [`Self::held_remote_deletes`]) whose objects and `.tidx` sidecars
+    /// no longer exist in `store`, for example after an operator deleted them, and commit
+    /// `MANIFEST` if any was forgotten. A key that a segment of this store still reads, or whose
+    /// existence check fails, is kept. Returns how many keys stay held.
+    pub fn forget_missing_held_remote_segments(
+        &mut self,
+        store: &Arc<dyn ObjectStore>,
+    ) -> Result<usize> {
+        if self.held_remote_deletes.is_empty() {
+            return Ok(0);
+        }
+        let live = self.live_remote_segment_keys();
+        let before = self.held_remote_deletes.len();
+        self.held_remote_deletes.retain(|key| {
+            live.contains(key)
+                || !matches!(store.exists(key), Ok(false))
+                || !matches!(store.exists(&tidx_key_for_segment_key(key)), Ok(false))
+        });
+        if self.held_remote_deletes.len() != before {
+            self.commit_manifest()?;
+        }
+        Ok(self.held_remote_deletes.len())
+    }
+
+    /// Finish the deletes of replaced plaintext remote `.tseg` objects (and their `.tidx`
+    /// sidecars) that `MANIFEST` still records as pending, for example after a crash inside
+    /// `delete_tde_retired_cold_objects`. A key that a segment of this store still reads is never
+    /// deleted, and its record is dropped. Returns how many keys remain pending because a delete
+    /// failed.
+    pub fn delete_pending_remote_segment_objects(
+        &mut self,
+        store: &Arc<dyn ObjectStore>,
+    ) -> Result<usize> {
+        if self.pending_remote_deletes.is_empty() {
+            return Ok(0);
+        }
+        let live = self.live_remote_segment_keys();
+        let mut remaining = Vec::new();
+        for key in std::mem::take(&mut self.pending_remote_deletes) {
+            if live.contains(&key) {
+                continue;
+            }
+            if !delete_remote_segment_object(&**store, &key) {
+                remaining.push(key);
+            }
+        }
+        let left = remaining.len();
+        self.pending_remote_deletes = remaining;
+        self.commit_manifest()?;
+        Ok(left)
     }
 
     pub fn requires_encryption(&self) -> bool {
@@ -6933,6 +8698,9 @@ impl ColumnarStore {
             if !self.segments.is_empty() {
                 if let Err(e) = self.purge_mounted_segments_matching(
                     |seg| {
+                        if seg.legacy_crc_pending() {
+                            return true;
+                        }
                         let is_cold = seg.is_cold_remote();
                         let seg_min_lsn = seg.zonemap.min_lsn;
                         users.iter().any(|(u, lsn)| {
@@ -6961,7 +8729,8 @@ impl ColumnarStore {
             // Stage & purge every newly opened cold segment strictly BEFORE pushing to `self.segments`!
             for (orig_entry, seg) in opened_entries {
                 next_id = next_id.max(seg.zonemap.segment_id + 1);
-                let may_match = users.iter().any(|(u, _)| SpanUserMatch::purge(u).may_match(&seg))
+                let may_match = seg.legacy_crc_pending()
+                    || users.iter().any(|(u, _)| SpanUserMatch::purge(u).may_match(&seg))
                     || traces.iter().any(|(t, _)| seg.zonemap.may_match_trace(t));
                 if !may_match {
                     ready_to_mount.push(Arc::new(seg));
@@ -7008,7 +8777,7 @@ impl ColumnarStore {
                         let new_id = next_id;
                         next_id += 1;
                         let allow_mmap = self.max_mmap_segments > 0;
-                        let ns = ColumnarSegment::write_with_options_handle(
+                        let ns = ColumnarSegment::write_with_options_handle_profile(
                             &self.dir,
                             new_id,
                             seg.zonemap.min_lsn,
@@ -7017,6 +8786,7 @@ impl ColumnarStore {
                             self.key_ring.clone(),
                             self.merkle_handle.as_ref(),
                             allow_mmap,
+                            self.compression_profile,
                         )?;
                         created_local = Some(ns.path.clone());
                         Some(Arc::new(ns))
@@ -7446,7 +9216,11 @@ impl ColumnarStore {
                             }
                             let (idx, entry) = to_fetch_ref[work_idx];
                             match ColumnarSegment::open_remote_with_keyring(
-                                dir_ref.join(&entry.filename),
+                                ColumnarStore::remote_placeholder_path(
+                                    dir_ref,
+                                    &entry.filename,
+                                    &entry.object_key,
+                                ),
                                 entry.object_key.clone(),
                                 entry.file_size_bytes,
                                 store_ref.clone(),
@@ -7517,7 +9291,9 @@ impl ColumnarStore {
         for seg in &final_mounted {
             self.record_catalog_insert(&seg.zonemap);
         }
-        if let Some(ref cat) = self.lazy_catalog {
+        if let Some(ref cat) = self.lazy_catalog
+            && !cat.compact_if_dead().unwrap_or(false)
+        {
             let _ = cat.sync();
         }
         self.segments = final_mounted;
@@ -7691,6 +9467,7 @@ impl ColumnarStore {
 
         Ok(OffLockColumnarPublishPlan {
             raft_publish: None,
+            span_dedup_needed: None,
             store,
             prefix: prefix.to_string(),
             flushed_lsn: self.flushed_lsn,
@@ -7732,6 +9509,7 @@ impl ColumnarStore {
                     }
                 }
                 self.segments = kept;
+                let _ = self.compact_lazy_catalog_if_dead();
             }
             return Ok(0);
         }
@@ -7818,6 +9596,7 @@ impl ColumnarStore {
         self.next_segment_id = self.next_segment_id.max(pub_res.next_id);
         self.cold_store = Some(store);
         self.commit_manifest()?;
+        let _ = self.compact_lazy_catalog_if_dead();
         for old_seg in retired_segs {
             old_seg.mark_unlink_on_drop();
         }
@@ -7828,6 +9607,10 @@ impl ColumnarStore {
             let tdv = tdv_path_for_segment(&local_path);
             if tdv.exists() {
                 let _ = fs::remove_file(&tdv);
+            }
+            let staged_tdv = staged_tdv_path_for_segment(&local_path);
+            if staged_tdv.exists() {
+                let _ = fs::remove_file(&staged_tdv);
             }
             let tidx = tidx_path_for_segment(&local_path);
             if tidx.exists() {
@@ -7879,9 +9662,36 @@ impl ColumnarStore {
         for seg in &new_arcs {
             staged_refs.push(seg.as_ref());
         }
+        crate::fault_hooks::crash_point("hot_merge_after_tdv_before_manifest");
         if let Err(e) = self.commit_manifest_refs(&staged_refs, next_id) {
             self.flushed_lsn = orig_flushed_lsn;
             return Err(e);
+        }
+        crate::fault_hooks::crash_point("hot_merge_after_manifest_before_tdv_activate");
+        let mut activated_tdv = false;
+        for seg in &new_arcs {
+            let staged_tdv = staged_tdv_path_for_segment(&seg.path);
+            if staged_tdv.exists() {
+                let final_tdv = tdv_path_for_segment(&seg.path);
+                let activate_res = crate::fault_hooks::fail_point("hot_merge_tdv_activate_rename")
+                    .and_then(|()| promote_or_union_staged_tdv(&seg.path, &staged_tdv, &final_tdv));
+                match activate_res {
+                    Ok(mutated) => {
+                        if mutated {
+                            activated_tdv = true;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[trajectdb] warning: failed to activate staged .tdv {:?} -> {:?}: {e}",
+                            staged_tdv, final_tdv
+                        );
+                    }
+                }
+            }
+        }
+        if activated_tdv {
+            let _ = crate::storage::kernel_io::sync_dir(&self.dir);
         }
 
         let final_cap = staged_refs.len();
@@ -7905,7 +9715,9 @@ impl ColumnarStore {
         self.segments = final_segs;
         self.next_segment_id = next_id;
         self.set_max_mmap_segments(self.max_mmap_segments);
-        if let Some(ref cat) = self.lazy_catalog {
+        if let Some(ref cat) = self.lazy_catalog
+            && !cat.compact_if_dead().unwrap_or(false)
+        {
             let _ = cat.sync();
         }
         Ok(())
@@ -7990,15 +9802,17 @@ impl ColumnarStore {
     ) -> Result<&ColumnarSegment> {
         let seg_id = self.next_segment_id;
         let allow_mmap = self.prepare_mmap_slot();
-        let seg = ColumnarSegment::write_with_options(
+        let rh = merkle.map(|m| m.read_handle());
+        let seg = ColumnarSegment::write_with_options_handle_profile(
             &self.dir,
             seg_id,
             min_lsn,
             max_lsn,
             spans,
             self.key_ring.clone(),
-            merkle,
+            rh.as_ref(),
             allow_mmap,
+            self.compression_profile,
         )?;
         self.commit_flush_segments(&[Arc::new(seg)], max_lsn)?;
         Ok(self.segments.last().unwrap().as_ref())
@@ -8032,15 +9846,17 @@ impl ColumnarStore {
                 continue;
             }
             let allow_mmap = self.prepare_mmap_slot_with_pending(pending_mmaps);
-            match ColumnarSegment::write_with_options(
+            let rh = merkle.map(|m| m.read_handle());
+            match ColumnarSegment::write_with_options_handle_profile(
                 &self.dir,
                 next_id,
                 min_lsn,
                 max_lsn,
                 bucket,
                 self.key_ring.clone(),
-                merkle,
+                rh.as_ref(),
                 allow_mmap,
+                self.compression_profile,
             ) {
                 Ok(seg) => {
                     if seg.is_mmapped() {
@@ -8120,9 +9936,39 @@ impl ColumnarStore {
         target_rows: usize,
         watermark_barriers: &[u64],
     ) -> Result<HotCompactionReport> {
+        Ok(self
+            .compact_tenant_partitioned_with_reclaim_and_barriers_cancellable(
+                target_rows,
+                watermark_barriers,
+                None,
+            )?
+            .0)
+    }
+
+    pub(crate) fn compact_tenant_partitioned_with_reclaim_and_barriers(
+        &mut self,
+        target_rows: usize,
+        watermark_barriers: &[u64],
+    ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
+        self.compact_tenant_partitioned_with_reclaim_and_barriers_cancellable(
+            target_rows,
+            watermark_barriers,
+            None,
+        )
+    }
+
+    pub(crate) fn compact_tenant_partitioned_with_reclaim_and_barriers_cancellable(
+        &mut self,
+        target_rows: usize,
+        watermark_barriers: &[u64],
+        shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
         if !watermark_barriers.is_empty() {
-            return self
-                .compact_tenant_partitioned_by_watermark_buckets(target_rows, watermark_barriers);
+            return self.compact_tenant_partitioned_by_watermark_buckets(
+                target_rows,
+                watermark_barriers,
+                shutdown_cancel,
+            );
         }
         let hot_indices: Vec<usize> = self
             .segments
@@ -8131,14 +9977,15 @@ impl ColumnarStore {
             .filter(|(_, s)| !s.is_cold_remote())
             .map(|(idx, _)| idx)
             .collect();
-        self.compact_tenant_partitioned_hot_indices(target_rows, hot_indices, false)
+        self.compact_tenant_partitioned_hot_indices(target_rows, hot_indices, false, shutdown_cancel)
     }
 
     fn compact_tenant_partitioned_by_watermark_buckets(
         &mut self,
         target_rows: usize,
         watermark_barriers: &[u64],
-    ) -> Result<HotCompactionReport> {
+        shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
         let mut by_bucket: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
         for s in &self.segments {
             if s.is_cold_remote() {
@@ -8155,7 +10002,16 @@ impl ColumnarStore {
         }
         let multi_bucket = by_bucket.len() > 1;
         let mut total_compacted = 0usize;
+        let mut all_superseded = Vec::new();
         for (_, seg_ids) in by_bucket {
+            if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(DbError::unavailable(
+                    "server_shutdown",
+                    1_000,
+                    false,
+                    "statement cancelled: server is shutting down",
+                ));
+            }
             let id_set: std::collections::HashSet<u64> = seg_ids.into_iter().collect();
             let subset: Vec<usize> = self
                 .segments
@@ -8167,17 +10023,22 @@ impl ColumnarStore {
             if subset.is_empty() {
                 continue;
             }
-            let r = self.compact_tenant_partitioned_hot_indices(
+            let (r, sup) = self.compact_tenant_partitioned_hot_indices(
                 target_rows,
                 subset,
                 multi_bucket || watermark_barriers.iter().any(|&w| w > 0),
+                shutdown_cancel,
             )?;
             total_compacted = total_compacted.saturating_add(r.compacted);
+            all_superseded.extend(sup);
         }
-        Ok(HotCompactionReport {
-            compacted: total_compacted,
-            fully_reconciled: false,
-        })
+        Ok((
+            HotCompactionReport {
+                compacted: total_compacted,
+                fully_reconciled: false,
+            },
+            all_superseded,
+        ))
     }
 
     fn compact_tenant_partitioned_hot_indices(
@@ -8185,11 +10046,24 @@ impl ColumnarStore {
         target_rows: usize,
         mut hot_indices: Vec<usize>,
         force_retain_tombstones: bool,
-    ) -> Result<HotCompactionReport> {
+        shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
+        let check_shutdown = || -> Result<()> {
+            if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(DbError::unavailable(
+                    "server_shutdown",
+                    1_000,
+                    false,
+                    "statement cancelled: server is shutting down",
+                ));
+            }
+            Ok(())
+        };
+        check_shutdown()?;
         let target_rows = target_rows.clamp(16_384, 524_288);
         let dedicated_thresh = (target_rows / 8).clamp(8_192, 32_768);
         if hot_indices.is_empty() {
-            return Ok(HotCompactionReport::default());
+            return Ok((HotCompactionReport::default(), Vec::new()));
         }
         hot_indices.sort_by_key(|&idx| self.segments[idx].zonemap.segment_id);
         // Keep winning tombstones when a cold remote segment is left out of this pass, or a
@@ -8213,6 +10087,7 @@ impl ColumnarStore {
         ];
 
         for &seg_idx in &hot_indices {
+            check_shutdown()?;
             let seg = &self.segments[seg_idx];
             let n = seg.zonemap.row_count as usize;
             if n == 0 || seg.live_row_count() == 0 {
@@ -8386,8 +10261,10 @@ impl ColumnarStore {
         let mut scope_group: HashMap<String, usize> = HashMap::new();
         let mut scope_split_across_groups = false;
 
+        let mut superseded_refs: Vec<crate::model::ids::Hash256> = Vec::new();
         let build_res: Result<()> = (|| {
             for (group_idx, group_pids) in groups.iter().enumerate() {
+                check_shutdown()?;
                 // Coalesce `(seg_idx -> sorted row_ids)` across all projects in this group!
                 let mut per_seg_rids: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
                 for pid in group_pids {
@@ -8415,11 +10292,13 @@ impl ColumnarStore {
                     .collect();
                 ordered_seg_rids.sort_by_key(|&(sid, _, _)| sid);
 
-                let mut merged: HashMap<SpanLwwKey, (u64, bool, usize, Span)> = HashMap::new();
+                let mut merged: HashMap<SpanLwwKey, SpanLwwMerger> = HashMap::new();
                 let mut rank = 0usize;
                 for &(_, seg_idx, ref rids) in &ordered_seg_rids {
+                    check_shutdown()?;
                     let seg = &self.segments[seg_idx];
                     for chunk_rids in rids.chunks(8_192) {
+                        check_shutdown()?;
                         let spans = seg.read_spans_at_rows(chunk_rids)?;
                         for sp in spans {
                             rank += 1;
@@ -8427,16 +10306,17 @@ impl ColumnarStore {
                             let v = sp.lww_version();
                             let del = sp.is_lww_deleted();
                             match merged.get_mut(&k) {
-                                Some((ev, edel, erank, esp)) => {
-                                    if lww_winner_replaces(*ev, *edel, *erank, v, del, rank) {
-                                        *ev = v;
-                                        *edel = del;
-                                        *erank = rank;
-                                        *esp = sp;
-                                    }
+                                Some(merger) => {
+                                    merger.push_tracking_refs(
+                                        v,
+                                        del,
+                                        rank as u128,
+                                        sp,
+                                        &mut superseded_refs,
+                                    );
                                 }
                                 None => {
-                                    merged.insert(k, (v, del, rank, sp));
+                                    merged.insert(k, SpanLwwMerger::new(v, del, rank as u128, sp));
                                 }
                             }
                         }
@@ -8458,7 +10338,9 @@ impl ColumnarStore {
                 }
                 let mut spans: Vec<Span> = merged
                     .into_values()
-                    .filter_map(|(_, del, _, sp)| {
+                    .filter_map(|merger| {
+                        let (_, del, _, sp) =
+                            merger.finalize_with_superseded_refs(&mut superseded_refs);
                         if del {
                             if retain_tombstones {
                                 Some(sp.compact_tombstone_copy())
@@ -8544,6 +10426,7 @@ impl ColumnarStore {
                 // written chunk immediately so RAM stays strictly bounded!
                 let max_hard = target_rows.saturating_mul(2);
                 while !spans.is_empty() {
+                    check_shutdown()?;
                     let mut end = target_rows.min(spans.len());
                     if end < spans.len() {
                         let boundary_tid = spans[end - 1].trace_id;
@@ -8570,23 +10453,29 @@ impl ColumnarStore {
                         }
                     }
                     let chunk_spans: Vec<Span> = spans.drain(..end).collect();
-                    let seg_id = next_id;
-                    next_id += 1;
-                    let allow_mmap =
-                        self.max_mmap_segments > 0 && new_segs.len() < self.max_mmap_segments;
-                    let new_seg = ColumnarSegment::write_with_options_handle(
+                    let mut emitted = new_segs.len();
+                    let segs = ColumnarSegment::write_bounded_segments(
                         &self.dir,
-                        seg_id,
                         min_lsn,
                         max_lsn,
                         &chunk_spans,
                         self.key_ring.clone(),
                         self.merkle_handle.as_ref(),
-                        allow_mmap,
+                        self.compression_profile,
+                        || {
+                            let seg_id = next_id;
+                            next_id += 1;
+                            let allow_mmap =
+                                self.max_mmap_segments > 0 && emitted < self.max_mmap_segments;
+                            emitted += 1;
+                            Ok(Some((seg_id, allow_mmap)))
+                        },
                     )?;
                     drop(chunk_spans);
-                    created_paths.push(new_seg.path.clone());
-                    new_segs.push(Arc::new(new_seg));
+                    for new_seg in segs {
+                        created_paths.push(new_seg.path.clone());
+                        new_segs.push(Arc::new(new_seg));
+                    }
                 }
             }
             Ok(())
@@ -8636,17 +10525,29 @@ impl ColumnarStore {
         }
         final_segs.extend(new_segs);
         self.segments = final_segs;
+        self.next_segment_id = next_id;
         self.set_max_mmap_segments(self.max_mmap_segments);
         if let Some(ref cat) = self.lazy_catalog {
-            let _ = cat.sync();
+            match cat.compact_if_dead() {
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = cat.sync();
+                }
+                Err(e) => {
+                    eprintln!("[WARN] catalog.zidx compaction failed after hot compaction: {e}");
+                    let _ = cat.sync();
+                }
+            }
         }
-        self.next_segment_id = next_id;
         let fully_reconciled =
             !retain_tombstones && self.pending_cold.is_empty() && !scope_split_across_groups;
-        Ok(HotCompactionReport {
-            compacted: compacted_count,
-            fully_reconciled,
-        })
+        Ok((
+            HotCompactionReport {
+                compacted: compacted_count,
+                fully_reconciled,
+            },
+            superseded_refs,
+        ))
     }
 
     pub fn total_disk_bytes(&self) -> u64 {
@@ -8670,12 +10571,48 @@ impl ColumnarStore {
         Arc::make_mut(&mut self.segments[pos]).mark_deleted_rows(rows)
     }
 
+    /// Apply LWW-superseded row masks to a local segment's `.tdv` sidecar without bumping
+    /// its non-LWW delete revision, so concurrent off-lock compactions can carry forward
+    /// those delta masks onto newly built output segments instead of aborting.
+    pub(crate) fn soft_delete_lww_superseded_rows_in_segment(
+        &mut self,
+        segment_id: u64,
+        rows: &[u32],
+    ) -> Result<u64> {
+        let Some(pos) = self
+            .segments
+            .iter()
+            .position(|s| s.zonemap.segment_id == segment_id)
+        else {
+            return Ok(0);
+        };
+        Arc::make_mut(&mut self.segments[pos]).mark_lww_superseded_rows(rows)
+    }
+
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
+    #[cfg(test)]
+    pub(crate) fn next_segment_id(&self) -> u64 {
+        self.next_segment_id
+    }
+
     pub fn has_pending_cold(&self) -> bool {
         !self.pending_cold.is_empty()
+    }
+
+    /// TRA-80: open-time WAL replay of a delete must not skip a legacy segment on an unverified
+    /// zonemap or Bloom. Verifies every mounted segment whose deferred whole-file CRC32C is still
+    /// pending; the error names the file or object key. A verified segment clears its pending CRC
+    /// (check_legacy_crc), so later calls are cheap. No-op under a replicated apply.
+    pub(crate) fn verify_pending_legacy_segments_before_replay(&self) -> Result<()> {
+        for seg in &self.segments {
+            if seg.legacy_crc_pending() {
+                seg.verify_legacy_crc_before_prune()?;
+            }
+        }
+        Ok(())
     }
 
     /// Whether a mounted cold-remote segment is still plaintext (written without a master key).
@@ -8683,6 +10620,44 @@ impl ColumnarStore {
         self.segments.iter().any(|s| {
             s.is_cold_remote() && !s.key_ring.as_ref().is_some_and(KeyRing::has_master_key)
         })
+    }
+
+    /// Whether a mounted segment with a remote object copy is still plaintext: a cold-remote
+    /// segment, or a local segment that also has a remote copy (for example one whose local file
+    /// was left in place after it was tiered or published).
+    pub fn has_plaintext_remote_backed_segments(&self) -> bool {
+        self.segments.iter().any(|s| {
+            s.remote_key.is_some() && !s.key_ring.as_ref().is_some_and(KeyRing::has_master_key)
+        })
+    }
+
+    /// Bytes that a plaintext-to-TDE upgrade writes into this store's directory before it
+    /// removes the plaintext copies, and how many of those segments are cold-remote. Every
+    /// segment not sealed under a master key is rewritten as a new local file with its `.tidx`
+    /// sidecar, and a cold-remote segment's sealed copy stays on local disk until every upload
+    /// has finished. A cold-remote segment's sidecar is counted at the size of its remote
+    /// `.tidx` object, read with one size request per segment; a sidecar whose size the object
+    /// store cannot report is not counted.
+    pub(crate) fn tde_upgrade_staging_bytes(&self) -> (u64, usize) {
+        let mut bytes = 0u64;
+        let mut cold_remote = 0usize;
+        for seg in &self.segments {
+            if seg.key_ring.as_ref().is_some_and(KeyRing::has_master_key) {
+                continue;
+            }
+            bytes = bytes.saturating_add(seg.file_size_bytes);
+            if seg.is_cold_remote() {
+                cold_remote += 1;
+                if let (Some(key), Some(store)) = (&seg.remote_key, &seg.remote_store)
+                    && let Ok(Some(len)) = store.head_size(&tidx_key_for_segment_key(key))
+                {
+                    bytes = bytes.saturating_add(len);
+                }
+            } else if let Ok(meta) = fs::metadata(tidx_path_for_segment(&seg.path)) {
+                bytes = bytes.saturating_add(meta.len());
+            }
+        }
+        (bytes, cold_remote)
     }
 
     /// Whether this store follows a remote `ObjectStoreManifest`, mounted or published under a
@@ -9005,7 +10980,7 @@ impl ColumnarStore {
                     let new_id = next_id;
                     next_id += 1;
                     let allow_mmap = self.max_mmap_segments > 0 && seg.is_mmapped();
-                    let ns = ColumnarSegment::write_with_options_handle(
+                    let ns = ColumnarSegment::write_with_options_handle_profile(
                         &self.dir,
                         new_id,
                         seg.zonemap.min_lsn,
@@ -9014,6 +10989,7 @@ impl ColumnarStore {
                         self.key_ring.clone(),
                         self.merkle_handle.as_ref(),
                         allow_mmap,
+                        self.compression_profile,
                     )?;
                     created_paths.push(ns.path.clone());
                     replacements.insert(idx, Some(Arc::new(ns)));
@@ -9263,12 +11239,8 @@ impl ColumnarStore {
                 }
             }
             self.segments = final_segs;
-            self.set_max_mmap_segments(self.max_mmap_segments);
-            if let Some(ref cat) = self.lazy_catalog {
-                let _ = cat.sync();
-            }
             self.next_segment_id = next_id;
-
+            self.set_max_mmap_segments(self.max_mmap_segments);
             for local_p in local_temp_to_unlink {
                 let _ = fs::remove_file(&local_p);
                 let _ = fs::remove_file(tidx_path_for_segment(&local_p));
@@ -9276,6 +11248,32 @@ impl ColumnarStore {
             for (rkey, store) in old_remote_to_delete {
                 let _ = store.delete(&rkey);
                 let _ = store.delete(&tidx_key_for_segment_key(&rkey));
+            }
+            if let Some(ref cat) = self.lazy_catalog {
+                let live_ids: HashSet<u64> = self
+                    .segments
+                    .iter()
+                    .map(|s| s.zonemap.segment_id)
+                    .collect();
+                let compact_res = if self.pending_cold.is_empty() {
+                    cat.retain_segments(&live_ids)
+                } else {
+                    cat.compact_if_dead()
+                };
+                let compacted = match compact_res {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!(
+                            "[WARN] catalog.zidx compaction failed after segment rewrite: {e}"
+                        );
+                        false
+                    }
+                };
+                if !compacted {
+                    let _ = cat.sync();
+                }
+            } else if self.key_ring.is_some() {
+                let _ = fs::remove_file(self.dir.join("catalog.zidx"));
             }
         }
         Ok((rewritten, removed_rows))
@@ -9304,9 +11302,6 @@ impl ColumnarStore {
             self.commit_manifest_refs(&staged_refs, self.next_segment_id)?;
             let seg = self.segments.remove(idx);
             self.record_catalog_remove(seg.zonemap.segment_id);
-            if let Some(ref cat) = self.lazy_catalog {
-                let _ = cat.sync();
-            }
             let remote_del = if delete_remote {
                 seg.remote_key.clone().zip(seg.remote_store.clone())
             } else {
@@ -9318,6 +11313,20 @@ impl ColumnarStore {
                 store.delete(&rkey)?;
                 let _ = store.delete(&tidx_key_for_segment_key(&rkey));
             }
+            if let Some(ref cat) = self.lazy_catalog {
+                match cat.compact_if_dead() {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let _ = cat.sync();
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[WARN] catalog.zidx compaction failed after removing segment {segment_id}: {e}"
+                        );
+                        let _ = cat.sync();
+                    }
+                }
+            }
             Ok(true)
         } else {
             Ok(false)
@@ -9328,6 +11337,180 @@ impl ColumnarStore {
     /// (used before flushing pending local memtable rows ahead of tape-segment registration).
     pub fn reserve_segment_id_past(&mut self, sid: u64) {
         self.next_segment_id = self.next_segment_id.max(sid.saturating_add(1));
+    }
+
+    /// Derive a collision-free local placeholder path for a remote object-store segment while
+    /// preserving the `seg_<id>_` prefix required for AEAD segment-ID inference.
+    /// Prefers the nonce-bearing basename of `object_key` so a remote segment created by an
+    /// external compactor at the same numeric `segment_id` as a local unpublished `.tseg` never
+    /// collides with that local file on `self.path.exists()`, `.tdv`, or drop-unlink checks.
+    pub(crate) fn remote_placeholder_path(
+        dir: &Path,
+        filename: &str,
+        object_key: &str,
+    ) -> PathBuf {
+        let key_base = object_key.rsplit('/').next().unwrap_or(filename);
+        let expected_id = infer_seg_id_from_path(Path::new(filename));
+        let key_base_usable = !key_base.is_empty()
+            && key_base.ends_with(".tseg")
+            && !key_base.contains(['/', '\\'])
+            && key_base != "."
+            && key_base != ".."
+            && (expected_id.is_none()
+                || infer_seg_id_from_path(Path::new(key_base)) == expected_id);
+        let candidate = if key_base_usable {
+            dir.join(key_base)
+        } else {
+            dir.join(filename)
+        };
+        if candidate.exists() {
+            let digest = crate::crypto::blake3::hash(object_key.as_bytes());
+            let hex = crate::codec::base64::hex_encode(&digest[..8]);
+            let stem = filename.strip_suffix(".tseg").unwrap_or(filename);
+            dir.join(format!("{stem}_remote_{hex}.tseg"))
+        } else {
+            candidate
+        }
+    }
+
+    /// Check under the exclusive store lock whether every `KeepExisting` key in `plan` is still
+    /// mounted and the live set of mounted remote keys matches `expected_remote_keys`.
+    pub(crate) fn can_swap_remote_segments(
+        &self,
+        plan: &[RemoteSegmentSwapEntry],
+        expected_remote_keys: &std::collections::HashSet<String>,
+    ) -> bool {
+        use std::collections::HashSet;
+
+        let mut live_remote_keys: HashSet<&str> = HashSet::with_capacity(expected_remote_keys.len());
+        for seg in &self.segments {
+            if let Some(ref rk) = seg.remote_key {
+                if !expected_remote_keys.contains(rk) {
+                    return false;
+                }
+                live_remote_keys.insert(rk.as_str());
+            }
+        }
+        if live_remote_keys.len() != expected_remote_keys.len() {
+            return false;
+        }
+        plan.iter().all(|entry| match entry {
+            RemoteSegmentSwapEntry::KeepExisting(key) => live_remote_keys.contains(key.as_str()),
+            RemoteSegmentSwapEntry::New(_) => true,
+        })
+    }
+
+    /// Replace mounted remote segments while preserving every locally flushed unpublished
+    /// segment (`remote_key.is_none()`), resolving reused remote keys against the live
+    /// `self.segments` handles under the write lock (so concurrent LWW deletion-vector updates are
+    /// never overwritten by stale off-lock `Arc` snapshots), advancing `next_segment_id` and
+    /// `remote_manifest_max_lsn`, and updating `lazy_catalog` so retired remote segments do not
+    /// linger.
+    pub(crate) fn swap_remote_segments(
+        &mut self,
+        plan: Vec<RemoteSegmentSwapEntry>,
+        expected_remote_keys: &std::collections::HashSet<String>,
+        manifest_next_segment_id: u64,
+        manifest_flushed_lsn: u64,
+    ) -> SwapRemoteSegmentsOutcome {
+        use std::collections::HashSet;
+
+        let mut live_remote_by_key: HashMap<String, Arc<ColumnarSegment>> =
+            HashMap::with_capacity(expected_remote_keys.len());
+        for seg in &self.segments {
+            if let Some(ref rk) = seg.remote_key {
+                if !expected_remote_keys.contains(rk) {
+                    return SwapRemoteSegmentsOutcome::ConcurrentRemoteMutation;
+                }
+                live_remote_by_key.insert(rk.clone(), Arc::clone(seg));
+            }
+        }
+        if live_remote_by_key.len() != expected_remote_keys.len() {
+            return SwapRemoteSegmentsOutcome::ConcurrentRemoteMutation;
+        }
+
+        let mut new_remote: Vec<Arc<ColumnarSegment>> = Vec::with_capacity(plan.len());
+        for entry in plan {
+            match entry {
+                RemoteSegmentSwapEntry::KeepExisting(key) => {
+                    let Some(live_seg) = live_remote_by_key.get(&key) else {
+                        return SwapRemoteSegmentsOutcome::ConcurrentRemoteMutation;
+                    };
+                    new_remote.push(Arc::clone(live_seg));
+                }
+                RemoteSegmentSwapEntry::New(seg) => {
+                    if let Some(live_seg) = seg
+                        .remote_key
+                        .as_deref()
+                        .and_then(|k| live_remote_by_key.get(k))
+                    {
+                        new_remote.push(Arc::clone(live_seg));
+                    } else {
+                        new_remote.push(seg);
+                    }
+                }
+            }
+        }
+
+        let before_keys: HashSet<(u64, PathBuf, Option<String>)> = self
+            .segments
+            .iter()
+            .map(|s| (s.zonemap.segment_id, s.path.clone(), s.remote_key.clone()))
+            .collect();
+        let old_remote_ids: HashSet<u64> = self
+            .segments
+            .iter()
+            .filter(|s| s.remote_key.is_some())
+            .map(|s| s.zonemap.segment_id)
+            .collect();
+        let local_hot: Vec<Arc<ColumnarSegment>> = self
+            .segments
+            .iter()
+            .filter(|s| s.remote_key.is_none())
+            .cloned()
+            .collect();
+        let local_hot_ids: HashSet<u64> = local_hot
+            .iter()
+            .map(|s| s.zonemap.segment_id)
+            .collect();
+
+        let mut new_remote_ids: HashSet<u64> = HashSet::with_capacity(new_remote.len());
+        let mut next_seg_id = self.next_segment_id.max(manifest_next_segment_id);
+        let mut remote_max_lsn = self.remote_manifest_max_lsn.max(manifest_flushed_lsn);
+        for seg in &new_remote {
+            new_remote_ids.insert(seg.zonemap.segment_id);
+            next_seg_id = next_seg_id.max(seg.zonemap.segment_id.saturating_add(1));
+            remote_max_lsn = remote_max_lsn.max(seg.zonemap.max_lsn);
+        }
+
+        let mut catalog_dirty = false;
+        for old_id in &old_remote_ids {
+            if !new_remote_ids.contains(old_id) && !local_hot_ids.contains(old_id) {
+                self.record_catalog_remove(*old_id);
+                catalog_dirty = true;
+            }
+        }
+        let mut mounted_new = false;
+        for seg in &new_remote {
+            if !before_keys.contains(&(seg.zonemap.segment_id, seg.path.clone(), seg.remote_key.clone()))
+            {
+                mounted_new = true;
+                if !local_hot_ids.contains(&seg.zonemap.segment_id) {
+                    self.record_catalog_insert(&seg.zonemap);
+                    catalog_dirty = true;
+                }
+            }
+        }
+        if catalog_dirty && let Some(ref cat) = self.lazy_catalog {
+            let _ = cat.sync();
+        }
+
+        let mut combined = new_remote;
+        combined.extend(local_hot);
+        self.segments = combined;
+        self.next_segment_id = next_seg_id;
+        self.remote_manifest_max_lsn = remote_max_lsn;
+        SwapRemoteSegmentsOutcome::Swapped { mounted_new }
     }
 
     /// Re-attach a `.tseg` segment restored from cold storage or `.ttape` archive into active queryable storage!
@@ -9402,6 +11585,15 @@ impl ColumnarStore {
         for (fname, rkey, sz) in &self.pending_cold {
             content.push_str(&format!("cold_seg={fname}|{rkey}|{sz}\n"));
         }
+        // Replaced plaintext remote objects a TDE upgrade has not deleted yet. Earlier releases
+        // skip these lines when they read `MANIFEST`.
+        for key in &self.pending_remote_deletes {
+            content.push_str(&format!("retired_remote_tseg={key}\n"));
+        }
+        for key in &self.held_remote_deletes {
+            content.push_str(&format!("held_remote_tseg={key}\n"));
+        }
+        let content = append_manifest_checksum(&content);
         let tmp = self.dir.join("MANIFEST.tmp");
         let final_path = self.dir.join("MANIFEST");
         {
@@ -9414,6 +11606,54 @@ impl ColumnarStore {
         // best-effort parent directory sync must NEVER cause callers to unlink published segments!
         let _ = crate::storage::kernel_io::sync_dir(&self.dir);
         Ok(())
+    }
+}
+
+fn sweep_segment_crash_leftovers(dir: &Path, tracked_fnames: &std::collections::HashSet<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut removed_any = false;
+    for ent in entries.flatten() {
+        let p = ent.path();
+        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !p.is_file() {
+            continue;
+        }
+        if fname.ends_with(".tmp") {
+            let _ = fs::remove_file(&p);
+            removed_any = true;
+            continue;
+        }
+        let base_tseg: Option<String> = if fname.ends_with(".tseg") {
+            Some(fname.to_string())
+        } else if let Some(stem) = fname.strip_suffix(".tdv") {
+            if stem.ends_with(".tseg") {
+                Some(stem.to_string())
+            } else {
+                None
+            }
+        } else if let Some(stem) = fname.strip_suffix(".tidx") {
+            if stem.ends_with(".tseg") {
+                Some(stem.to_string())
+            } else {
+                Some(format!("{stem}.tseg"))
+            }
+        } else {
+            None
+        };
+        if let Some(ref seg_name) = base_tseg
+            && !tracked_fnames.contains(seg_name)
+            && !is_active_segment_guard(dir, seg_name)
+        {
+            let _ = fs::remove_file(&p);
+            removed_any = true;
+        }
+    }
+    if removed_any {
+        let _ = crate::storage::kernel_io::sync_dir(dir);
     }
 }
 
@@ -9577,26 +11817,134 @@ fn load_deferred_gdpr_ledger(
     }
 }
 
+fn remove_file_ignoring_not_found(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Compute a fast incarnation fingerprint `(file_len, blake3)` for a local `.tseg` file
+/// covering its exact length and full contents (or first + last 64 KiB for large files,
+/// which always includes the segment header, zonemap, section table, and trailing CRC32C).
+pub(crate) fn segment_incarnation_fingerprint(seg_path: &Path) -> Result<Option<(u64, [u8; 32])>> {
+    const EDGE_BYTES: usize = 64 * 1024;
+    let mut f = match File::open(seg_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let len = f.metadata()?.len();
+    let mut hasher = crate::crypto::blake3::Blake3Hasher::new();
+    hasher.update(&len.to_le_bytes());
+    if len <= (EDGE_BYTES as u64) * 2 {
+        let mut buf = Vec::with_capacity(len as usize);
+        f.read_to_end(&mut buf)?;
+        hasher.update(&buf);
+    } else {
+        let mut head = vec![0u8; EDGE_BYTES];
+        f.read_exact(&mut head)?;
+        hasher.update(&head);
+        f.seek(SeekFrom::End(-(EDGE_BYTES as i64)))?;
+        let mut tail = vec![0u8; EDGE_BYTES];
+        f.read_exact(&mut tail)?;
+        hasher.update(&tail);
+    }
+    Ok(Some((len, hasher.finalize())))
+}
+
+/// Promote or union an incarnation-bound `.tdv.staged` wrapper onto `<seg>.tdv` (pure `TDV1`).
+/// If `.tdv.staged` belongs to a prior incarnation of `seg_path` (fingerprint mismatch),
+/// unlink the stale staged file without applying it to `final_tdv`.
+fn promote_or_union_staged_tdv(
+    seg_path: &Path,
+    staged_path: &Path,
+    final_tdv: &Path,
+) -> Result<bool> {
+    let Some((staged, expected_len, expected_fp)) =
+        DeletionVector::load_staged_optional(staged_path)?
+    else {
+        return Ok(false);
+    };
+    if segment_incarnation_fingerprint(seg_path)? != Some((expected_len, expected_fp)) {
+        // Stale `.tdv.staged` from an earlier incarnation of this segment ID (e.g. rollback
+        // across versions before ID reuse): discard without touching the live segment.
+        remove_file_ignoring_not_found(staged_path)?;
+        return Ok(true);
+    }
+    match DeletionVector::load_optional(final_tdv)? {
+        None => {
+            staged.save_atomic(final_tdv)?;
+            remove_file_ignoring_not_found(staged_path)?;
+        }
+        Some(mut existing) => {
+            if existing.seg_id != 0 && staged.seg_id != 0 && existing.seg_id != staged.seg_id {
+                return Err(DbError::Corruption(format!(
+                    "TDV1 seg_id mismatch merging {:?} into {:?}: staged {}, existing {}",
+                    staged_path, final_tdv, staged.seg_id, existing.seg_id
+                )));
+            }
+            if existing.seg_id == 0 {
+                existing.seg_id = staged.seg_id;
+            }
+            existing.union_with(&staged);
+            existing.revision = existing.revision.max(staged.revision).saturating_add(1);
+            existing.bitmap.run_optimize();
+            existing.save_atomic(final_tdv)?;
+            remove_file_ignoring_not_found(staged_path)?;
+        }
+    }
+    Ok(true)
+}
+
 fn load_segment_deletion_vec(
     seg_path: &Path,
     expected_seg_id: u64,
 ) -> Result<Option<Arc<DeletionVector>>> {
     let tdv_path = tdv_path_for_segment(seg_path);
-    match DeletionVector::load_optional(&tdv_path)? {
-        Some(dv) => {
-            if dv.seg_id != 0 && dv.seg_id != expected_seg_id {
-                return Err(DbError::Corruption(format!(
-                    "TDV1 seg_id mismatch for {:?}: file has {}, expected {}",
-                    seg_path, dv.seg_id, expected_seg_id
-                )));
-            }
-            if dv.is_empty() {
-                Ok(None)
+    let staged_path = staged_tdv_path_for_segment(seg_path);
+    // Read `.tdv.staged` FIRST, then `.tdv` SECOND so a concurrent promotion
+    // (write `.tdv` -> unlink `.tdv.staged`) can never fall between the two reads.
+    let staged_opt = match DeletionVector::load_staged_optional(&staged_path)? {
+        Some((dv, expected_len, expected_fp)) => {
+            if segment_incarnation_fingerprint(seg_path)? == Some((expected_len, expected_fp)) {
+                Some(dv)
             } else {
-                Ok(Some(Arc::new(dv)))
+                None
             }
         }
-        None => Ok(None),
+        None => None,
+    };
+    let main_opt = DeletionVector::load_optional(&tdv_path)?;
+    let check_seg_id = |dv: &DeletionVector| -> Result<()> {
+        if dv.seg_id != 0 && dv.seg_id != expected_seg_id {
+            return Err(DbError::Corruption(format!(
+                "TDV1 seg_id mismatch for {:?}: file has {}, expected {}",
+                seg_path, dv.seg_id, expected_seg_id
+            )));
+        }
+        Ok(())
+    };
+    if let Some(ref dv) = main_opt {
+        check_seg_id(dv)?;
+    }
+    if let Some(ref dv) = staged_opt {
+        check_seg_id(dv)?;
+    }
+    let loaded = match (main_opt, staged_opt) {
+        (Some(mut main_dv), Some(staged_dv)) => {
+            main_dv.union_with(&staged_dv);
+            main_dv.revision = main_dv.revision.max(staged_dv.revision);
+            Some(main_dv)
+        }
+        (Some(main_dv), None) => Some(main_dv),
+        (None, Some(staged_dv)) => Some(staged_dv),
+        (None, None) => None,
+    };
+    match loaded {
+        Some(dv) if !dv.is_empty() => Ok(Some(Arc::new(dv))),
+        _ => Ok(None),
     }
 }
 
@@ -9659,10 +12007,31 @@ fn reencrypted_remote_segment_key(old_key: &str, stage_name: &str) -> String {
     }
 }
 
+/// Delete a replaced remote segment object and its `.tidx` sidecar. Returns `true` only when
+/// both deletes succeeded; deleting an object that is already gone succeeds.
+fn delete_remote_segment_object(store: &dyn ObjectStore, key: &str) -> bool {
+    let seg_deleted = store.delete(key).is_ok();
+    let tidx_deleted = store.delete(&tidx_key_for_segment_key(key)).is_ok();
+    seg_deleted && tidx_deleted
+}
+
 fn infer_seg_id_from_path(path: &Path) -> Option<u64> {
     let fname = path.file_name()?.to_str()?;
     let inner = fname.strip_prefix("seg_")?.strip_suffix(".tseg")?;
     inner.split('_').next()?.parse::<u64>().ok()
+}
+
+fn max_seg_id_on_disk(dir: &Path) -> u64 {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut max_id = 0u64;
+    for entry in rd.flatten() {
+        if let Some(id) = infer_seg_id_from_path(&entry.path()) {
+            max_id = max_id.max(id);
+        }
+    }
+    max_id
 }
 
 const SECTION_CRCS_MAGIC: &[u8; 4] = b"SCRC";
@@ -10083,6 +12452,106 @@ mod tests {
         assert_eq!(store.purge_user_during_replay_at_lsn("42", 3)?.1, 1);
         assert_eq!(store.segments[0].read_all_spans()?[0].user_id, "u_2");
         drop(store);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    /// TRA-80: open-time replay of a delete verifies every legacy segment whose whole-file
+    /// CRC32C is still pending. A damaged zonemap that still decodes (empty user and trace
+    /// Blooms) must fail the check with an error that names the file, instead of letting the
+    /// replayed delete skip the segment. The intact legacy file is the control.
+    #[test]
+    fn pending_legacy_segments_are_verified_before_replay() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "tra80_pending_legacy_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let spans: Vec<Span> = (0..512u64)
+            .map(|i| mk_span(TraceId::new_random(), i, None))
+            .collect();
+        let mut store = ColumnarStore::open(&dir)?;
+        let seg = store.flush_spans(&spans, 1, spans.len() as u64)?;
+        let path = seg.path.clone();
+        let offsets = seg.footer.section_offsets.clone();
+        drop(store);
+        assert!(offsets.contains_key("section_crcs"));
+        let original = fs::read(&path)?;
+
+        // Rebuild the file without its `section_crcs` directory, as written before it existed.
+        // `zonemap` replaces the zonemap section when given. The caller appends the CRC32C.
+        let legacy_body = |zonemap: Option<&[u8]>| -> Vec<u8> {
+            let mut file = original[..8].to_vec();
+            let mut footer = Vec::new();
+            let kept: Vec<(&String, &(u64, u32))> = offsets
+                .iter()
+                .filter(|(name, _)| name.as_str() != "section_crcs")
+                .collect();
+            varint::encode_u64(kept.len() as u64, &mut footer);
+            for (name, &(offset, len)) in kept {
+                let start = offset as usize;
+                let section = match zonemap {
+                    Some(zm) if name.as_str() == "zonemap" => zm,
+                    _ => &original[start..start + len as usize],
+                };
+                write_bytes(name.as_bytes(), &mut footer);
+                footer.extend_from_slice(&(file.len() as u64).to_le_bytes());
+                footer.extend_from_slice(&(section.len() as u32).to_le_bytes());
+                file.extend_from_slice(section);
+            }
+            let footer_offset = file.len() as u64;
+            file.extend_from_slice(&footer);
+            file.extend_from_slice(&footer_offset.to_le_bytes());
+            file.extend_from_slice(&(footer.len() as u32).to_le_bytes());
+            file
+        };
+
+        let (zm_offset, zm_len) = offsets["zonemap"];
+        let zm_start = zm_offset as usize;
+        let raw_zonemap = lz4::decompress(&original[zm_start..zm_start + zm_len as usize])?;
+        let mut damaged_zonemap = SegmentZoneMap::decode(&raw_zonemap)?;
+        damaged_zonemap.user_bloom = BloomFilter::with_capacity(512, 10);
+        damaged_zonemap.trace_bloom = BloomFilter::with_capacity(512, 10);
+        let damaged_section = lz4::compress(&damaged_zonemap.encode());
+
+        let mut legacy = legacy_body(None);
+        let crc = crc32c(&legacy);
+        legacy.extend_from_slice(&crc.to_le_bytes());
+        legacy.extend_from_slice(SEG_MAGIC);
+        // The damaged copy keeps the intact file's CRC32C, so only that checksum shows the edit.
+        let mut damaged = legacy_body(Some(damaged_section.as_slice()));
+        damaged.extend_from_slice(&crc.to_le_bytes());
+        damaged.extend_from_slice(SEG_MAGIC);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("segment file name")
+            .to_string();
+
+        fs::write(&path, &damaged)?;
+        {
+            let store = ColumnarStore::open(&dir)?;
+            assert_eq!(store.segments.len(), 1);
+            assert!(store.segments[0].legacy_crc_pending());
+            let msg = store
+                .verify_pending_legacy_segments_before_replay()
+                .expect_err("a damaged legacy segment must fail the check")
+                .to_string();
+            assert!(msg.contains("CRC32C mismatch"), "{msg}");
+            assert!(msg.contains(&file_name), "{msg}");
+            // A failed check stays pending, so a retry fails again.
+            assert!(store.segments[0].legacy_crc_pending());
+            assert!(store.verify_pending_legacy_segments_before_replay().is_err());
+        }
+
+        // Control: the intact legacy file passes and its pending CRC is cleared.
+        fs::write(&path, &legacy)?;
+        {
+            let store = ColumnarStore::open(&dir)?;
+            assert_eq!(store.segments.len(), 1);
+            assert!(store.segments[0].legacy_crc_pending());
+            store.verify_pending_legacy_segments_before_replay()?;
+            assert!(!store.segments[0].legacy_crc_pending());
+        }
         let _ = fs::remove_dir_all(dir);
         Ok(())
     }
@@ -10581,6 +13050,494 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    /// A plaintext store with one segment that has both a local file and a copy at `cold/...`
+    /// in `obj_store`: the segment is tiered cold and its local file is then put back, as when an
+    /// unlink after tiering did not happen. Returns the store, the segment id, the plaintext
+    /// object key and the plaintext bytes.
+    fn local_segment_with_remote_copy(
+        dir: &Path,
+        obj_store: &Arc<dyn ObjectStore>,
+        spans: &[Span],
+    ) -> Result<(ColumnarStore, u64, String, Vec<u8>)> {
+        let mut store = ColumnarStore::open(dir)?;
+        let (seg_id, local_path) = {
+            let seg = store.flush_spans(spans, 1, spans.len() as u64)?;
+            (seg.zonemap.segment_id, seg.path.clone())
+        };
+        let plain_bytes = fs::read(&local_path)?;
+        let old_key = format!("cold/seg_{seg_id:08}.tseg");
+        obj_store.put(&old_key, &plain_bytes)?;
+        assert!(store.mark_segment_cold(seg_id, old_key.clone(), Arc::clone(obj_store))?);
+        fs::write(&local_path, &plain_bytes)?;
+        assert_eq!(store.segments.len(), 1);
+        assert!(
+            !store.segments[0].is_cold_remote(),
+            "precondition: the segment has a local file again"
+        );
+        assert!(store.has_plaintext_remote_backed_segments());
+        assert!(!store.has_plaintext_cold_remote_segments());
+        Ok((store, seg_id, old_key, plain_bytes))
+    }
+
+    /// A TDE upgrade seals a local segment that also has a remote copy under a new segment id
+    /// and uploads it under a new object key. The plaintext object keeps its key and bytes
+    /// until the retired objects are deleted, `MANIFEST` names only the new key, and every span
+    /// reads back, also after a reopen with the key ring.
+    #[test]
+    fn tde_upgrade_seals_local_segment_with_remote_copy_under_new_key() -> Result<()> {
+        use crate::storage::object_store::InMemoryObjectStore;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_tde_local_remote_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let obj_store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let ring = KeyRing::new(1, [0x41; 32]);
+        let spans: Vec<Span> = (1..=3)
+            .map(|i| mk_span(TraceId::new_random(), i, None))
+            .collect();
+        let (mut store, seg_id, old_key, plain_bytes) =
+            local_segment_with_remote_copy(&dir, &obj_store, &spans)?;
+
+        store.set_key_ring(Some(ring.clone()))?;
+
+        assert_eq!(store.segments.len(), 1);
+        let new_key = store.segments[0]
+            .remote_key
+            .clone()
+            .expect("the sealed segment keeps a remote copy");
+        assert_ne!(
+            new_key, old_key,
+            "the sealed copy must not overwrite the plaintext object in place"
+        );
+        assert_ne!(store.segments[0].zonemap.segment_id, seg_id);
+        assert_eq!(
+            obj_store.get(&old_key)?,
+            plain_bytes,
+            "the plaintext object keeps its bytes until it is retired"
+        );
+        assert_eq!(obj_store.get(&new_key)?, fs::read(&store.segments[0].path)?);
+        let manifest = fs::read_to_string(dir.join("MANIFEST"))?;
+        assert!(manifest.contains(&format!("|{new_key}|")), "{manifest}");
+        assert!(!manifest.contains(&format!("|{old_key}|")), "{manifest}");
+        // The same commit records the plaintext object as held until it is deleted.
+        assert!(
+            manifest.contains(&format!("held_remote_tseg={old_key}\n")),
+            "{manifest}"
+        );
+
+        store.delete_tde_retired_cold_objects();
+        assert!(
+            !obj_store.exists(&old_key)?,
+            "the retired plaintext object is deleted after the upgrade"
+        );
+        assert!(store.held_remote_deletes().is_empty());
+        assert!(store.pending_remote_deletes().is_empty());
+        let manifest = fs::read_to_string(dir.join("MANIFEST"))?;
+        assert!(!manifest.contains("held_remote_tseg="), "{manifest}");
+        assert!(!manifest.contains("retired_remote_tseg="), "{manifest}");
+        assert_eq!(store.segments[0].read_all_spans()?.len(), spans.len());
+        drop(store);
+
+        let mut reopened = ColumnarStore::open_with_keyring(&dir, Some(ring))?;
+        reopened.attach_cold_store(Arc::clone(&obj_store))?;
+        assert_eq!(reopened.segments.len(), 1);
+        assert_eq!(reopened.segments[0].remote_key.as_deref(), Some(new_key.as_str()));
+        assert_eq!(reopened.segments[0].read_all_spans()?.len(), spans.len());
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The sealed copy of a local segment with a remote copy is uploaded with a create-only put.
+    /// When an object already holds the new key, the upgrade fails before the `MANIFEST` commit:
+    /// that object, the plaintext object and `MANIFEST` keep their bytes, the staged local file
+    /// is removed, and the store keeps its plaintext key state.
+    #[test]
+    fn tde_upgrade_never_overwrites_an_existing_object_for_a_local_segment_with_remote_copy(
+    ) -> Result<()> {
+        use crate::storage::object_store::InMemoryObjectStore;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_tde_local_remote_taken_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let obj_store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let spans: Vec<Span> = (1..=3)
+            .map(|i| mk_span(TraceId::new_random(), i, None))
+            .collect();
+        let (mut store, _seg_id, old_key, plain_bytes) =
+            local_segment_with_remote_copy(&dir, &obj_store, &spans)?;
+        let next_id = store.next_segment_id;
+        let taken_key = format!("cold/seg_{next_id:08}.tseg");
+        obj_store.put(&taken_key, b"another object")?;
+        let manifest_before = fs::read(dir.join("MANIFEST"))?;
+
+        let err = store
+            .set_key_ring(Some(KeyRing::new(1, [0x41; 32])))
+            .expect_err("an existing object at the new key must fail the upgrade");
+        assert!(err.to_string().contains("already exists"), "unexpected error: {err}");
+
+        assert_eq!(obj_store.get(&taken_key)?, b"another object".to_vec());
+        assert_eq!(obj_store.get(&old_key)?, plain_bytes);
+        assert_eq!(fs::read(dir.join("MANIFEST"))?, manifest_before, "MANIFEST changed");
+        assert!(
+            !dir.join(format!("seg_{next_id:08}.tseg")).exists(),
+            "the staged sealed segment must be removed"
+        );
+        assert!(store.key_ring.is_none(), "the failed upgrade must keep the plaintext key ring");
+        assert!(!store.requires_encryption());
+        assert_eq!(store.segments[0].remote_key.as_deref(), Some(old_key.as_str()));
+        assert_eq!(store.segments[0].read_all_spans()?.len(), spans.len());
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// In-memory object store for the TDE upgrade tests below. Create-only puts fail before
+    /// writing, create-only puts fail after writing, or deletes fail, while the matching flag is
+    /// set.
+    #[derive(Default)]
+    struct TsegTdeFaultStore {
+        inner: crate::storage::object_store::InMemoryObjectStore,
+        fail_conditional_puts: std::sync::atomic::AtomicBool,
+        fail_after_conditional_put: std::sync::atomic::AtomicBool,
+        fail_deletes: std::sync::atomic::AtomicBool,
+    }
+
+    impl ObjectStore for TsegTdeFaultStore {
+        fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+            self.inner.put(key, data)
+        }
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+            if self.fail_conditional_puts.load(Ordering::Acquire) {
+                return Err(DbError::Storage(format!("injected put failure for '{key}'")));
+            }
+            if self.fail_after_conditional_put.load(Ordering::Acquire) {
+                self.inner.put_if_none_match(key, data)?;
+                return Err(DbError::Storage(format!(
+                    "injected put failure after the write for '{key}'"
+                )));
+            }
+            self.inner.put_if_none_match(key, data)
+        }
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            self.inner.get(key)
+        }
+        fn head_size(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.head_size(key)
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+            self.inner.get_range(key, start, end_inclusive)
+        }
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            if self.fail_deletes.load(Ordering::Acquire) {
+                return Err(DbError::Storage(format!("injected delete failure for '{key}'")));
+            }
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    /// When the upgrade stops after the `MANIFEST` commit that names the sealed copy and before
+    /// the replaced plaintext object is deleted or kept (a crash), `MANIFEST` still records that
+    /// object as held. A reopen loads the record, later commits keep it, and nothing deletes the
+    /// object. Once the object is removed by hand, the record is dropped.
+    #[test]
+    fn tde_upgrade_interrupted_after_commit_keeps_replaced_segment_object_recorded() -> Result<()>
+    {
+        use crate::storage::object_store::InMemoryObjectStore;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_tde_local_remote_held_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let obj_store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let ring = KeyRing::new(1, [0x41; 32]);
+        let spans: Vec<Span> = (1..=3)
+            .map(|i| mk_span(TraceId::new_random(), i, None))
+            .collect();
+        let (mut store, _seg_id, old_key, plain_bytes) =
+            local_segment_with_remote_copy(&dir, &obj_store, &spans)?;
+        store.set_key_ring(Some(ring.clone()))?;
+        assert_eq!(store.held_remote_deletes().to_vec(), vec![old_key.clone()]);
+        // Neither `delete_tde_retired_cold_objects` nor `keep_tde_retired_cold_objects` runs.
+        drop(store);
+
+        let mut reopened = ColumnarStore::open_with_keyring(&dir, Some(ring.clone()))?;
+        assert_eq!(reopened.held_remote_deletes().to_vec(), vec![old_key.clone()]);
+        assert!(reopened.pending_remote_deletes().is_empty());
+        reopened.attach_cold_store(Arc::clone(&obj_store))?;
+        assert_eq!(reopened.segments[0].read_all_spans()?.len(), spans.len());
+        assert_eq!(reopened.delete_pending_remote_segment_objects(&obj_store)?, 0);
+        assert_eq!(reopened.forget_missing_held_remote_segments(&obj_store)?, 1);
+        assert_eq!(
+            obj_store.get(&old_key)?,
+            plain_bytes,
+            "a held object must not be deleted"
+        );
+        // A later commit keeps the record.
+        reopened.flush_spans(&[mk_span(TraceId::new_random(), 10, None)], 10, 10)?;
+        let manifest = fs::read_to_string(dir.join("MANIFEST"))?;
+        assert!(
+            manifest.contains(&format!("held_remote_tseg={old_key}\n")),
+            "{manifest}"
+        );
+        drop(reopened);
+
+        let mut reopened = ColumnarStore::open_with_keyring(&dir, Some(ring))?;
+        assert_eq!(reopened.held_remote_deletes().to_vec(), vec![old_key.clone()]);
+        // After the object is removed by hand, the record is dropped.
+        obj_store.delete(&old_key)?;
+        assert_eq!(reopened.forget_missing_held_remote_segments(&obj_store)?, 0);
+        assert!(reopened.held_remote_deletes().is_empty());
+        let manifest = fs::read_to_string(dir.join("MANIFEST"))?;
+        assert!(!manifest.contains("held_remote_tseg="), "{manifest}");
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// After a later step of the caller's upgrade fails, `keep_tde_retired_cold_objects` keeps
+    /// the replaced plaintext object and its held record, so it is never deleted and a reopen
+    /// still reports it.
+    #[test]
+    fn tde_upgrade_kept_segment_object_stays_recorded_as_held() -> Result<()> {
+        use crate::storage::object_store::InMemoryObjectStore;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_tde_local_remote_kept_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let obj_store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let ring = KeyRing::new(1, [0x41; 32]);
+        let spans: Vec<Span> = (1..=3)
+            .map(|i| mk_span(TraceId::new_random(), i, None))
+            .collect();
+        let (mut store, _seg_id, old_key, plain_bytes) =
+            local_segment_with_remote_copy(&dir, &obj_store, &spans)?;
+        store.set_key_ring(Some(ring.clone()))?;
+        store.keep_tde_retired_cold_objects();
+        store.delete_tde_retired_cold_objects();
+        assert_eq!(
+            obj_store.get(&old_key)?,
+            plain_bytes,
+            "a kept plaintext object must not be deleted"
+        );
+        assert_eq!(store.held_remote_deletes().to_vec(), vec![old_key.clone()]);
+        let manifest = fs::read_to_string(dir.join("MANIFEST"))?;
+        assert!(
+            manifest.contains(&format!("held_remote_tseg={old_key}\n")),
+            "{manifest}"
+        );
+        assert!(!manifest.contains("retired_remote_tseg="), "{manifest}");
+        drop(store);
+
+        let reopened = ColumnarStore::open_with_keyring(&dir, Some(ring))?;
+        assert_eq!(reopened.held_remote_deletes().to_vec(), vec![old_key.clone()]);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// After a successful upgrade, `delete_tde_retired_cold_objects` records the replaced object
+    /// as a pending delete before deleting it. When the delete fails, `MANIFEST` keeps that
+    /// record, and a reopen with the object store attached finishes the delete while the sealed
+    /// copy stays readable.
+    #[test]
+    fn tde_retired_segment_object_delete_survives_failure_and_reopen() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_tde_local_remote_pending_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let faulty = Arc::new(TsegTdeFaultStore::default());
+        let obj_store: Arc<dyn ObjectStore> = faulty.clone();
+        let ring = KeyRing::new(1, [0x41; 32]);
+        let spans: Vec<Span> = (1..=3)
+            .map(|i| mk_span(TraceId::new_random(), i, None))
+            .collect();
+        let (mut store, _seg_id, old_key, _plain_bytes) =
+            local_segment_with_remote_copy(&dir, &obj_store, &spans)?;
+        store.set_key_ring(Some(ring.clone()))?;
+        faulty.fail_deletes.store(true, Ordering::Release);
+        store.delete_tde_retired_cold_objects();
+        faulty.fail_deletes.store(false, Ordering::Release);
+        assert!(obj_store.exists(&old_key)?);
+        assert_eq!(store.pending_remote_deletes().to_vec(), vec![old_key.clone()]);
+        assert!(store.held_remote_deletes().is_empty());
+        let manifest = fs::read_to_string(dir.join("MANIFEST"))?;
+        assert!(
+            manifest.contains(&format!("retired_remote_tseg={old_key}\n")),
+            "{manifest}"
+        );
+        assert!(!manifest.contains("held_remote_tseg="), "{manifest}");
+        drop(store);
+
+        let mut reopened = ColumnarStore::open_with_keyring(&dir, Some(ring))?;
+        assert_eq!(reopened.pending_remote_deletes().to_vec(), vec![old_key.clone()]);
+        assert!(reopened.held_remote_deletes().is_empty());
+        reopened.attach_cold_store(Arc::clone(&obj_store))?;
+        assert_eq!(reopened.delete_pending_remote_segment_objects(&obj_store)?, 0);
+        assert!(!obj_store.exists(&old_key)?);
+        assert!(reopened.pending_remote_deletes().is_empty());
+        let new_key = reopened.segments[0]
+            .remote_key
+            .clone()
+            .expect("the sealed segment keeps a remote copy");
+        assert!(obj_store.exists(&new_key)?, "the sealed copy must stay");
+        let manifest = fs::read_to_string(dir.join("MANIFEST"))?;
+        assert!(!manifest.contains("retired_remote_tseg="), "{manifest}");
+        assert_eq!(reopened.segments[0].read_all_spans()?.len(), spans.len());
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A create-only put that fails with an error does not show whether the object at that key
+    /// existed before. The upgrade deletes the object again only when it holds exactly the bytes
+    /// it uploaded: an object it did not create survives, and an object it did create is removed.
+    #[test]
+    fn tde_upgrade_failed_create_only_put_deletes_only_an_object_it_created() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_tde_local_remote_put_err_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let faulty = Arc::new(TsegTdeFaultStore::default());
+        let obj_store: Arc<dyn ObjectStore> = faulty.clone();
+        let spans: Vec<Span> = (1..=3)
+            .map(|i| mk_span(TraceId::new_random(), i, None))
+            .collect();
+        let (mut store, _seg_id, old_key, plain_bytes) =
+            local_segment_with_remote_copy(&dir, &obj_store, &spans)?;
+        let next_id = store.next_segment_id;
+        let taken_key = format!("cold/seg_{next_id:08}.tseg");
+        obj_store.put(&taken_key, b"another object")?;
+        let manifest_before = fs::read(dir.join("MANIFEST"))?;
+
+        faulty.fail_conditional_puts.store(true, Ordering::Release);
+        let upgraded = store.set_key_ring(Some(KeyRing::new(1, [0x41; 32])));
+        faulty.fail_conditional_puts.store(false, Ordering::Release);
+        let err = upgraded.expect_err("the failed upload must fail the upgrade");
+        assert!(err.to_string().contains("injected put failure"), "{err}");
+        assert_eq!(
+            obj_store.get(&taken_key)?,
+            b"another object".to_vec(),
+            "an object this upgrade did not create must not be deleted"
+        );
+        assert_eq!(obj_store.get(&old_key)?, plain_bytes);
+        assert_eq!(fs::read(dir.join("MANIFEST"))?, manifest_before, "MANIFEST changed");
+        assert!(store.key_ring.is_none(), "the failed upgrade must keep the plaintext key ring");
+        assert_eq!(store.segments[0].read_all_spans()?.len(), spans.len());
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+
+        // The put writes the sealed copy and then fails: that object is removed again.
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_tde_local_remote_put_err_after_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let faulty = Arc::new(TsegTdeFaultStore::default());
+        let obj_store: Arc<dyn ObjectStore> = faulty.clone();
+        let (mut store, _seg_id, old_key, plain_bytes) =
+            local_segment_with_remote_copy(&dir, &obj_store, &spans)?;
+        let manifest_before = fs::read(dir.join("MANIFEST"))?;
+        faulty.fail_after_conditional_put.store(true, Ordering::Release);
+        let upgraded = store.set_key_ring(Some(KeyRing::new(1, [0x41; 32])));
+        faulty.fail_after_conditional_put.store(false, Ordering::Release);
+        let err = upgraded.expect_err("the failed upload must fail the upgrade");
+        assert!(err.to_string().contains("after the write"), "{err}");
+        assert_eq!(
+            obj_store.list("cold/")?,
+            vec![old_key.clone()],
+            "the sealed object this upgrade wrote must be removed"
+        );
+        assert_eq!(obj_store.get(&old_key)?, plain_bytes);
+        assert_eq!(fs::read(dir.join("MANIFEST"))?, manifest_before, "MANIFEST changed");
+        assert!(store.held_remote_deletes().is_empty());
+        assert_eq!(store.segments[0].read_all_spans()?.len(), spans.len());
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A store that follows a shared `ObjectStoreManifest` also refuses the TDE upgrade while a
+    /// published segment still has its local file next to the remote copy, before writing
+    /// anything: the shared manifest keeps listing the plaintext object.
+    #[test]
+    fn tde_upgrade_refuses_local_segment_with_remote_copy_listed_in_shared_manifest() {
+        use crate::storage::object_store::InMemoryObjectStore;
+
+        let base = std::env::temp_dir().join(format!(
+            "tdb_tde_shared_local_remote_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let writer_dir = base.join("writer_segs");
+        let obj_store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let prefix = "tde_shared_local_remote/s0";
+
+        let mut writer_segs = ColumnarStore::open(&writer_dir).unwrap();
+        writer_segs
+            .flush_spans(&[mk_span(TraceId::new_random(), 1, None)], 1, 1)
+            .unwrap();
+        writer_segs
+            .publish_local_segments_to_object_store(obj_store.clone(), prefix, "writer-1")
+            .unwrap();
+        assert!(writer_segs.follows_remote_manifest());
+        assert_eq!(writer_segs.segments.len(), 1);
+        let remote_key = writer_segs.segments[0]
+            .remote_key
+            .clone()
+            .expect("precondition: the published segment has a remote key");
+        let local_path = writer_segs.segments[0].path.clone();
+        fs::write(&local_path, obj_store.get(&remote_key).unwrap()).unwrap();
+        assert!(
+            !writer_segs.segments[0].is_cold_remote(),
+            "precondition: the published segment has a local file again"
+        );
+        let snapshot = || -> Vec<(String, Vec<u8>)> {
+            obj_store
+                .list("")
+                .unwrap()
+                .into_iter()
+                .map(|k| {
+                    let bytes = obj_store.get(&k).unwrap();
+                    (k, bytes)
+                })
+                .collect()
+        };
+        let objects_before = snapshot();
+
+        let err = writer_segs
+            .set_key_ring(Some(KeyRing::new(1, [0x41; 32])))
+            .expect_err("re-encrypting a segment a shared manifest lists must be refused");
+        assert!(
+            err.to_string().contains("shared object-store manifest"),
+            "unexpected error: {err}"
+        );
+        assert!(writer_segs.key_ring.is_none(), "the refusal must keep the plaintext key ring");
+        assert_eq!(
+            snapshot(),
+            objects_before,
+            "no object the shared manifest lists may be replaced or deleted"
+        );
+
+        drop(writer_segs);
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn test_remote_manifest_refresh_transient_error_preserves_mounted_segments() {
         use crate::storage::object_store::InMemoryObjectStore;
@@ -10740,5 +13697,306 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn payload_trigram_bloom_indexes_parts_text_behind_an_empty_content() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_col_parts_bloom_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let source = crate::codec::json::parse(
+            r#"{"role":"user","content":"","parts":[{"type":"text","content":"Explain photosynthesis"}]}"#,
+        )
+        .unwrap();
+        let mut span = mk_span(TraceId::new_random(), 1, None);
+        span.input_messages = vec![crate::model::span::ChatMessage::from_json(&source).unwrap()];
+        assert_eq!(span.input_messages[0].content, "");
+        let seg = ColumnarSegment::write(&dir, 8201, 1, 1, std::slice::from_ref(&span)).unwrap();
+        // `input_text` reads the parts' text for this message, so a filter on that text must
+        // not skip the segment on its payload Bloom.
+        assert!(seg.zonemap.payload_trigram_bloom.is_some());
+        assert!(seg.zonemap.may_match_payload_trigrams("photosynthesis"));
+        assert!(!seg.zonemap.may_match_payload_trigrams("gravitation"));
+        drop(seg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Segments written before the payload Bloom indexed the parts' text carry no tag 11, and a
+    /// text filter that can match input text is not pruned on their payload Bloom.
+    #[test]
+    fn input_text_needles_prune_only_on_payload_blooms_that_index_effective_text() {
+        use crate::query::planner::{PushdownHints, segment_may_match};
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_col_effective_text_tag_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mut span = mk_span(TraceId::new_random(), 1, None);
+        span.input_messages = vec![crate::model::span::ChatMessage::new(
+            "user",
+            "Explain photosynthesis",
+        )];
+        let seg = ColumnarSegment::write(&dir, 8202, 1, 1, std::slice::from_ref(&span)).unwrap();
+        assert!(seg.zonemap.payload_bloom_effective_text);
+        assert!(seg.zonemap.payload_trigram_bloom.is_some());
+
+        // The flag survives a round trip; the same encoding without tag 11, as earlier builds
+        // wrote it, decodes to `false`.
+        let enc = seg.zonemap.encode();
+        assert!(SegmentZoneMap::decode(&enc).unwrap().payload_bloom_effective_text);
+        // Tag 11 sits right before tag 10, the last TLV.
+        let tail = enc.len() - 6;
+        assert_eq!(&enc[tail..], &[PAYLOAD_EFFECTIVE_TEXT_TAG, 1, 1, 10, 1, 1]);
+        let mut without_tag = enc[..tail].to_vec();
+        without_tag.extend_from_slice(&enc[tail + 3..]);
+        let legacy = SegmentZoneMap::decode(&without_tag).unwrap();
+        assert!(!legacy.payload_bloom_effective_text);
+        assert!(legacy.unicode_folded_blooms);
+        assert!(!legacy.may_match_payload_trigrams("gravitation"));
+        assert!(legacy.may_match_input_text_payload_trigrams("gravitation"));
+
+        // Empty core and attribute Blooms, so only the payload Bloom can rule a needle out.
+        let only_payload = |mut zm: SegmentZoneMap| {
+            zm.trigram_bloom = Some(BloomFilter::with_capacity(64, 12));
+            zm.attr_trigram_bloom = Some(BloomFilter::with_capacity(64, 12));
+            zm
+        };
+        let current = only_payload(seg.zonemap.clone());
+        let legacy = only_payload(legacy);
+        let mut miss = PushdownHints::default();
+        miss.any_text_trigram_needles.push("gravitation".into());
+        assert!(!segment_may_match(&current, &miss, true));
+        assert!(segment_may_match(&legacy, &miss, true));
+        let mut upper_miss = PushdownHints::default();
+        upper_miss.upper_any_text_trigram_needles.push("gravitation".into());
+        assert!(!segment_may_match(&current, &upper_miss, true));
+        assert!(segment_may_match(&legacy, &upper_miss, true));
+        let mut hit = PushdownHints::default();
+        hit.any_text_trigram_needles.push("photosynthesis".into());
+        assert!(segment_may_match(&current, &hit, true));
+        assert!(segment_may_match(&legacy, &hit, true));
+        drop(seg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The upper-fold flag covers the text `input_text` reads, including the parts' text
+    /// behind an explicit empty `content`.
+    #[test]
+    fn upper_case_expansion_flag_covers_parts_text_behind_an_empty_content() {
+        let source = crate::codec::json::parse(
+            r#"{"role":"user","content":"","parts":[{"type":"text","content":"Straße"}]}"#,
+        )
+        .unwrap();
+        let mut span = mk_span(TraceId::new_random(), 1, None);
+        span.input_messages = vec![crate::model::span::ChatMessage::from_json(&source).unwrap()];
+        assert_eq!(span.input_messages[0].content, "");
+        assert!(span_has_upper_case_expansion(&span));
+        span.input_messages = vec![crate::model::span::ChatMessage::new("user", "Strasse")];
+        assert!(!span_has_upper_case_expansion(&span));
+    }
+
+    #[test]
+    fn legacy_rows_only_segment_isolated_to_proof_trace_lookup() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_col_legacy_rows_proof_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let tid = TraceId::new_random();
+        let sp = mk_span(tid, 1, Some(JsonValue::String("legacy_proj".into())));
+        let base_seg =
+            ColumnarSegment::write(&dir, 8203, 1, 1, std::slice::from_ref(&sp)).unwrap();
+
+        let mut rows_raw = Vec::new();
+        varint::encode_u64(1, &mut rows_raw);
+        let sp_enc = sp.encode_bin();
+        varint::encode_u64(sp_enc.len() as u64, &mut rows_raw);
+        rows_raw.extend_from_slice(&sp_enc);
+
+        let sections: Vec<(String, Vec<u8>)> = vec![
+            ("zonemap".into(), lz4::compress(&base_seg.zonemap.encode())),
+            ("rows".into(), lz4::compress(&rows_raw)),
+        ];
+        let mut file_buf = Vec::new();
+        file_buf.extend_from_slice(SEG_MAGIC);
+        file_buf.extend_from_slice(&SEG_VERSION.to_le_bytes());
+        let mut section_offsets = BTreeMap::new();
+        let mut section_crcs = BTreeMap::new();
+        for (name, bytes) in sections {
+            let sec_crc = crc32c(&bytes);
+            let offset = file_buf.len() as u64;
+            let len = bytes.len() as u32;
+            file_buf.extend_from_slice(&bytes);
+            section_offsets.insert(name.clone(), (offset, len));
+            section_crcs.insert(name, sec_crc);
+        }
+        let raw_scrc = encode_section_crcs(&section_crcs);
+        let sc_off = file_buf.len() as u64;
+        let sc_len = raw_scrc.len() as u32;
+        file_buf.extend_from_slice(&raw_scrc);
+        section_offsets.insert("section_crcs".into(), (sc_off, sc_len));
+
+        let footer_offset = file_buf.len() as u64;
+        varint::encode_u64(section_offsets.len() as u64, &mut file_buf);
+        for (name, (off, len)) in &section_offsets {
+            varint::encode_u64(name.len() as u64, &mut file_buf);
+            file_buf.extend_from_slice(name.as_bytes());
+            file_buf.extend_from_slice(&off.to_le_bytes());
+            file_buf.extend_from_slice(&len.to_le_bytes());
+        }
+        let footer_len = (file_buf.len() as u64 - footer_offset) as u32;
+        file_buf.extend_from_slice(&footer_offset.to_le_bytes());
+        file_buf.extend_from_slice(&footer_len.to_le_bytes());
+        let crc = crc32c(&file_buf);
+        file_buf.extend_from_slice(&crc.to_le_bytes());
+        file_buf.extend_from_slice(SEG_MAGIC);
+
+        let legacy_path = dir.join("seg_00008204.tseg");
+        fs::write(&legacy_path, &file_buf).unwrap();
+        let legacy = ColumnarSegment::open(&legacy_path).unwrap();
+
+        assert!(
+            legacy.read_trace_spans(&tid).unwrap().is_empty(),
+            "shared read_trace_spans must preserve existing behavior on legacy rows-only segments"
+        );
+        let proof_spans = legacy.read_trace_spans_for_proof(&tid).unwrap();
+        assert_eq!(proof_spans.len(), 1);
+        assert_eq!(proof_spans[0].trace_id, tid);
+        assert_eq!(proof_spans[0].span_id, sp.span_id);
+        assert!(
+            legacy
+                .read_trace_spans_for_proof(&TraceId::new_random())
+                .unwrap()
+                .is_empty()
+        );
+        drop(legacy);
+        drop(base_seg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_tseg_zonemap_without_optional_tlvs_fails_open_while_new_prunes() {
+        use crate::codec::json::JsonValue;
+        use crate::query::planner::{PushdownHints, segment_may_match};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_col_legacy_zm_fallback_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut span = mk_span(TraceId::new_random(), 1, None);
+        span.model = "gpt-4o".into();
+        span.name = "alpha_step".into();
+        span.output_text = "payload_signal_present".into();
+        span.cost_usd = 0.25;
+        span.attributes
+            .insert("project_id".into(), JsonValue::String("proj_alpha".into()));
+        span.attributes
+            .insert("env".into(), JsonValue::String("prod_us".into()));
+
+        let seg = ColumnarSegment::write(&dir, 8203, 1, 1, std::slice::from_ref(&span)).unwrap();
+        let modern = seg.zonemap.clone();
+
+        // Modern segment carries exact optional metadata and prunes non-matching predicates accurately.
+        assert!(modern.exact_projects.is_some());
+        assert!(modern.unicode_folded_blooms);
+        assert!(modern.payload_bloom_effective_text);
+        assert!(!modern.has_upper_case_expansion);
+        assert!(modern.may_match_project("proj_alpha"));
+        assert!(!modern.may_match_project("proj_other"));
+        assert!(modern.may_match_attr_value("env", "prod_us"));
+        assert!(!modern.may_match_attr_value("env", "staging_eu"));
+
+        let miss_hints = PushdownHints {
+            project_id: Some("proj_other".into()),
+            ..Default::default()
+        };
+        assert!(!segment_may_match(&modern, &miss_hints, true));
+
+        let mut miss_attr = PushdownHints::default();
+        miss_attr
+            .attr_eq_filters
+            .push(("env".into(), "staging_eu".into()));
+        assert!(!segment_may_match(&modern, &miss_attr, true));
+
+        let mut miss_core_tri = PushdownHints::default();
+        miss_core_tri
+            .core_trigram_needles
+            .push("unmatched_core_token".into());
+        assert!(!segment_may_match(&modern, &miss_core_tri, true));
+
+        let mut miss_upper_tri = PushdownHints::default();
+        miss_upper_tri
+            .upper_core_trigram_needles
+            .push("unmatched_upper_token".into());
+        assert!(!segment_may_match(&modern, &miss_upper_tri, true));
+
+        // Strip all optional TLV tags (tags 1..=11) to simulate a legacy pre-TLV zonemap.
+        let mut legacy_no_tlvs = modern.clone();
+        legacy_no_tlvs.project_bloom = None;
+        legacy_no_tlvs.exact_projects = None;
+        legacy_no_tlvs.trigram_bloom = None;
+        legacy_no_tlvs.attr_val_bloom = None;
+        legacy_no_tlvs.attr_trigram_bloom = None;
+        legacy_no_tlvs.unindexed_attr_val_keys.clear();
+        legacy_no_tlvs.payload_trigram_bloom = None;
+        let full_enc = legacy_no_tlvs.encode();
+        // Keep only the fixed header up to the trailing tag 9 / tag 12 / tag 11 / tag 10 bytes.
+        // Tag 9 is `[9, 2, flag, 1]` (4B), tag 12 (`MAY_HAVE_DUP_SPAN_IDS_TAG`) is 3B,
+        // tag 11 (`PAYLOAD_EFFECTIVE_TEXT_TAG`) is 3B, tag 10 is `[10, 1, flag]` (3B).
+        let fixed_end = full_enc.len() - 13;
+        assert_eq!(full_enc[fixed_end], 9);
+        assert_eq!(full_enc[fixed_end + 4], MAY_HAVE_DUP_SPAN_IDS_TAG);
+        assert_eq!(full_enc[fixed_end + 7], PAYLOAD_EFFECTIVE_TEXT_TAG);
+        assert_eq!(full_enc[fixed_end + 10], 10);
+        let decoded_legacy = SegmentZoneMap::decode(&full_enc[..fixed_end]).unwrap();
+
+        // Decoded legacy zonemap must fail open on every absent optional metadata field.
+        assert!(decoded_legacy.project_bloom.is_none());
+        assert!(decoded_legacy.exact_projects.is_none());
+        assert!(decoded_legacy.trigram_bloom.is_none());
+        assert!(decoded_legacy.attr_val_bloom.is_none());
+        assert!(decoded_legacy.attr_trigram_bloom.is_none());
+        assert!(decoded_legacy.payload_trigram_bloom.is_none());
+        assert!(decoded_legacy.has_upper_case_expansion);
+        assert!(!decoded_legacy.unicode_folded_blooms);
+        assert!(!decoded_legacy.payload_bloom_effective_text);
+
+        assert!(decoded_legacy.may_match_project("proj_other"));
+        assert!(decoded_legacy.may_match_attr_value("env", "staging_eu"));
+        assert!(decoded_legacy.may_match_core_trigrams("unmatched_core_token"));
+        assert!(decoded_legacy.may_match_attr_trigrams("unmatched_attr_token"));
+        assert!(decoded_legacy.may_match_payload_trigrams("unmatched_payload_token"));
+        assert!(decoded_legacy.may_match_input_text_payload_trigrams("unmatched_payload_token"));
+        assert!(segment_may_match(&decoded_legacy, &miss_hints, true));
+        assert!(segment_may_match(&decoded_legacy, &miss_attr, true));
+        assert!(segment_may_match(&decoded_legacy, &miss_core_tri, true));
+        assert!(segment_may_match(&decoded_legacy, &miss_upper_tri, true));
+
+        // Legacy segments with inverted/uninitialized numeric bounds also fail open rather than pruning.
+        let mut inverted = decoded_legacy.clone();
+        inverted.min_start_ns = 5_000;
+        inverted.max_start_ns = 1_000;
+        inverted.min_duration_ns = 5_000;
+        inverted.max_duration_ns = 1_000;
+        inverted.min_cost_usd = 10.0;
+        inverted.max_cost_usd = 1.0;
+        assert!(inverted.may_match_time_range(Some(2_000), Some(3_000)));
+        let range_hints = PushdownHints {
+            min_start_ns: Some(2_000),
+            max_start_ns: Some(3_000),
+            min_duration_ns: Some(2_000),
+            max_duration_ns: Some(3_000),
+            min_cost_usd: Some(2.0),
+            max_cost_usd: Some(3.0),
+            ..Default::default()
+        };
+        assert!(segment_may_match(&inverted, &range_hints, true));
+
+        drop(seg);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

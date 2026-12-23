@@ -51,10 +51,9 @@ fn wait_until(timeout: Duration, desc: &str, mut cond: impl FnMut() -> bool) {
     panic!("timed out after {timeout:?} waiting for: {desc}");
 }
 
+/// True when `TDB_STRICT_SKIPS` or `TDB_REQUIRE_LIVE_PG` is set (tests/support/require.rs).
 fn require_live_pg() -> bool {
-    std::env::var("TDB_REQUIRE_LIVE_PG")
-        .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
-        .unwrap_or(false)
+    crate::require::strict_var(crate::require::Capability::LivePg).is_some()
 }
 
 fn find_pg_bin(name: &str) -> Option<PathBuf> {
@@ -242,7 +241,7 @@ fn run_rename_scenario(with_restart: bool) {
     let label = if with_restart { "restart" } else { "hot_cache" };
     let dir = temp_dir(label);
     let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
-        if std::env::var("TDB_REQUIRE_LIVE_PG").as_deref() == Ok("1") {
+        if require_live_pg() {
             panic!("TDB_REQUIRE_LIVE_PG=1 is set but local postgres/initdb binaries are unavailable");
         }
         eprintln!("SKIPPING tra94 ({label}): local postgres unavailable");
@@ -594,7 +593,7 @@ fn test_tra94_live_pg_rename_with_pending_batch_and_same_tx_dml() {
 fn test_live_pg_rename_buffered_batch_race_and_legacy_checkpoint_upgrade() {
     let dir = temp_dir("rename_race_and_upgrade");
     let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
-        if std::env::var("TDB_REQUIRE_LIVE_PG").as_deref() == Ok("1") {
+        if require_live_pg() {
             panic!("TDB_REQUIRE_LIVE_PG=1 is set but local postgres/initdb binaries are unavailable");
         }
         eprintln!("SKIPPING rename_race_and_upgrade: local postgres unavailable");

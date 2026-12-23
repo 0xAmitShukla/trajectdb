@@ -113,9 +113,19 @@ fn every_live_pg_skip_panics_when_the_ci_gate_is_set() {
     );
 }
 
+/// The reusable workflow that holds the full-suite step. ci.yml, release.yml and
+/// publish-private.yml all call it, so the checks below cover tag and publish runs too.
+const GATE_WORKFLOW: &str = ".github/workflows/rust-gate.yml";
+const GATE_CALL: &str = "uses: ./.github/workflows/rust-gate.yml";
+
+fn read_repo_file(rel: &str) -> String {
+    let path = repo_root().join(rel);
+    fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+}
+
 #[test]
 fn ci_full_suite_step_sets_live_pg_gate_and_installs_postgres_server() {
-    let ci_path = repo_root().join(".github/workflows/ci.yml");
+    let ci_path = repo_root().join(GATE_WORKFLOW);
     let ci = fs::read_to_string(&ci_path)
         .unwrap_or_else(|e| panic!("read {}: {e}", ci_path.display()));
     let lines: Vec<&str> = ci.lines().collect();
@@ -126,7 +136,7 @@ fn ci_full_suite_step_sets_live_pg_gate_and_installs_postgres_server() {
             t.starts_with("run: cargo nextest run")
                 || (t.starts_with("run: cargo test") && t.contains("--all-targets"))
         })
-        .expect("ci.yml must run the full Rust test suite");
+        .expect("rust-gate.yml must run the full Rust test suite");
     let step_start = lines[..run_idx]
         .iter()
         .rposition(|l| l.trim_start().starts_with("- "))
@@ -134,12 +144,405 @@ fn ci_full_suite_step_sets_live_pg_gate_and_installs_postgres_server() {
     let wanted = format!("{GATE_VAR}: \"1\"");
     assert!(
         lines[step_start..run_idx].iter().any(|l| l.trim() == wanted),
-        "the ci.yml step running `{}` must set `{wanted}` in its env so live-PG tests fail \
+        "the rust-gate.yml step running `{}` must set `{wanted}` in its env so live-PG tests fail \
          instead of skipping",
         lines[run_idx].trim()
     );
     assert!(
         ci.contains("postgresql-17") && ci.contains("PG_BIN_DIR="),
-        "ci.yml must install a PostgreSQL server and export PG_BIN_DIR for the live-PG tests"
+        "rust-gate.yml must install a PostgreSQL server and export PG_BIN_DIR for the live-PG tests"
     );
+}
+
+/// Every workflow that gates a merge, a tag or a publish runs the same reusable Rust gate, so a
+/// release cannot run a weaker test environment than a pull request.
+#[test]
+fn ci_release_and_publish_workflows_all_call_the_rust_gate() {
+    let gate = read_repo_file(GATE_WORKFLOW);
+    let trigger = gate
+        .lines()
+        .skip_while(|l| l.trim_end() != "on:")
+        .nth(1)
+        .unwrap_or_default();
+    assert_eq!(
+        trigger.trim(),
+        "workflow_call:",
+        "rust-gate.yml must be a reusable workflow triggered only by workflow_call"
+    );
+    assert!(
+        !gate.lines().any(|l| l.starts_with("concurrency:")),
+        "rust-gate.yml must not set its own concurrency group; the caller's group applies"
+    );
+    assert!(
+        gate.lines().any(|l| l.trim_start().starts_with("timeout-minutes:")),
+        "rust-gate.yml must bound its job with timeout-minutes"
+    );
+    for step in [
+        "run: cargo clippy --locked --all-targets -- -D warnings",
+        "run: cargo test --locked --doc",
+        "run: cargo build --locked --release",
+        "sudo fallocate -l 8G /mnt/tdb-swapfile",
+        "CARGO_BUILD_JOBS: \"2\"",
+    ] {
+        assert!(
+            gate.lines().any(|l| l.trim() == step),
+            "rust-gate.yml must keep `{step}`"
+        );
+    }
+
+    for caller in [
+        ".github/workflows/ci.yml",
+        ".github/workflows/release.yml",
+        ".github/workflows/publish-private.yml",
+    ] {
+        let text = read_repo_file(caller);
+        assert!(
+            text.lines().any(|l| l.trim() == GATE_CALL),
+            "{caller} must run the Rust gate with `{GATE_CALL}`"
+        );
+        assert!(
+            !text
+                .lines()
+                .any(|l| l.trim_start().starts_with("run: cargo nextest run")
+                    || (l.trim_start().starts_with("run: cargo test") && l.contains("--all-targets"))),
+            "{caller} must not keep its own copy of the full-suite step; call rust-gate.yml"
+        );
+    }
+
+    // The release jobs that publish artifacts wait for the gate.
+    let release = read_repo_file(".github/workflows/release.yml");
+    for job in ["build-binaries", "build-edge-wasm"] {
+        let header = format!("  {job}:");
+        let needs = release
+            .lines()
+            .skip_while(|l| l.trim_end() != header)
+            .find(|l| l.trim_start().starts_with("needs:"))
+            .unwrap_or_else(|| panic!("release.yml job {job} must list needs"));
+        assert!(
+            needs.contains("ci-gate") && needs.contains("edge-feature-tests"),
+            "release.yml job {job} must need both ci-gate and edge-feature-tests: {}",
+            needs.trim()
+        );
+    }
+
+    // CI runs the same edge-feature library tests as release.yml, and its required check waits
+    // for them, so a tag cannot fail on a test that pull requests never ran.
+    const EDGE_TESTS: &str = "run: cargo test --locked --lib --no-default-features --features edge";
+    assert!(
+        release.lines().any(|l| l.trim() == EDGE_TESTS),
+        "release.yml edge-feature-tests must run `{EDGE_TESTS}`"
+    );
+    let ci = read_repo_file(".github/workflows/ci.yml");
+    let is_job_header =
+        |l: &str| l.starts_with("  ") && !l.starts_with("   ") && l.trim_end().ends_with(':');
+    let edge_job: Vec<&str> = ci
+        .lines()
+        .skip_while(|l| l.trim_end() != "  edge-feature-tests:")
+        .skip(1)
+        .take_while(|&l| !is_job_header(l))
+        .collect();
+    assert!(
+        edge_job.iter().any(|l| l.trim() == EDGE_TESTS),
+        "ci.yml must have an edge-feature-tests job that runs `{EDGE_TESTS}`"
+    );
+    let required = ci
+        .lines()
+        .skip_while(|l| l.trim_end() != "  ci-required:")
+        .find(|l| l.trim_start().starts_with("needs:"))
+        .expect("ci.yml ci-required must list needs");
+    assert!(
+        required.contains("edge-feature-tests"),
+        "ci.yml ci-required must need edge-feature-tests: {}",
+        required.trim()
+    );
+
+    let publish = read_repo_file(".github/workflows/publish-private.yml");
+    for job in ["publish-private-python", "publish-private-npm"] {
+        let header = format!("  {job}:");
+        let needs = publish
+            .lines()
+            .skip_while(|l| l.trim_end() != header)
+            .find(|l| l.trim_start().starts_with("needs:"))
+            .unwrap_or_else(|| panic!("publish-private.yml job {job} must list needs"));
+        assert!(
+            needs.contains("ci-gate"),
+            "publish-private.yml job {job} must need ci-gate: {}",
+            needs.trim()
+        );
+    }
+}
+
+/// The full-suite step turns every remaining skip into a failure, keeps pyarrow on the pinned
+/// venv, and the JUnit scan runs on its report.
+#[test]
+fn rust_gate_sets_strict_skip_switches_and_scans_the_junit_report() {
+    let gate = read_repo_file(GATE_WORKFLOW);
+    let lines: Vec<&str> = gate.lines().collect();
+    let run_idx = lines
+        .iter()
+        .position(|l| l.trim_start().starts_with("run: cargo nextest run"))
+        .expect("rust-gate.yml must run the full Rust test suite with cargo nextest");
+    assert!(
+        lines[run_idx].contains("--profile ci"),
+        "the full-suite step must use the nextest ci profile, which writes the JUnit report: {}",
+        lines[run_idx].trim()
+    );
+    let step_start = lines[..run_idx]
+        .iter()
+        .rposition(|l| l.trim_start().starts_with("- "))
+        .expect("the full-suite run line must belong to a workflow step");
+    let env = &lines[step_start..run_idx];
+    for wanted in [
+        "TDB_STRICT_SKIPS: \"1\"",
+        "TRA23_REQUIRE_PYARROW: \"1\"",
+        "TDB_REQUIRE_DUCKDB: \"1\"",
+    ] {
+        assert!(
+            env.iter().any(|l| l.trim() == wanted),
+            "the full-suite step must set `{wanted}`"
+        );
+    }
+    assert!(
+        env.iter().any(|l| {
+            let t = l.trim();
+            t.starts_with("TRA23_PYTHON:") && t.ends_with("/tdb-test-venv/bin/python3")
+        }),
+        "the full-suite step must point TRA23_PYTHON at the pinned venv's python3"
+    );
+    // The documentation test runs the TypeScript and Go interface examples, and under
+    // TDB_STRICT_SKIPS fails without Node.js 22.6+ and Go, so both are set up before the suite.
+    for (action, version) in [
+        ("uses: actions/setup-node@", "node-version: \"22\""),
+        ("uses: actions/setup-go@", "go-version: \"1.24\""),
+    ] {
+        let idx = lines
+            .iter()
+            .position(|l| l.trim_start().trim_start_matches("- ").starts_with(action))
+            .unwrap_or_else(|| panic!("rust-gate.yml must run `{action}` before the full suite"));
+        assert!(
+            idx < step_start,
+            "rust-gate.yml must run `{action}` before the full suite"
+        );
+        assert!(
+            lines[idx + 1..step_start.min(idx + 4)]
+                .iter()
+                .any(|l| l.trim() == version),
+            "rust-gate.yml `{action}` must set `{version}`"
+        );
+    }
+    let scan_idx = lines
+        .iter()
+        .position(|l| {
+            l.contains("scripts/ci/check_no_silent_skips.py")
+                && l.contains("target/nextest/ci/junit.xml")
+        })
+        .expect("rust-gate.yml must run scripts/ci/check_no_silent_skips.py on the JUnit report");
+    assert!(scan_idx > run_idx, "the JUnit scan must run after the full suite");
+
+    let nextest = read_repo_file(".config/nextest.toml");
+    assert!(
+        nextest.contains("[profile.ci.junit]")
+            && nextest.contains("path = \"junit.xml\"")
+            && nextest.contains("store-success-output = true"),
+        ".config/nextest.toml must give the ci profile a JUnit report that keeps the output of \
+         passing tests"
+    );
+
+    let req = read_repo_file("tests/python/requirements-ci.txt");
+    assert!(
+        req.lines().any(|l| l.trim().starts_with("pyarrow==")),
+        "tests/python/requirements-ci.txt must pin pyarrow for the Flight SQL transaction test"
+    );
+}
+
+/// The real-DuckDB parity tests in `examples/clickbench_100m.rs` return early when `python3`
+/// cannot import duckdb, unless `TDB_REQUIRE_DUCKDB=1` is set. CI must install the pinned DuckDB
+/// into a venv that goes first on PATH before the full suite, and set the variable on that step.
+#[test]
+fn ci_full_suite_step_requires_real_duckdb_from_the_pinned_venv() {
+    let root = repo_root();
+    let ci_path = root.join(GATE_WORKFLOW);
+    let ci = fs::read_to_string(&ci_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", ci_path.display()));
+    let lines: Vec<&str> = ci.lines().collect();
+    let run_idx = lines
+        .iter()
+        .position(|l| l.trim_start().starts_with("run: cargo nextest run"))
+        .expect("rust-gate.yml must run the full Rust test suite with cargo nextest");
+    let step_start = lines[..run_idx]
+        .iter()
+        .rposition(|l| l.trim_start().starts_with("- "))
+        .expect("the full-suite run line must belong to a workflow step");
+    let wanted = "TDB_REQUIRE_DUCKDB: \"1\"";
+    assert!(
+        lines[step_start..run_idx].iter().any(|l| l.trim() == wanted),
+        "the rust-gate.yml step running `{}` must set `{wanted}` so the real-DuckDB tests fail \
+         instead of returning early",
+        lines[run_idx].trim()
+    );
+
+    let install_idx = lines
+        .iter()
+        .position(|l| l.contains("pip install") && l.contains("-r tests/python/requirements-ci.txt"))
+        .expect("rust-gate.yml must pip-install tests/python/requirements-ci.txt");
+    assert!(
+        lines[install_idx].contains("tdb-test-venv/bin/python"),
+        "install tests/python/requirements-ci.txt with the venv's python, never the runner's \
+         system Python: {}",
+        lines[install_idx].trim()
+    );
+    let path_idx = lines
+        .iter()
+        .position(|l| l.contains("tdb-test-venv/bin") && l.contains("GITHUB_PATH"))
+        .expect("rust-gate.yml must put the test venv's bin directory on PATH");
+    assert!(
+        install_idx < step_start && path_idx < step_start,
+        "the pinned venv must be installed and put on PATH before the full-suite step"
+    );
+
+    let req_path = root.join("tests/python/requirements-ci.txt");
+    let req = fs::read_to_string(&req_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", req_path.display()));
+    let pins: Vec<&str> = req
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("--"))
+        .collect();
+    assert!(
+        pins.iter().any(|l| l.split_whitespace().next() == Some("duckdb==2.0.1")),
+        "tests/python/requirements-ci.txt must pin duckdb==2.0.1, the version the committed \
+         benchmark artifacts record"
+    );
+    let unpinned: Vec<&&str> = pins.iter().filter(|l| !l.contains("==")).collect();
+    assert!(
+        unpinned.is_empty(),
+        "tests/python/requirements-ci.txt must pin exact versions: {unpinned:?}"
+    );
+
+    // Hash-pinned install: pip must refuse any file whose sha256 the requirements file does not
+    // list, and must never fall back to building from source.
+    for flag in ["--require-hashes", "--only-binary=:all:"] {
+        assert!(
+            lines[install_idx].contains(flag),
+            "install tests/python/requirements-ci.txt with {flag}: {}",
+            lines[install_idx].trim()
+        );
+    }
+
+    // Join backslash continuations so each pin and its --hash options form one entry.
+    let mut entries: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for line in req.lines() {
+        let t = line.trim();
+        if current.is_empty() && (t.is_empty() || t.starts_with('#')) {
+            continue;
+        }
+        let (body, continues) = match t.strip_suffix('\\') {
+            Some(body) => (body.trim_end(), true),
+            None => (t, false),
+        };
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(body);
+        if !continues {
+            entries.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        entries.push(current);
+    }
+    let requirements: Vec<&String> = entries.iter().filter(|e| !e.starts_with("--")).collect();
+    assert!(
+        requirements.len() >= 3,
+        "tests/python/requirements-ci.txt must pin duckdb, pyarrow and PyYAML: {requirements:?}"
+    );
+    for entry in &requirements {
+        let names: Vec<&str> = entry
+            .split_whitespace()
+            .filter(|tok| !tok.starts_with("--"))
+            .collect();
+        assert_eq!(
+            names.len(),
+            1,
+            "each entry in tests/python/requirements-ci.txt must be one `name==version` pin \
+             followed by its --hash options: {entry}"
+        );
+        let hashes: Vec<&str> = entry
+            .split_whitespace()
+            .filter_map(|tok| tok.strip_prefix("--hash=sha256:"))
+            .collect();
+        assert!(
+            !hashes.is_empty(),
+            "every pin in tests/python/requirements-ci.txt needs a `--hash=sha256:` entry: {entry}"
+        );
+        for hash in hashes {
+            assert!(
+                hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "malformed sha256 `{hash}` in tests/python/requirements-ci.txt: {entry}"
+            );
+        }
+    }
+}
+
+/// The Flight SQL snapshot client runs on the hash-pinned venv: protobuf is pinned next to
+/// pyarrow, the full-suite step points `TRAJECTDB_TEST_PYTHON` at the venv's python3, the test
+/// prefers that interpreter over uv, and no gate step resolves protobuf through an unpinned uv
+/// environment.
+#[test]
+fn flight_snapshot_client_uses_the_pinned_venv_for_pyarrow_and_protobuf() {
+    let req = read_repo_file("tests/python/requirements-ci.txt");
+    let pinned: Vec<&str> = req
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("--"))
+        .filter_map(|l| l.split_whitespace().next())
+        .filter_map(|pin| pin.split_once("==").map(|(name, _)| name))
+        .collect();
+    for name in ["duckdb", "protobuf", "pyarrow", "PyYAML"] {
+        assert!(
+            pinned.contains(&name),
+            "tests/python/requirements-ci.txt must pin {name}: {pinned:?}"
+        );
+    }
+
+    let gate = read_repo_file(GATE_WORKFLOW);
+    let lines: Vec<&str> = gate.lines().collect();
+    let run_idx = lines
+        .iter()
+        .position(|l| l.trim_start().starts_with("run: cargo nextest run"))
+        .expect("rust-gate.yml must run the full Rust test suite with cargo nextest");
+    let step_start = lines[..run_idx]
+        .iter()
+        .rposition(|l| l.trim_start().starts_with("- "))
+        .expect("the full-suite run line must belong to a workflow step");
+    assert!(
+        lines[step_start..run_idx].iter().any(|l| {
+            let t = l.trim();
+            t.starts_with("TRAJECTDB_TEST_PYTHON:") && t.ends_with("/tdb-test-venv/bin/python3")
+        }),
+        "the full-suite step must point TRAJECTDB_TEST_PYTHON at the pinned venv's python3"
+    );
+    let unpinned_uv: Vec<&str> = lines
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| l.contains("uv run") && l.contains("--with protobuf"))
+        .collect();
+    assert!(
+        unpinned_uv.is_empty(),
+        "rust-gate.yml must take protobuf from the pinned venv, not an unpinned uv environment: \
+         {unpinned_uv:?}"
+    );
+
+    let source = read_repo_file("tests/e2e_tra269_flight_snapshots.rs");
+    let env_read = source
+        .find("env::var(\"TRAJECTDB_TEST_PYTHON\")")
+        .expect("tests/e2e_tra269_flight_snapshots.rs must read TRAJECTDB_TEST_PYTHON");
+    if let Some(uv_probe) = source.find("Command::new(\"uv\")") {
+        assert!(
+            env_read < uv_probe,
+            "tests/e2e_tra269_flight_snapshots.rs must use TRAJECTDB_TEST_PYTHON before its uv \
+             fallback"
+        );
+    }
 }

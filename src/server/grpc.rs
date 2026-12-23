@@ -1,7 +1,7 @@
 //! Native Zero-Dependency HTTP/2 (RFC 7540) + HPACK (RFC 7541) + gRPC Server (`:4317`).
 //!
 //! Speaks standard wire-level **gRPC over HTTP/2 (`h2c` prior knowledge & TLS 1.3 ALPN `h2`)**
-//! with ZERO `tokio`/`tonic`/`hyper` transitive bloat and ZERO CVEs:
+//! with ZERO `tokio`/`tonic`/`hyper` transitive bloat:
 //! 1. **OTLP/gRPC (`:4317`)** — `/opentelemetry.proto.collector.trace.v1.TraceService/Export`
 //!    Direct binary Protobuf `ExportTraceServiceRequest` ingestion into TrajectDB's Group Commit WAL!
 //! 2. **Apache Arrow Flight & Flight SQL gRPC** — `/arrow.flight.protocol.FlightService/{GetFlightInfo,DoGet,GetSchema,ListFlights,Handshake}`
@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use flate2::read::GzDecoder;
 
 use arrow_array::builder::{
-    BinaryBuilder, BooleanBuilder, Float64Builder, Int32Builder, Int64Builder, ListBuilder,
+    BinaryBuilder, BooleanBuilder, Int32Builder, Int64Builder, ListBuilder,
     StringBuilder, UInt32Builder,
 };
 use arrow_array::{
@@ -251,7 +251,9 @@ pub fn spawn_grpc_server(db: TrajectDb, cfg: GrpcServerConfig) -> Result<GrpcSer
 
     let (tx, rx) = mpsc::sync_channel::<GrpcWorkItem>(num_workers * 8);
     let rx = Arc::new(Mutex::new(rx));
-    let (ov_tx, ov_rx) = mpsc::sync_channel::<(OverflowTransport, bool)>(64);
+    // A refused connection keeps its descriptor budget share until the overflow pool closes it.
+    let (ov_tx, ov_rx) =
+        mpsc::sync_channel::<(OverflowTransport, bool, Option<super::ConnPermit>)>(64);
     let ov_rx = Arc::new(Mutex::new(ov_rx));
     let mut worker_joins = Vec::with_capacity(num_workers + 2);
 
@@ -270,39 +272,49 @@ pub fn spawn_grpc_server(db: TrajectDb, cfg: GrpcServerConfig) -> Result<GrpcSer
         let state_w = flight_state.clone();
         let j = thread::Builder::new()
             .name(format!("trajectdb-grpc-w{wi}"))
-            .spawn(move || loop {
-                let item = {
-                    let Ok(lock) = rx_w.lock() else {
-                        break;
+            .spawn(move || {
+                // Flight SQL queries wait on this shared worker, so the governor keeps at least
+                // half of this pool free of query waits.
+                super::set_thread_wait_class(super::WaitClass::BoundedPool {
+                    pool: super::WorkerPool::Grpc,
+                    size: num_workers,
+                });
+                loop {
+                    let item = {
+                        let Ok(lock) = rx_w.lock() else {
+                            break;
+                        };
+                        match lock.recv() {
+                            Ok(item) => item,
+                            Err(_) => break,
+                        }
                     };
-                    match lock.recv() {
-                        Ok(item) => item,
-                        Err(_) => break,
-                    }
-                };
-                let db_c = db_w.clone();
-                let sd_c = sd_w.clone();
-                let dr_c = dr_w.clone();
-                let reqs_c = reqs_w.clone();
-                let state_c = state_w.clone();
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                    let GrpcWorkItem::Prefetched(handoff) = item;
-                    let transport = handoff.transport;
-                    let _ = transport.set_read_timeout(Some(Duration::from_secs(30)));
-                    let _ = transport.set_write_timeout(Some(Duration::from_secs(30)));
-                    handle_h2_connection(
-                        transport,
-                        &db_c,
-                        &sd_c,
-                        &dr_c,
-                        &reqs_c,
-                        &state_c,
-                        idle_timeout,
-                        pre_auth_timeout,
-                        Some(handoff.meta),
-                        handoff.pa_guard,
-                    );
-                }));
+                    let db_c = db_w.clone();
+                    let sd_c = sd_w.clone();
+                    let dr_c = dr_w.clone();
+                    let reqs_c = reqs_w.clone();
+                    let state_c = state_w.clone();
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                        let GrpcWorkItem::Prefetched(handoff) = item;
+                        let transport = handoff.transport;
+                        // Held until the connection below has ended and its socket is closed.
+                        let _fd_permit = handoff.fd_permit;
+                        let _ = transport.set_read_timeout(Some(Duration::from_secs(30)));
+                        let _ = transport.set_write_timeout(Some(Duration::from_secs(30)));
+                        handle_h2_connection(
+                            transport,
+                            &db_c,
+                            &sd_c,
+                            &dr_c,
+                            &reqs_c,
+                            &state_c,
+                            idle_timeout,
+                            pre_auth_timeout,
+                            Some(handoff.meta),
+                            handoff.pa_guard,
+                        );
+                    }));
+                }
             })?;
         worker_joins.push(j);
     }
@@ -312,6 +324,8 @@ pub fn spawn_grpc_server(db: TrajectDb, cfg: GrpcServerConfig) -> Result<GrpcSer
     for oi in 0..2 {
         let orx = ov_rx.clone();
         let tls_o = grpc_tls.clone();
+        let dr_o = draining.clone();
+        let sd_o = shutdown.clone();
         let j = thread::Builder::new()
             .name(format!("trajectdb-grpc-ov{oi}"))
             .spawn(move || loop {
@@ -324,8 +338,15 @@ pub fn spawn_grpc_server(db: TrajectDb, cfg: GrpcServerConfig) -> Result<GrpcSer
                         Err(_) => break,
                     }
                 };
-                let (transport, preface_already_done) = item;
-                reject_grpc_overflow_stream(transport, tls_o.as_ref(), preface_already_done);
+                // `reject_grpc_overflow_stream` closes the socket; the permit drops after it.
+                let (transport, preface_already_done, _fd_permit) = item;
+                reject_grpc_overflow_stream(
+                    transport,
+                    tls_o.as_ref(),
+                    preface_already_done,
+                    dr_o.load(Ordering::SeqCst),
+                    &sd_o,
+                );
             })?;
         worker_joins.push(j);
     }
@@ -353,28 +374,49 @@ pub fn spawn_grpc_server(db: TrajectDb, cfg: GrpcServerConfig) -> Result<GrpcSer
                     }
                 }
             };
+            // Whether the last accept attempt found the descriptor budget used up.
+            let mut fd_paused = false;
             while !sd_a.load(Ordering::SeqCst) {
                 let mut made_progress = false;
                 let mut accepted_this_pass = 0usize;
                 while accepted_this_pass < MAX_ACCEPTS_PER_PASS {
+                    // Take the next connection's share of the process descriptor budget before
+                    // accepting it. With the budget used up, leave new clients in the kernel
+                    // backlog and keep driving the connections already accepted.
+                    let Some(fd_admission) = super::fd_admission_now() else {
+                        if !fd_paused {
+                            fd_paused = true;
+                            super::global_fd_budget().note_accept_paused();
+                        }
+                        break;
+                    };
+                    fd_paused = false;
                     match listener.accept() {
                         Ok((stream, peer_addr)) => {
                             made_progress = true;
                             accepted_this_pass += 1;
+                            let (fd_permit, over_fd_budget) = match fd_admission {
+                                super::FdAdmission::Serve(permit) => (permit, false),
+                                super::FdAdmission::Refuse(permit) => (permit, true),
+                            };
                             let peer_ip = peer_addr.ip();
                             let peer_conns = peer_counts.get(&peer_ip).copied().unwrap_or(0);
-                            // Refuse (GOAWAY via the overflow pool) a non-loopback peer that already
+                            // Refuse (GOAWAY via the overflow pool) a connection over the serving
+                            // share of the descriptor budget, and a non-loopback peer that already
                             // holds 25% of the pre-auth gate. Loopback is exempt because sidecar
                             // proxies and local clients all share 127.0.0.1. A flood from loopback
                             // or from a proxy address shared by many clients still cannot crowd out
                             // other peers: a full gate sheds the heaviest peer's oldest connection
                             // first (see `pick_pre_auth_eviction`).
-                            if dr_a.load(Ordering::SeqCst)
+                            if over_fd_budget
+                                || dr_a.load(Ordering::SeqCst)
                                 || (!peer_ip.is_loopback() && peer_conns >= max_per_peer_remote)
                             {
-                                if let Err(mpsc::TrySendError::Full((t, _))) =
-                                    ov_tx.try_send((OverflowTransport::RawTcp(stream), false))
-                                {
+                                if let Err(mpsc::TrySendError::Full((t, _, _))) = ov_tx.try_send((
+                                    OverflowTransport::RawTcp(stream),
+                                    false,
+                                    Some(fd_permit),
+                                )) {
                                     t.close_now();
                                 }
                                 continue;
@@ -395,8 +437,12 @@ pub fn spawn_grpc_server(db: TrajectDb, cfg: GrpcServerConfig) -> Result<GrpcSer
                                     dec_peer(&mut peer_counts, evicted.peer_ip);
                                     drop(evicted);
                                 } else {
-                                    if let Err(mpsc::TrySendError::Full((t, _))) =
-                                        ov_tx.try_send((OverflowTransport::RawTcp(stream), false))
+                                    if let Err(mpsc::TrySendError::Full((t, _, _))) = ov_tx
+                                        .try_send((
+                                            OverflowTransport::RawTcp(stream),
+                                            false,
+                                            Some(fd_permit),
+                                        ))
                                     {
                                         t.close_now();
                                     }
@@ -419,13 +465,15 @@ pub fn spawn_grpc_server(db: TrajectDb, cfg: GrpcServerConfig) -> Result<GrpcSer
                             };
                             let requires_auth = db_a.requires_auth();
                             *peer_counts.entry(peer_ip).or_insert(0) += 1;
-                            pre_auth.push(PreAuthH2Conn::new(
+                            let mut conn = PreAuthH2Conn::new(
                                 transport,
                                 peer_ip,
                                 idle_timeout,
                                 pre_auth_timeout,
                                 requires_auth,
-                            ));
+                            );
+                            conn.fd_permit = Some(fd_permit);
+                            pre_auth.push(conn);
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                         Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -473,10 +521,11 @@ pub fn spawn_grpc_server(db: TrajectDb, cfg: GrpcServerConfig) -> Result<GrpcSer
                                     if let Some(g) = h.pa_guard {
                                         g.fetch_sub(1, Ordering::AcqRel);
                                     }
-                                    if let Err(mpsc::TrySendError::Full((t, _))) =
+                                    if let Err(mpsc::TrySendError::Full((t, _, _))) =
                                         ov_tx.try_send((
                                             OverflowTransport::Established(h.transport),
                                             true,
+                                            h.fd_permit,
                                         ))
                                     {
                                         t.close_now();
@@ -530,10 +579,11 @@ pub fn spawn_grpc_server(db: TrajectDb, cfg: GrpcServerConfig) -> Result<GrpcSer
                                     if let Some(g) = h.pa_guard {
                                         g.fetch_sub(1, Ordering::AcqRel);
                                     }
-                                    if let Err(mpsc::TrySendError::Full((t, _))) =
+                                    if let Err(mpsc::TrySendError::Full((t, _, _))) =
                                         ov_tx.try_send((
                                             OverflowTransport::Established(h.transport),
                                             true,
+                                            h.fd_permit,
                                         ))
                                     {
                                         t.close_now();
@@ -602,6 +652,8 @@ struct PreAuthHandoff {
     transport: MaybeTlsStream,
     meta: PreAuthHandoffMeta,
     pa_guard: Option<Arc<AtomicUsize>>,
+    /// The connection's share of the process descriptor budget, held until its socket closes.
+    fd_permit: Option<super::ConnPermit>,
 }
 
 enum GrpcWorkItem {
@@ -869,10 +921,182 @@ fn append_h2_goaway(buf: &mut Vec<u8>, last_sid: u32, error_code: u32, debug_dat
     append_h2_frame(buf, FRAME_GOAWAY, 0, 0, &payload);
 }
 
+fn read_exact_before(
+    transport: &mut MaybeTlsStream,
+    dst: &mut [u8],
+    deadline: Instant,
+    shutdown: &AtomicBool,
+) -> bool {
+    let mut filled = 0usize;
+    while filled < dst.len() {
+        if shutdown.load(Ordering::SeqCst) {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let step = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(20))
+            .max(Duration::from_millis(1));
+        if transport.set_read_timeout(Some(step)).is_err() {
+            return false;
+        }
+        match transport.read(&mut dst[filled..]) {
+            Ok(0) => return false,
+            Ok(n) => filled += n,
+            Err(ref e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+fn reject_grpc_draining_stream(
+    transport: &mut MaybeTlsStream,
+    preface_already_done: bool,
+    shutdown: &AtomicBool,
+) {
+    let deadline = Instant::now() + Duration::from_millis(250);
+    if !preface_already_done {
+        // Send initial SETTINGS so standard gRPC clients finish their HTTP/2 handshake and send
+        // stream 1 HEADERS; reply with explicit gRPC `UNAVAILABLE` (14) + `GOAWAY(NO_ERROR)`
+        // rather than `GOAWAY(ENHANCE_YOUR_CALM)` / `server_overloaded`.
+        if write_h2_frame(transport, FRAME_SETTINGS, 0, 0, &[]).is_err()
+            || transport.flush().is_err()
+        {
+            return;
+        }
+        let mut preface = [0u8; 24];
+        if !read_exact_before(transport, &mut preface, deadline, shutdown)
+            || &preface != H2_PREFACE
+        {
+            let _ = send_h2_goaway(transport, 0, H2_ERR_NO_ERROR, b"server_draining");
+            return;
+        }
+    }
+
+    let mut hdr = [0u8; 9];
+    for _ in 0..16 {
+        if !read_exact_before(transport, &mut hdr, deadline, shutdown) {
+            break;
+        }
+        let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+        let ftype = hdr[3];
+        let flags = hdr[4];
+        let sid = u32::from_be_bytes([hdr[5] & 0x7f, hdr[6], hdr[7], hdr[8]]);
+        if len > 64 * 1024 {
+            break;
+        }
+        let mut payload = vec![0u8; len];
+        if len > 0 && !read_exact_before(transport, &mut payload, deadline, shutdown) {
+            break;
+        }
+        match ftype {
+            FRAME_SETTINGS => {
+                if (flags & FLAG_ACK) == 0 {
+                    let _ = write_h2_frame(transport, FRAME_SETTINGS, FLAG_ACK, 0, &[]);
+                    let _ = transport.flush();
+                }
+            }
+            FRAME_PING => {
+                if (flags & FLAG_ACK) == 0 && payload.len() == 8 {
+                    let _ = write_h2_frame(transport, FRAME_PING, FLAG_ACK, 0, &payload);
+                    let _ = transport.flush();
+                }
+            }
+            FRAME_WINDOW_UPDATE | FRAME_PRIORITY => {}
+            FRAME_HEADERS if sid > 0 && (sid & 1) == 1 => {
+                let mut off = 0usize;
+                let pad = if (flags & FLAG_PADDED) != 0 {
+                    if payload.is_empty() {
+                        break;
+                    }
+                    off += 1;
+                    payload[0] as usize
+                } else {
+                    0
+                };
+                if (flags & FLAG_PRIORITY) != 0 {
+                    off += 5;
+                }
+                let end = payload.len().saturating_sub(pad);
+                let mut hdrs = HashMap::new();
+                if off <= end {
+                    let mut dyn_table = Vec::new();
+                    decode_hpack_block(&payload[off..end], &mut dyn_table, &mut hdrs);
+                }
+                if hdrs.get(":path").map(String::as_str) == Some("/grpc.health.v1.Health/Check") {
+                    let mut resp_hdrs = Vec::with_capacity(64);
+                    hpack_encode_indexed_status_200(&mut resp_hdrs);
+                    hpack_encode_literal(&mut resp_hdrs, "content-type", "application/grpc");
+                    let _ =
+                        write_h2_frame(transport, FRAME_HEADERS, FLAG_END_HEADERS, sid, &resp_hdrs);
+                    let mut pw = ProtoWriter::new();
+                    pw.write_varint(1, 2); // NOT_SERVING
+                    let msg = pw.into_bytes();
+                    let mut data = Vec::with_capacity(5 + msg.len());
+                    data.push(0);
+                    data.extend_from_slice(&(msg.len() as u32).to_be_bytes());
+                    data.extend_from_slice(&msg);
+                    let _ = write_h2_frame(transport, FRAME_DATA, 0, sid, &data);
+                    let mut trailers = Vec::with_capacity(32);
+                    hpack_encode_literal(&mut trailers, "grpc-status", "0");
+                    let _ = write_h2_frame(
+                        transport,
+                        FRAME_HEADERS,
+                        FLAG_END_HEADERS | FLAG_END_STREAM,
+                        sid,
+                        &trailers,
+                    );
+                } else {
+                    let mut trailers = Vec::with_capacity(128);
+                    hpack_encode_indexed_status_200(&mut trailers);
+                    hpack_encode_literal(&mut trailers, "content-type", "application/grpc");
+                    hpack_encode_literal(&mut trailers, "grpc-accept-encoding", "gzip, identity");
+                    hpack_encode_literal(
+                        &mut trailers,
+                        "grpc-status",
+                        &GRPC_UNAVAILABLE.to_string(),
+                    );
+                    hpack_encode_literal(
+                        &mut trailers,
+                        "grpc-message",
+                        &percent_encode_grpc_msg("server is draining"),
+                    );
+                    let _ = write_h2_frame(
+                        transport,
+                        FRAME_HEADERS,
+                        FLAG_END_HEADERS | FLAG_END_STREAM,
+                        sid,
+                        &trailers,
+                    );
+                }
+                let _ = send_h2_goaway(transport, sid, H2_ERR_NO_ERROR, b"server_draining");
+                return;
+            }
+            _ => break,
+        }
+    }
+    let _ = send_h2_goaway(transport, 0, H2_ERR_NO_ERROR, b"server_draining");
+}
+
 fn reject_grpc_overflow_stream(
     item: OverflowTransport,
     tls: Option<&TlsServerConfig>,
     preface_already_done: bool,
+    draining: bool,
+    shutdown: &AtomicBool,
 ) {
     let mut transport = match item {
         OverflowTransport::Established(ts) => {
@@ -896,7 +1120,9 @@ fn reject_grpc_overflow_stream(
             }
         }
     };
-    if !preface_already_done {
+    if draining {
+        reject_grpc_draining_stream(&mut transport, preface_already_done, shutdown);
+    } else if !preface_already_done {
         let mut buf = Vec::with_capacity(32);
         append_h2_frame(&mut buf, FRAME_SETTINGS, 0, 0, &[]);
         append_h2_goaway(&mut buf, 0, H2_ERR_ENHANCE_YOUR_CALM, b"server_overloaded");
@@ -910,8 +1136,18 @@ fn reject_grpc_overflow_stream(
         );
     }
     let _ = transport.flush();
-    if let Some(plain) = transport.take_plain() {
+    if let Some(mut plain) = transport.take_plain() {
         let _ = plain.shutdown(std::net::Shutdown::Write);
+        if plain.set_nonblocking(true).is_ok() {
+            let mut drain_buf = [0u8; 4096];
+            let mut drained = 0usize;
+            while drained < 64 * 1024 {
+                match plain.read(&mut drain_buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => drained += n,
+                }
+            }
+        }
     }
 }
 
@@ -975,6 +1211,9 @@ struct PreAuthH2Conn {
     pings_without_rpc: usize,
     zero_progress_control_frames: usize,
     closing_deadline: Option<Instant>,
+    /// The connection's share of the process descriptor budget. Declared after `transport`, so
+    /// the socket closes before the share is given back.
+    fd_permit: Option<super::ConnPermit>,
 }
 
 impl PreAuthH2Conn {
@@ -1012,6 +1251,7 @@ impl PreAuthH2Conn {
             pings_without_rpc: 0,
             zero_progress_control_frames: 0,
             closing_deadline: None,
+            fd_permit: None,
         }
     }
 
@@ -1587,6 +1827,7 @@ impl PreAuthH2Conn {
                 pre_authenticated,
             },
             pa_guard,
+            fd_permit: self.fd_permit,
         })
     }
 
@@ -1946,6 +2187,7 @@ impl<'a> H2ConnState<'a> {
             if max_queued_frame_bytes.is_none()
                 && self.draining.load(Ordering::SeqCst)
                 && self.streams.is_empty()
+                && self.prefetched_rx.is_empty()
             {
                 self.send_goaway(H2_ERR_NO_ERROR, b"server_draining");
                 return Ok(H2ReadOutcome::Eof);
@@ -2188,6 +2430,7 @@ impl<'a> H2ConnState<'a> {
                 if max_queued_frame_bytes.is_none()
                     && self.draining.load(Ordering::SeqCst)
                     && self.streams.is_empty()
+                    && self.prefetched_rx.is_empty()
                 {
                     self.send_goaway(H2_ERR_NO_ERROR, b"server_draining");
                     return Ok(H2ReadOutcome::Eof);
@@ -2756,7 +2999,7 @@ fn handle_h2_connection(
             conn.send_goaway(H2_ERR_NO_ERROR, b"server_shutdown");
             break;
         }
-        if draining.load(Ordering::SeqCst) {
+        if draining.load(Ordering::SeqCst) && conn.prefetched_rx.is_empty() {
             conn.send_goaway(H2_ERR_NO_ERROR, b"server_draining");
             if conn.streams.is_empty() && conn.pending_frames.is_empty() {
                 break;
@@ -3541,6 +3784,76 @@ fn send_grpc_error(
     conn.stream.flush()
 }
 
+const GRPC_RETRY_INFO_TYPE_URL: &str = "type.googleapis.com/google.rpc.RetryInfo";
+
+/// Serialized `google.rpc.Status` with one `google.rpc.RetryInfo` detail, for the
+/// `grpc-status-details-bin` trailer. `code` must equal the `grpc-status` trailer.
+fn encode_grpc_status_with_retry_info(code: u32, msg: &str, delay: Duration) -> Vec<u8> {
+    let mut duration = ProtoWriter::new();
+    if delay.as_secs() > 0 {
+        duration.write_varint(1, delay.as_secs());
+    }
+    if delay.subsec_nanos() > 0 {
+        duration.write_varint(2, u64::from(delay.subsec_nanos()));
+    }
+    let mut retry_info = ProtoWriter::new();
+    retry_info.write_message(1, &duration.into_bytes());
+    let mut any = ProtoWriter::new();
+    any.write_string(1, GRPC_RETRY_INFO_TYPE_URL);
+    any.write_bytes(2, &retry_info.into_bytes());
+    let mut status = ProtoWriter::new();
+    status.write_varint(1, u64::from(code));
+    status.write_string(2, msg);
+    status.write_message(3, &any.into_bytes());
+    status.into_bytes()
+}
+
+/// Like [`send_grpc_error`], plus a `grpc-status-details-bin` trailer carrying
+/// `google.rpc.RetryInfo` when `retry_delay` is set. gRPC binary metadata is base64 without
+/// padding.
+fn send_grpc_error_with_retry_info(
+    conn: &mut H2ConnState<'_>,
+    stream_id: u32,
+    code: u32,
+    msg: &str,
+    retry_delay: Option<Duration>,
+) -> std::io::Result<()> {
+    let Some(delay) = retry_delay else {
+        return send_grpc_error(conn, stream_id, code, msg);
+    };
+    let details = encode_grpc_status_with_retry_info(code, msg, delay);
+    let details_b64 = base64_encode(&details);
+    let mut trailers = Vec::with_capacity(192 + details_b64.len());
+    hpack_encode_indexed_status_200(&mut trailers);
+    hpack_encode_literal(&mut trailers, "content-type", "application/grpc");
+    hpack_encode_literal(&mut trailers, "grpc-accept-encoding", "gzip, identity");
+    hpack_encode_literal(&mut trailers, "grpc-status", &code.to_string());
+    hpack_encode_literal(&mut trailers, "grpc-message", &percent_encode_grpc_msg(msg));
+    hpack_encode_literal(
+        &mut trailers,
+        "grpc-status-details-bin",
+        details_b64.trim_end_matches('='),
+    );
+    conn.write_headers_block(stream_id, true, &trailers)?;
+    conn.stream.flush()
+}
+
+/// Answer a failed OTLP `Export` with the OTLP status code for `e` and, for `UNAVAILABLE`,
+/// the server's retry delay.
+fn send_otlp_ingest_error(
+    conn: &mut H2ConnState<'_>,
+    stream_id: u32,
+    e: &DbError,
+) -> std::io::Result<()> {
+    send_grpc_error_with_retry_info(
+        conn,
+        stream_id,
+        otlp_ingest_error_code(e),
+        &e.to_string(),
+        otlp_ingest_retry_delay(e),
+    )
+}
+
 fn pb_find_bytes_field(msg: &[u8], target_field: u32) -> Result<Vec<u8>> {
     let mut r = ProtoReader::new(msg);
     while let Some((field, wire)) = r.read_tag()? {
@@ -3654,7 +3967,7 @@ struct PreparedStmtEntry {
 fn approx_json_value_bytes(v: &JsonValue) -> usize {
     match v {
         JsonValue::Null | JsonValue::Bool(_) => 8,
-        JsonValue::Int(_) | JsonValue::Float(_) => 16,
+        JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_) => 16,
         JsonValue::String(s) => 24usize.saturating_add(s.len()),
         JsonValue::Array(arr) => arr
             .iter()
@@ -5926,16 +6239,31 @@ fn infer_prepared_schemas(
     if res.columns.is_empty() {
         return Ok((encode_arrow_ipc_schema(&Schema::empty())?, parameter_schema_ipc));
     }
-    let (schema, _) = build_query_arrow_batches(&res.columns, &res.rows, FLIGHT_BATCH_ROWS)?;
+    let type_hints = res.declared_arrow_type_hints_with_db(db, Some(normalized_sql));
+    let (schema, _) = build_query_arrow_batches_with_hints(
+        &res.columns,
+        &type_hints,
+        &res.rows,
+        FLIGHT_BATCH_ROWS,
+    )?;
     Ok((encode_arrow_ipc_schema(&schema)?, parameter_schema_ipc))
 }
+
+const MAX_FLIGHT_CELL_DEPTH: usize = 32;
+const MAX_FLIGHT_LIST_PREALLOC: usize = 4096;
 
 fn flight_arrow_cell_to_json(
     array: &dyn Array,
     row_idx: usize,
     cell_bytes_acc: &mut usize,
     max_cell_bytes: usize,
+    depth: usize,
 ) -> Result<JsonValue> {
+    if depth >= MAX_FLIGHT_CELL_DEPTH {
+        return Err(DbError::InvalidArgument(
+            "nested Arrow cell exceeds maximum depth".into(),
+        ));
+    }
     let charge = |acc: &mut usize, delta: usize| -> Result<()> {
         *acc = acc.saturating_add(delta);
         if *acc > max_cell_bytes {
@@ -6123,26 +6451,52 @@ fn flight_arrow_cell_to_json(
         }
         DataType::Timestamp(unit, _) => {
             charge(cell_bytes_acc, 8)?;
-            let v = match unit {
-                TimeUnit::Second => array
-                    .as_any()
-                    .downcast_ref::<TimestampSecondArray>()
-                    .ok_or_else(|| DbError::Codec("TimestampSecondArray downcast failed".into()))?
-                    .value(row_idx),
-                TimeUnit::Millisecond => array
-                    .as_any()
-                    .downcast_ref::<TimestampMillisecondArray>()
-                    .ok_or_else(|| {
-                        DbError::Codec("TimestampMillisecondArray downcast failed".into())
+            let ns = match unit {
+                TimeUnit::Second => {
+                    let raw = array
+                        .as_any()
+                        .downcast_ref::<TimestampSecondArray>()
+                        .ok_or_else(|| {
+                            DbError::Codec("TimestampSecondArray downcast failed".into())
+                        })?
+                        .value(row_idx);
+                    raw.checked_mul(1_000_000_000).ok_or_else(|| {
+                        DbError::InvalidArgument(
+                            "Arrow Timestamp(Second) value overflows 64-bit nanosecond range"
+                                .into(),
+                        )
                     })?
-                    .value(row_idx),
-                TimeUnit::Microsecond => array
-                    .as_any()
-                    .downcast_ref::<TimestampMicrosecondArray>()
-                    .ok_or_else(|| {
-                        DbError::Codec("TimestampMicrosecondArray downcast failed".into())
+                }
+                TimeUnit::Millisecond => {
+                    let raw = array
+                        .as_any()
+                        .downcast_ref::<TimestampMillisecondArray>()
+                        .ok_or_else(|| {
+                            DbError::Codec("TimestampMillisecondArray downcast failed".into())
+                        })?
+                        .value(row_idx);
+                    raw.checked_mul(1_000_000).ok_or_else(|| {
+                        DbError::InvalidArgument(
+                            "Arrow Timestamp(Millisecond) value overflows 64-bit nanosecond range"
+                                .into(),
+                        )
                     })?
-                    .value(row_idx),
+                }
+                TimeUnit::Microsecond => {
+                    let raw = array
+                        .as_any()
+                        .downcast_ref::<TimestampMicrosecondArray>()
+                        .ok_or_else(|| {
+                            DbError::Codec("TimestampMicrosecondArray downcast failed".into())
+                        })?
+                        .value(row_idx);
+                    raw.checked_mul(1_000).ok_or_else(|| {
+                        DbError::InvalidArgument(
+                            "Arrow Timestamp(Microsecond) value overflows 64-bit nanosecond range"
+                                .into(),
+                        )
+                    })?
+                }
                 TimeUnit::Nanosecond => array
                     .as_any()
                     .downcast_ref::<TimestampNanosecondArray>()
@@ -6151,7 +6505,7 @@ fn flight_arrow_cell_to_json(
                     })?
                     .value(row_idx),
             };
-            Ok(JsonValue::Int(v))
+            Ok(JsonValue::Int(ns))
         }
         DataType::Date32 => {
             let a = array
@@ -6230,13 +6584,15 @@ fn flight_arrow_cell_to_json(
                 .downcast_ref::<ListArray>()
                 .ok_or_else(|| DbError::Codec("Arrow ListArray downcast failed".into()))?;
             let sub = a.value(row_idx);
-            let mut out = Vec::with_capacity(sub.len());
+            charge(cell_bytes_acc, sub.len().max(1))?;
+            let mut out = Vec::with_capacity(sub.len().min(MAX_FLIGHT_LIST_PREALLOC));
             for i in 0..sub.len() {
                 out.push(flight_arrow_cell_to_json(
                     sub.as_ref(),
                     i,
                     cell_bytes_acc,
                     max_cell_bytes,
+                    depth + 1,
                 )?);
             }
             Ok(JsonValue::Array(out))
@@ -6247,13 +6603,15 @@ fn flight_arrow_cell_to_json(
                 .downcast_ref::<LargeListArray>()
                 .ok_or_else(|| DbError::Codec("Arrow LargeListArray downcast failed".into()))?;
             let sub = a.value(row_idx);
-            let mut out = Vec::with_capacity(sub.len());
+            charge(cell_bytes_acc, sub.len().max(1))?;
+            let mut out = Vec::with_capacity(sub.len().min(MAX_FLIGHT_LIST_PREALLOC));
             for i in 0..sub.len() {
                 out.push(flight_arrow_cell_to_json(
                     sub.as_ref(),
                     i,
                     cell_bytes_acc,
                     max_cell_bytes,
+                    depth + 1,
                 )?);
             }
             Ok(JsonValue::Array(out))
@@ -6264,13 +6622,15 @@ fn flight_arrow_cell_to_json(
                 .downcast_ref::<FixedSizeListArray>()
                 .ok_or_else(|| DbError::Codec("Arrow FixedSizeListArray downcast failed".into()))?;
             let sub = a.value(row_idx);
-            let mut out = Vec::with_capacity(sub.len());
+            charge(cell_bytes_acc, sub.len().max(1))?;
+            let mut out = Vec::with_capacity(sub.len().min(MAX_FLIGHT_LIST_PREALLOC));
             for i in 0..sub.len() {
                 out.push(flight_arrow_cell_to_json(
                     sub.as_ref(),
                     i,
                     cell_bytes_acc,
                     max_cell_bytes,
+                    depth + 1,
                 )?);
             }
             Ok(JsonValue::Array(out))
@@ -6280,6 +6640,7 @@ fn flight_arrow_cell_to_json(
                 .as_any()
                 .downcast_ref::<StructArray>()
                 .ok_or_else(|| DbError::Codec("Arrow StructArray downcast failed".into()))?;
+            charge(cell_bytes_acc, fields.len().max(1))?;
             let mut m = BTreeMap::new();
             for (fi, field) in fields.iter().enumerate() {
                 m.insert(
@@ -6289,8 +6650,39 @@ fn flight_arrow_cell_to_json(
                         row_idx,
                         cell_bytes_acc,
                         max_cell_bytes,
+                        depth + 1,
                     )?,
                 );
+            }
+            Ok(JsonValue::Object(m))
+        }
+        DataType::Map(_, _) => {
+            let a = array
+                .as_any()
+                .downcast_ref::<arrow_array::MapArray>()
+                .ok_or_else(|| DbError::Codec("Arrow MapArray downcast failed".into()))?;
+            let entries = a.value(row_idx);
+            let mut m = BTreeMap::new();
+            for i in 0..entries.len() {
+                let k_val = flight_arrow_cell_to_json(
+                    entries.column(0).as_ref(),
+                    i,
+                    cell_bytes_acc,
+                    max_cell_bytes,
+                    depth + 1,
+                )?;
+                let k = match k_val {
+                    JsonValue::String(s) => s,
+                    other => other.to_canonical_string(),
+                };
+                let v_val = flight_arrow_cell_to_json(
+                    entries.column(1).as_ref(),
+                    i,
+                    cell_bytes_acc,
+                    max_cell_bytes,
+                    depth + 1,
+                )?;
+                m.insert(k, v_val);
             }
             Ok(JsonValue::Object(m))
         }
@@ -6389,6 +6781,7 @@ fn batches_to_positional_param_rows_bounded(
                     r,
                     &mut cell_bytes,
                     max_bytes,
+                    0,
                 )?);
             }
             rows.push(vals);
@@ -6433,6 +6826,7 @@ fn batches_to_named_rows(
                     r,
                     &mut cell_bytes,
                     MAX_FLIGHT_INGEST_BYTES,
+                    0,
                 )?;
                 map.insert(cname.clone(), v);
             }
@@ -6744,317 +7138,45 @@ fn send_flight_batches(
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-enum FlightColKind {
-    Int64,
-    Float64,
-    Bool,
-    Utf8,
-    ListInt64,
-    ListFloat64,
-    ListUtf8,
-}
-
-fn infer_flight_col_kind(col_name: &str, rows: &[Vec<JsonValue>], col_idx: usize) -> FlightColKind {
-    let mut saw_int = false;
-    let mut saw_float = false;
-    let mut saw_bool = false;
-    let mut saw_str = false;
-    let mut saw_arr = false;
-    let mut arr_int = false;
-    let mut arr_float = false;
-    let mut arr_other = false;
-
-    for r in rows {
-        match r.get(col_idx) {
-            None | Some(JsonValue::Null) => {}
-            Some(JsonValue::Int(_)) => saw_int = true,
-            Some(JsonValue::Float(_)) => saw_float = true,
-            Some(JsonValue::Bool(_)) => saw_bool = true,
-            Some(JsonValue::String(_)) | Some(JsonValue::Object(_)) => saw_str = true,
-            Some(JsonValue::Array(elems)) => {
-                saw_arr = true;
-                for e in elems {
-                    match e {
-                        JsonValue::Null => {}
-                        JsonValue::Int(_) => arr_int = true,
-                        JsonValue::Float(_) => arr_float = true,
-                        _ => arr_other = true,
-                    }
-                }
-            }
-        }
-    }
-
-    if saw_arr && !saw_int && !saw_float && !saw_bool && !saw_str {
-        if arr_other {
-            FlightColKind::ListUtf8
-        } else if arr_float {
-            FlightColKind::ListFloat64
-        } else if arr_int {
-            FlightColKind::ListInt64
-        } else {
-            FlightColKind::ListFloat64
-        }
-    } else if saw_arr || saw_str || (saw_bool && (saw_int || saw_float)) {
-        FlightColKind::Utf8
-    } else if saw_float {
-        FlightColKind::Float64
-    } else if saw_int {
-        FlightColKind::Int64
-    } else if saw_bool {
-        FlightColKind::Bool
-    } else {
-        // Fallback heuristics for 0-row schemas
-        let low = col_name.to_ascii_lowercase();
-        if low.ends_with("_ns")
-            || low.ends_with("_tokens")
-            || low.ends_with("_count")
-            || low == "count"
-            || low == "cnt"
-            || low == "version"
-        {
-            FlightColKind::Int64
-        } else if low.ends_with("_usd")
-            || low.ends_with("_ms")
-            || low.ends_with("_rate")
-            || low.ends_with("_pct")
-            || low == "value_num"
-            || low == "confidence"
-        {
-            FlightColKind::Float64
-        } else if low.starts_with("is_") || low == "pass" || low == "value_bool" {
-            FlightColKind::Bool
-        } else {
-            FlightColKind::Utf8
-        }
-    }
-}
-
 fn build_query_arrow_batches(
     columns: &[String],
     rows: &[Vec<JsonValue>],
     batch_rows: usize,
 ) -> Result<(Arc<Schema>, Vec<RecordBatch>)> {
-    if columns.is_empty() {
-        return Err(DbError::InvalidArgument(
-            "cannot build Arrow schema with 0 columns".into(),
-        ));
-    }
-    let kinds: Vec<FlightColKind> = columns
-        .iter()
-        .enumerate()
-        .map(|(ci, cname)| infer_flight_col_kind(cname, rows, ci))
-        .collect();
-    let mut fields = Vec::with_capacity(columns.len());
-    for (name, &kind) in columns.iter().zip(kinds.iter()) {
-        let dt = match kind {
-            FlightColKind::Int64 => DataType::Int64,
-            FlightColKind::Float64 => DataType::Float64,
-            FlightColKind::Bool => DataType::Boolean,
-            FlightColKind::Utf8 => DataType::Utf8,
-            FlightColKind::ListInt64 => {
-                DataType::List(Arc::new(Field::new("item", DataType::Int64, true)))
-            }
-            FlightColKind::ListFloat64 => {
-                DataType::List(Arc::new(Field::new("item", DataType::Float64, true)))
-            }
-            FlightColKind::ListUtf8 => {
-                DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)))
-            }
-        };
-        fields.push(Field::new(name, dt, true));
-    }
-    let schema = Arc::new(Schema::new(fields));
+    build_query_arrow_batches_with_hints(columns, &[], rows, batch_rows)
+}
+
+fn build_query_arrow_batches_with_hints(
+    columns: &[String],
+    type_hints: &[Option<String>],
+    rows: &[Vec<JsonValue>],
+    batch_rows: usize,
+) -> Result<(Arc<Schema>, Vec<RecordBatch>)> {
+    let (schema, resolved_cols) = crate::codec::arrow_parquet::resolve_arrow_schema_and_cols(
+        columns,
+        type_hints,
+        rows,
+        true,
+    )?;
     if rows.is_empty() {
         return Ok((schema, Vec::new()));
     }
-
     let step = batch_rows.max(256);
-    let mut batches = Vec::new();
+    let mut batches = Vec::with_capacity(rows.len().div_ceil(step));
     for chunk in rows.chunks(step) {
-        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(kinds.len());
-        for (ci, &kind) in kinds.iter().enumerate() {
-            let arr: ArrayRef = match kind {
-                FlightColKind::Int64 => {
-                    let mut b = Int64Builder::with_capacity(chunk.len());
-                    for r in chunk {
-                        match r.get(ci) {
-                            Some(JsonValue::Int(i)) => b.append_value(*i),
-                            _ => b.append_null(),
-                        }
-                    }
-                    Arc::new(b.finish())
-                }
-                FlightColKind::Float64 => {
-                    let mut b = Float64Builder::with_capacity(chunk.len());
-                    for r in chunk {
-                        match r.get(ci) {
-                            Some(JsonValue::Float(f)) => b.append_value(*f),
-                            Some(JsonValue::Int(i)) => b.append_value(*i as f64),
-                            _ => b.append_null(),
-                        }
-                    }
-                    Arc::new(b.finish())
-                }
-                FlightColKind::Bool => {
-                    let mut b = BooleanBuilder::with_capacity(chunk.len());
-                    for r in chunk {
-                        match r.get(ci) {
-                            Some(JsonValue::Bool(v)) => b.append_value(*v),
-                            _ => b.append_null(),
-                        }
-                    }
-                    Arc::new(b.finish())
-                }
-                FlightColKind::Utf8 => {
-                    let mut b = StringBuilder::with_capacity(chunk.len(), chunk.len() * 16);
-                    for r in chunk {
-                        match r.get(ci) {
-                            None | Some(JsonValue::Null) => b.append_null(),
-                            Some(JsonValue::String(s)) => b.append_value(s),
-                            Some(other) => {
-                                b.append_value(sanitize_public_json(other).to_canonical_string())
-                            }
-                        }
-                    }
-                    Arc::new(b.finish())
-                }
-                FlightColKind::ListInt64 => {
-                    let mut b = ListBuilder::new(Int64Builder::new());
-                    for r in chunk {
-                        match r.get(ci) {
-                            Some(JsonValue::Array(elems)) => {
-                                for e in elems {
-                                    match e {
-                                        JsonValue::Int(i) => b.values().append_value(*i),
-                                        _ => b.values().append_null(),
-                                    }
-                                }
-                                b.append(true);
-                            }
-                            _ => b.append(false),
-                        }
-                    }
-                    Arc::new(b.finish())
-                }
-                FlightColKind::ListFloat64 => {
-                    let mut b = ListBuilder::new(Float64Builder::new());
-                    for r in chunk {
-                        match r.get(ci) {
-                            Some(JsonValue::Array(elems)) => {
-                                for e in elems {
-                                    match e {
-                                        JsonValue::Float(f) => b.values().append_value(*f),
-                                        JsonValue::Int(i) => b.values().append_value(*i as f64),
-                                        _ => b.values().append_null(),
-                                    }
-                                }
-                                b.append(true);
-                            }
-                            _ => b.append(false),
-                        }
-                    }
-                    Arc::new(b.finish())
-                }
-                FlightColKind::ListUtf8 => {
-                    let mut b = ListBuilder::new(StringBuilder::new());
-                    for r in chunk {
-                        match r.get(ci) {
-                            Some(JsonValue::Array(elems)) => {
-                                for e in elems {
-                                    match e {
-                                        JsonValue::Null => b.values().append_null(),
-                                        JsonValue::String(s) => b.values().append_value(s),
-                                        other => b.values().append_value(
-                                            sanitize_public_json(other).to_canonical_string(),
-                                        ),
-                                    }
-                                }
-                                b.append(true);
-                            }
-                            _ => b.append(false),
-                        }
-                    }
-                    Arc::new(b.finish())
-                }
-            };
-            arrays.push(arr);
-        }
-        let batch = RecordBatch::try_new(schema.clone(), arrays)
-            .map_err(|e| DbError::Storage(format!("Arrow Flight RecordBatch build error: {e}")))?;
+        let batch = crate::codec::arrow_parquet::build_typed_record_batch(
+            &schema,
+            &resolved_cols,
+            chunk,
+            true,
+        )?;
         batches.push(batch);
     }
     Ok((schema, batches))
 }
 
-fn sanitize_public_json(v: &JsonValue) -> std::borrow::Cow<'_, JsonValue> {
-    match v {
-        JsonValue::Object(map) => {
-            let needs_clean = map.iter().any(|(k, val)| {
-                crate::model::ids::is_internal_raw_id_attr(k)
-                    || matches!(sanitize_public_json(val), std::borrow::Cow::Owned(_))
-            });
-            if needs_clean {
-                let cleaned: std::collections::BTreeMap<String, JsonValue> = map
-                    .iter()
-                    .filter(|(k, _)| !crate::model::ids::is_internal_raw_id_attr(k))
-                    .map(|(k, val)| (k.clone(), sanitize_public_json(val).into_owned()))
-                    .collect();
-                return std::borrow::Cow::Owned(JsonValue::Object(cleaned));
-            }
-            std::borrow::Cow::Borrowed(v)
-        }
-        JsonValue::Array(arr) => {
-            let needs_clean = arr
-                .iter()
-                .any(|el| matches!(sanitize_public_json(el), std::borrow::Cow::Owned(_)));
-            if needs_clean {
-                let cleaned: Vec<JsonValue> = arr
-                    .iter()
-                    .map(|el| sanitize_public_json(el).into_owned())
-                    .collect();
-                return std::borrow::Cow::Owned(JsonValue::Array(cleaned));
-            }
-            std::borrow::Cow::Borrowed(v)
-        }
-        _ => std::borrow::Cow::Borrowed(v),
-    }
-}
-
 fn custom_col_type_to_arrow_dt(ty: &crate::storage::custom_tables::CustomColType) -> DataType {
-    use crate::storage::custom_tables::CustomColType;
-    match ty {
-        CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
-            custom_col_type_to_arrow_dt(inner)
-        }
-        CustomColType::Int8
-        | CustomColType::Int16
-        | CustomColType::Int32
-        | CustomColType::Int64
-        | CustomColType::UInt8
-        | CustomColType::UInt16
-        | CustomColType::UInt32
-        | CustomColType::UInt64
-        | CustomColType::Date
-        | CustomColType::Date32
-        | CustomColType::DateTime(_)
-        | CustomColType::DateTime64(_)
-        | CustomColType::DateTime64Tz(_, _) => DataType::Int64,
-        CustomColType::Float32
-        | CustomColType::Float64
-        | CustomColType::Decimal { .. } => DataType::Float64,
-        CustomColType::Bool => DataType::Boolean,
-        CustomColType::Vector(_) => {
-            DataType::List(Arc::new(Field::new("item", DataType::Float64, true)))
-        }
-        CustomColType::Array(inner) => DataType::List(Arc::new(Field::new(
-            "item",
-            custom_col_type_to_arrow_dt(inner),
-            true,
-        ))),
-        _ => DataType::Utf8,
-    }
+    crate::codec::arrow_parquet::custom_col_type_to_arrow_datatype(ty)
 }
 
 fn flight_builtin_table_schemas() -> Vec<(String, Arc<Schema>)> {
@@ -7292,7 +7414,7 @@ impl FlightRoleTableFilter {
 }
 
 struct FlightTableEntry {
-    schema_name: &'static str,
+    schema_name: String,
     name: String,
     sql_name: String,
     table_type: &'static str,
@@ -7421,7 +7543,7 @@ fn flight_all_tables(
                 base_schema
             };
             FlightTableEntry {
-                schema_name: "public",
+                schema_name: "public".into(),
                 sql_name: tname.clone(),
                 name: tname,
                 table_type: "TABLE",
@@ -7457,7 +7579,7 @@ fn flight_all_tables(
             })
             .collect();
         out.push(FlightTableEntry {
-            schema_name: "public",
+            schema_name: "public".into(),
             sql_name: tname.clone(),
             name: tname,
             table_type: "TABLE",
@@ -7467,8 +7589,26 @@ fn flight_all_tables(
 
     if let Ok(custom_schemas) = db.custom_tables().list_tables() {
         for schema in custom_schemas {
-            let key = format!("public.{}", schema.name.to_ascii_lowercase());
-            if !role_filter.allows(&schema.name) || !seen.insert(key) {
+            let db_is_default =
+                schema.database.is_empty() || schema.database.eq_ignore_ascii_case("default");
+            let schema_name = if db_is_default {
+                "public".to_string()
+            } else {
+                schema.database.clone()
+            };
+            let sql_name = if db_is_default {
+                schema.name.clone()
+            } else {
+                format!("{}.{}", schema.database, schema.name)
+            };
+            let key = format!(
+                "{}.{}",
+                schema_name.to_ascii_lowercase(),
+                schema.name.to_ascii_lowercase()
+            );
+            if (!role_filter.allows(&schema.name) && !role_filter.allows(&sql_name))
+                || !seen.insert(key)
+            {
                 continue;
             }
             if schema
@@ -7483,12 +7623,8 @@ fn flight_all_tables(
                 .map(|col| Field::new(col.name, custom_col_type_to_arrow_dt(&col.col_type), true))
                 .collect();
             out.push(FlightTableEntry {
-                schema_name: "public",
-                sql_name: if schema.database.is_empty() || schema.database.eq_ignore_ascii_case("default") {
-                    schema.name.clone()
-                } else {
-                    format!("{}.{}", schema.database, schema.name)
-                },
+                schema_name,
+                sql_name,
                 name: schema.name,
                 table_type: "TABLE",
                 schema: Arc::new(Schema::new(fields)),
@@ -7511,7 +7647,7 @@ fn flight_all_tables(
             }
             let arrow_schema = flight_mv_def_arrow_schema(&mv);
             out.push(FlightTableEntry {
-                schema_name: "public",
+                schema_name: "public".into(),
                 sql_name: mv.name.clone(),
                 name: mv.name,
                 table_type: "MATERIALIZED VIEW",
@@ -7558,7 +7694,7 @@ fn flight_all_tables(
                 Arc::new(Schema::new(vec![Field::new("value", DataType::Utf8, true)]))
             };
             out.push(FlightTableEntry {
-                schema_name: "public",
+                schema_name: "public".into(),
                 sql_name: mv.name.clone(),
                 name: mv.name,
                 table_type,
@@ -7582,7 +7718,7 @@ fn flight_all_tables(
             continue;
         }
         out.push(FlightTableEntry {
-            schema_name: "system",
+            schema_name: "system".into(),
             name: tname,
             sql_name,
             table_type: "SYSTEM TABLE",
@@ -7771,7 +7907,7 @@ fn build_tables_batch(
         if let Some(sf) = q.schema_filter
             && !sf.is_empty()
         {
-            let matches_schema = sql_like_match(entry.schema_name, sf)
+            let matches_schema = sql_like_match(&entry.schema_name, sf)
                 || (entry.schema_name == "public" && sql_like_match("default", sf));
             if !matches_schema {
                 continue;
@@ -7794,7 +7930,7 @@ fn build_tables_batch(
             }
         }
         cat_b.append_value(effective_catalog);
-        sch_b.append_value(entry.schema_name);
+        sch_b.append_value(&entry.schema_name);
         tbl_b.append_value(&entry.name);
         typ_b.append_value(entry.table_type);
         if q.include_schema {
@@ -8335,18 +8471,31 @@ fn execute_rl_rollout_forest_flight(
             let Some(rdef) = inner.eval_lsm.get_role(rn)? else {
                 return Err(DbError::PermissionDenied(format!("unknown role '{rn}'")));
             };
-            if !is_admin && !rdef.is_superuser && !rdef.can_admin {
-                if !rdef.allows_table("spans") {
-                    return Err(DbError::PermissionDenied(format!(
-                        "role '{}' lacks SELECT privilege on table 'spans'",
-                        rdef.role_name
-                    )));
-                }
-                for p in inner.eval_lsm.all_policies()? {
-                    if p.role_name.eq_ignore_ascii_case(rn)
-                        && (p.table_name == "spans" || p.table_name == "*")
-                    {
-                        span_pols.push(p);
+            if !rdef.is_superuser {
+                let all_pols = inner.all_policies_effective()?;
+                let role_has_any_policy = all_pols
+                    .iter()
+                    .any(|p| p.role_name.eq_ignore_ascii_case(rn));
+                let unscoped_admin = is_admin && rdef.can_admin && !role_has_any_policy;
+                if !unscoped_admin {
+                    if !rdef.allows_table("spans") {
+                        return Err(DbError::PermissionDenied(format!(
+                            "role '{}' lacks SELECT privilege on table 'spans'",
+                            rdef.role_name
+                        )));
+                    }
+                    for p in all_pols {
+                        if p.role_name.eq_ignore_ascii_case(rn)
+                            && (p.table_name == "spans" || p.table_name == "*")
+                        {
+                            span_pols.push(p);
+                        }
+                    }
+                    if role_has_any_policy && span_pols.is_empty() {
+                        return Err(DbError::PermissionDenied(format!(
+                            "role '{}' is policy-bound without a span row-level security scope",
+                            rdef.role_name
+                        )));
                     }
                 }
             }
@@ -8428,12 +8577,12 @@ fn grpo_rlvr_arrow_schema(meta: HashMap<String, String>) -> Arc<Schema> {
     ))
 }
 
-fn extract_grpc_principal_tenant_scopes(
-    principal: &crate::engine::AuthenticatedPrincipal,
+fn extract_grpc_tenant_scopes_from_list(
+    scopes: &[String],
     oidc_col: Option<&str>,
 ) -> Vec<String> {
     let mut allowed_tenants: Vec<String> = Vec::new();
-    for raw in &principal.tenant_scopes {
+    for raw in scopes {
         if raw == "*" || raw.starts_with("scope:") || raw.starts_with("role:") {
             continue;
         }
@@ -8510,7 +8659,8 @@ fn resolve_grpc_tenant_required(
         .filter(|s| !s.is_empty());
 
     if !principal.tenant_scopes.iter().any(|s| s == "*") {
-        let allowed_tenants = extract_grpc_principal_tenant_scopes(principal, oidc_col.as_deref());
+        let eff_scopes = db.effective_media_scopes(principal);
+        let allowed_tenants = extract_grpc_tenant_scopes_from_list(&eff_scopes, oidc_col.as_deref());
         if !allowed_tenants.is_empty() {
             if let Some(ref rt) = resolved {
                 if !allowed_tenants.iter().any(|allowed| allowed == rt) {
@@ -8522,7 +8672,8 @@ fn resolve_grpc_tenant_required(
             }
             return Ok(allowed_tenants[0].clone());
         }
-        if !principal.is_admin && !principal.unscoped_single_tenant {
+        let unscoped_admin = db.principal_is_unscoped_admin(principal)?;
+        if !unscoped_admin && !principal.unscoped_single_tenant {
             return Err(DbError::PermissionDenied(
                 "forbidden: caller lacks an authorized tenant RLS scope in a multi-tenant deployment"
                     .into(),
@@ -8535,7 +8686,7 @@ fn resolve_grpc_tenant_required(
 
 fn check_grpc_rlvr_read_rbac(ctx: &FlightExecCtx<'_>) -> Result<()> {
     if let Some(rn) = ctx.resolved_role
-        && !ctx.is_admin
+        && !ctx.db.principal_is_unscoped_admin(ctx.principal)?
     {
         let inner = ctx
             .db
@@ -8583,7 +8734,13 @@ fn execute_flight_sql(
             res.rows.len()
         )));
     }
-    let (schema, batches) = build_query_arrow_batches(&res.columns, &res.rows, FLIGHT_BATCH_ROWS)?;
+    let type_hints = res.declared_arrow_type_hints_with_db(ctx.db, Some(&sql));
+    let (schema, batches) = build_query_arrow_batches_with_hints(
+        &res.columns,
+        &type_hints,
+        &res.rows,
+        FLIGHT_BATCH_ROWS,
+    )?;
     Ok(FlightExecResult {
         schema,
         batches,
@@ -9648,7 +9805,9 @@ fn grpc_error_code_for_db(e: &DbError) -> u32 {
         DbError::PermissionDenied(_) => GRPC_PERMISSION_DENIED,
         DbError::ResourceExhausted(_) | DbError::PayloadTooLarge(_) => GRPC_RESOURCE_EXHAUSTED,
         DbError::Timeout(_) => GRPC_DEADLINE_EXCEEDED,
+        DbError::QueryCancelled(_) => GRPC_CANCELLED,
         DbError::NotFound(_) => GRPC_NOT_FOUND,
+        DbError::Unavailable { .. } => GRPC_UNAVAILABLE,
         _ => {
             let low = e.to_string().to_ascii_lowercase();
             if low.contains("permission denied")
@@ -9669,16 +9828,20 @@ fn grpc_error_code_for_db(e: &DbError) -> u32 {
     }
 }
 
-/// OTLP exporters only retry RESOURCE_EXHAUSTED with RetryInfo, which we don't send.
-/// Use UNAVAILABLE for ingest backpressure, not for framing or payload size limits.
+/// OTLP exporters only retry RESOURCE_EXHAUSTED with RetryInfo, which we don't send with it.
+/// Use UNAVAILABLE for ingest backpressure and node faults, not for framing or payload size
+/// limits.
 fn otlp_ingest_error_code(e: &DbError) -> u32 {
     match e {
         DbError::Storage(_)
         | DbError::Io(_)
+        | DbError::StorageFull(_)
         | DbError::Http(_)
         | DbError::LockPoisoned(_)
-        | DbError::ResourceExhausted(_) => GRPC_UNAVAILABLE,
+        | DbError::ResourceExhausted(_)
+        | DbError::Unavailable { .. } => GRPC_UNAVAILABLE,
         DbError::Timeout(_) => GRPC_DEADLINE_EXCEEDED,
+        DbError::QueryCancelled(_) => GRPC_CANCELLED,
         DbError::InvalidArgument(_)
         | DbError::Json(_)
         | DbError::Protobuf(_)
@@ -9691,6 +9854,22 @@ fn otlp_ingest_error_code(e: &DbError) -> u32 {
         | DbError::QueryExec(_)
         | DbError::NotFound(_) => GRPC_INTERNAL,
     }
+}
+
+/// Retry delay used for an OTLP `Export` `UNAVAILABLE` error whose cause gives none; it
+/// matches the `Retry-After: 1` sent on OTLP/HTTP.
+const OTLP_DEFAULT_RETRY_DELAY_MS: u64 = 1_000;
+
+/// Delay sent as `google.rpc.RetryInfo` with a failed OTLP `Export`. Only `UNAVAILABLE` (14)
+/// carries one. A `RESOURCE_EXHAUSTED` (8) size-limit error never does, so OTLP exporters
+/// treat it as permanent and do not resend a batch that can never fit.
+fn otlp_ingest_retry_delay(e: &DbError) -> Option<Duration> {
+    if otlp_ingest_error_code(e) != GRPC_UNAVAILABLE {
+        return None;
+    }
+    Some(Duration::from_millis(
+        e.retry_after_ms().unwrap_or(OTLP_DEFAULT_RETRY_DELAY_MS),
+    ))
 }
 
 /// Finish all per-span checks before handing any accepted spans to the ingestor.
@@ -9820,8 +9999,9 @@ fn dispatch_grpc_stream(
         .config_snapshot()
         .map(|c| c.tenant_rls_column.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
+    let eff_scopes = db.effective_media_scopes(&principal);
     let caller_tenant: Option<String> =
-        extract_grpc_principal_tenant_scopes(&principal, oidc_col.as_deref())
+        extract_grpc_tenant_scopes_from_list(&eff_scopes, oidc_col.as_deref())
             .into_iter()
             .next();
     let (owner_role, owner_tenant) = canonical_owner_binding(&principal);
@@ -9859,12 +10039,7 @@ fn dispatch_grpc_stream(
             // Enforce read-only replica guard AND RBAC `allowed_tables` grant on `spans`
             // strictly BEFORE decompressing or parsing the OTLP protobuf payload!
             if let Err(e) = db.check_span_write_rbac(resolved_role.as_deref()) {
-                return send_grpc_error(
-                    w,
-                    stream_id,
-                    otlp_ingest_error_code(&e),
-                    &e.to_string(),
-                );
+                return send_otlp_ingest_error(w, stream_id, &e);
             }
             let msg = match unpack_grpc_message_with_encoding(&st.data, grpc_encoding) {
                 Ok(m) => m,
@@ -9900,18 +10075,19 @@ fn dispatch_grpc_stream(
                         .validate_span_write_scope(&mut spans, resolved_role.as_deref())
                         .is_ok());
 
+            let effective_role = if principal.is_superuser {
+                None
+            } else {
+                resolved_role.as_deref()
+            };
+
             if batch_ok {
-                return match db.ingest_spans(spans) {
+                return match db.ingest_spans_otlp_idempotent_as_role(spans, effective_role) {
                     Ok(_) => {
                         // Empty ExportTraceServiceResponse indicates 0 rejected spans per OTLP spec!
                         send_grpc_response_messages(w, stream_id, &[Vec::new()], GRPC_OK, None)
                     }
-                    Err(e) => send_grpc_error(
-                        w,
-                        stream_id,
-                        otlp_ingest_error_code(&e),
-                        &e.to_string(),
-                    ),
+                    Err(e) => send_otlp_ingest_error(w, stream_id, &e),
                 };
             }
 
@@ -9923,17 +10099,10 @@ fn dispatch_grpc_stream(
             });
             let (accepted, rejected_spans, first_err) = match batch {
                 Ok(batch) => batch,
-                Err(e) => {
-                    return send_grpc_error(
-                        w,
-                        stream_id,
-                        otlp_ingest_error_code(&e),
-                        &e.to_string(),
-                    );
-                }
+                Err(e) => return send_otlp_ingest_error(w, stream_id, &e),
             };
 
-            match db.ingest_spans(accepted) {
+            match db.ingest_spans_otlp_idempotent_as_role(accepted, effective_role) {
                 Ok(_) => {
                     let resp = if rejected_spans > 0 {
                         let emsg = first_err
@@ -9946,12 +10115,7 @@ fn dispatch_grpc_stream(
                     };
                     send_grpc_response_messages(w, stream_id, &[resp], GRPC_OK, None)
                 }
-                Err(e) => send_grpc_error(
-                    w,
-                    stream_id,
-                    otlp_ingest_error_code(&e),
-                    &e.to_string(),
-                ),
+                Err(e) => send_otlp_ingest_error(w, stream_id, &e),
             }
         }
 
@@ -10061,13 +10225,10 @@ fn dispatch_grpc_stream(
                         cmd,
                         FlightCommand::RlvrStream { grpo: None, .. } | FlightCommand::VlaStream { .. }
                     ));
-            let num_partitions = if partitionable && can_cache {
-                requested_partitions.unwrap_or(1)
-            } else {
-                1
-            };
+            let num_partitions = requested_partitions.unwrap_or(1);
+            let use_partition_snapshot = partitionable && can_cache && num_partitions > 1;
 
-            let info_bytes = if num_partitions > 1 {
+            let info_bytes = if use_partition_snapshot {
                 let total_rows = exec_res.total_records.max(0) as usize;
                 let part_batches =
                     partition_batches_disjoint(&exec_res.batches, total_rows, num_partitions);
@@ -10336,7 +10497,7 @@ fn dispatch_grpc_stream(
                 };
                 let mut desc_pw = ProtoWriter::new();
                 desc_pw.write_varint(1, 1); // DescriptorType::PATH
-                desc_pw.write_string(3, entry.schema_name);
+                desc_pw.write_string(3, &entry.schema_name);
                 desc_pw.write_string(3, &entry.name);
                 let desc_bytes = desc_pw.into_bytes();
                 let cmd = FlightCommand::StatementQuery {
@@ -12113,6 +12274,43 @@ mod tests {
     use crate::engine::DbConfig;
     use crate::model::ids::now_unix_nanos;
 
+    /// A pre-auth gate connection's descriptor budget share moves with its socket to the worker
+    /// handoff, and a gate connection dropped before handoff gives its share back.
+    #[test]
+    fn pre_auth_connection_carries_its_descriptor_permit_to_the_worker() {
+        let budget: &'static crate::server::FdBudget =
+            Box::leak(Box::new(crate::server::FdBudget::new(1_024)));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client_a = std::net::TcpStream::connect(addr).unwrap();
+        let (server_a, peer_a) = listener.accept().unwrap();
+        let _client_b = std::net::TcpStream::connect(addr).unwrap();
+        let (server_b, peer_b) = listener.accept().unwrap();
+        let gate_conn = |s: std::net::TcpStream, ip: std::net::IpAddr| {
+            let mut conn = PreAuthH2Conn::new(
+                PreAuthTransport::Plain(s),
+                ip,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                false,
+            );
+            conn.fd_permit = Some(budget.try_acquire().expect("descriptor permit"));
+            conn
+        };
+        let handed = gate_conn(server_a, peer_a.ip());
+        let dropped = gate_conn(server_b, peer_b.ip());
+        assert_eq!(budget.in_use(), 2);
+
+        drop(dropped);
+        assert_eq!(budget.in_use(), 1, "a dropped gate connection gives its share back");
+
+        let handoff = handed.into_handoff(false, None).expect("plain handoff");
+        assert!(handoff.fd_permit.is_some());
+        assert_eq!(budget.in_use(), 1, "the worker holds the share while it serves the connection");
+        drop(handoff);
+        assert_eq!(budget.in_use(), 0);
+    }
+
     #[test]
     fn tra118_flight_metadata_like_honours_advertised_backslash_escape() {
         assert!(sql_like_match("a_b", "a\\_b"));
@@ -12186,6 +12384,17 @@ mod tests {
     }
 
     fn send_h2_unary_grpc(addr: &str, path: &str, proto: &[u8], api_key: Option<&str>) -> (u32, Vec<Vec<u8>>) {
+        let (status, msgs, _) = send_h2_unary_grpc_with_headers(addr, path, proto, api_key);
+        (status, msgs)
+    }
+
+    /// [`send_h2_unary_grpc`] that also returns the decoded response headers and trailers.
+    fn send_h2_unary_grpc_with_headers(
+        addr: &str,
+        path: &str,
+        proto: &[u8],
+        api_key: Option<&str>,
+    ) -> (u32, Vec<Vec<u8>>, HashMap<String, String>) {
         let mut s = TcpStream::connect(addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         s.write_all(H2_PREFACE).unwrap();
@@ -12237,7 +12446,7 @@ mod tests {
             msgs.push(resp_data[pos + 5..pos + 5 + mlen].to_vec());
             pos += 5 + mlen;
         }
-        (status, msgs)
+        (status, msgs, resp_hdrs)
     }
 
     #[test]
@@ -12298,8 +12507,10 @@ mod tests {
             (DbError::Io(std::io::ErrorKind::ConnectionReset.into()), 14),
             (DbError::Http("upstream unavailable".into()), 14),
             (DbError::LockPoisoned("write lock".into()), 14),
+            (DbError::StorageFull("disk full".into()), 14),
             (DbError::ResourceExhausted("retry buffer full".into()), 14),
             (DbError::Timeout("commit".into()), 4),
+            (DbError::QueryCancelled("client cancel".into()), 1),
             (DbError::InvalidArgument("bad span".into()), 3),
             (DbError::Json("bad JSON".into()), 3),
             (DbError::Protobuf("truncated".into()), 3),
@@ -12311,10 +12522,138 @@ mod tests {
             (DbError::Codec("encoding failed".into()), 13),
             (DbError::QueryExec("role lookup failed".into()), 13),
             (DbError::NotFound("role missing".into()), 13),
+            (DbError::unavailable("wal_sync_failed", 10_000, true, "fsync failed"), 14),
+            (DbError::unavailable("manifest_corrupt", 30_000, false, "bad manifest"), 14),
         ];
         for (err, expected) in cases {
             assert_eq!(otlp_ingest_error_code(&err), expected, "{err}");
         }
+    }
+
+    /// Only `UNAVAILABLE` carries a retry delay; size limits, request errors and corruption
+    /// never do, so exporters drop them instead of resending forever.
+    #[test]
+    fn otlp_retry_delay_only_on_unavailable() {
+        let cases = [
+            (DbError::ResourceExhausted("retry buffer full".into()), Some(1_000)),
+            (DbError::Storage("PUT failed".into()), Some(1_000)),
+            (DbError::Io(std::io::ErrorKind::ConnectionReset.into()), Some(1_000)),
+            (DbError::unavailable("manifest_corrupt", 30_000, false, "bad manifest"), Some(30_000)),
+            (DbError::unavailable("wal_sync_failed", 10_000, true, "fsync failed"), Some(10_000)),
+            (DbError::PayloadTooLarge("oversized".into()), None),
+            (DbError::InvalidArgument("bad span".into()), None),
+            (DbError::Corruption("bad checksum".into()), None),
+            (DbError::Codec("encoding failed".into()), None),
+            (DbError::Timeout("commit".into()), None),
+        ];
+        for (err, delay_ms) in cases {
+            assert_eq!(
+                otlp_ingest_retry_delay(&err),
+                delay_ms.map(Duration::from_millis),
+                "{err}"
+            );
+        }
+    }
+
+    /// Decode a `grpc-status-details-bin` value into `(code, message, RetryInfo delay)`.
+    fn decode_retry_info_details(value: &str) -> Result<(u64, String, Duration)> {
+        let mut padded = value.to_string();
+        while !padded.len().is_multiple_of(4) {
+            padded.push('=');
+        }
+        let status = base64_decode_bounded(&padded, 64 * 1024)?;
+        let (mut code, mut message, mut any) = (0u64, String::new(), Vec::new());
+        let mut r = ProtoReader::new(&status);
+        while let Some((field, wire)) = r.read_tag()? {
+            match field {
+                1 => code = r.read_varint()?,
+                2 => message = String::from_utf8_lossy(r.read_bytes()?).into_owned(),
+                3 => any = r.read_bytes()?.to_vec(),
+                _ => r.skip(wire)?,
+            }
+        }
+        let (mut type_url, mut retry_info) = (String::new(), Vec::new());
+        let mut r = ProtoReader::new(&any);
+        while let Some((field, wire)) = r.read_tag()? {
+            match field {
+                1 => type_url = String::from_utf8_lossy(r.read_bytes()?).into_owned(),
+                2 => retry_info = r.read_bytes()?.to_vec(),
+                _ => r.skip(wire)?,
+            }
+        }
+        assert_eq!(type_url, GRPC_RETRY_INFO_TYPE_URL);
+        let mut duration = Vec::new();
+        let mut r = ProtoReader::new(&retry_info);
+        while let Some((field, wire)) = r.read_tag()? {
+            if field == 1 {
+                duration = r.read_bytes()?.to_vec();
+            } else {
+                r.skip(wire)?;
+            }
+        }
+        let (mut secs, mut nanos) = (0u64, 0u64);
+        let mut r = ProtoReader::new(&duration);
+        while let Some((field, wire)) = r.read_tag()? {
+            match field {
+                1 => secs = r.read_varint()?,
+                2 => nanos = r.read_varint()?,
+                _ => r.skip(wire)?,
+            }
+        }
+        Ok((code, message, Duration::new(secs, nanos as u32)))
+    }
+
+    #[test]
+    fn grpc_status_details_round_trip_retry_info() -> Result<()> {
+        let details = encode_grpc_status_with_retry_info(14, "retry later", Duration::from_millis(2_500));
+        let encoded = base64_encode(&details);
+        let (code, message, delay) = decode_retry_info_details(encoded.trim_end_matches('='))?;
+        assert_eq!((code, message.as_str(), delay), (14, "retry later", Duration::from_millis(2_500)));
+        Ok(())
+    }
+
+    /// A node fault on OTLP `Export` answers `UNAVAILABLE` with a `grpc-status-details-bin`
+    /// trailer whose `google.rpc.Status` repeats the code and carries `RetryInfo`.
+    #[test]
+    fn otlp_export_unavailable_sends_retry_info_trailer() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("trajectdb_grpc_retry_info_{}", now_unix_nanos()));
+        let mut cfg = DbConfig::new(&dir);
+        cfg.api_keys = vec![OTLP_API_KEY.into()];
+        cfg.wal_max_segment_bytes = 64 * 1024;
+        let db = TrajectDb::open(cfg)?;
+        // Fill the current segment, then block creation of the next file during rotation.
+        db.ingest_spans(vec![Span {
+            name: "x".repeat(64 * 1024),
+            ..Span::default()
+        }])?;
+        let wal_dir = dir.join("wal");
+        let segments = crate::storage::wal::list_wal_segments(&wal_dir)?;
+        let next = segments.last().unwrap().0 + 1;
+        let blocked = wal_dir.join(format!("wal_{next:08}.log"));
+        std::fs::create_dir(&blocked)?;
+
+        let srv = spawn_grpc_server(db.clone(), GrpcServerConfig::new("127.0.0.1:0"))?;
+        let body = otlp_request("retry-info", &[1]);
+        let (status, _, trailers) =
+            send_h2_unary_grpc_with_headers(&srv.addr, OTLP_EXPORT, &body, Some(OTLP_API_KEY));
+        assert_eq!(status, 14);
+        let details = trailers
+            .get("grpc-status-details-bin")
+            .expect("UNAVAILABLE must carry grpc-status-details-bin");
+        let (code, _, delay) = decode_retry_info_details(details)?;
+        assert_eq!(code, 14, "Status.code must equal grpc-status");
+        assert_eq!(delay, Duration::from_millis(OTLP_DEFAULT_RETRY_DELAY_MS));
+
+        // A rotation failure wrote nothing, so the node stays writable and the retry lands.
+        std::fs::remove_dir(blocked)?;
+        let (status, _, trailers) =
+            send_h2_unary_grpc_with_headers(&srv.addr, OTLP_EXPORT, &body, Some(OTLP_API_KEY));
+        assert_eq!(status, 0);
+        assert!(!trailers.contains_key("grpc-status-details-bin"));
+        srv.stop();
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
     }
 
     const OTLP_EXPORT: &str = "/opentelemetry.proto.collector.trace.v1.TraceService/Export";
@@ -12536,6 +12875,46 @@ mod tests {
         }
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // In stateless S3 mode an Arrow Flight bulk ingest into a custom table that no view reads
+    // is acknowledged only after a published catalog bundle holds its rows, so a replacement
+    // node opened on the same prefix with an empty disk, after the first is dropped with no
+    // FLUSH, holds them. This calls the ingest handler, not the gRPC listener.
+    #[test]
+    fn stateless_flight_bulk_ingest_into_a_custom_table_survives_node_replacement() {
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+        use crate::storage::stateless_ingest::StatelessS3Config;
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let base = std::env::temp_dir().join(format!("flight_stateless_ct_{}", now_unix_nanos()));
+        let open = |dir: &str| {
+            TrajectDb::open_stateless_s3(
+                Arc::clone(&store),
+                StatelessS3Config::new("flight-ct", base.join(dir)).with_manifest_poll_ttl_ms(0),
+                None,
+            )
+            .expect("open stateless node")
+        };
+        {
+            let db = open("first");
+            db.query("CREATE TABLE events (id Int64) ENGINE = MergeTree ORDER BY id")
+                .expect("create table");
+            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+            let batch =
+                RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1, 2, 3]))])
+                    .expect("three events");
+            let ingested = ingest_arrow_batches_into_table(
+                &db, "events", &schema, std::slice::from_ref(&batch), None, None,
+            )
+            .expect("bulk ingest");
+            assert_eq!(ingested, 3);
+            // Dropped with no FLUSH, as when a pod is replaced.
+        }
+        let db = open("next");
+        let count = db.query("SELECT count() FROM events").expect("count");
+        assert_eq!(count.rows[0][0].as_i64(), Some(3));
+        drop(db);
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]
@@ -13283,5 +13662,446 @@ mod tests {
         let parsed_legacy = parse_flight_data(&legacy_msg.into_bytes()).unwrap();
         assert_eq!(parsed_legacy.data_header, b"hdr4");
         assert_eq!(parsed_legacy.data_body, b"body4");
+    }
+
+    #[test]
+    fn test_flight_doput_timestamp_rescaling_to_nanoseconds_roundtrip() {
+        let mut acc = 0usize;
+        let sec_arr = TimestampSecondArray::from(vec![1_704_067_200i64]).with_timezone("UTC");
+        assert_eq!(
+            flight_arrow_cell_to_json(&sec_arr, 0, &mut acc, 1024, 0).unwrap(),
+            JsonValue::Int(1_704_067_200_000_000_000)
+        );
+
+        let ms_arr = TimestampMillisecondArray::from(vec![1_704_067_200_123i64]).with_timezone("UTC");
+        let ms_val = flight_arrow_cell_to_json(&ms_arr, 0, &mut acc, 1024, 0).unwrap();
+        assert_eq!(ms_val, JsonValue::Int(1_704_067_200_123_000_000));
+
+        let us_arr = TimestampMicrosecondArray::from(vec![1_704_067_200_123_456i64]).with_timezone("UTC");
+        assert_eq!(
+            flight_arrow_cell_to_json(&us_arr, 0, &mut acc, 1024, 0).unwrap(),
+            JsonValue::Int(1_704_067_200_123_456_000)
+        );
+
+        // Overflowing Timestamp(Millisecond) must fail cleanly instead of wrapping!
+        let ovf_arr = TimestampMillisecondArray::from(vec![i64::MAX]);
+        assert!(
+            flight_arrow_cell_to_json(&ovf_arr, 0, &mut acc, 1024, 0).is_err(),
+            "overflowing Timestamp(Millisecond) must return InvalidArgument"
+        );
+
+        // End-to-end round-trip: store rescaled ms_val into DateTime64(3) and export back to Arrow IPC
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_grpc_ts_rt_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE dt_doput_rt (id Int64, ts DateTime64(3)) ENGINE = MergeTree() ORDER BY id")
+            .unwrap();
+        let mut row = BTreeMap::new();
+        row.insert("id".into(), JsonValue::Int(1));
+        row.insert("ts".into(), ms_val);
+        db.insert_custom_rows("dt_doput_rt", vec![row]).unwrap();
+
+        let res = db.query("SELECT id, ts FROM dt_doput_rt").unwrap();
+        let hints = vec![Some("Int64".to_string()), Some("DateTime64(3)".to_string())];
+        let ipc = crate::codec::arrow_parquet::encode_arrow_ipc_stream_with_types(
+            &res.columns,
+            &hints,
+            &res.rows,
+        )
+        .unwrap();
+        let mut reader =
+            arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(ipc), None).unwrap();
+        let batch = reader.next().unwrap().unwrap();
+        let ts_col = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<TimestampMillisecondArray>()
+            .expect("DateTime64(3) Arrow export must be TimestampMillisecondArray");
+        assert_eq!(ts_col.value(0), 1_704_067_200_123);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drain_answers_prefetched_stream_with_unavailable() {
+        use std::io::Read;
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_grpc_drain_prefetch_{}_{}",
+            std::process::id(),
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = TrajectDb::open_path(&dir).unwrap();
+
+        let mut rx_leftover = Vec::new();
+        let mut blk = Vec::new();
+        hpack_encode_literal(&mut blk, ":method", "POST");
+        hpack_encode_literal(&mut blk, ":scheme", "http");
+        hpack_encode_literal(
+            &mut blk,
+            ":path",
+            "/opentelemetry.proto.collector.trace.v1.TraceService/Export",
+        );
+        hpack_encode_literal(&mut blk, ":authority", "127.0.0.1");
+        hpack_encode_literal(&mut blk, "content-type", "application/grpc");
+        hpack_encode_literal(&mut blk, "te", "trailers");
+        append_h2_frame(&mut rx_leftover, FRAME_HEADERS, FLAG_END_HEADERS, 1, &blk);
+        let msg = [0u8, 0, 0, 0, 0];
+        append_h2_frame(&mut rx_leftover, FRAME_DATA, FLAG_END_STREAM, 1, &msg);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (server, _) = listener.accept().unwrap();
+
+        let meta = PreAuthHandoffMeta {
+            rx_leftover,
+            peer_max_frame_size: 16 * 1024,
+            peer_initial_window_size: 65_535,
+            conn_send_window: 65_535,
+            pings_without_rpc: 0,
+            zero_progress_control_frames: 0,
+            pre_authenticated: true,
+        };
+        let handle = thread::spawn(move || {
+            let shutdown = AtomicBool::new(false);
+            let draining = AtomicBool::new(true);
+            let requests_total = AtomicU64::new(0);
+            let flight_state = FlightSqlSessionState::new([0u8; 32]);
+            handle_h2_connection(
+                MaybeTlsStream::Plain(server),
+                &db,
+                &shutdown,
+                &draining,
+                &requests_total,
+                &flight_state,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                Some(meta),
+                None,
+            );
+        });
+
+        let mut dyn_table = Vec::new();
+        let mut grpc_status: Option<String> = None;
+        let mut goaway_codes = Vec::new();
+        let mut hdr = [0u8; 9];
+        while client.read_exact(&mut hdr).is_ok() {
+            let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+            let ftype = hdr[3];
+            let sid = u32::from_be_bytes([hdr[5] & 0x7f, hdr[6], hdr[7], hdr[8]]);
+            let mut payload = vec![0u8; len];
+            if len > 0 && client.read_exact(&mut payload).is_err() {
+                break;
+            }
+            if ftype == FRAME_GOAWAY && payload.len() >= 8 {
+                goaway_codes.push(u32::from_be_bytes(payload[4..8].try_into().unwrap()));
+            } else if ftype == FRAME_HEADERS && sid == 1 {
+                let mut hdrs = HashMap::new();
+                decode_hpack_block(&payload, &mut dyn_table, &mut hdrs);
+                if let Some(st) = hdrs.remove("grpc-status") {
+                    grpc_status = Some(st);
+                    break;
+                }
+            }
+        }
+        handle.join().unwrap();
+        assert!(!goaway_codes.contains(&H2_ERR_ENHANCE_YOUR_CALM));
+        assert_eq!(
+            grpc_status.as_deref(),
+            Some("14"),
+            "prefetched stream during drain must receive UNAVAILABLE (14), goaway={goaway_codes:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn flight_arrow_cell_bounds_large_lists_and_nesting_depth() {
+        use arrow_array::builder::{LargeListBuilder, ListBuilder, NullBuilder};
+        use arrow_array::NullArray;
+
+        // 1. Large List(Null), LargeList(Null), and FixedSizeList(Null) with 1_000_000 elements
+        // must be rejected against the cell byte budget before pre-allocating an unbounded Vec.
+        let mut lb = ListBuilder::new(NullBuilder::new());
+        lb.values().append_nulls(1_000_000);
+        lb.append(true);
+        let list_arr = lb.finish();
+        let mut acc = 0usize;
+        let err = flight_arrow_cell_to_json(&list_arr, 0, &mut acc, 64 * 1024, 0)
+            .expect_err("oversized List(Null) should exceed cell byte budget");
+        assert!(
+            matches!(err, DbError::ResourceExhausted(_)),
+            "expected ResourceExhausted for oversized List(Null), got {err:?}"
+        );
+
+        let mut llb = LargeListBuilder::new(NullBuilder::new());
+        llb.values().append_nulls(1_000_000);
+        llb.append(true);
+        let large_list_arr = llb.finish();
+        let mut acc = 0usize;
+        let err = flight_arrow_cell_to_json(&large_list_arr, 0, &mut acc, 64 * 1024, 0)
+            .expect_err("oversized LargeList(Null) should exceed cell byte budget");
+        assert!(
+            matches!(err, DbError::ResourceExhausted(_)),
+            "expected ResourceExhausted for oversized LargeList(Null), got {err:?}"
+        );
+
+        let fsl_arr = FixedSizeListArray::new(
+            Arc::new(Field::new("item", DataType::Null, true)),
+            1_000_000,
+            Arc::new(NullArray::new(1_000_000)),
+            None,
+        );
+        let mut acc = 0usize;
+        let err = flight_arrow_cell_to_json(&fsl_arr, 0, &mut acc, 64 * 1024, 0)
+            .expect_err("oversized FixedSizeList(Null) should exceed cell byte budget");
+        assert!(
+            matches!(err, DbError::ResourceExhausted(_)),
+            "expected ResourceExhausted for oversized FixedSizeList(Null), got {err:?}"
+        );
+
+        // 2. Deeply nested (>32 levels) List/FixedSizeList and Struct cells return InvalidArgument.
+        let mut nested_list: ArrayRef = Arc::new(Int64Array::from(vec![7]));
+        for _ in 0..=MAX_FLIGHT_CELL_DEPTH {
+            let field = Arc::new(Field::new("item", nested_list.data_type().clone(), true));
+            nested_list = Arc::new(FixedSizeListArray::new(field, 1, nested_list, None));
+        }
+        let mut acc = 0usize;
+        let err = flight_arrow_cell_to_json(nested_list.as_ref(), 0, &mut acc, 64 * 1024, 0)
+            .expect_err("deeply nested list should exceed maximum depth");
+        assert!(
+            matches!(err, DbError::InvalidArgument(_)),
+            "expected InvalidArgument for deeply nested list, got {err:?}"
+        );
+
+        let mut nested_struct: ArrayRef = Arc::new(Int64Array::from(vec![7]));
+        for _ in 0..=MAX_FLIGHT_CELL_DEPTH {
+            let fields = Fields::from(vec![Field::new(
+                "inner",
+                nested_struct.data_type().clone(),
+                true,
+            )]);
+            nested_struct = Arc::new(StructArray::new(fields, vec![nested_struct], None));
+        }
+        let mut acc = 0usize;
+        let err = flight_arrow_cell_to_json(nested_struct.as_ref(), 0, &mut acc, 64 * 1024, 0)
+            .expect_err("deeply nested struct should exceed maximum depth");
+        assert!(
+            matches!(err, DbError::InvalidArgument(_)),
+            "expected InvalidArgument for deeply nested struct, got {err:?}"
+        );
+
+        // 3. Moderate nesting within depth and budget decodes normally.
+        let mut shallow: ArrayRef = Arc::new(Int64Array::from(vec![42]));
+        for _ in 0..3 {
+            let field = Arc::new(Field::new("item", shallow.data_type().clone(), true));
+            shallow = Arc::new(FixedSizeListArray::new(field, 1, shallow, None));
+        }
+        let mut acc = 0usize;
+        let val = flight_arrow_cell_to_json(shallow.as_ref(), 0, &mut acc, 64 * 1024, 0)
+            .expect("shallow nested list should decode");
+        assert_eq!(
+            val,
+            JsonValue::Array(vec![JsonValue::Array(vec![JsonValue::Array(vec![
+                JsonValue::Int(42)
+            ])])])
+        );
+    }
+
+    #[test]
+    fn policy_bound_admin_role_enforces_flight_rollout_and_rlvr_scope() {
+        use crate::engine::{DbConfig, TrajectDb};
+        use crate::model::ids::{now_unix_nanos, SpanId, TraceId};
+        use crate::model::span::{Span, SpanKind, SpanStatus};
+        use crate::security::{RlsPolicy, RoleDef};
+        use std::collections::{BTreeMap, HashSet};
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_grpc_scoped_admin_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = DbConfig::new(&dir);
+        cfg.api_keys = vec!["su-grpc-key-0123456789".into()];
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let mk_role = |name: &str, can_admin: bool, tables: HashSet<String>| RoleDef {
+            role_name: name.into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin,
+            allowed_tables: tables,
+            api_key: None,
+            created_ns: now_unix_nanos(),
+        };
+        db.create_role(mk_role(
+            "tadmin_a",
+            true,
+            HashSet::from(["*".into()]),
+        ))
+        .unwrap();
+        db.set_role_api_key("tadmin_a", Some("tadmin-a-grpc-key-012345"))
+            .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_tadmin_a".into(),
+            table_name: "spans".into(),
+            role_name: "tadmin_a".into(),
+            filter_column: "project_id".into(),
+            filter_value: "proj_a".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+
+        // Policy-bound admin role lacking `spans`/`rl_signals` SELECT grant and only scoped on `scores`.
+        db.create_role(mk_role(
+            "tadmin_scores_only",
+            true,
+            HashSet::from(["scores".into()]),
+        ))
+        .unwrap();
+        db.set_role_api_key("tadmin_scores_only", Some("tadmin-sc-grpc-key-012345"))
+            .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_tadmin_sc".into(),
+            table_name: "scores".into(),
+            role_name: "tadmin_scores_only".into(),
+            filter_column: "project_id".into(),
+            filter_value: "proj_a".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+
+        // Unscoped admin role with zero RLS policies.
+        db.create_role(mk_role(
+            "uadmin",
+            true,
+            HashSet::from(["*".into()]),
+        ))
+        .unwrap();
+        db.set_role_api_key("uadmin", Some("uadmin-grpc-key-012345"))
+            .unwrap();
+
+        let mk_span = |tid: TraceId, project: &str, name: &str| {
+            let mut attrs = BTreeMap::new();
+            attrs.insert("project_id".into(), JsonValue::String(project.into()));
+            Span {
+                trace_id: tid,
+                span_id: SpanId::new_random(),
+                parent_span_id: None,
+                name: name.into(),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                start_ns: now_unix_nanos(),
+                end_ns: now_unix_nanos() + 1_000_000,
+                input_messages: vec![crate::model::span::ChatMessage::new(
+                    "user",
+                    format!("prompt for {project}"),
+                )],
+                output_text: format!("answer for {project}"),
+                attributes: attrs,
+                ..Span::default()
+            }
+        };
+        let tid_a = TraceId::new_random();
+        let tid_b = TraceId::new_random();
+        db.ingest_spans(vec![
+            mk_span(tid_a, "proj_a", "span-a"),
+            mk_span(tid_b, "proj_b", "span-b"),
+        ])
+        .unwrap();
+        let score_a = crate::codec::json::parse(&format!(
+            r#"{{"trace_id":"{}","name":"reward","value":1.0}}"#,
+            tid_a.to_hex()
+        ))
+        .unwrap();
+        let score_b = crate::codec::json::parse(&format!(
+            r#"{{"trace_id":"{}","name":"reward","value":0.5}}"#,
+            tid_b.to_hex()
+        ))
+        .unwrap();
+        db.ingest_score_json_as_role(&[score_a, score_b], None)
+            .unwrap();
+
+        // 1. Flight rollout forest scopes policy-bound admin `tadmin_a` to `proj_a` only,
+        //    refuses `tadmin_scores_only` (lacks spans grant), and allows unscoped `uadmin` both.
+        let q = crate::rl::forest_io::RolloutForestQuery::default();
+        let (_, _, count_tadmin) =
+            execute_rl_rollout_forest_flight(&db, &q, Some("tadmin_a"), true).unwrap();
+        assert_eq!(
+            count_tadmin, 1,
+            "policy-bound admin must only observe its own tenant's rollout forest rows"
+        );
+        let (_, _, count_uadmin) =
+            execute_rl_rollout_forest_flight(&db, &q, Some("uadmin"), true).unwrap();
+        assert_eq!(
+            count_uadmin, 2,
+            "unscoped admin retains visibility across all rollout forest rows"
+        );
+        assert!(
+            execute_rl_rollout_forest_flight(&db, &q, Some("tadmin_scores_only"), true).is_err(),
+            "policy-bound admin without spans grant must be refused on rollout forest"
+        );
+
+        // 2. `resolve_grpc_tenant_required` confines `tadmin_a` to `proj_a` and rejects `proj_b`.
+        let p_tadmin_a = db
+            .authenticate_http_bearer(Some("tadmin-a-grpc-key-012345"))
+            .unwrap();
+        assert_eq!(
+            resolve_grpc_tenant_required(&db, &p_tadmin_a, None).unwrap(),
+            "proj_a"
+        );
+        assert!(
+            resolve_grpc_tenant_required(&db, &p_tadmin_a, Some("proj_b")).is_err(),
+            "policy-bound admin must not select another tenant via gRPC tenant scope"
+        );
+
+        // 3. `check_grpc_rlvr_read_rbac` enforces RLVR table grants for policy-bound admins.
+        let p_scores_only = db
+            .authenticate_http_bearer(Some("tadmin-sc-grpc-key-012345"))
+            .unwrap();
+        let flight_state = FlightSqlSessionState::new([0u8; 32]);
+        let ctx_denied = FlightExecCtx {
+            db: &db,
+            state: &flight_state,
+            principal: &p_scores_only,
+            resolved_role: p_scores_only.resolved_role.as_deref(),
+            is_admin: p_scores_only.is_admin,
+            caller_tenant: Some("proj_a"),
+            owner_role: "tadmin_scores_only",
+            owner_tenant: "proj_a",
+            ticket_nonce: None,
+        };
+        assert!(
+            check_grpc_rlvr_read_rbac(&ctx_denied).is_err(),
+            "policy-bound admin lacking spans/rl_signals SELECT must be refused on RLVR read"
+        );
+        let p_uadmin = db
+            .authenticate_http_bearer(Some("uadmin-grpc-key-012345"))
+            .unwrap();
+        let ctx_uadmin = FlightExecCtx {
+            db: &db,
+            state: &flight_state,
+            principal: &p_uadmin,
+            resolved_role: p_uadmin.resolved_role.as_deref(),
+            is_admin: p_uadmin.is_admin,
+            caller_tenant: None,
+            owner_role: "uadmin",
+            owner_tenant: "",
+            ticket_nonce: None,
+        };
+        assert!(
+            check_grpc_rlvr_read_rbac(&ctx_uadmin).is_ok(),
+            "unscoped admin retains RLVR read access"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

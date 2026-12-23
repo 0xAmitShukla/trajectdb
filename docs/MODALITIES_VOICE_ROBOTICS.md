@@ -11,11 +11,11 @@ Voice agents (cascaded STT → LLM → TTS pipelines like LiveKit/Pipecat OR nat
 ### What TrajectDB Stores & Computes Natively
 - **Full Voice Waterfall Latency Breakdown (`POST /api/v1/voice/turns`):**
   - Captures exact timestamps for user speech start/end, VAD silence trigger, ASR final token, LLM TTFT, TTS TTFB, and first audio frame played (`v2v_latency_ms`).
-  - Automatic diagnostic analyzer (`GET /api/v1/voice/analyze/<session_or_trace_id>`) surfaces **P50/P95 voice-to-voice latency and average latency per stage**, barge-in rate, dead-air gaps, and bottleneck stage attribution.
+  - Automatic diagnostic analyzer (`GET /api/v1/voice/analyze/<session_or_trace_id>`, **admin only**) surfaces **P50/P95 voice-to-voice latency and average latency per stage**, barge-in rate, dead-air gaps, and bottleneck stage attribution.
 - **Native PCM16 Audio Track Codec (`POST /api/v1/media/tracks` & `/chunks`):**
   - Built-in DSP computes RMS energy, zero-crossing rate, and energy-VAD speech ratio and speech segments on ingest.
   - **Delta + DTX (Discontinuous Transmission) Silence Compression** shrinks raw PCM16 conversational audio drastically while preserving bit-exact reconstruction.
-  - Instant sub-second audio slicing (`GET /api/v1/media/tracks/<id>/slice?start_ms=1200&end_ms=3400&format=wav`) exports valid `.wav` clips directly for human evals or RL audio reward models!
+  - Audio slicing (`GET /api/v1/media/tracks/<id>/slice?start_ms=1200&end_ms=3400&format=wav`, **admin only**) exports valid `.wav` clips for human evals or RL audio reward models.
 - **Zero-SDK Voice OTLP Auto-Enrichment (`POST /v1/traces`):**
   - Spans arriving from LiveKit, Pipecat, Deepgram, ElevenLabs, or custom OTel tracers automatically map `voice.session_id`, `livekit.room.sid`, `rtc.room_id`, `voice.caller_id`, `voice.asr.model`, `voice.tts.model`, `voice.transcript.agent`, and preserve **all** custom `voice.*` / `rtc.*` attributes as shredded columnar subcolumns.
 
@@ -30,7 +30,7 @@ Physical agents and humanoid/manipulator robots (BotX, LeRobot, ROS2, VLA polici
 ### First-Class Robotics Primitives
 - **High-Frequency Kinematics & Action Frames (`POST /api/v1/robotics/frames`):**
   - Stores timestamped `joint_positions`, `joint_velocities`, `joint_torques`, `ee_pose` (end-effector SE(3) pose `[x, y, z, qx, qy, qz, qw]`), `action_chunk`, `modal_blob_refs` (camera, LiDAR, tactile and audio blob hashes), `embodiment_id`, and `episode_id` linked directly to the parent `trace_id`.
-- **Unified Multimodal Synchronization (`GET /api/v1/multimodal/sync/<trace_id>?start_ms=...&end_ms=...`):**
+- **Unified Multimodal Synchronization (`GET /api/v1/multimodal/sync/<trace_id>?start_ms=...&end_ms=...`, admin only):**
   - Joins camera video frames, microphone audio chunks, robot joint kinematics, computer-use clicks, and LLM/VLA decision spans along a single nanosecond timeline.
 - **Zero-SDK BotX / LeRobot OTLP Mapping (`POST /v1/traces`):**
   - Automatically promotes `botx.embodiment_id`, `botx.robot_id`, `robot.serial`, `lerobot.robot_type` → `embodiment_id`; `botx.policy.version`, `robot.policy.version` → `generation_id`; `botx.episode_id`, `lerobot.episode_id` → `rollout_group_id`; and `botx.action.name` / `robot.action.name` → `tool_name` so **ATQL trajectory pattern queries** work natively across physical action sequences:
@@ -42,6 +42,8 @@ Physical agents and humanoid/manipulator robots (BotX, LeRobot, ROS2, VLA polici
     ```
 
 In `--stateless-s3` mode, sensor frames and plans live in local scratch and do not survive a restart; see [record durability](architecture/durability.md#records).
+
+**Admin only.** The voice analyzer and track slice routes (section 1) and the multimodal sync route (this section) require an administrator credential. With authentication configured, any other role gets HTTP `403`. Ingest routes such as `POST /api/v1/voice/turns` need write access instead. See the [route index](interfaces/http-rest-api.md) for each route's access level.
 
 ---
 

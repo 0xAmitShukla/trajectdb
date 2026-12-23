@@ -101,7 +101,7 @@ Rewriting terabytes of historical Parquet or MergeTree parts just to add, rename
 
 Every column in a custom table receives a permanent monotonic integer **`col_id`** (`1, 2, 3, ...`) stored inside `.ctseg` segment headers:
 
-- **`ADD COLUMN`:** Allocates a new `col_id`. Historical `.ctseg` segments lack that `col_id`, so reads materialize its `DEFAULT` value/expression (or promote preserved values from `EXTRA_COL_ID` if `allow_extra_columns = 1` was active!).
+- **`ADD COLUMN`:** Allocates a new `col_id`. Historical `.ctseg` segments lack that `col_id`, so reads materialize its `DEFAULT` value/expression (or promote preserved values from `EXTRA_COL_ID` if `allow_extra_columns = 1` was active).
 - **`RENAME COLUMN`:** Updates only the display name in `catalog.json`; `col_id` stays unchanged, so every historical `.ctseg` segment immediately projects under the new name in `O(1)`.
 - **`MODIFY COLUMN`:** Updates the declared `CustomColType` (and optional `DEFAULT`/`CODEC`/`COMMENT`); historical values are lazily coerced on read via `CustomColType::coerce_value`.
 - **`CLEAR COLUMN`:** Records a `write_seq` watermark (`col_cleared_before_seq[col_id] = current_seq`). Rows written before the watermark read as default/`NULL` instantaneously.
@@ -123,8 +123,8 @@ TrajectDB provides deterministic **Last-Write-Wins (LWW)** semantics for both `s
 1. **Higher version wins:** `incoming._version > existing._version` replaces the row.
 2. **Tombstone tie-breaker:** At equal `_version`, a delete tombstone (`is_deleted = 1` / `_peerdb_is_deleted = 1`) beats a live row.
 3. **Write-order tie-breaker:** At equal `_version` and delete flag, the strictly later `write_seq` / segment rank wins.
-4. **Tenant Isolation (`SpanLwwKey`):** Built-in `spans` include `tenant_scope` (`project_id` / `tenant_id` / `org_id` / `workspace_id`) in their LWW key so one tenant can never overwrite or tombstone another tenant's trace or span ID.
-5. **Query-Time vs. Compaction-Time Deduplication:** Use `SELECT ... FROM my_table FINAL` to guarantee deduplicated, tombstone-filtered results on read; background compaction and `OPTIMIZE TABLE my_table FINAL` physically collapse old versions and purge tombstones.
+4. **Tenant Isolation (`SpanLwwKey`):** Built-in `spans` include a tenant scope in their LWW key. For a write through a role with span row-level security policies, the server stamps the policy columns and values (for example `user_id=A`) and the key uses that stamp, which clients cannot set, so one such tenant cannot overwrite or tombstone another tenant's span. Unstamped rows (superuser writes without `lww_scope`, roles without span policies, and rows stored before the stamp existed) use the first non-empty `project_id` / `tenant_id` / `org_id` / `workspace_id` attribute; see [scoped and unscoped span identity](#span-identity).
+5. **Query-Time vs. Compaction-Time Deduplication:** Use `SELECT ... FROM my_table FINAL` to guarantee deduplicated, tombstone-filtered results on read; background compaction and `OPTIMIZE TABLE my_table FINAL` physically collapse old versions but keep the winning delete row of each `ReplacingMergeTree` key, as ClickHouse does, so a lower-version row that arrives later stays hidden. Of the compaction statements, only `OPTIMIZE TABLE my_table FINAL CLEANUP`, on a table with the setting `allow_experimental_replacing_merge_with_cleanup = 1`, drops those delete rows; a table `TTL` and an `ALTER TABLE ... UPDATE` that matches rows can also remove them (see [Table engines](../reference/table-engines.md)).
 
 For versioned spans, [`SpanLwwKey`](https://github.com/future-agi/trajectdb/blob/main/src/model/span.rs)
 contains tenant scope, trace ID, span ID and the optional original string span
@@ -178,17 +178,17 @@ flowchart TB
         C1 --> S3["Shard N (3-Node Raft Quorum)"]
         S1 & S2 & S3 <--> OBJ1["S3 / GCS / MinIO"]
     end
-    subgraph Topo3["3. Zero-Disk Stateless S3"]
-        P1["Writer / Reader Pod A\n(Zero local .wal/.tseg)"] <--> OBJ2["S3 / GCS / MinIO\n(Delta Manifests + State Objects)"]
-        P2["Writer / Reader Pod B\n(Zero local .wal/.tseg)"] <--> OBJ2
+    subgraph Topo3["3. Stateless S3"]
+        P1["Writer / Reader Pod A\n(No span .wal/.tseg in --data;\nscratch WAL lost on restart)"] <--> OBJ2["S3 / GCS / MinIO\n(Delta Manifests + State Objects)"]
+        P2["Writer / Reader Pod B\n(No span .wal/.tseg in --data;\nscratch WAL lost on restart)"] <--> OBJ2
     end
 ```
 
 | Topology | Local Disk Required? | Failover / HA | Ideal Use Case |
 | :--- | :--- | :--- | :--- |
 | **Single-Node NVMe** | Yes (`.wal`, `.tseg`, `.ctseg`) | Point-in-time `BACKUP` + optional S3 tiering | Startups, dev/staging, single-server analytics up to multi-TB NVMe (the local `100×` [dry run](https://github.com/future-agi/trajectdb/blob/main/deploy/benchmarks/dryrun_prod_clickhouse_10x_100x.py) replays up to `1,000` projects / `100k` end-users; see [real-world benchmarks](../benchmarks/real-world-benchmarks.md)) |
-| **Distributed Multi-Raft + Coordinator** | Yes (NVMe per shard replica) | Automatic Raft leader failover, zero committed data loss (`RPO = 0`), cluster DDL replication (`MultiRaftCmd::ExecuteDdl`), chunked Streaming Snapshots v2 (96 MiB raw cap per chunk) | Ultra-low-latency high-write-rate production clusters (multi-tenant enterprise platforms) |
-| **Zero-Disk Stateless S3 (`--stateless-s3`)** | **None** (zero `.wal`/`.tseg` on local disk) | Any pod can crash or autoscale instantaneously; `Sync` durability persists spans to S3 before ACK. Keyed tables such as memories, plans, sensor frames and voice turns do not survive a restart in this mode; see the [durability contract](../architecture/durability.md). | Elastic Kubernetes / serverless deployments where object storage is the sole source of truth |
+| **Distributed Multi-Raft + Coordinator** | Yes (NVMe per shard replica) | Automatic Raft leader failover. Acknowledged writes to a Multi-Raft shard survive the loss of any minority of its replicas: an acknowledged write is committed to a quorum of replicas, so losing a minority loses no committed log entry; region loss falls back to the newest off-box backup (see [RPO / RTO targets](../operations/backup-restore-pitr.md)). Each replica applies the log itself: a replica that cannot apply an entry either halts (its `/readyz` returns 503) or records the failure and goes on, and replicas that end the same entry with different outcomes are reported (see [failure and recovery](../architecture/failure-model.md#recovery)). Known case: a ClickHouse HTTP insert into a table that exists on the leader but is missing on one follower is recorded on that follower as a client error instead of halting it, so that follower does not store the insert's rows while the other replicas do. DDL (`MultiRaftCmd::ExecuteDdl`) and migrations travel through each shard's Raft log, and every replica applies them with its own binary, so mixed-version clusters follow the limits in [Upgrades](../operations/upgrades.md). Chunked Streaming Snapshots v2 (96 MiB raw cap per chunk) | Ultra-low-latency high-write-rate production clusters (multi-tenant enterprise platforms) |
+| **Stateless S3 (`--stateless-s3`)** | No persistent volume, but local scratch space: spans go to object storage, and the WAL and evaluation store use a per-process scratch directory that is lost on restart | Pods can be replaced or autoscaled; `Sync` durability persists spans to S3 before ACK. Keyed tables such as memories, plans, sensor frames and voice turns do not survive a restart in this mode; see the [durability contract](../architecture/durability.md). | Elastic Kubernetes / serverless deployments where object storage is the sole source of truth |
 
 ### Sharding and tenant scope
 
@@ -227,11 +227,17 @@ storage. A routed proposal waits for quorum commit and leader apply. Followers
 can still be applying entries, so check their progress before reading from a
 replica. See [when data becomes visible](../architecture/consistency.md#visibility).
 
+Each replica stamps the version of a media track or chunk write from its own
+clock, so rewriting the same track ID or chunk index can leave a different
+write as the latest on different replicas. After such a rewrite, compare the
+replicas as described under *Media track and chunk versions in Multi-Raft
+shards* in [Upgrades](../operations/upgrades.md).
+
 ---
 
 ## Next Steps
 
-- Run through a live hands-on session in the [5-Minute Quickstart](quickstart.md).
+- Run through a live hands-on session in the [Quickstart](quickstart.md).
 - Dive into all 28+ SQL types in [Data Types Reference](../reference/data-types.md).
 - Inspect all built-in schemas in [Built-In Tables Reference](../reference/built-in-tables.md).
 - Explore storage internals in [Table Engines & Storage](../reference/table-engines.md) and [Engine Internals](../architecture/engine-internals.md).

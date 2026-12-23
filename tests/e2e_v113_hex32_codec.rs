@@ -192,11 +192,21 @@ struct ParsedDirCol {
     zm_raw: Vec<u8>,
 }
 
-/// Parse a whole directory that holds entries only (a decrypted Whole-DB TDE directory never
-/// carries a trailer).
+/// Parse a decrypted Whole-DB TDE directory: entries followed by either nothing or a valid
+/// CRC32C-verified `CTS1` integer stats trailer (never a `CTX1` tile-index trailer).
 fn parse_ctseg_dir_bytes(dir: &[u8]) -> Vec<ParsedDirCol> {
     let (out, pos) = parse_ctseg_dir_entries(dir);
-    assert_eq!(pos, dir.len());
+    let tail = &dir[pos..];
+    if !tail.is_empty() {
+        assert!(
+            tail.len() >= 12 && &tail[0..4] == b"CTS1",
+            "TDE directory may only carry CTS1 trailer"
+        );
+        let count = u16::from_le_bytes(tail[6..8].try_into().unwrap()) as usize;
+        assert_eq!(tail.len(), 8 + count * 28 + 4, "CTS1 trailer exact length");
+        let crc = u32::from_le_bytes(tail[tail.len() - 4..].try_into().unwrap());
+        assert_eq!(crc32c(&tail[..tail.len() - 4]), crc, "CTS1 trailer CRC32C");
+    }
     out
 }
 
@@ -260,20 +270,41 @@ fn parse_ctseg_dir_entries(dir: &[u8]) -> (Vec<ParsedDirCol>, usize) {
     (out, pos)
 }
 
-/// The directory bytes after the last entry are either nothing or exactly one CRC-valid
-/// tile-index trailer frame (`ctseg_tile_index = 1` tables):
-/// `b"CTX1" | u16 version | u16 flags | u32 payload_len | payload | u32 crc32c(payload)`.
-fn assert_ctseg_dir_tail(tail: &[u8]) {
-    if tail.is_empty() {
-        return;
+/// The directory bytes after the last entry are empty or valid CRC32C-verified additive trailer
+/// frames (`CTX1` tile-index and/or `CTS1` per-column integer stats), consuming 100% of `tail`.
+fn assert_ctseg_dir_tail(mut tail: &[u8]) {
+    let mut saw_ctx1 = false;
+    let mut saw_cts1 = false;
+    while !tail.is_empty() {
+        assert!(
+            tail.len() >= 12,
+            "{} stray bytes after the .ctseg directory entries",
+            tail.len()
+        );
+        if &tail[0..4] == b"CTX1" && !saw_ctx1 {
+            assert!(tail.len() >= 16, "truncated CTX1 trailer");
+            let payload_len = u32::from_le_bytes(tail[8..12].try_into().unwrap()) as usize;
+            let frame_len = 16 + payload_len;
+            assert!(frame_len <= tail.len(), "tile-index trailer length");
+            let payload = &tail[12..12 + payload_len];
+            let crc = u32::from_le_bytes(tail[12 + payload_len..frame_len].try_into().unwrap());
+            assert_eq!(crc32c(payload), crc, "tile-index trailer CRC32C");
+            saw_ctx1 = true;
+            tail = &tail[frame_len..];
+        } else if &tail[0..4] == b"CTS1" && !saw_cts1 {
+            let ver = u16::from_le_bytes(tail[4..6].try_into().unwrap());
+            assert_eq!(ver, 1, "unexpected CTS1 trailer version");
+            let count = u16::from_le_bytes(tail[6..8].try_into().unwrap()) as usize;
+            let frame_len = 8 + count * 28 + 4;
+            assert!(frame_len <= tail.len(), "CTS1 trailer length");
+            let crc = u32::from_le_bytes(tail[frame_len - 4..frame_len].try_into().unwrap());
+            assert_eq!(crc32c(&tail[..frame_len - 4]), crc, "CTS1 trailer CRC32C");
+            saw_cts1 = true;
+            tail = &tail[frame_len..];
+        } else {
+            panic!("unexpected bytes after the .ctseg directory entries: {:?}", &tail[0..4]);
+        }
     }
-    assert!(tail.len() >= 16, "{} stray bytes after the .ctseg directory entries", tail.len());
-    assert_eq!(&tail[0..4], b"CTX1", "unexpected bytes after the .ctseg directory entries");
-    let payload_len = u32::from_le_bytes(tail[8..12].try_into().unwrap()) as usize;
-    assert_eq!(tail.len(), 16 + payload_len, "tile-index trailer length");
-    let payload = &tail[12..12 + payload_len];
-    let crc = u32::from_le_bytes(tail[12 + payload_len..].try_into().unwrap());
-    assert_eq!(crc32c(payload), crc, "tile-index trailer CRC32C");
 }
 
 /// Parse an unencrypted `.ctseg` binary directory into full entries (for inspection & rewriting).
@@ -1396,7 +1427,7 @@ fn hex32_remote_counting_object_store_sparse_self_join_q84() {
                 "SELECT count(DISTINCT a.TraceId) \
                  FROM otel_sj a JOIN otel_sj b ON a.TraceId = b.TraceId \
                  WHERE a.TraceId != '' AND a.ServiceName = 'frontend' \
-                 AND hasToken(a.Body, 'failed') AND b.ServiceName = 'payment'",
+                 AND hasAllTokens(a.Body, ['failed']) AND b.ServiceName = 'payment'",
             )
             .unwrap();
         let io = counting.snapshot();
@@ -1425,6 +1456,99 @@ fn hex32_remote_counting_object_store_sparse_self_join_q84() {
                 (tid_bytes as f64 / tid_len as f64) * 100.0
             );
         }
+    }
+
+    // 1b. Restored cold remote Q84 with case-sensitive `hasToken(a.Body, 'failed')`: exact count,
+    //     TraceId stays sparse, and Body is read (bounded) for exact-case residual verification.
+    {
+        let db = open_cold_remote_db(tmp_reader.path(), &counting, prefix).unwrap();
+        let res = db
+            .query(
+                "SELECT count(DISTINCT a.TraceId) \
+                 FROM otel_sj a JOIN otel_sj b ON a.TraceId = b.TraceId \
+                 WHERE a.TraceId != '' AND a.ServiceName = 'frontend' \
+                 AND hasToken(a.Body, 'failed') AND b.ServiceName = 'payment'",
+            )
+            .unwrap();
+        let io = counting.snapshot();
+        assert_eq!(res.rows[0][0].as_i64(), Some(expected_cnt));
+        let mut total_body_gets = 0u64;
+        let mut total_body_bytes = 0u64;
+        for (seg_key, cols) in &sj_col_maps {
+            let (tid_off, tid_len) = cols["TraceId"];
+            let (body_off, body_len) = cols["Body"];
+            let (body_gets, body_bytes) = col_range_io(&io, seg_key, body_off, body_len);
+            total_body_gets += body_gets;
+            total_body_bytes += body_bytes;
+            assert_eq!(
+                body_gets, 1,
+                "Self-join hasToken must read single-tile Body in exactly 1 GET on {seg_key}, got {body_gets}"
+            );
+            assert_eq!(
+                body_bytes, body_len,
+                "Self-join hasToken must read Body exactly once (1x block size) on {seg_key}: {body_bytes} / {body_len} B"
+            );
+            let (tid_gets, tid_bytes) = col_range_io(&io, seg_key, tid_off, tid_len);
+            assert!(
+                tid_gets <= 2,
+                "Sparse COL_ENC_HEX32_TILED self-join (hasToken) must take <= 2 GETs on {seg_key}, got {tid_gets}"
+            );
+            assert!(
+                tid_bytes < tid_len / 2,
+                "Sparse COL_ENC_HEX32_TILED per-tile Range-GET (hasToken) must read < 50% of TraceId ({} B) on {seg_key}, read {tid_bytes} B (full={tid_len} B)",
+                tid_len / 2
+            );
+        }
+        assert_eq!(
+            total_body_gets,
+            sj_col_maps.len() as u64,
+            "Self-join hasToken must read Body once per segment"
+        );
+        assert!(total_body_bytes > 0);
+        let ctidx_gets: usize = io
+            .per_key_ranges
+            .iter()
+            .filter(|(k, _)| k.ends_with(".ctidx"))
+            .map(|(_, v)| v.len())
+            .sum();
+        let ctidx_bytes: u64 = io
+            .per_key_ranges
+            .iter()
+            .filter(|(k, _)| k.ends_with(".ctidx"))
+            .flat_map(|(_, v)| v.iter().map(|(_, len)| *len))
+            .sum();
+        let other_gets: usize = io
+            .per_key_ranges
+            .iter()
+            .filter(|(k, _)| !k.ends_with(".ctseg") && !k.ends_with(".ctidx"))
+            .map(|(_, v)| v.len())
+            .sum();
+        assert_eq!(
+            ctidx_gets,
+            sj_col_maps.len(),
+            "Self-join hasToken must issue exactly 1 .ctidx posting GET per segment, got {ctidx_gets}"
+        );
+        assert!(
+            ctidx_bytes > 0 && ctidx_bytes <= 128 * 1024,
+            "Self-join hasToken .ctidx posting bytes must stay tightly bounded (<= 128 KiB), got {ctidx_bytes}"
+        );
+        assert_eq!(
+            other_gets, 0,
+            "Self-join hasToken must not read non-segment objects, got {other_gets}"
+        );
+        let upper_res = db
+            .query(
+                "SELECT count(DISTINCT a.TraceId) \
+                 FROM otel_sj a JOIN otel_sj b ON a.TraceId = b.TraceId \
+                 WHERE a.TraceId != '' AND a.ServiceName = 'frontend' \
+                 AND hasToken(a.Body, 'FAILED') AND b.ServiceName = 'payment'",
+            )
+            .unwrap();
+        assert_eq!(
+            upper_res.rows[0][0].as_i64(),
+            Some(0),
+            "case-sensitive Q84 hasToken(a.Body, 'FAILED') must not match lowercase 'failed'"
+        );
     }
 
     // 2. Cold remote self-join WITHOUT `a.TraceId != ''` (must include `""` -> 501!)

@@ -47,7 +47,12 @@ fn parse_query_inner(
                 && parts[0].eq_ignore_ascii_case("PREPARE")
                 && !sql_template.is_empty()
             {
-                let name = parts[1].trim_matches('\'').trim_matches('"').to_string();
+                let name = if crate::query::lexer::backtick_quoted_ident_enabled() {
+                    parts[1].trim_matches('\'').trim_matches('"').trim_matches('`')
+                } else {
+                    parts[1].trim_matches('\'').trim_matches('"')
+                }
+                .to_string();
                 return Ok(Statement::PrepareStmt { name, sql_template });
             }
         }
@@ -67,7 +72,12 @@ fn parse_query_inner(
                 && parts[2].eq_ignore_ascii_case("VIEW")
                 && !query_sql.is_empty()
             {
-                let name = parts[3].trim_matches('\'').trim_matches('"').to_string();
+                let name = if crate::query::lexer::backtick_quoted_ident_enabled() {
+                    parts[3].trim_matches('\'').trim_matches('"').trim_matches('`')
+                } else {
+                    parts[3].trim_matches('\'').trim_matches('"')
+                }
+                .to_string();
                 // Validate the inner SQL parses cleanly (forbidding nested CREATE VIEW DDL!).
                 let inner_stmt = parse_query_inner(&query_sql, false, dialect, None)?;
                 if !matches!(&inner_stmt, Statement::Select(_) | Statement::SetOp { .. }) {
@@ -100,6 +110,7 @@ fn parse_query_inner(
         pos: 0,
         depth: 0,
         expr_nodes: 0,
+        in_where_or_on: false,
     };
     let stmt = p.parse_statement()?;
     if matches!(p.peek(), Token::Semicolon) {
@@ -340,9 +351,17 @@ struct Parser<'a> {
     pos: usize,
     depth: usize,
     expr_nodes: usize,
+    in_where_or_on: bool,
 }
 
 impl Parser<'_> {
+    fn parse_expr_in_where_or_on(&mut self) -> Result<Expr> {
+        let prev = self.in_where_or_on;
+        self.in_where_or_on = true;
+        let res = self.parse_expr();
+        self.in_where_or_on = prev;
+        res
+    }
     fn bump_expr_node(&mut self) -> Result<()> {
         self.expr_nodes += 1;
         if self.expr_nodes > MAX_EXPR_NODES {
@@ -432,7 +451,7 @@ impl Parser<'_> {
 
     fn expect_str_or_ident(&mut self) -> Result<String> {
         match self.advance() {
-            Token::StringLit(s) | Token::Ident(s) => Ok(s),
+            Token::StringLit(s) | Token::Ident(s) | Token::QuotedIdent(s) => Ok(s),
             other => Err(DbError::QueryParse(format!(
                 "expected string or identifier, found {other:?}"
             ))),
@@ -555,7 +574,9 @@ impl Parser<'_> {
             crate::storage::branching::validate_branch_name(&b)?;
             return Ok((None, Some(b)));
         }
-        if self.peek_kw("BRANCH") && matches!(self.peek_at(1), Token::StringLit(_) | Token::Ident(_)) {
+        if self.peek_kw("BRANCH")
+            && matches!(self.peek_at(1), Token::StringLit(_) | Token::Ident(_) | Token::QuotedIdent(_))
+        {
             self.advance(); // BRANCH
             let b = self.expect_str_or_ident()?;
             crate::storage::branching::validate_branch_name(&b)?;
@@ -644,7 +665,7 @@ impl Parser<'_> {
             };
         }
         match self.advance() {
-            Token::StringLit(s) => Ok(s),
+            Token::StringLit(s) | Token::QuotedIdent(s) => Ok(s),
             Token::Ident(s) => {
                 if s.eq_ignore_ascii_case("true") {
                     Ok("true".into())
@@ -929,6 +950,7 @@ impl Parser<'_> {
             }
             let mut final_modifier = false;
             let mut deduplicate = false;
+            let mut cleanup = false;
             loop {
                 if self.eat_kw("FINAL") {
                     final_modifier = true;
@@ -937,6 +959,8 @@ impl Parser<'_> {
                     if self.eat_kw("BY") {
                         let _ = self.parse_key_list()?;
                     }
+                } else if self.eat_kw("CLEANUP") {
+                    cleanup = true;
                 } else {
                     break;
                 }
@@ -949,6 +973,7 @@ impl Parser<'_> {
                 table,
                 final_modifier,
                 deduplicate,
+                cleanup,
             });
         }
         if self.eat_kw("CHECK") {
@@ -1096,7 +1121,7 @@ impl Parser<'_> {
                 }
             }
             let where_clause = if self.eat_kw("WHERE") {
-                Some(self.parse_expr()?)
+                Some(self.parse_expr_in_where_or_on()?)
             } else {
                 None
             };
@@ -1279,7 +1304,7 @@ impl Parser<'_> {
                     loop {
                         let paren = self.eat_open_paren_of_bound_numeric();
                         let p = match self.advance() {
-                            Token::StringLit(s) => s,
+                            Token::StringLit(s) | Token::QuotedIdent(s) => s,
                             Token::IntLit(i) => i.to_string(),
                             Token::FloatLit(f) => f.to_string(),
                             Token::Ident(s) => s,
@@ -1716,10 +1741,16 @@ impl Parser<'_> {
                         )))
                     }
                 };
+                let base_backup = if self.eat_kw("BASE") {
+                    Some(self.expect_str_or_ident()?)
+                } else {
+                    None
+                };
                 return Ok(Statement::RestorePitr {
                     source_dir,
                     target_dir,
                     target_lsn,
+                    base_backup,
                 });
             }
             let _ = self.eat_kw("FROM");
@@ -1740,7 +1771,7 @@ impl Parser<'_> {
             if self.eat_kw("FROM") {
                 let (database, table) = self.parse_db_and_table_ident()?;
                 let where_clause = if self.eat_kw("WHERE") {
-                    Some(self.parse_expr()?)
+                    Some(self.parse_expr_in_where_or_on()?)
                 } else {
                     None
                 };
@@ -2545,7 +2576,8 @@ impl Parser<'_> {
                     metric,
                 });
             }
-            if self.eat_kw("TRAJECTORIES") || self.eat_kw("TRAJECTORY") {
+            let is_plural = self.eat_kw("TRAJECTORIES");
+            if is_plural || self.eat_kw("TRAJECTORY") {
                 if self.eat_kw("FAILURE_CLUSTER") || self.eat_kw("FAILURE_CLUSTERS") {
                     let where_clause = if self.eat_kw("WHERE") {
                         Some(self.parse_expr()?)
@@ -2573,7 +2605,11 @@ impl Parser<'_> {
                     ));
                 }
                 let trace_b = self.expect_str_or_ident()?;
-                return Ok(Statement::DiffTrajectories { trace_a, trace_b });
+                return Ok(Statement::DiffTrajectories {
+                    trace_a,
+                    trace_b,
+                    lcs_mode: is_plural,
+                });
             }
             if self.eat_kw("BRANCH") || self.eat_kw("BRANCHES") {
                 let base = self.expect_str_or_ident()?;
@@ -2738,7 +2774,7 @@ impl Parser<'_> {
                 } else {
                     projections.push(SelectItem::Wildcard);
                 }
-            } else if let Token::Ident(tbl) = self.peek().clone()
+            } else if let Token::Ident(tbl) | Token::QuotedIdent(tbl) = self.peek().clone()
                 && matches!(self.peek_at(1), Token::Dot)
                 && matches!(self.peek_at(2), Token::Star)
             {
@@ -2789,7 +2825,7 @@ impl Parser<'_> {
                     )));
                 }
                 let expr = self.parse_expr()?;
-                let alias = if self.eat_kw("AS") {
+                let alias = if self.eat_kw("AS") || matches!(self.peek(), Token::QuotedIdent(_)) {
                     Some(self.expect_str_or_ident()?)
                 } else if let Token::Ident(s) = self.peek() {
                     if !is_clause_keyword(s) {
@@ -2832,7 +2868,10 @@ impl Parser<'_> {
                 let (tt, br) = self.parse_optional_branch_clause()?;
                 time_travel = tt;
                 branch = br;
-            } else if branch.is_none() && self.peek_kw("BRANCH") && matches!(self.peek_at(1), Token::StringLit(_) | Token::Ident(_)) {
+            } else if branch.is_none()
+                && self.peek_kw("BRANCH")
+                && matches!(self.peek_at(1), Token::StringLit(_) | Token::Ident(_) | Token::QuotedIdent(_))
+            {
                 self.advance();
                 let b = self.expect_str_or_ident()?;
                 crate::storage::branching::validate_branch_name(&b)?;
@@ -3088,7 +3127,7 @@ impl Parser<'_> {
                 jfinal = true;
             }
             let (on, using_cols) = if self.eat_kw("ON") {
-                (Some(self.parse_expr()?), Vec::new())
+                (Some(self.parse_expr_in_where_or_on()?), Vec::new())
             } else if self.eat_kw("USING") {
                 if !matches!(self.advance(), Token::LParen) {
                     return Err(DbError::QueryParse(
@@ -3163,7 +3202,7 @@ impl Parser<'_> {
         };
 
         let raw_where = if self.eat_kw("WHERE") {
-            Some(self.parse_expr()?)
+            Some(self.parse_expr_in_where_or_on()?)
         } else {
             None
         };
@@ -3366,6 +3405,8 @@ impl Parser<'_> {
     fn parse_select_with_ctes_and_set_ops(&mut self) -> Result<Box<SelectStmt>> {
         const MAX_SET_OPS: usize = 32;
         self.enter_depth()?;
+        let prev_in_where_or_on = self.in_where_or_on;
+        self.in_where_or_on = false;
         let res = (|| -> Result<Box<SelectStmt>> {
             let ctes = if self.eat_kw("WITH") {
                 self.parse_ctes()?
@@ -3492,6 +3533,7 @@ impl Parser<'_> {
             }
             Ok(base)
         })();
+        self.in_where_or_on = prev_in_where_or_on;
         self.leave_depth();
         res
     }
@@ -3533,7 +3575,7 @@ impl Parser<'_> {
                         f.to_string()
                     }
                 }
-                Token::StringLit(s) | Token::Ident(s) => s,
+                Token::StringLit(s) | Token::Ident(s) | Token::QuotedIdent(s) => s,
                 other => {
                     return Err(DbError::QueryParse(format!(
                         "invalid value in SETTINGS clause: {other:?}"
@@ -3580,8 +3622,13 @@ impl Parser<'_> {
         {
             return Ok(None);
         }
-        if self.peek_kw("BRANCH") && matches!(self.peek_at(1), Token::StringLit(_) | Token::Ident(_)) {
+        if self.peek_kw("BRANCH")
+            && matches!(self.peek_at(1), Token::StringLit(_) | Token::Ident(_) | Token::QuotedIdent(_))
+        {
             return Ok(None);
+        }
+        if matches!(self.peek(), Token::QuotedIdent(_)) {
+            return Ok(Some(self.expect_str_or_ident()?));
         }
         if let Token::Ident(s) = self.peek()
             && !is_clause_keyword(s) {
@@ -3609,7 +3656,7 @@ impl Parser<'_> {
                     }
                     off += 1;
                 }
-                Token::StringLit(_) => {
+                Token::StringLit(_) | Token::QuotedIdent(_) => {
                     off += 1;
                 }
                 _ => return Ok(Vec::new()),
@@ -4202,7 +4249,10 @@ impl Parser<'_> {
     /// Check whether the current `PROJECTION` token starts a table-level `PROJECTION <name> (...)`.
     fn looks_like_inline_table_projection(&self) -> bool {
         self.peek_kw("PROJECTION")
-            && matches!(self.peek_at(1), Token::Ident(_) | Token::StringLit(_))
+            && matches!(
+                self.peek_at(1),
+                Token::Ident(_) | Token::QuotedIdent(_) | Token::StringLit(_)
+            )
             && matches!(self.peek_at(2), Token::LParen)
     }
 
@@ -4249,6 +4299,14 @@ impl Parser<'_> {
     fn parse_clickhouse_type(&mut self) -> Result<String> {
         const MAX_TYPE_DEPTH: usize = 32;
         let mut out = self.expect_str_or_ident()?;
+        // Support schema-qualified PostgreSQL type names such as `pg_catalog.int4` or `pg_catalog.regclass`.
+        if !crate::cluster::apply_level::legacy_pg_array_cast_and_quantified_active()
+            && out.eq_ignore_ascii_case("pg_catalog")
+            && matches!(self.peek(), Token::Dot)
+        {
+            self.advance();
+            out = self.expect_str_or_ident()?;
+        }
         if matches!(self.peek(), Token::LParen) {
             self.advance();
             out.push('(');
@@ -4274,7 +4332,7 @@ impl Parser<'_> {
                     }
                     Token::Comma => out.push_str(", "),
                     Token::Dot => out.push('.'),
-                    Token::Ident(s) => {
+                    Token::Ident(s) | Token::QuotedIdent(s) => {
                         if needs_space {
                             out.push(' ');
                         }
@@ -4293,6 +4351,12 @@ impl Parser<'_> {
                             out.push(' ');
                         }
                         out.push_str(&i.to_string());
+                    }
+                    Token::UintLit(u) => {
+                        if needs_space {
+                            out.push(' ');
+                        }
+                        out.push_str(&u.to_string());
                     }
                     Token::FloatLit(f) => {
                         if needs_space {
@@ -4318,15 +4382,13 @@ impl Parser<'_> {
         Ok(out)
     }
 
-    /// Target type of `expr::type` and `CAST(expr AS type)`. Besides what
-    /// [`Self::parse_clickhouse_type`] reads, accept the PostgreSQL names spelled with several
-    /// words, which drivers send as bind casts (SQLAlchemy's asyncpg dialect writes
-    /// `$1::timestamp with time zone`, `TRA-225`): `double precision`, `character varying[(n)]`
-    /// and `timestamp|time [(p)] with|without time zone`, the names PGwire Describe also reads
-    /// whole. Each comes back in a spelling that `CustomColType::parse_ch_type` reads, so the
-    /// cast also evaluates; `time` stays unsupported there, as it is in its one-word form. DDL
-    /// column types do not use this.
-    fn parse_cast_target_type(&mut self) -> Result<String> {
+    /// Parse a SQL / ClickHouse column or cast type expression.
+    /// Besides what [`Self::parse_clickhouse_type`] reads, accept standard multi-word PostgreSQL
+    /// type names: `double precision`, `character varying[(n)]`, and
+    /// `timestamp|time [(p)] with|without time zone`. Each comes back in a spelling that
+    /// `CustomColType::parse_ch_type` reads (`time` stays unsupported there, as in its one-word
+    /// form). Shared by `CREATE TABLE`, `ALTER TABLE`, `CREATE DICTIONARY`, `CAST`, and `::`.
+    fn parse_sql_column_type(&mut self) -> Result<String> {
         let ty = self.parse_clickhouse_type()?;
         let upper = ty.to_ascii_uppercase();
         let base = upper.split('(').next().unwrap_or("").trim_end().to_string();
@@ -4334,10 +4396,10 @@ impl Parser<'_> {
             .strip_prefix(base.as_str())
             .filter(|rest| rest.starts_with('('))
             .map(str::to_string);
-        match base.as_str() {
+        let mut resolved = match base.as_str() {
             "DOUBLE" if precision.is_none() && self.peek_kw("PRECISION") => {
                 self.advance();
-                Ok("DOUBLE PRECISION".into())
+                "DOUBLE PRECISION".into()
             }
             "CHARACTER" if precision.is_none() && self.peek_kw("VARYING") => {
                 self.advance();
@@ -4356,9 +4418,9 @@ impl Parser<'_> {
                             "expected ')' after CHARACTER VARYING length".into(),
                         ));
                     }
-                    Ok(format!("VARCHAR({n})"))
+                    format!("VARCHAR({n})")
                 } else {
-                    Ok("CHARACTER VARYING".into())
+                    "CHARACTER VARYING".into()
                 }
             }
             "TIMESTAMP" | "TIME"
@@ -4371,16 +4433,95 @@ impl Parser<'_> {
                 self.advance();
                 self.advance();
                 let zone = if with_zone { "WITH TIME ZONE" } else { "WITHOUT TIME ZONE" };
-                Ok(match (base.as_str(), precision) {
+                match (base.as_str(), precision) {
                     // `parse_ch_type` reads `TIMESTAMP(p)` and `DateTime64(p)`, not a precision
                     // followed by a zone clause; both map to the same DateTime64(p) column type.
                     ("TIMESTAMP", Some(p)) if with_zone => format!("DATETIME64{p}"),
                     ("TIMESTAMP", Some(p)) => format!("TIMESTAMP{p}"),
                     (_, Some(p)) => format!("{base}{p} {zone}"),
                     (_, None) => format!("{base} {zone}"),
-                })
+                }
             }
-            _ => Ok(ty),
+            _ => ty,
+        };
+        // Consume PostgreSQL array suffixes `[]` or `ARRAY` (never consuming `ARRAY JOIN`!)
+        // at level 2+ (level-1 replicated apply preserves the earlier refusal).
+        if !crate::cluster::apply_level::legacy_pg_array_cast_and_quantified_active() {
+            let mut arr_depth = 0usize;
+            loop {
+                if matches!(self.peek(), Token::LBracket)
+                    && matches!(self.peek_at(1), Token::RBracket)
+                {
+                    arr_depth += 1;
+                    if arr_depth > 8 {
+                        return Err(DbError::QueryParse(
+                            "excessive array type nesting depth (max 8)".into(),
+                        ));
+                    }
+                    self.advance();
+                    self.advance();
+                    resolved = format!("Array({resolved})");
+                } else if self.peek_kw("ARRAY") && !self.peek_kw_at(1, "JOIN") {
+                    arr_depth += 1;
+                    if arr_depth > 8 {
+                        return Err(DbError::QueryParse(
+                            "excessive array type nesting depth (max 8)".into(),
+                        ));
+                    }
+                    self.advance();
+                    resolved = format!("Array({resolved})");
+                } else {
+                    break;
+                }
+            }
+        }
+        Ok(resolved)
+    }
+
+    /// Target type of `expr::type` and `CAST(expr AS type)`.
+    /// At apply level >= `LEVEL_CAST_TARGET_WIDENING` (and outside replicated apply), also accepts
+    /// optional `schema.` prefixes (stripping `pg_catalog.`) and trailing `[]` array suffixes.
+    fn parse_cast_target_type(&mut self) -> Result<String> {
+        let allow_widened = !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_CAST_TARGET_WIDENING,
+        );
+        let mut schema_prefix: Option<String> = None;
+        if allow_widened
+            && let Token::Ident(schema) = self.peek().clone()
+            && matches!(self.peek_at(1), Token::Dot)
+        {
+            self.advance();
+            self.advance();
+            if !schema.eq_ignore_ascii_case("pg_catalog") {
+                schema_prefix = Some(schema);
+            }
+        }
+        let mut resolved = self.parse_sql_column_type()?;
+        if let Some(schema) = schema_prefix {
+            resolved = format!("{schema}.{resolved}");
+        }
+        if allow_widened {
+            while matches!(self.peek(), Token::LBracket)
+                && matches!(self.peek_at(1), Token::RBracket)
+            {
+                self.advance();
+                self.advance();
+                resolved = format!("Array({resolved})");
+            }
+        }
+        Ok(resolved)
+    }
+
+    /// Column type for DDL (`CREATE`/`ALTER`/`DICTIONARY`): below `LEVEL_ORDER_BY_WINDOW_EVAL`
+    /// on replicated apply, restrict to the earlier single-token grammar so older followers never
+    /// diverge on multi-word SQL type spellings.
+    fn parse_ddl_column_type(&mut self) -> Result<String> {
+        if crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_ORDER_BY_WINDOW_EVAL,
+        ) {
+            self.parse_clickhouse_type()
+        } else {
+            self.parse_sql_column_type()
         }
     }
 
@@ -4609,7 +4750,7 @@ impl Parser<'_> {
             let mut columns = Vec::new();
             while !matches!(self.peek(), Token::RParen | Token::Eof) {
                 let col_name = self.expect_str_or_ident()?;
-                let ch_type = self.parse_clickhouse_type()?;
+                let ch_type = self.parse_ddl_column_type()?;
                 let mut default_expr = None;
                 let mut comment = None;
                 loop {
@@ -4795,7 +4936,7 @@ impl Parser<'_> {
                     continue;
                 }
                 let col_name = self.expect_str_or_ident()?;
-                let raw_type = self.parse_clickhouse_type()?;
+                let raw_type = self.parse_ddl_column_type()?;
                 let mut primary_key = false;
                 let mut not_null = false;
                 let mut default_expr: Option<Expr> = None;
@@ -4915,6 +5056,11 @@ impl Parser<'_> {
                                     let inner = self.capture_balanced_parens_text()?;
                                     for part in inner.split(',') {
                                         let p = part.trim().trim_matches('\'').trim_matches('"');
+                                        let p = if crate::query::lexer::backtick_quoted_ident_enabled() {
+                                            p.trim_matches('`')
+                                        } else {
+                                            p
+                                        };
                                         if !p.is_empty() {
                                             eng_args.push(p.to_string());
                                         }
@@ -5624,7 +5770,7 @@ impl Parser<'_> {
                     let _ = self.eat_kw("COLUMN");
                     let if_not_exists = self.parse_if_not_exists()?;
                     let col_name = self.expect_str_or_ident()?;
-                    let ch_type = self.parse_clickhouse_type()?;
+                    let ch_type = self.parse_ddl_column_type()?;
                     let mut primary_key = false;
                     let mut not_null = false;
                     let mut default_expr: Option<Expr> = None;
@@ -5793,7 +5939,7 @@ impl Parser<'_> {
                     let _ = self.eat_kw("COLUMN");
                     let if_exists = self.parse_if_exists()?;
                     let name = self.expect_str_or_ident()?;
-                    let ch_type = self.parse_clickhouse_type()?;
+                    let ch_type = self.parse_ddl_column_type()?;
                     let mut default_expr: Option<Expr> = None;
                     let mut materialized_expr: Option<Expr> = None;
                     let mut alias_expr: Option<Expr> = None;
@@ -6067,7 +6213,9 @@ impl Parser<'_> {
                 j += 1;
             }
             match tokens_inside.get(j) {
-                Some(Token::StringLit(db) | Token::Ident(db)) => Some(db.as_str()),
+                Some(Token::StringLit(db) | Token::Ident(db) | Token::QuotedIdent(db)) => {
+                    Some(db.as_str())
+                }
                 _ => None,
             }
         });
@@ -6079,9 +6227,15 @@ impl Parser<'_> {
                     if matches!(tokens_inside.get(j), Some(Token::LParen | Token::Eq)) {
                         j += 1;
                     }
-                    if let Some(Token::StringLit(t) | Token::Ident(t)) = tokens_inside.get(j) {
+                    if let Some(Token::StringLit(t) | Token::Ident(t) | Token::QuotedIdent(t)) =
+                        tokens_inside.get(j)
+                    {
                         let table = if matches!(tokens_inside.get(j + 1), Some(Token::Dot))
-                            && let Some(Token::StringLit(name) | Token::Ident(name)) = tokens_inside.get(j + 2)
+                            && let Some(
+                                Token::StringLit(name)
+                                | Token::Ident(name)
+                                | Token::QuotedIdent(name),
+                            ) = tokens_inside.get(j + 2)
                         {
                             format!("{t}.{name}")
                         } else if let Some(db) = source_db {
@@ -6096,7 +6250,9 @@ impl Parser<'_> {
                     if matches!(tokens_inside.get(j), Some(Token::LParen | Token::Eq)) {
                         j += 1;
                     }
-                    if let Some(Token::StringLit(p) | Token::Ident(p)) = tokens_inside.get(j) {
+                    if let Some(Token::StringLit(p) | Token::Ident(p) | Token::QuotedIdent(p)) =
+                        tokens_inside.get(j)
+                    {
                         return Ok(ClickHouseDictSourceSpec::JsonFile(p.clone()));
                     }
                 }
@@ -6123,14 +6279,30 @@ impl Parser<'_> {
         if !matches!(self.advance(), Token::LParen) {
             return Err(DbError::QueryParse("expected '(' after LIFETIME".into()));
         }
-        let mut secs: u64 = 60;
+        let mut min_val: Option<u64> = None;
+        let mut max_val: Option<u64> = None;
+        let mut bare_val: Option<u64> = None;
+        let mut last_int: Option<u64> = None;
+        let mut pending_kind: Option<u8> = None; // 1 = MIN, 2 = MAX
         let mut depth = 1usize;
         while depth > 0 {
             match self.advance() {
                 Token::LParen => depth += 1,
                 Token::RParen => depth -= 1,
+                Token::Ident(ref kw) if kw.eq_ignore_ascii_case("MIN") => {
+                    pending_kind = Some(1);
+                }
+                Token::Ident(ref kw) if kw.eq_ignore_ascii_case("MAX") => {
+                    pending_kind = Some(2);
+                }
                 Token::IntLit(i) if i >= 0 => {
-                    secs = i as u64;
+                    let v = i as u64;
+                    last_int = Some(v);
+                    match pending_kind.take() {
+                        Some(1) => min_val = Some(v),
+                        Some(2) => max_val = Some(v),
+                        _ => bare_val = Some(v),
+                    }
                 }
                 Token::Eof => {
                     return Err(DbError::QueryParse("unterminated LIFETIME(...)".into()));
@@ -6138,6 +6310,21 @@ impl Parser<'_> {
                 _ => {}
             }
         }
+        let secs = if crate::cluster::apply_level::dict_replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS,
+        ) {
+            // Level-1 apply keeps the earlier behavior of taking the last integer literal.
+            last_int.unwrap_or(60)
+        } else {
+            match (min_val, max_val, bare_val) {
+                (_, Some(0), _) => 0,
+                (Some(a), Some(b), _) => if a > 0 { a.min(b) } else { b },
+                (Some(a), None, _) => a,
+                (None, Some(b), _) => b,
+                (None, None, Some(n)) => n,
+                (None, None, None) => 60,
+            }
+        };
         Ok(secs)
     }
 
@@ -6442,7 +6629,10 @@ impl Parser<'_> {
             let pat = self.expect_str_or_ident()?;
             return Ok(Expr::Trajectory(pat));
         }
-        if matches!(self.tokens.get(self.pos), Some(Token::Ident(_)))
+        if matches!(
+            self.tokens.get(self.pos),
+            Some(Token::Ident(_) | Token::QuotedIdent(_))
+        )
             && matches!(self.tokens.get(self.pos + 1), Some(Token::Dot))
             && matches!(
                 self.tokens.get(self.pos + 2),
@@ -6451,7 +6641,7 @@ impl Parser<'_> {
             && matches!(self.tokens.get(self.pos + 3), Some(Token::StringLit(_)))
         {
             let alias = match self.advance() {
-                Token::Ident(s) => s,
+                Token::Ident(s) | Token::QuotedIdent(s) => s,
                 _ => unreachable!(),
             };
             self.advance(); // '.'
@@ -6599,6 +6789,9 @@ impl Parser<'_> {
             ));
         }
         if self.eat_kw("LIKE") {
+            if let Some(qexpr) = self.try_parse_quantified_rhs(left.clone(), BinOp::Like, "LIKE")? {
+                return Ok(qexpr);
+            }
             let right = self.parse_additive()?;
             if self.eat_kw("ESCAPE") {
                 let esc = self.parse_like_escape_expr()?;
@@ -6614,6 +6807,11 @@ impl Parser<'_> {
             });
         }
         if self.eat_kw("ILIKE") {
+            if let Some(qexpr) =
+                self.try_parse_quantified_rhs(left.clone(), BinOp::ILike, "ILIKE")?
+            {
+                return Ok(qexpr);
+            }
             let right = self.parse_additive()?;
             if self.eat_kw("ESCAPE") {
                 let esc = self.parse_like_escape_expr()?;
@@ -6637,6 +6835,50 @@ impl Parser<'_> {
             });
         }
 
+        // PostgreSQL `OPERATOR(pg_catalog.~)` / `OPERATOR(pg_catalog.=)` syntax used by `psql \d`.
+        if !crate::cluster::apply_level::legacy_pg_array_cast_and_quantified_active()
+            && self.peek_kw("OPERATOR")
+            && matches!(self.peek_at(1), Token::LParen)
+        {
+            self.bump_expr_node()?;
+            self.advance(); // OPERATOR
+            self.advance(); // (
+            if self.peek_kw("pg_catalog") && matches!(self.peek_at(1), Token::Dot) {
+                self.advance();
+                self.advance();
+            }
+            let op = match self.peek() {
+                Token::Eq => Some(BinOp::Eq),
+                Token::Neq => Some(BinOp::Neq),
+                Token::Lt => Some(BinOp::Lt),
+                Token::Le => Some(BinOp::Le),
+                Token::Gt => Some(BinOp::Gt),
+                Token::Ge => Some(BinOp::Ge),
+                Token::Regex => Some(BinOp::Regex),
+                Token::IRegex => Some(BinOp::IRegex),
+                Token::NotRegex => Some(BinOp::NotRegex),
+                Token::NotIRegex => Some(BinOp::NotIRegex),
+                _ => None,
+            };
+            if let Some(op) = op {
+                self.advance();
+                if !matches!(self.advance(), Token::RParen) {
+                    return Err(DbError::QueryParse(
+                        "expected ')' closing OPERATOR(...)".into(),
+                    ));
+                }
+                let right = self.parse_additive()?;
+                return Ok(Expr::Binary {
+                    left: Box::new(left),
+                    op,
+                    right: Box::new(right),
+                });
+            }
+            return Err(DbError::QueryParse(
+                "unsupported operator inside OPERATOR(...)".into(),
+            ));
+        }
+
         let op = match self.peek() {
             Token::Eq => Some(BinOp::Eq),
             Token::Neq => Some(BinOp::Neq),
@@ -6652,6 +6894,22 @@ impl Parser<'_> {
         };
         if let Some(op) = op {
             self.advance();
+            let op_tag = match op {
+                BinOp::Eq => "=",
+                BinOp::Neq => "<>",
+                BinOp::Lt => "<",
+                BinOp::Le => "<=",
+                BinOp::Gt => ">",
+                BinOp::Ge => ">=",
+                BinOp::Regex => "~",
+                BinOp::IRegex => "~*",
+                BinOp::NotRegex => "!~",
+                BinOp::NotIRegex => "!~*",
+                _ => "=",
+            };
+            if let Some(qexpr) = self.try_parse_quantified_rhs(left.clone(), op, op_tag)? {
+                return Ok(qexpr);
+            }
             let right = self.parse_additive()?;
             return Ok(Expr::Binary {
                 left: Box::new(left),
@@ -6661,6 +6919,110 @@ impl Parser<'_> {
         }
 
         Ok(left)
+    }
+
+    fn try_parse_quantified_rhs(
+        &mut self,
+        left: Expr,
+        op: BinOp,
+        op_tag: &str,
+    ) -> Result<Option<Expr>> {
+        if crate::cluster::apply_level::legacy_pg_array_cast_and_quantified_active() {
+            return Ok(None);
+        }
+        let (fn_name, is_any_kw) = if self.peek_kw("ANY") && matches!(self.peek_at(1), Token::LParen)
+        {
+            ("__QUANTIFIED_ANY__", true)
+        } else if self.peek_kw("SOME") && matches!(self.peek_at(1), Token::LParen) {
+            ("__QUANTIFIED_ANY__", false)
+        } else if self.peek_kw("ALL") && matches!(self.peek_at(1), Token::LParen) {
+            ("__QUANTIFIED_ALL__", false)
+        } else {
+            return Ok(None);
+        };
+        self.advance(); // ANY / SOME / ALL
+        self.advance(); // '('
+        let mut call_args = Vec::new();
+        if !matches!(self.peek(), Token::RParen) {
+            call_args.push(self.parse_expr()?);
+            while matches!(self.peek(), Token::Comma) {
+                self.advance();
+                call_args.push(self.parse_expr()?);
+            }
+        }
+        if !matches!(self.advance(), Token::RParen) {
+            return Err(DbError::QueryParse(
+                "expected ')' closing ANY/SOME/ALL comparison".into(),
+            ));
+        }
+        // Disambiguate ClickHouse's `any(expr)` aggregate (e.g. `SELECT any(hay) ~ any(pat) FROM t`
+        // or `HAVING max(v) > any(v)`) from PostgreSQL's quantified array comparison
+        // (`col = ANY($1)` / `ANY(ARRAY[...])`) in a single pass with ZERO backtracking:
+        // when `ANY(...)` is not a quantified operand, construct the normal `ANY(...)` function
+        // call AST directly and finish postfix/multiplicative/additive tails in O(1) work.
+        let treat_as_any_func = if is_any_kw && call_args.len() != 1 {
+            true
+        } else if is_any_kw && !self.in_where_or_on {
+            let is_pg_quantified_operand = match &call_args[0] {
+                Expr::Cast { target_type, .. } => {
+                    let up = target_type.trim().to_ascii_uppercase();
+                    up.starts_with("ARRAY(") || up.ends_with("[]")
+                }
+                Expr::Column(c) => {
+                    c.starts_with('$') || c.starts_with("__tdb_pg_param_")
+                }
+                Expr::Function { name, .. } => matches!(
+                    name.to_ascii_uppercase().as_str(),
+                    "ARRAY"
+                        | "ARRAY_AGG"
+                        | "GROUPARRAY"
+                        | "CURRENT_SCHEMAS"
+                        | "STRING_TO_ARRAY"
+                        | "SPLITBYCHAR"
+                        | "SPLITBYSTRING"
+                        | "TOKENS"
+                ),
+                _ => false,
+            };
+            !is_pg_quantified_operand
+        } else {
+            false
+        };
+        if treat_as_any_func {
+            let call = Expr::Function {
+                name: "ANY".into(),
+                args: call_args,
+            };
+            let rhs = self.finish_postfix(call)?;
+            let rhs = self.finish_multiplicative(rhs)?;
+            let rhs = self.finish_additive(rhs)?;
+            if matches!(op, BinOp::Like | BinOp::ILike) && self.eat_kw("ESCAPE") {
+                let esc = self.parse_like_escape_expr()?;
+                return Ok(Some(Expr::Function {
+                    name: if matches!(op, BinOp::Like) {
+                        "__LIKE_ESCAPE__".into()
+                    } else {
+                        "__ILIKE_ESCAPE__".into()
+                    },
+                    args: vec![left, rhs, esc],
+                }));
+            }
+            return Ok(Some(Expr::Binary {
+                left: Box::new(left),
+                op,
+                right: Box::new(rhs),
+            }));
+        }
+        if call_args.len() != 1 {
+            return Err(DbError::QueryParse(
+                "expected single argument in ANY/SOME/ALL comparison".into(),
+            ));
+        }
+        let right = call_args.into_iter().next().unwrap();
+        Ok(Some(Expr::Function {
+            name: fn_name.into(),
+            args: vec![Expr::Literal(Literal::Str(op_tag.to_string())), left, right],
+        }))
     }
 
     fn parse_in_rhs(&mut self, left: Expr, negated: bool) -> Result<Expr> {
@@ -6813,7 +7175,11 @@ impl Parser<'_> {
     }
 
     fn parse_additive(&mut self) -> Result<Expr> {
-        let mut left = self.parse_multiplicative()?;
+        let left = self.parse_multiplicative()?;
+        self.finish_additive(left)
+    }
+
+    fn finish_additive(&mut self, mut left: Expr) -> Result<Expr> {
         let mut chain_len = 0usize;
         loop {
             let op = match self.peek() {
@@ -6842,7 +7208,11 @@ impl Parser<'_> {
     }
 
     fn parse_multiplicative(&mut self) -> Result<Expr> {
-        let mut left = self.parse_unary()?;
+        let left = self.parse_unary()?;
+        self.finish_multiplicative(left)
+    }
+
+    fn finish_multiplicative(&mut self, mut left: Expr) -> Result<Expr> {
         let mut chain_len = 0usize;
         loop {
             let op = match self.peek() {
@@ -6878,11 +7248,24 @@ impl Parser<'_> {
             self.leave_depth();
             return Ok(Expr::UnaryNeg(Box::new(inner?)));
         }
+        if matches!(self.peek(), Token::Plus)
+            && crate::cluster::apply_level::non_finite_float_semantics_enabled()
+        {
+            self.advance();
+            self.enter_depth()?;
+            let inner = self.parse_unary();
+            self.leave_depth();
+            return inner;
+        }
         self.parse_postfix()
     }
 
     fn parse_postfix(&mut self) -> Result<Expr> {
-        let mut expr = self.parse_primary()?;
+        let expr = self.parse_primary()?;
+        self.finish_postfix(expr)
+    }
+
+    fn finish_postfix(&mut self, mut expr: Expr) -> Result<Expr> {
         loop {
             // Tuple 1-based positional access: `expr.1`, `argMax(tuple(x), _version).1`, `s.9.1`
             if matches!(self.peek(), Token::Dot) && matches!(self.peek_at(1), Token::IntLit(_)) {
@@ -6912,9 +7295,13 @@ impl Parser<'_> {
                 if let (Expr::Column(col), Expr::Literal(Literal::Str(key))) = (&expr, &idx_expr)
                     && is_attr_map_column(col)
                 {
+                    // Keep the written column name: a custom table may have its own `Map`
+                    // column of that name, which the executor then reads instead.
+                    let written = col.rsplit('.').next().unwrap_or(col).to_string();
                     expr = Expr::JsonExtract {
                         column: normalize_map_column(col),
                         path: key.clone(),
+                        source_column: SubscriptSource(Some(written), SubscriptForm::Subscript),
                     };
                 } else {
                     expr = Expr::Function {
@@ -6930,6 +7317,66 @@ impl Parser<'_> {
                     expr: Box::new(expr),
                     target_type,
                 };
+            } else if !crate::cluster::apply_level::legacy_pg_array_cast_and_quantified_active()
+                && self.peek_kw("COLLATE")
+                && match self.peek_at(1) {
+                    Token::StringLit(_) | Token::QuotedIdent(_) => true,
+                    Token::Ident(next_kw) => !matches!(
+                        next_kw.to_ascii_uppercase().as_str(),
+                        "FROM"
+                            | "WHERE"
+                            | "GROUP"
+                            | "ORDER"
+                            | "HAVING"
+                            | "LIMIT"
+                            | "OFFSET"
+                            | "UNION"
+                            | "INTERSECT"
+                            | "EXCEPT"
+                            | "INTO"
+                            | "AS"
+                            | "ON"
+                            | "JOIN"
+                            | "INNER"
+                            | "LEFT"
+                            | "RIGHT"
+                            | "FULL"
+                            | "CROSS"
+                            | "SET"
+                            | "VALUES"
+                            | "FORMAT"
+                            | "SETTINGS"
+                            | "WINDOW"
+                            | "QUALIFY"
+                            | "PREWHERE"
+                            | "FETCH"
+                            | "FOR"
+                            | "END"
+                            | "THEN"
+                            | "ELSE"
+                            | "WHEN"
+                            | "AND"
+                            | "OR"
+                            | "ASC"
+                            | "DESC"
+                            | "NULLS"
+                    ),
+                    _ => false,
+                }
+            {
+                self.advance(); // COLLATE
+                // Ignore PostgreSQL collation qualifiers such as `COLLATE "C"` or
+                // `COLLATE pg_catalog."default"` so catalog reflection queries parse cleanly.
+                self.advance();
+                if matches!(self.peek(), Token::Dot) {
+                    self.advance();
+                    if matches!(
+                        self.peek(),
+                        Token::Ident(_) | Token::QuotedIdent(_) | Token::StringLit(_)
+                    ) {
+                        self.advance();
+                    }
+                }
             } else {
                 break;
             }
@@ -6995,6 +7442,10 @@ impl Parser<'_> {
                 self.advance();
                 Ok(Expr::Literal(Literal::Int(i)))
             }
+            Token::UintLit(u) => {
+                self.advance();
+                Ok(Expr::Literal(Literal::UInt(u)))
+            }
             Token::FloatLit(f) => {
                 self.advance();
                 Ok(Expr::Literal(Literal::Float(f)))
@@ -7003,8 +7454,25 @@ impl Parser<'_> {
                 self.advance();
                 Ok(Expr::Literal(Literal::Str(s)))
             }
-            Token::Ident(name) => {
+            Token::QuotedIdent(name) if !matches!(self.peek_at(1), Token::LParen) => {
                 self.advance();
+                self.finish_column_or_json_path(name)
+            }
+            Token::Ident(mut name) | Token::QuotedIdent(mut name) => {
+                self.advance();
+                // Support PostgreSQL schema-qualified catalog function calls like
+                // `pg_catalog.pg_get_expr(...)`, `pg_catalog.format_type(...)`, etc.
+                if !crate::cluster::apply_level::legacy_pg_array_cast_and_quantified_active()
+                    && name.eq_ignore_ascii_case("pg_catalog")
+                    && matches!(self.peek(), Token::Dot)
+                    && matches!(self.peek_at(1), Token::Ident(_))
+                    && matches!(self.peek_at(2), Token::LParen)
+                {
+                    self.advance(); // '.'
+                    if let Token::Ident(fn_name) = self.advance() {
+                        name = fn_name;
+                    }
+                }
                 if name.eq_ignore_ascii_case("TRUE") {
                     return Ok(Expr::Literal(Literal::Bool(true)));
                 }
@@ -7800,10 +8268,17 @@ impl Parser<'_> {
                             (&args[0], &args[1])
                         && is_attr_map_column(col)
                     {
+                        // Keep the written column name, marked as the `mapContains` form: a
+                        // custom table may have its own `Map` column of that name.
+                        let written = col.rsplit('.').next().unwrap_or(col).to_string();
                         return Ok(Expr::IsNull {
                             expr: Box::new(Expr::JsonExtract {
                                 column: normalize_map_column(col),
                                 path: key.clone(),
+                                source_column: SubscriptSource(
+                                    Some(written),
+                                    SubscriptForm::MapContains,
+                                ),
                             }),
                             negated: true,
                         });
@@ -7813,93 +8288,7 @@ impl Parser<'_> {
                         args,
                     });
                 }
-                let mut full_name = name;
-                while matches!(self.peek(), Token::Dot) {
-                    // Tuple positional access `ident.1`, `ident.2` (1-based, not inside a dotted JSON path
-                    // like `payload.items.0.name`) is handled in `parse_postfix`.
-                    if let Token::IntLit(i) = self.peek_at(1)
-                        && *i >= 1
-                        && !full_name.contains('.')
-                        && !(matches!(self.peek_at(2), Token::Dot)
-                            && matches!(self.peek_at(3), Token::Ident(_)))
-                    {
-                        break;
-                    }
-                    // ClickHouse 25.x typed JSON path access: `col.path.sub.:Type`
-                    if matches!(self.peek_at(1), Token::Colon) {
-                        self.advance(); // .
-                        self.advance(); // :
-                        let target_type = self.parse_clickhouse_type()?.to_ascii_uppercase();
-                        let parts: Vec<&str> = full_name.split('.').collect();
-                        let (col_name, json_path) = if parts.len() >= 3
-                            && !is_json_container_col(parts[0])
-                            && is_json_container_col(parts[1])
-                        {
-                            (
-                                format!("{}.{}", parts[0], parts[1]),
-                                parts[2..].join("."),
-                            )
-                        } else if parts.len() >= 2 {
-                            (parts[0].to_string(), parts[1..].join("."))
-                        } else {
-                            return Ok(Expr::Cast {
-                                expr: Box::new(Expr::Column(full_name)),
-                                target_type,
-                            });
-                        };
-                        let col_resolved = if col_name
-                            .rsplit('.')
-                            .next()
-                            .unwrap_or(&col_name)
-                            .eq_ignore_ascii_case("attributes_extra")
-                        {
-                            col_name
-                        } else {
-                            normalize_map_column(&col_name)
-                        };
-                        let extracted = Expr::JsonExtract {
-                            column: col_resolved,
-                            path: json_path,
-                        };
-                        return Ok(Expr::Cast {
-                            expr: Box::new(extracted),
-                            target_type,
-                        });
-                    }
-                    self.advance();
-                    let next = match self.peek() {
-                        Token::IntLit(i) => {
-                            let s = i.to_string();
-                            self.advance();
-                            s
-                        }
-                        _ => self.expect_str_or_ident()?,
-                    };
-                    full_name.push('.');
-                    full_name.push_str(&next);
-                }
-                if matches!(self.peek(), Token::Arrow) {
-                    self.advance();
-                    let mut path = self.expect_str_or_ident()?;
-                    while matches!(self.peek(), Token::Arrow) {
-                        self.advance();
-                        let seg = match self.peek() {
-                            Token::IntLit(i) => {
-                                let s = i.to_string();
-                                self.advance();
-                                s
-                            }
-                            _ => self.expect_str_or_ident()?,
-                        };
-                        path.push('.');
-                        path.push_str(&seg);
-                    }
-                    return Ok(Expr::JsonExtract {
-                        column: normalize_map_column(&full_name),
-                        path,
-                    });
-                }
-                Ok(Expr::Column(full_name))
+                self.finish_column_or_json_path(name)
             }
             other => Err(DbError::QueryParse(format!(
                 "unexpected token in expression: {other:?}"
@@ -7907,9 +8296,103 @@ impl Parser<'_> {
         }
     }
 
+    fn finish_column_or_json_path(&mut self, mut full_name: String) -> Result<Expr> {
+        while matches!(self.peek(), Token::Dot) {
+            // Tuple positional access `ident.1`, `ident.2` (1-based, not inside a dotted JSON path
+            // like `payload.items.0.name`) is handled in `parse_postfix`.
+            if let Token::IntLit(i) = self.peek_at(1)
+                && *i >= 1
+                && !full_name.contains('.')
+                && !(matches!(self.peek_at(2), Token::Dot)
+                    && matches!(
+                        self.peek_at(3),
+                        Token::Ident(_) | Token::QuotedIdent(_)
+                    ))
+            {
+                break;
+            }
+            // ClickHouse 25.x typed JSON path access: `col.path.sub.:Type`
+            if matches!(self.peek_at(1), Token::Colon) {
+                self.advance(); // .
+                self.advance(); // :
+                let target_type = self.parse_clickhouse_type()?.to_ascii_uppercase();
+                let parts: Vec<&str> = full_name.split('.').collect();
+                let (col_name, json_path) = if parts.len() >= 3
+                    && !is_json_container_col(parts[0])
+                    && is_json_container_col(parts[1])
+                {
+                    (
+                        format!("{}.{}", parts[0], parts[1]),
+                        parts[2..].join("."),
+                    )
+                } else if parts.len() >= 2 {
+                    (parts[0].to_string(), parts[1..].join("."))
+                } else {
+                    return Ok(Expr::Cast {
+                        expr: Box::new(Expr::Column(full_name)),
+                        target_type,
+                    });
+                };
+                let col_resolved = if col_name
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(&col_name)
+                    .eq_ignore_ascii_case("attributes_extra")
+                {
+                    col_name
+                } else {
+                    normalize_map_column(&col_name)
+                };
+                let extracted = Expr::JsonExtract {
+                    column: col_resolved,
+                    path: json_path,
+                    source_column: SubscriptSource::default(),
+                };
+                return Ok(Expr::Cast {
+                    expr: Box::new(extracted),
+                    target_type,
+                });
+            }
+            self.advance();
+            let next = match self.peek() {
+                Token::IntLit(i) => {
+                    let s = i.to_string();
+                    self.advance();
+                    s
+                }
+                _ => self.expect_str_or_ident()?,
+            };
+            full_name.push('.');
+            full_name.push_str(&next);
+        }
+        if matches!(self.peek(), Token::Arrow) {
+            self.advance();
+            let mut path = self.expect_str_or_ident()?;
+            while matches!(self.peek(), Token::Arrow) {
+                self.advance();
+                let seg = match self.peek() {
+                    Token::IntLit(i) => {
+                        let s = i.to_string();
+                        self.advance();
+                        s
+                    }
+                    _ => self.expect_str_or_ident()?,
+                };
+                path.push('.');
+                path.push_str(&seg);
+            }
+            return Ok(Expr::JsonExtract {
+                column: normalize_map_column(&full_name),
+                path,
+                source_column: SubscriptSource::default(),
+            });
+        }
+        Ok(Expr::Column(full_name))
+    }
+
     fn try_parse_lambda(&mut self) -> Result<Option<Expr>> {
-        // Single-parameter lambda: `x -> expr`
-        if let Token::Ident(param) = self.peek().clone()
+        // Single-parameter lambda: `x -> expr` or `` `x` -> expr ``
+        if let Token::Ident(param) | Token::QuotedIdent(param) = self.peek().clone()
             && matches!(self.peek_at(1), Token::Arrow)
         {
             self.advance(); // param
@@ -7928,7 +8411,7 @@ impl Parser<'_> {
             let mut ok = true;
             if !matches!(self.peek(), Token::RParen) {
                 loop {
-                    if let Token::Ident(p) = self.peek().clone() {
+                    if let Token::Ident(p) | Token::QuotedIdent(p) = self.peek().clone() {
                         self.advance();
                         params.push(p);
                     } else {
@@ -7957,7 +8440,7 @@ impl Parser<'_> {
     }
 }
 
-fn is_clause_keyword(s: &str) -> bool {
+pub(crate) fn is_clause_keyword(s: &str) -> bool {
     matches!(
         s.to_ascii_uppercase().as_str(),
         "FROM"
@@ -8024,10 +8507,11 @@ fn normalize_map_column(full_name: &str) -> String {
     full_name.to_string()
 }
 
-fn expr_to_group_label(expr: &Expr) -> String {
+/// The `GROUP BY` / `ORDER BY` label the parser stores next to `expr`.
+pub(crate) fn expr_to_group_label(expr: &Expr) -> String {
     match expr {
         Expr::Column(c) => c.clone(),
-        Expr::JsonExtract { column, path } => format!("{column}->{path}"),
+        Expr::JsonExtract { column, path, .. } => format!("{column}->{path}"),
         Expr::Literal(Literal::Int(i)) => i.to_string(),
         Expr::Literal(Literal::Str(s)) => s.clone(),
         Expr::Function { name, args } => {
@@ -8048,19 +8532,25 @@ fn tokens_to_sql_fragment(tokens: &[Token]) -> String {
             (None, _)
                 | (_, Token::Comma | Token::RParen | Token::RBracket | Token::Dot | Token::Semicolon)
                 | (Some(Token::LParen | Token::LBracket | Token::Dot), _)
-                | (Some(Token::Ident(_)), Token::LParen | Token::LBracket)
+                | (Some(Token::Ident(_) | Token::QuotedIdent(_)), Token::LParen | Token::LBracket)
         );
         if needs_space {
             out.push(' ');
         }
         match tok {
             Token::Ident(s) => out.push_str(s),
+            Token::QuotedIdent(s) => {
+                out.push('`');
+                out.push_str(&s.replace('`', "``"));
+                out.push('`');
+            }
             Token::StringLit(s) => {
                 out.push('\'');
                 out.push_str(&s.replace('\'', "''"));
                 out.push('\'');
             }
             Token::IntLit(i) => out.push_str(&i.to_string()),
+            Token::UintLit(u) => out.push_str(&u.to_string()),
             Token::FloatLit(f) => out.push_str(&f.to_string()),
             Token::Comma => out.push(','),
             Token::Dot => out.push('.'),
@@ -8313,7 +8803,7 @@ fn extract_drift_literal_value(expr: Expr) -> Result<String> {
 pub(crate) fn expr_display_name(expr: &Expr) -> String {
     match expr {
         Expr::Column(c) => c.clone(),
-        Expr::JsonExtract { column, path } => format!("{column}->'{path}'"),
+        Expr::JsonExtract { column, path, .. } => format!("{column}->'{path}'"),
         Expr::Function { name, .. } => name.to_ascii_lowercase(),
         Expr::Cast { expr, target_type } => format!("CAST({} AS {target_type})", expr_display_name(expr)),
         other => format!("{other:?}"),
@@ -8335,6 +8825,7 @@ pub(crate) fn parse_table_ref_str(raw: &str) -> Result<(TableRef, Option<String>
         pos: 0,
         depth: 0,
         expr_nodes: 0,
+        in_where_or_on: false,
     };
     let res = p.parse_table_ref_with_raw()?;
     if !matches!(p.peek(), Token::Eof) {
@@ -8361,6 +8852,7 @@ pub(crate) fn parse_expr_str(raw: &str) -> Result<Expr> {
         pos: 0,
         depth: 0,
         expr_nodes: 0,
+        in_where_or_on: false,
     };
     let expr = p.parse_expr()?;
     if !matches!(p.peek(), Token::Eof) {
@@ -8387,6 +8879,7 @@ pub(crate) fn parse_order_by_item_str(raw: &str) -> Result<OrderByItem> {
         pos: 0,
         depth: 0,
         expr_nodes: 0,
+        in_where_or_on: false,
     };
     let item = p.parse_single_order_by_item()?;
     if !matches!(p.peek(), Token::Eof) {
@@ -8994,6 +9487,401 @@ mod tests {
             parse_query(sql).unwrap_or_else(|e| panic!("TPC-H {label} failed to parse: {e}"));
         }
     }
+
+    #[test]
+    fn quoted_keyword_identifiers_parse_across_all_clauses() {
+        // Covers all 35 `is_clause_keyword` entries plus common SQL reserved keywords.
+        let keywords = [
+            // All 35 `is_clause_keyword` entries:
+            "from",
+            "final",
+            "prewhere",
+            "where",
+            "group",
+            "having",
+            "order",
+            "limit",
+            "offset",
+            "settings",
+            "by",
+            "and",
+            "or",
+            "when",
+            "then",
+            "else",
+            "end",
+            "join",
+            "inner",
+            "left",
+            "right",
+            "full",
+            "cross",
+            "outer",
+            "on",
+            "using",
+            "union",
+            "intersect",
+            "except",
+            "sample",
+            "with",
+            "set",
+            "into",
+            "values",
+            "over",
+            // Additional reserved / special-form keywords:
+            "select",
+            "as",
+            "table",
+            "index",
+            "key",
+            "default",
+            "null",
+            "true",
+            "false",
+            "not",
+            "in",
+            "is",
+            "case",
+            "distinct",
+            "desc",
+            "asc",
+            "primary",
+            "constraint",
+        ];
+
+        // Double quotes remain string literals (v1.12.0 contract).
+        let Statement::Select(dq_sel) = parse_query("SELECT \"order\" FROM t").unwrap() else {
+            panic!("expected Select for double-quoted literal");
+        };
+        assert!(matches!(
+            &dq_sel.projections[0],
+            SelectItem::Expr {
+                expr: Expr::Literal(Literal::Str(s)),
+                alias: None,
+            } if s == "order"
+        ));
+
+        let quote = '`';
+        let q = |kw: &str| format!("{quote}{kw}{quote}");
+        for kw in keywords {
+            let col = q(kw);
+            let sql = format!(
+                "SELECT {col}, t.{col}, {t}.{col}, {col} - 1 AS {col} \
+                 FROM t AS {t} \
+                 WHERE {col} = 1 \
+                 GROUP BY {col} \
+                 HAVING COUNT({col}) >= 1 \
+                 ORDER BY {col} DESC \
+                 LIMIT 1 BY {col} \
+                 LIMIT 5",
+                t = q("select"),
+            );
+            let stmt = parse_query(&sql)
+                .unwrap_or_else(|e| panic!("failed for {quote}{kw}{quote}: {e}\nSQL: {sql}"));
+            let Statement::Select(sel) = stmt else {
+                panic!("expected Select for {col}");
+            };
+            assert_eq!(sel.projections.len(), 4, "projections for {col}");
+            match &sel.projections[0] {
+                SelectItem::Expr {
+                    expr: Expr::Column(c),
+                    alias: None,
+                } => assert_eq!(c, kw, "quoted {col} must parse as Column, not literal/keyword"),
+                other => panic!("expected Column({kw}) for {col}, got {other:?}"),
+            }
+            match &sel.projections[1] {
+                SelectItem::Expr {
+                    expr: Expr::Column(c),
+                    alias: None,
+                } => assert_eq!(c, &format!("t.{kw}")),
+                other => panic!("expected Column(t.{kw}), got {other:?}"),
+            }
+            match &sel.projections[2] {
+                SelectItem::Expr {
+                    expr: Expr::Column(c),
+                    alias: None,
+                } => assert_eq!(c, &format!("select.{kw}")),
+                other => panic!("expected Column(select.{kw}), got {other:?}"),
+            }
+            assert_eq!(sel.group_by, vec![kw.to_string()]);
+            assert_eq!(sel.order_by.len(), 1);
+            assert_eq!(sel.order_by[0].column, kw);
+            assert!(sel.order_by[0].desc);
+
+            // Implicit quoted keyword aliases (without AS) for column and table positions.
+            let alias_sql = format!("SELECT 1 {col} FROM t {col}");
+            let Statement::Select(alias_sel) = parse_query(&alias_sql)
+                .unwrap_or_else(|e| panic!("implicit alias failed for {col}: {e}\nSQL: {alias_sql}"))
+            else {
+                panic!("expected Select for {alias_sql}");
+            };
+            assert!(matches!(
+                &alias_sel.projections[0],
+                SelectItem::Expr {
+                    alias: Some(a),
+                    ..
+                } if a == kw
+            ));
+            assert_eq!(alias_sel.from_alias.as_deref(), Some(kw));
+        }
+
+        // Implicit quoted keyword aliases (without AS) and qualified wildcards
+        let sql_alias = format!(
+            "SELECT 1 {o}, t.* FROM t {g}",
+            o = q("order"),
+            g = q("group")
+        );
+        let Statement::Select(sel) = parse_query(&sql_alias).unwrap() else {
+            panic!("expected Select");
+        };
+        assert!(matches!(
+            &sel.projections[0],
+            SelectItem::Expr {
+                alias: Some(a),
+                ..
+            } if a == "order"
+        ));
+        assert_eq!(sel.from_alias.as_deref(), Some("group"));
+
+        let sql_qstar = format!("SELECT {o}.* FROM t AS {o}", o = q("order"));
+        parse_query(&sql_qstar).unwrap();
+
+        // DDL & DML: CREATE TABLE, INSERT, UPDATE, ALTER TABLE
+        let ddl = format!(
+            "CREATE TABLE {tbl} ({o} Int64, {g} String, {f} Int64, {idx} Int64, {pri} String, {con} String) \
+             ENGINE = MergeTree ORDER BY ({o}, {g})",
+            tbl = q("select"),
+            o = q("order"),
+            g = q("group"),
+            f = q("from"),
+            idx = q("index"),
+            pri = q("primary"),
+            con = q("constraint"),
+        );
+        parse_query(&ddl).unwrap_or_else(|e| panic!("DDL failed for {quote}: {e}"));
+
+        let ins = format!(
+            "INSERT INTO {tbl} ({o}, {g}, {f}) VALUES (1, 'a', 10)",
+            tbl = q("select"),
+            o = q("order"),
+            g = q("group"),
+            f = q("from"),
+        );
+        parse_query(&ins).unwrap_or_else(|e| panic!("INSERT failed for {quote}: {e}"));
+
+        let upd = format!(
+            "UPDATE {tbl} SET {o} = 2, {g} = 'b' WHERE {f} = 10",
+            tbl = q("select"),
+            o = q("order"),
+            g = q("group"),
+            f = q("from"),
+        );
+        parse_query(&upd).unwrap_or_else(|e| panic!("UPDATE failed for {quote}: {e}"));
+
+        let alt = format!(
+            "ALTER TABLE {tbl} ADD COLUMN {h} Int64, RENAME COLUMN {h} TO {l}, UPDATE {o} = 3 WHERE {g} = 'b', DROP COLUMN {l}",
+            tbl = q("select"),
+            h = q("having"),
+            l = q("limit"),
+            o = q("order"),
+            g = q("group"),
+        );
+        parse_query(&alt).unwrap_or_else(|e| panic!("ALTER failed for {quote}: {e}"));
+
+        // Unquoted clause keyword in SELECT projection list must still be rejected.
+        assert!(parse_query("SELECT from FROM t").is_err());
+        assert!(parse_query("SELECT order FROM t").is_err());
+    }
+
+    #[test]
+    fn backtick_parser_semantics_follow_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_BACKTICK_QUOTED_IDENT};
+
+        fn assert_dev_semantics() {
+            let Statement::Select(sel) = parse_query(
+                "SELECT `true`, `false`, `null`, `case` WHEN 1 = 1 THEN 1 END, \
+                 `array`[1, 2], `date` '2024-01-01', `timestamp` '2024-01-01 00:00:00', \
+                 `interval` 5 DAY FROM t",
+            )
+            .unwrap() else {
+                panic!("expected Select");
+            };
+            assert!(matches!(
+                &sel.projections[0],
+                SelectItem::Expr {
+                    expr: Expr::Literal(Literal::Bool(true)),
+                    ..
+                }
+            ));
+            assert!(matches!(
+                &sel.projections[1],
+                SelectItem::Expr {
+                    expr: Expr::Literal(Literal::Bool(false)),
+                    ..
+                }
+            ));
+            assert!(matches!(
+                &sel.projections[2],
+                SelectItem::Expr {
+                    expr: Expr::Literal(Literal::Null),
+                    ..
+                }
+            ));
+            assert!(matches!(
+                &sel.projections[3],
+                SelectItem::Expr {
+                    expr: Expr::Case { .. },
+                    ..
+                }
+            ));
+            assert!(matches!(
+                &sel.projections[4],
+                SelectItem::Expr {
+                    expr: Expr::Function { name, .. },
+                    ..
+                } if name == "ARRAY"
+            ));
+            assert!(matches!(
+                &sel.projections[5],
+                SelectItem::Expr {
+                    expr: Expr::Function { name, .. },
+                    ..
+                } if name == "DATE_LIT"
+            ));
+            assert!(matches!(
+                &sel.projections[6],
+                SelectItem::Expr {
+                    expr: Expr::Function { name, .. },
+                    ..
+                } if name == "TIMESTAMP_LIT"
+            ));
+            assert!(matches!(
+                &sel.projections[7],
+                SelectItem::Expr {
+                    expr: Expr::Function { name, .. },
+                    ..
+                } if name == "INTERVAL"
+            ));
+
+            let sel_err = parse_query("SELECT `order` FROM t").unwrap_err().to_string();
+            assert!(
+                sel_err.contains("found keyword 'order'"),
+                "expected projection keyword error at level 1/unstamped, got: {sel_err}"
+            );
+            let view_err = parse_query("CREATE VIEW v AS SELECT `group` FROM t")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                view_err.contains("found keyword 'group'"),
+                "expected view projection keyword error at level 1/unstamped, got: {view_err}"
+            );
+
+            let Statement::CreateMaterializedView { name, .. } =
+                parse_query("CREATE MATERIALIZED VIEW `mv` AS SELECT 1 FROM t").unwrap()
+            else {
+                panic!("expected CreateMaterializedView");
+            };
+            assert_eq!(name, "`mv`");
+
+            let Statement::PrepareStmt { name, .. } =
+                parse_query("PREPARE `p` AS SELECT 1").unwrap()
+            else {
+                panic!("expected PrepareStmt");
+            };
+            assert_eq!(name, "`p`");
+
+            let Statement::CreateCustomTable {
+                engine: ClickHouseTableEngineSpec::SummingMergeTree { cols },
+                ..
+            } = parse_query(
+                "CREATE TABLE t (a Int64) ENGINE = SummingMergeTree((`a`)) ORDER BY a",
+            )
+            .unwrap()
+            else {
+                panic!("expected CreateCustomTable SummingMergeTree");
+            };
+            // The lexer strips backticks on both dev (Ident) and level 2 (QuotedIdent).
+            assert_eq!(cols, vec!["a".to_string()]);
+        }
+
+        fn assert_level2_semantics() {
+            let Statement::Select(sel) = parse_query(
+                "SELECT `true`, `false`, `null`, `case`, `array`, `date`, `timestamp`, `interval` FROM t",
+            )
+            .unwrap() else {
+                panic!("expected Select");
+            };
+            for (idx, kw) in [
+                "true",
+                "false",
+                "null",
+                "case",
+                "array",
+                "date",
+                "timestamp",
+                "interval",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert!(matches!(
+                    &sel.projections[idx],
+                    SelectItem::Expr {
+                        expr: Expr::Column(c),
+                        alias: None,
+                    } if c == kw
+                ));
+            }
+
+            assert!(parse_query("SELECT `order` FROM t").is_ok());
+            assert!(parse_query("CREATE VIEW v AS SELECT `group` FROM t").is_ok());
+
+            let Statement::CreateMaterializedView { name, .. } =
+                parse_query("CREATE MATERIALIZED VIEW `mv` AS SELECT 1 FROM t").unwrap()
+            else {
+                panic!("expected CreateMaterializedView");
+            };
+            assert_eq!(name, "mv");
+
+            let Statement::PrepareStmt { name, .. } =
+                parse_query("PREPARE `p` AS SELECT 1").unwrap()
+            else {
+                panic!("expected PrepareStmt");
+            };
+            assert_eq!(name, "p");
+
+            let Statement::CreateCustomTable {
+                engine: ClickHouseTableEngineSpec::SummingMergeTree { cols },
+                ..
+            } = parse_query(
+                "CREATE TABLE t (a Int64) ENGINE = SummingMergeTree((`a`)) ORDER BY a",
+            )
+            .unwrap()
+            else {
+                panic!("expected CreateCustomTable SummingMergeTree");
+            };
+            assert_eq!(cols, vec!["a".to_string()]);
+        }
+
+        // Outside Multi-Raft: level 2 semantics.
+        assert_level2_semantics();
+
+        // Inside Multi-Raft: unstamped and level 1 match dev; level 2 uses QuotedIdent.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 1, || {
+            assert_dev_semantics();
+            {
+                let _lvl1 = ApplyLevelScope::enter(LEVEL_BACKTICK_QUOTED_IDENT - 1);
+                assert_dev_semantics();
+            }
+            {
+                let _lvl2 = ApplyLevelScope::enter(LEVEL_BACKTICK_QUOTED_IDENT);
+                assert_level2_semantics();
+            }
+            assert_dev_semantics();
+        });
+
+        assert_level2_semantics();
+    }
 }
 
 #[cfg(test)]
@@ -9033,5 +9921,27 @@ mod p1_parser_depth_tests {
         // Normal depth chains (e.g. 32 terms) still parse cleanly
         let ok_add = format!("SELECT {}", vec!["1"; 32].join(" + "));
         assert!(parse_query(&ok_add).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod branch_clause_quoted_name_tests {
+    use super::*;
+
+    fn branch_of(sql: &str) -> Option<String> {
+        match parse_query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}")) {
+            Statement::Select(sel) => sel.branch,
+            other => panic!("{sql}: expected SELECT, got {other:?}"),
+        }
+    }
+
+    /// A backtick-quoted branch name lexes as `Token::QuotedIdent` outside level-1 replicated
+    /// apply; `BRANCH` must still be read as the branch clause, not as a table alias.
+    #[test]
+    fn backtick_quoted_branch_name_is_a_branch_clause() {
+        assert_eq!(branch_of("SELECT * FROM spans BRANCH `feature`").as_deref(), Some("feature"));
+        assert_eq!(branch_of("SELECT * FROM spans BRANCH 'feature'").as_deref(), Some("feature"));
+        assert_eq!(branch_of("SELECT * FROM spans BRANCH feature").as_deref(), Some("feature"));
+        assert_eq!(branch_of("SELECT * FROM spans").as_deref(), None);
     }
 }

@@ -175,6 +175,218 @@ fn sql_pitr_small_cap_needs_the_pruned_prefix_before_the_base() -> Result<()> {
     Ok(())
 }
 
+/// Copy the regular files directly under `from` into `to`, skipping names already there.
+/// With `segments_only`, copy only WAL segment files (`wal_*.log`).
+fn copy_files(from: &Path, to: &Path, segments_only: bool) -> Result<()> {
+    fs::create_dir_all(to)?;
+    if !from.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_segment = name.starts_with("wal_") && name.ends_with(".log");
+        let dest = to.join(&name);
+        if entry.file_type()?.is_file() && (is_segment || !segments_only) && !dest.exists() {
+            fs::copy(entry.path(), dest)?;
+        }
+    }
+    Ok(())
+}
+
+fn restore_from_backup(
+    db: &TrajectDb,
+    src: &Path,
+    dst: &Path,
+    lsn: u64,
+    backup: &Path,
+) -> Result<QueryResult> {
+    db.query(&format!(
+        "RESTORE PITR '{}' TO '{}' LSN {lsn} BASE '{}'",
+        src.display(),
+        dst.display(),
+        backup.display()
+    ))
+}
+
+/// Once the archive prunes, full replay and the latest `pitr_base` cannot reach an earlier
+/// target, but a retained backup plus the WAL segments copied off the machine after it can.
+/// A target before the backup, and a backup of another database, are refused without
+/// creating the target.
+#[test]
+fn sql_pitr_from_a_retained_backup_reaches_targets_before_the_latest_base() -> Result<()> {
+    if !std::env::var(ARCHIVE_CAP).is_ok_and(|value| value == "4") {
+        return run_with_archive_cap(
+            "sql_pitr_from_a_retained_backup_reaches_targets_before_the_latest_base",
+            "4",
+        );
+    }
+    let root = test_dir();
+    let src = root.join("source");
+    let shipped = root.join("shipped").join("wal_archive");
+    let backup = root.join("backup");
+    let db = TrajectDb::open(pitr_config(&root, &src))?;
+    // lsns[n] is the last LSN after cycle n.
+    let mut lsns = vec![0u64];
+    for cycle in 1..=12 {
+        db.ingest_span(span(&format!("cycle-{cycle:02}"), "u1"))?;
+        db.query("FLUSH")?;
+        lsns.push(db.wal_last_lsn());
+        copy_files(&src.join("wal_archive"), &shipped, true)?;
+        if cycle == 2 {
+            db.backup_to(&backup)?;
+            copy_files(&src.join("wal_archive"), &shipped, true)?;
+        }
+    }
+    drop(db);
+    let base: u64 = fs::read_to_string(src.join("pitr_base").join("base.lsn"))?
+        .trim()
+        .parse()
+        .expect("pitr_base/base.lsn holds an LSN");
+    assert!(lsns[6] < base, "cycle 6 (LSN {}) must precede the latest base {base}", lsns[6]);
+    assert!(!src.join("wal_archive").join("wal_00000001.log").exists());
+
+    // The WAL source an operator assembles from the shipped segments and the live node.
+    let assembled = root.join("assembled");
+    copy_files(&shipped, &assembled.join("wal_archive"), true)?;
+    copy_files(&src.join("wal"), &assembled.join("wal"), true)?;
+    copy_files(&src.join("chunks"), &assembled.join("chunks"), false)?;
+    copy_files(&src.join("kms"), &assembled.join("kms"), false)?;
+
+    let admin = TrajectDb::open(pitr_config(&root, &root.join("admin")))?;
+    let err = restore(&admin, &src, &root.join("without-base"), lsns[6]).unwrap_err();
+    assert!(err.to_string().contains("PITR unavailable"), "{err}");
+    for cycle in [6usize, 12] {
+        let dst = root.join(format!("from-backup-{cycle}"));
+        let result = restore_from_backup(&admin, &assembled, &dst, lsns[cycle], &backup)?;
+        let notes = result.rows[0][3].as_str().unwrap_or_default().to_owned();
+        assert!(notes.contains("base backup at LSN"), "{notes}");
+        let expected: Vec<_> = (1..=cycle).map(|n| format!("cycle-{n:02}")).collect();
+        assert_eq!(names(&TrajectDb::open_path(&dst)?)?, expected);
+    }
+
+    let early = root.join("too-early");
+    let err = restore_from_backup(&admin, &assembled, &early, lsns[1], &backup).unwrap_err();
+    assert!(err.to_string().contains("precedes base backup"), "{err}");
+    assert!(!early.exists());
+
+    let other_backup = root.join("other-backup");
+    {
+        let other = TrajectDb::open(pitr_config(&root, &root.join("other")))?;
+        for n in 1..=3 {
+            other.ingest_span(span(&format!("other-{n}"), "u2"))?;
+            other.query("FLUSH")?;
+        }
+        other.backup_to(&other_backup)?;
+    }
+    let foreign = root.join("foreign");
+    let err =
+        restore_from_backup(&admin, &assembled, &foreign, lsns[12], &other_backup).unwrap_err();
+    assert!(err.to_string().contains("not the same database history"), "{err}");
+    assert!(!foreign.exists());
+    drop(admin);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// The retention window over a long run: with an archive cap small enough to prune, backups
+/// taken during 50 flush cycles plus every WAL segment shipped off the data directory restore
+/// cycles 10, 25 and 40 exactly, each from the newest backup at or before it. Without `BASE`,
+/// the latest LSN still restores from `pitr_base`, and a target before it is refused with the
+/// target directory unchanged.
+#[test]
+fn sql_pitr_from_backups_taken_during_fifty_cycles_after_the_archive_prunes() -> Result<()> {
+    if !std::env::var(ARCHIVE_CAP).is_ok_and(|value| value == "16") {
+        return run_with_archive_cap(
+            "sql_pitr_from_backups_taken_during_fifty_cycles_after_the_archive_prunes",
+            "16",
+        );
+    }
+    let root = test_dir();
+    let src = root.join("source");
+    let shipped = root.join("shipped").join("wal_archive");
+    let backup = |cycle: usize| root.join(format!("backup-{cycle:02}"));
+    // One backup before cycle 10, one between 10 and 25 and one between 25 and 40, none at a
+    // target: `BACKUP TO` flushes first, which can put its LSN after the cycle's last LSN.
+    let backup_cycles = [5usize, 18, 32];
+    let db = TrajectDb::open(pitr_config(&root, &src))?;
+    // lsns[n] is the last LSN after cycle n.
+    let mut lsns = vec![0u64];
+    for cycle in 1..=50usize {
+        db.ingest_span(span(&format!("cycle-{cycle:02}"), "u1"))?;
+        db.query("FLUSH")?;
+        lsns.push(db.wal_last_lsn());
+        copy_files(&src.join("wal_archive"), &shipped, true)?;
+        if backup_cycles.contains(&cycle) {
+            db.backup_to(backup(cycle))?;
+            copy_files(&src.join("wal_archive"), &shipped, true)?;
+        }
+    }
+    let expected = names(&db)?;
+    drop(db);
+    assert_eq!(expected.len(), 50);
+
+    // The archive pruned, and the latest base comes after cycle 40.
+    let archive = src.join("wal_archive");
+    let pruned: u64 = fs::read_to_string(archive.join("ARCHIVE_PRUNED_LSN"))?
+        .trim()
+        .parse()
+        .expect("ARCHIVE_PRUNED_LSN holds an LSN");
+    assert!(pruned > 0, "a 16-segment archive cap must prune within 50 flushes");
+    assert!(!archive.join("wal_00000001.log").exists());
+    let base: u64 = fs::read_to_string(src.join("pitr_base").join("base.lsn"))?
+        .trim()
+        .parse()
+        .expect("pitr_base/base.lsn holds an LSN");
+    assert!(lsns[40] < base, "cycle 40 (LSN {}) must precede the latest base {base}", lsns[40]);
+    assert!(base <= lsns[50], "base {base} after the last LSN {}", lsns[50]);
+    assert!(list_wal_segments(&shipped)?.len() > list_wal_segments(&archive)?.len());
+
+    // The WAL source an operator assembles from the shipped segments and the live node.
+    let assembled = root.join("assembled");
+    copy_files(&shipped, &assembled.join("wal_archive"), true)?;
+    copy_files(&src.join("wal"), &assembled.join("wal"), true)?;
+    copy_files(&src.join("chunks"), &assembled.join("chunks"), false)?;
+    copy_files(&src.join("kms"), &assembled.join("kms"), false)?;
+
+    let admin = TrajectDb::open(pitr_config(&root, &root.join("admin")))?;
+    for (cycle, backup_cycle) in [(10usize, 5usize), (25, 18), (40, 32)] {
+        let dst = root.join(format!("from-backup-{cycle}"));
+        let base_dir = backup(backup_cycle);
+        let result = restore_from_backup(&admin, &assembled, &dst, lsns[cycle], &base_dir)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "BASE restore to cycle {cycle} (LSN {}) from the cycle {backup_cycle} backup failed: {e}",
+                    lsns[cycle]
+                )
+            });
+        let notes = result.rows[0][3].as_str().unwrap_or_default().to_owned();
+        assert!(notes.contains("base backup at LSN"), "{notes}");
+        assert_eq!(names(&TrajectDb::open_path(dst)?)?, expected[..cycle].to_vec());
+    }
+
+    // Without BASE: the latest LSN restores from `pitr_base` plus the WAL after it.
+    let latest = root.join("latest");
+    restore(&admin, &src, &latest, lsns[50])?;
+    assert_eq!(names(&TrajectDb::open_path(latest)?)?, expected);
+
+    // A target before the latest base is refused, and the target directory is unchanged.
+    let refused = root.join("before-base");
+    fs::create_dir(&refused)?;
+    let keep = refused.join("keep");
+    fs::write(&keep, b"untouched\x00\xff")?;
+    let before = hash(&fs::read(&keep)?);
+    for cycle in [10usize, 25, 40] {
+        let err = restore(&admin, &src, &refused, lsns[cycle]).unwrap_err();
+        assert!(err.to_string().contains("PITR unavailable"), "cycle {cycle}: {err}");
+        assert_eq!(hash(&fs::read(&keep)?), before);
+        assert_eq!(fs::read_dir(&refused)?.count(), 1);
+    }
+    drop(admin);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 #[test]
 fn wal_range_reads_return_lsn_order_when_segment_ids_disagree() -> Result<()> {
     let root = test_dir();

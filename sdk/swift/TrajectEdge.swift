@@ -598,6 +598,52 @@ public final class TrajectEdge: @unchecked Sendable {
         (try? withHandle { h in traject_edge_is_encrypted(h) == 1 }) ?? false
     }
 
+    /// `.tedge` format level of the snapshots this handle writes: `1` (the default, the layout
+    /// earlier releases read) or `2` (snapshots sealed by a passphrase key also carry a KDF block
+    /// with the KDF id, round count and salt; releases before level 2 refuse these files).
+    public func formatLevel() throws -> UInt32 {
+        try withHandle { h in
+            let level = traject_edge_format_level(h)
+            guard level >= 1 else {
+                throw TrajectEdgeError.executionFailed(Self.lastError())
+            }
+            return UInt32(level)
+        }
+    }
+
+    /// Choose the `.tedge` format level (`1` or `2`) of the snapshots this handle writes.
+    /// Lowering the level to `1` is refused while the active key came from a level-2 passphrase.
+    public func setFormatLevel(_ level: UInt32) throws {
+        try withHandle { h in
+            if traject_edge_set_format_level(h, level) != 0 {
+                throw TrajectEdgeError.invalidArgument(Self.lastError())
+            }
+        }
+    }
+
+    /// At format level 2, derive a 256-bit key with PBKDF2-HMAC-SHA256 (600,000 iterations) from
+    /// `passphrase` and a 16-byte salt from the platform CSPRNG, and activate it. The salt is
+    /// written to the KDF block of every snapshot this key seals, so the passphrase alone opens
+    /// them. Refused at format level 1.
+    public func setEncryptionPassphraseGeneratedSalt(_ passphrase: String) throws {
+        var passUtf8 = Array(passphrase.utf8)
+        defer { Self.zeroize(&passUtf8) }
+        guard !passUtf8.isEmpty else {
+            throw TrajectEdgeError.invalidArgument("passphrase must not be empty")
+        }
+        try withHandle { h in
+            let rc: Int32 = passUtf8.withUnsafeBufferPointer { pBuf in
+                guard let pBase = pBuf.baseAddress else { return -1 }
+                return pBase.withMemoryRebound(to: CChar.self, capacity: passUtf8.count) { cPass in
+                    traject_edge_set_encryption_passphrase_generated_salt(h, cPass, passUtf8.count)
+                }
+            }
+            if rc != 0 {
+                throw TrajectEdgeError.encryptionFailed(Self.lastError())
+            }
+        }
+    }
+
     // MARK: - Snapshots & Raw JSON Dispatch
 
     /// Serialize the entire deduplicated database into a `.tedge` `Data` snapshot

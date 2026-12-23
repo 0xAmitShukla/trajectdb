@@ -31,6 +31,7 @@ struct RawResp {
     status: u16,
     connection_hdr: Option<String>,
     retry_after_hdr: Option<String>,
+    overloaded_hdr: Option<String>,
     body: String,
 }
 
@@ -47,6 +48,7 @@ fn read_http_response(reader: &mut BufReader<TcpStream>) -> RawResp {
     let mut is_chunked = false;
     let mut connection_hdr = None;
     let mut retry_after_hdr = None;
+    let mut overloaded_hdr = None;
     loop {
         let mut line = String::new();
         reader.read_line(&mut line).expect("read header");
@@ -64,6 +66,7 @@ fn read_http_response(reader: &mut BufReader<TcpStream>) -> RawResp {
                 }
                 "connection" => connection_hdr = Some(val),
                 "retry-after" => retry_after_hdr = Some(val),
+                "x-trajectdb-overloaded" => overloaded_hdr = Some(val),
                 _ => {}
             }
         }
@@ -101,6 +104,7 @@ fn read_http_response(reader: &mut BufReader<TcpStream>) -> RawResp {
         status,
         connection_hdr,
         retry_after_hdr,
+        overloaded_hdr,
         body,
     }
 }
@@ -177,6 +181,12 @@ fn assert_admission_timeout_503(resp: &RawResp, waited: Duration) {
         resp.status, resp.body
     );
     assert_eq!(resp.retry_after_hdr.as_deref(), Some("1"), "missing Retry-After: {}", resp.body);
+    assert_eq!(
+        resp.overloaded_hdr.as_deref(),
+        Some("admission"),
+        "an admission 503 must say the node is busy, not failing: {}",
+        resp.body
+    );
     assert!(
         resp.body.contains("admission queue timeout"),
         "503 must come from the admission deadline, not a full queue: {}",
@@ -569,6 +579,154 @@ fn test_tra216_coordinator_queued_connection_gets_503_after_admission_timeout() 
 
     coord.stop();
     shard.stop();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Send one keep-alive request with optional extra header lines and read the response.
+fn send_with_headers(reader: &mut BufReader<TcpStream>, host: &str, extra: &str) -> RawResp {
+    let req = format!("GET /health HTTP/1.1\r\nHost: {host}\r\n{extra}Connection: keep-alive\r\n\r\n");
+    reader.get_mut().write_all(req.as_bytes()).expect("write request");
+    reader.get_mut().flush().expect("flush");
+    read_http_response(reader)
+}
+
+/// Queued keep-alive requests, single node: with every worker held, the next request on a
+/// keep-alive connection whose previous request carried `X-TrajectDB-Overload-Aware: 1` gets
+/// `503` + `Retry-After: 1` + `X-TrajectDB-Overloaded: admission` + `Connection: close` within
+/// the sojourn bound. A connection that never sent the header (for example a coordinator from an
+/// older release, which ejects a replica on any 503) keeps waiting and is served once a worker
+/// frees.
+#[test]
+fn test_tra216_overload_aware_keepalive_request_gets_503_after_queue_deadline() {
+    let dir = temp_dir("ready_deadline");
+    let db = TrajectDb::open(DbConfig::new(&dir)).expect("open db");
+    let mut cfg = HttpServerConfig::new("127.0.0.1:0");
+    cfg.workers = 2; // clamp minimum
+    let srv = spawn_server_with_config(db.clone(), cfg).expect("spawn server");
+    let aware_hdr = "X-TrajectDB-Overload-Aware: 1\r\n";
+
+    let open = |extra: &str| {
+        let stream = TcpStream::connect(&srv.addr).expect("connect");
+        stream.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        let mut reader = BufReader::new(stream);
+        let warm = send_with_headers(&mut reader, &srv.addr, extra);
+        assert_eq!(warm.status, 200, "warm-up failed: {}", warm.body);
+        reader
+    };
+    let mut aware = open(aware_hdr);
+    let mut legacy = open("");
+
+    let pins = pin_workers_with_partial_requests(&srv.addr, 2);
+    thread::sleep(Duration::from_millis(300));
+
+    // The legacy connection's request queues first and must not be refused.
+    legacy
+        .get_mut()
+        .write_all(format!("GET /health HTTP/1.1\r\nHost: {}\r\nConnection: keep-alive\r\n\r\n", srv.addr).as_bytes())
+        .expect("write legacy request");
+    let t0 = Instant::now();
+    let resp = send_with_headers(&mut aware, &srv.addr, aware_hdr);
+    let waited = t0.elapsed();
+    assert_eq!(resp.status, 503, "expected an admission 503, got {}: {}", resp.status, resp.body);
+    assert_eq!(resp.retry_after_hdr.as_deref(), Some("1"));
+    assert_eq!(resp.overloaded_hdr.as_deref(), Some("admission"));
+    assert_eq!(resp.connection_hdr.as_deref(), Some("close"));
+    assert!(resp.body.contains("admission queue timeout"), "{}", resp.body);
+    assert!(
+        waited >= Duration::from_millis(200) && waited < Duration::from_secs(3),
+        "the keep-alive 503 should arrive within the sojourn bound, got {waited:?}"
+    );
+
+    // Once the held connections close, the legacy request is served on its connection.
+    drop(pins);
+    let ok = read_http_response(&mut legacy);
+    assert_eq!(ok.status, 200, "the queued legacy request must be served: {}", ok.body);
+    assert_eq!(ok.overloaded_hdr, None);
+
+    srv.stop();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Refreshed keep-alive sessions: on a server with 16 workers, 16 keep-alive connections each
+/// send another `GET /health` every 20 s for 3 minutes, as dashboards that refresh do. Every
+/// 10 s a new connection sends `SELECT 1`, and each one must be answered with 200 within 2 s.
+/// It runs for 3 minutes, so it is ignored by default; run it with
+/// `cargo test --features full --test suite_query refreshed_keepalive -- --ignored`.
+#[test]
+#[ignore = "runs for 3 minutes"]
+fn refreshed_keepalive_sessions_leave_new_queries_answered_within_2_s() {
+    const RUN_FOR: Duration = Duration::from_secs(180);
+    const REFRESH_EVERY: Duration = Duration::from_secs(20);
+    const PROBE_EVERY: Duration = Duration::from_secs(10);
+    const ANSWER_WITHIN: Duration = Duration::from_secs(2);
+    let _gov_guard = GOV_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = temp_dir("refreshed_keepalive");
+    let db = TrajectDb::open(DbConfig::new(&dir)).expect("open db");
+    let mut cfg = HttpServerConfig::new("127.0.0.1:0");
+    cfg.workers = 16;
+    let srv = spawn_server_with_config(db.clone(), cfg).expect("spawn server");
+
+    let start = Instant::now();
+    let end = start + RUN_FOR;
+    let sessions: Vec<_> = (0..16)
+        .map(|_| {
+            let mut reader = open_keepalive(&srv.addr, "/health");
+            let addr = srv.addr.clone();
+            thread::spawn(move || {
+                let mut refreshes = 0usize;
+                let mut next = Instant::now() + REFRESH_EVERY;
+                while next < end {
+                    thread::sleep(next.saturating_duration_since(Instant::now()));
+                    let resp = send_on_stream(&mut reader, "GET", "/health", &addr, None, false);
+                    assert_eq!(resp.status, 200, "a session refresh failed: {}", resp.body);
+                    refreshes += 1;
+                    next += REFRESH_EVERY;
+                }
+                refreshes
+            })
+        })
+        .collect();
+
+    let mut late = Vec::new();
+    let mut probes = 0usize;
+    let mut next_probe = start + PROBE_EVERY;
+    while next_probe < end {
+        thread::sleep(next_probe.saturating_duration_since(Instant::now()));
+        let t0 = Instant::now();
+        let mut c = BufReader::new(TcpStream::connect(&srv.addr).expect("connect probe"));
+        c.get_mut()
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let resp = send_on_stream(
+            &mut c,
+            "POST",
+            "/api/v1/query",
+            &srv.addr,
+            Some(r#"{"query":"SELECT 1"}"#),
+            true,
+        );
+        let took = t0.elapsed();
+        if resp.status != 200 || took >= ANSWER_WITHIN {
+            late.push(format!(
+                "probe at {:?}: status {} after {took:?}: {}",
+                t0.duration_since(start),
+                resp.status,
+                resp.body
+            ));
+        }
+        probes += 1;
+        next_probe += PROBE_EVERY;
+    }
+    for session in sessions {
+        let refreshes = session.join().expect("a session thread failed");
+        assert!(refreshes >= 8, "a session refreshed only {refreshes} times in 3 minutes");
+    }
+    assert!(probes >= 17, "only {probes} probes ran");
+    assert!(late.is_empty(), "new queries were not answered within 2 s: {late:?}");
+
+    srv.stop();
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }

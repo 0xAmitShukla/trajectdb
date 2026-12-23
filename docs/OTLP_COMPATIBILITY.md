@@ -99,11 +99,13 @@ OTLP `gen_ai.input.messages`, sent as an array or a JSON string, and native span
 - `tool_call` parts that have a `name`: added to `tool_calls` with `id`, `name` and `arguments`. Non-string arguments are stored as canonical JSON text.
 - `tool_call_response` parts: the part `id` becomes `tool_call_id` unless the message already has one, and the part's `response` (or its `content` when it has no `response` key) is appended to `content`. Non-string values are written as compact JSON, and a `null` value adds no text.
 
-Any string `content`, including `""`, is used as is, and the parts are not projected. Any other non-null `content`, such as an array or object, is stored as canonical JSON text, also without projecting the parts. Other part types, such as `uri`, `blob` or `reasoning`, are not projected. Every message keeps its full `parts` array, in the local Merkle DAG or inline in `--stateless-s3` mode, and hydrated `input_messages` return it. Projected text within one message has no separator. SQL `input_text` joins the non-empty `content` of the messages, projected or not, with newlines, unless a string `input` attribute takes precedence. The full `parts` array, including part types that are not projected, is included in the message's hashed bytes, so messages that differ only in a part get different `context_dag_head` values. A message without `parts` keeps the same bytes and head as before.
+Any string `content`, including `""`, is used as is, and the parts are not projected. Any other non-null `content`, such as an array or object, is stored as canonical JSON text, also without projecting the parts. Other part types, such as `uri`, `blob` or `reasoning`, are not projected. Every message keeps its full `parts` array, in the local Merkle DAG or inline in `--stateless-s3` mode, and hydrated `input_messages` return it. Projected text within one message has no separator. SQL `input_text` joins the non-empty read text of the messages with newlines, unless a string `input` attribute takes precedence. A message's read text is its `content`, projected or not, or, for an explicit empty `content` next to `parts`, the text of its parts as described below. The full `parts` array, including part types that are not projected, is included in the message's hashed bytes, so messages that differ only in a part get different `context_dag_head` values. A message without `parts` keeps the same bytes and head as before.
 
-SQL `input_text` joins the nonempty message contents with newlines, unless the span has a string `attributes.input`, which takes precedence. Media and reasoning parts add no text, so two messages with the same visible text can still have different heads. Do not rely on a derived text column to show the full source message. With `--pii-redact`, [redaction](operations/production-deployment.md#span-redaction) also covers every part. When a message's `content` was projected from its parts, the content is rebuilt from the redacted parts. See the [projection and redaction tests](https://github.com/future-agi/trajectdb/blob/main/tests/otlp_ingest.rs).
+A message that sends `""` as `content` next to `parts` is outside the OTel GenAI message schema, which has no `content` field. TrajectDB stores and hashes it as sent, with the empty `content`, and computes its `context_dag_head` from those bytes. Reads use the text of its parts instead: SQL `input_text`, and the `content` of each `input_messages` entry returned by `GET /api/v1/traces/<id>`, hold the text that the projection rules above give for those parts. `GET /api/v1/traces/<id>/spans` returns the messages as stored, because shard rebalancing copies spans through it. SQL evaluated while a Multi-Raft replica applies a log entry reads `input_text` from the stored empty `content`, so every replica computes the same result whatever its build.
 
-**Upgrade note:** Earlier releases dropped `parts`, so parts-only messages were stored with empty text and shared one head per role sequence. Messages stored before the upgrade are not rewritten, and TrajectDB does not re-parse the `gen_ai.input.messages` attribute it retained for those spans, so their text and `context_dag_head` do not change. Only spans ingested after the upgrade get parts-aware messages and heads. To derive parts-aware heads for older spans, re-ingest the retained source messages after checking your [duplicate policy](getting-started/concepts.md#duplicates-and-retries). A message with `parts` no longer shares a prefix with the same message stored before the upgrade. In a cluster, upgrade every shard replica, coordinator, reader and compactor before clients send `parts` or a rebalance moves them; see the [compatibility matrix](operations/production-deployment.md#compatibility-matrix). With `--stateless-s3`, the parts travel inline with each span. An older reader ignores them and an older compactor can drop them, so upgrade readers and compactors before writers; see the [write path](architecture/engine-internals.md#write-path). Rust code that builds a `ChatMessage` or `RehydratedTurn` with a struct literal must now set `parts: None` for a message without parts. `ChatMessage::new` still creates a message without parts.
+SQL `input_text` joins each message's nonempty read text with newlines, unless the span has a string `attributes.input`, which takes precedence. The read text is the message's `content`, or, for an explicit empty `content` next to `parts`, the text of its parts as described above. Media and reasoning parts add no text, so two messages with the same visible text can still have different heads. Do not rely on a derived text column to show the full source message. With `--pii-redact`, [redaction](operations/production-deployment.md#span-redaction) also covers every part. When a message's `content` was projected from its parts, the content is rebuilt from the redacted parts. See the [projection and redaction tests](https://github.com/future-agi/trajectdb/blob/main/tests/otlp_ingest.rs).
+
+**Upgrade note:** Earlier releases dropped `parts`, so parts-only messages were stored with empty text and shared one head per role sequence. Messages stored before the upgrade are not rewritten, and TrajectDB does not re-parse the `gen_ai.input.messages` attribute it retained for those spans, so their text and `context_dag_head` do not change. Only spans ingested after the upgrade get parts-aware messages and heads. To derive parts-aware heads for older spans, re-ingest the retained source messages after checking your [duplicate policy](getting-started/concepts.md#duplicates-and-retries). A message with `parts` no longer shares a prefix with the same message stored before the upgrade. In a cluster, upgrade every shard replica, coordinator, reader and compactor before clients send `parts` or a rebalance moves them; see the [compatibility matrix](operations/production-deployment.md#compatibility-matrix). A Multi-Raft shard stores span batches without `parts`, with the projected text, until its group activates [`span_parts_v1`](operations/upgrades.md#replicated-entry-features). That happens at the first span batch with `parts` after every replica of the shard runs this release, unless `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` is set. Spans stored before activation keep their flat messages and heads. With `--stateless-s3`, the parts travel inline with each span. An older reader ignores them and an older compactor can drop them, so upgrade readers and compactors before writers; see the [write path](architecture/engine-internals.md#write-path). Rust code that builds a `ChatMessage` or `RehydratedTurn` with a struct literal must now set `parts: None` for a message without parts. `ChatMessage::new` still creates a message without parts.
 
 ### Span cost estimation
 
@@ -113,7 +115,40 @@ If the two cache counts together exceed `input_tokens`, the estimator treats `in
 
 **Upgrade note:** The corrected calculation applies only to new estimates. Previously stored `cost_usd` values are not recalculated, so historical totals can still include the extra regular input charge for cache writes.
 
-**Upgrade note:** `gpt-4.1-nano` and `gpt-5-nano`, including dated and provider-prefixed names, are now estimated at their own rates instead of the `gpt-4.1`/`gpt-5` family rate (USD 2.50 input / USD 10.00 output per 1M tokens). Previously stored `cost_usd` values for those spans are not recalculated, so historical totals for nano traffic can still be too high.
+**Built-in per-model list rates (USD per 1M tokens, input / cached input / output):**
+
+For Anthropic Claude, OpenAI GPT/o-series, and Google Gemini models, common router and cloud prefixes (`openai/`, `anthropic/`, `google/`, `us.anthropic.`, `eu.anthropic.`, `apac.anthropic.`, `us-gov.anthropic.`, `jp.anthropic.`, `au.anthropic.`, `global.anthropic.`, etc.) and snapshot/revision suffixes (`-2025-04-14`, `-20250514`, `-001`, `-v1:0`, `-preview...`, `-latest`, `@...`, `:0`) are normalized before exact model matching; unrecognized versions or tiers in those families are left unestimated (`0.0`) rather than falling back to an older family rate. Open-weight families (`deepseek-r1`, `deepseek`, `llama`, `qwen`, `mistral`) continue to use substring family rates. Rates follow published vendor standard text pricing:
+
+| Model / family | Matching | Input | Cached input | Output |
+| :--- | :--- | ---: | ---: | ---: |
+| `claude-opus-4-5`, `claude-opus-4-6` | Exact / snapshot | $5.00 | $0.50 | $25.00 |
+| `claude-opus-4`, `claude-opus-4-1` | Exact / snapshot | $15.00 | $1.50 | $75.00 |
+| `claude-sonnet-4` / `4-5` / `4-6` / `3-7` / `3-5` | Exact / snapshot | $3.00 | $0.30 | $15.00 |
+| `claude-haiku-5-5` | Exact / snapshot | $0.10 | $0.01 | $0.50 |
+| `claude-haiku-4-5` | Exact / snapshot | $1.00 | $0.10 | $5.00 |
+| `claude-3-5-haiku` | Exact / snapshot | $0.80 | $0.08 | $4.00 |
+| `claude-3-haiku` | Exact / snapshot | $0.25 | $0.025 | $1.25 |
+| `gpt-5`, `gpt-5.1` | Exact / snapshot | $1.25 | $0.125 | $10.00 |
+| `gpt-5-mini` | Exact / snapshot | $0.25 | $0.025 | $2.00 |
+| `gpt-5-nano` | Exact / snapshot | $0.05 | $0.005 | $0.40 |
+| `gpt-4.1` | Exact / snapshot | $2.00 | $0.50 | $8.00 |
+| `gpt-4.1-mini` | Exact / snapshot | $0.40 | $0.10 | $1.60 |
+| `gpt-4.1-nano` | Exact / snapshot | $0.10 | $0.025 | $0.40 |
+| `gpt-4o` | Exact / snapshot | $2.50 | $1.25 | $10.00 |
+| `gpt-4o-mini` | Exact / snapshot | $0.15 | $0.075 | $0.60 |
+| `o3` | Exact / snapshot | $2.00 | $0.50 | $8.00 |
+| `o1` | Exact / snapshot | $15.00 | $7.50 | $60.00 |
+| `o3-mini`, `o4-mini`, `o1-mini` | Exact / snapshot | $1.10 | $0.55 | $4.40 |
+| `gemini-2.5-flash` | Exact / snapshot | $0.30 | $0.03 | $2.50 |
+| `gemini-2.5-flash-lite` | Exact / snapshot | $0.10 | $0.01 | $0.40 |
+| `gemini-2.0-flash` | Exact / snapshot | $0.10 | $0.025 | $0.40 |
+| `gemini-2.0-flash-lite`, `gemini-1.5-flash` | Exact / snapshot | $0.075 | $0.01875 | $0.30 |
+| `gemini-2.5-pro`, `gemini-1.5-pro` | Exact / snapshot | $1.25 | $0.3125 | $10.00 |
+| `deepseek-r1` | Substring family | $0.55 | $0.14 | $2.19 |
+| `deepseek` (other) | Substring family | $0.27 | $0.07 | $1.10 |
+| `llama`, `qwen`, `mistral` | Substring family | $0.20 | $0.10 | $0.60 |
+
+**Upgrade note:** `gpt-4.1`, `gpt-4.1-mini`, `gpt-4.1-nano`, `gpt-5`, `gpt-5-mini`, `gpt-5-nano`, `o3`, `o1`, `claude-opus-4-5`, `claude-opus-4-6`, `claude-haiku-4-5`, `claude-haiku-5-5`, `claude-3-haiku`, `gemini-2.5-flash`, `gemini-2.5-flash-lite`, `gemini-2.0-flash`, `gemini-2.0-flash-lite`, and `gemini-1.5-flash` (including dated/revision and provider-prefixed names) are now estimated at their individual list rates, and unlisted Claude/GPT/o-series/Gemini versions, variants, or tiers (such as `claude-opus-4-7`, `gpt-5.9`, `o3-pro`, `gemini-3-flash`, `gpt-4o-search-preview`, `gpt-4o-audio-preview`, `chatgpt-4o-latest`, and `gemini-2.5-pro-exp-*`) are left unestimated (`0.0`). Previously stored `cost_usd` values are not recalculated. In Multi-Raft shards, the updated per-model pricing table activates at apply level 2 (`LEVEL_PER_MODEL_PRICING`); entries stamped at apply level 1 continue using the previous level-1 pricing table (`estimate_cost_usd_v1`).
 
 In Multi-Raft, each replica calculates `cost_usd` itself when it applies a typed span batch or replays a replicated HTTP write with automatic estimation enabled and no nonzero cost supplied. A release that changes the pricing rules, such as the two changes above, changes only these automatic estimates. An explicit nonzero cost is preserved. The upgrade does not recalculate estimates a replica has already applied. During a rolling upgrade, replicas with different pricing rules can therefore store different values for the same span.
 
@@ -134,6 +169,8 @@ TrajectDB preserves non-canonical IDs — including **dashed UUIDs**, **ULIDs**,
 ## Limits
 
 The [transport caps](#transport) and decoder limits apply together. Size batches using compressed and decoded sizes.
+
+Span start and end times are unsigned 64-bit Unix nanoseconds. OTLP defines `start_time_unix_nano` and `end_time_unix_nano` as `fixed64` in the trace proto, so a span cannot start before 1970-01-01 UTC. An OTLP start time of 0 is treated as unset and replaced by the ingest time. Native span ingest (`POST /api/v1/spans`) rejects a negative or pre-1970 start or end time with HTTP 400 and stores no span from that request; there, only `start_ns` of 0 means unset. See [time ranges](reference/limits.md#time-ranges).
 
 ## Not supported
 

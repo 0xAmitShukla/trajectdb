@@ -966,3 +966,181 @@ fn tra10_date_column_group_by_date_trunc_month_unflushed_and_flushed() {
         assert_eq!(got_yb, exp_yb, "{phase}: year-boundary GROUP BY DATE_TRUNC('month', d)");
     }
 }
+
+/// Week starts over five weeks of spans. The one-argument `toStartOfWeek(t)` is ClickHouse
+/// week mode 0 and returns the Sunday on or before `t`. `toStartOfWeek(t, 1)`, `toMonday(t)`
+/// and `DATE_TRUNC('week', t)` return the Monday. GROUP BY and SELECT DISTINCT must agree with
+/// an independent Sunday/Monday oracle in the memtable, after a flush to `.tseg`, and with one
+/// flushed segment plus a new unflushed batch.
+#[test]
+fn week_start_forms_sunday_and_monday_group_by_and_distinct_agree_across_flush() {
+    let g = DirGuard(temp_dir("week_forms"));
+    let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+    let oracle = IndependentCalendarOracle::new();
+
+    // 1899-12-31 was a Sunday: one day before the oracle's Monday anchor 1900-01-01.
+    let sunday_epoch_days = |d: i64| d - (d + 25_568i64).rem_euclid(7);
+
+    // 2024-03-01 (Friday) .. 2024-04-04 (Thursday): 35 days that touch six Sunday weeks and
+    // six Monday weeks. The keys are listed by hand from a calendar.
+    let first_day = oracle.epoch_days_from_ymd(2024, 3, 1);
+    let days: Vec<i64> = (0..35).map(|i| first_day + i).collect();
+    let hand_sundays: BTreeSet<i64> = [
+        (2024, 2, 25),
+        (2024, 3, 3),
+        (2024, 3, 10),
+        (2024, 3, 17),
+        (2024, 3, 24),
+        (2024, 3, 31),
+    ]
+    .iter()
+    .map(|&(y, m, d)| oracle.epoch_days_from_ymd(y, m, d) * DAY_NS)
+    .collect();
+    let hand_mondays: BTreeSet<i64> = [
+        (2024, 2, 26),
+        (2024, 3, 4),
+        (2024, 3, 11),
+        (2024, 3, 18),
+        (2024, 3, 25),
+        (2024, 4, 1),
+    ]
+    .iter()
+    .map(|&(y, m, d)| oracle.epoch_days_from_ymd(y, m, d) * DAY_NS)
+    .collect();
+    let oracle_sundays: BTreeSet<i64> = days.iter().map(|&d| sunday_epoch_days(d) * DAY_NS).collect();
+    let oracle_mondays: BTreeSet<i64> = days
+        .iter()
+        .map(|&d| oracle.monday_epoch_days(d) * DAY_NS)
+        .collect();
+    assert_eq!(oracle_sundays, hand_sundays, "Sunday oracle disagrees with the calendar");
+    assert_eq!(oracle_mondays, hand_mondays, "Monday oracle disagrees with the calendar");
+
+    // Two spans per day at sub-day offsets (early morning and late evening), so a key that is
+    // off by one day moves rows between weeks.
+    let batch_ts = |batch: i64| -> Vec<i64> {
+        days.iter()
+            .flat_map(|&d| {
+                [
+                    d * DAY_NS + 3_600_000_000_000 + batch * 1_000_123,
+                    d * DAY_NS + 82_800_000_000_000 + batch * 7_654_321,
+                ]
+            })
+            .collect()
+    };
+    let ingest = |ts_list: &[i64]| {
+        let spans: Vec<Span> = ts_list
+            .iter()
+            .map(|&ts| {
+                let start_ns = ts as u64;
+                let raw = format!(
+                    r#"{{"trace_id":"{}","span_id":"{}","name":"wk5","kind":"LLM","status":"OK","start_ns":{start_ns},"end_ns":{}}}"#,
+                    TraceId::new_random().to_hex(),
+                    SpanId::new_random().to_hex(),
+                    start_ns.saturating_add(1_000_000),
+                );
+                Span::from_json(&trajectdb::codec::json::parse(&raw).unwrap()).unwrap()
+            })
+            .collect();
+        db.ingest_spans(spans).unwrap();
+    };
+
+    let forms: [(&str, bool); 5] = [
+        ("toStartOfWeek(start_ns)", true),
+        ("toStartOfWeek(start_ns, 0)", true),
+        ("toStartOfWeek(start_ns, 1)", false),
+        ("toMonday(start_ns)", false),
+        ("DATE_TRUNC('week', start_ns)", false),
+    ];
+    let check = |all_ts: &[i64], phase: &str| {
+        for (expr, sunday) in forms {
+            let mut expected: BTreeMap<i64, i64> = BTreeMap::new();
+            for &ts in all_ts {
+                let d = ts.div_euclid(DAY_NS);
+                let key_day = if sunday {
+                    sunday_epoch_days(d)
+                } else {
+                    oracle.monday_epoch_days(d)
+                };
+                *expected.entry(key_day * DAY_NS).or_default() += 1;
+            }
+            let keys: BTreeSet<i64> = expected.keys().copied().collect();
+            assert_eq!(
+                keys,
+                if sunday { hand_sundays.clone() } else { hand_mondays.clone() },
+                "{phase}: expected keys for {expr}"
+            );
+
+            let grp = db
+                .query(&format!(
+                    "SELECT {expr} AS w, count(*) FROM spans WHERE name = 'wk5' GROUP BY w"
+                ))
+                .unwrap();
+            let mut got: BTreeMap<i64, i64> = BTreeMap::new();
+            for row in &grp.rows {
+                let key = row[0]
+                    .as_i64()
+                    .unwrap_or_else(|| panic!("{phase}: non-integer key {:?} for {expr}", row[0]));
+                assert!(
+                    got.insert(key, row[1].as_i64().unwrap()).is_none(),
+                    "{phase}: duplicate GROUP BY key {key} for {expr}"
+                );
+            }
+            assert_eq!(got, expected, "{phase}: GROUP BY {expr}");
+
+            let dist = db
+                .query(&format!("SELECT DISTINCT {expr} FROM spans WHERE name = 'wk5'"))
+                .unwrap();
+            let got_dist: BTreeSet<i64> = dist
+                .rows
+                .iter()
+                .map(|row| {
+                    row[0]
+                        .as_i64()
+                        .unwrap_or_else(|| panic!("{phase}: non-integer DISTINCT {expr}"))
+                })
+                .collect();
+            assert_eq!(dist.rows.len(), got_dist.len(), "{phase}: DISTINCT {expr} repeats a key");
+            assert_eq!(got_dist, keys, "{phase}: SELECT DISTINCT {expr}");
+        }
+    };
+
+    let mut all_ts = batch_ts(0);
+    ingest(&all_ts);
+    check(&all_ts, "unflushed");
+
+    db.flush().unwrap();
+    check(&all_ts, "flushed");
+
+    let second = batch_ts(1);
+    ingest(&second);
+    all_ts.extend_from_slice(&second);
+    check(&all_ts, "flushed segment plus memtable");
+}
+
+/// The documented microsecond rules: `toDateTime` has a microsecond band and `DATE_TRUNC` on an
+/// untyped integer does not, so a microsecond value needs `toDateTime` or
+/// `fromUnixTimestamp64Micro` before it is truncated.
+///
+/// The third assertion pins the documented rule: `DATE_TRUNC` and `EXTRACT` read an untyped
+/// integer with `abs(v) >= 1e13` as Unix nanoseconds and have no microsecond band, unlike
+/// `toDateTime`. A microsecond value needs `toDateTime`, `fromUnixTimestamp64Micro` or a
+/// `DateTime64` column before it is truncated (docs/sql/functions-scalar.md).
+#[test]
+fn microsecond_integers_need_an_explicit_conversion_before_date_trunc() {
+    let g = DirGuard(temp_dir("micro_rule"));
+    let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+    let r = db
+        .query(
+            "SELECT DATE_TRUNC('day', toDateTime(1710506096000000)), \
+                    DATE_TRUNC('day', fromUnixTimestamp64Micro(1710506096000000)), \
+                    DATE_TRUNC('day', 1710506096000000), \
+                    toDateTime(1710506096000000)",
+        )
+        .unwrap();
+    // 2024-03-15 00:00:00 UTC.
+    assert_eq!(r.rows[0][0].as_i64(), Some(1_710_460_800_000_000_000));
+    assert_eq!(r.rows[0][1].as_i64(), Some(1_710_460_800_000_000_000));
+    // The same digits read as nanoseconds: 1970-01-20 00:00:00 UTC.
+    assert_eq!(r.rows[0][2].as_i64(), Some(19 * DAY_NS));
+    assert_eq!(r.rows[0][3].as_i64(), Some(1_710_506_096_000_000_000));
+}

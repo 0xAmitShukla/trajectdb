@@ -1,4 +1,4 @@
-# 5-Minute Quickstart
+# Quickstart
 
 **Purpose-built for LLM/AI agent trajectories, conversations, evals, embeddings, and robotics — with full ClickHouse-style custom tables, SQL schema migrations, and zero-rewrite online schema evolution.**
 
@@ -191,7 +191,7 @@ curl -fsS "http://127.0.0.1:4318/?query=SELECT%20model,%20COUNT(*)%20AS%20spans,
 
 ### D. ClickHouse Native TCP (`:9000` with Python `clickhouse-driver` + LZ4)
 
-For Python ClickHouse Native TCP clients using `compression="lz4"`, install `python3 -m pip install 'clickhouse-driver[lz4]' clickhouse-cityhash`.
+For Python ClickHouse Native TCP clients using `compression="lz4"`, install the driver in a virtual environment, because Ubuntu 24.04 and other PEP 668 systems refuse a system-wide pip install (on Debian/Ubuntu, run `sudo apt-get install python3-venv` first): `python3 -m venv .venv && . .venv/bin/activate && python3 -m pip install 'clickhouse-driver[lz4]' clickhouse-cityhash`.
 
 <!-- illustrative -->
 ```python
@@ -199,7 +199,7 @@ from clickhouse_driver import Client
 
 ch = Client(host="127.0.0.1", port=9000, compression="lz4")
 
-# Arbitrary string IDs (UUIDs, ULIDs) are preserved losslessly!
+# Arbitrary string IDs (UUIDs, ULIDs) are preserved losslessly
 ch.execute(
     "INSERT INTO spans (trace_id, span_id, project_id, model, kind, status, cost_usd, duration_ms) VALUES",
     [
@@ -245,7 +245,7 @@ CREATE TABLE IF NOT EXISTS app_events (
 ORDER BY (trace_id, event_id)
 SETTINGS allow_extra_columns = 1"
 
-# Insert nested JSON + an undeclared extra field ('region') — preserved automatically!
+# Insert nested JSON + an undeclared extra field ('region'), which is preserved automatically
 curl -fsS "http://127.0.0.1:4318/?query=INSERT%20INTO%20app_events%20FORMAT%20JSONEachRow" \
   --data-binary '{"event_id":"ev_1","trace_id":"aabbccddeeff00112233445566778899","payload":{"items":[{"name":"invoice_check"}]},"amount":"49.0000","region":"us-east-1"}'
 
@@ -253,7 +253,7 @@ curl -fsS "http://127.0.0.1:4318/?query=INSERT%20INTO%20app_events%20FORMAT%20JS
 ./target/release/trajectdb query --url http://127.0.0.1:4318 \
   "SELECT event_id, payload.items.0.name AS first_item, amount FROM app_events"
 
-# Promote preserved 'region' field into a typed column + add 'reviewed' (zero historical rewrite!)
+# Promote preserved 'region' field into a typed column + add 'reviewed' (no historical rewrite)
 ./target/release/trajectdb query --url http://127.0.0.1:4318 "
 ALTER TABLE app_events
     ADD COLUMN IF NOT EXISTS region LowCardinality(String) DEFAULT 'unknown' AFTER trace_id,

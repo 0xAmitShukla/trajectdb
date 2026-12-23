@@ -46,8 +46,24 @@ fn record(db: &mut TrajectEdgeDb, id: &str) {
 }
 
 fn assert_busy(result: trajectdb::Result<TrajectEdgeDb>) {
+    assert_busy_with(result, "already open");
+}
+
+fn assert_busy_with(result: trajectdb::Result<TrajectEdgeDb>, reason: &str) {
     let err = result.expect_err("second writer must fail");
-    assert!(err.to_string().contains("already open"), "{err}");
+    assert!(err.to_string().contains(reason), "{err}");
+}
+
+#[test]
+fn second_open_in_this_process_names_this_process() {
+    let dir = TestDir::new("same_process");
+    let path = dir.0.join("demo.tedge");
+    let _owner = TrajectEdgeDb::open_persistent(&path).expect("open");
+    let err = TrajectEdgeDb::open_persistent(&path)
+        .expect_err("second writer must fail")
+        .to_string();
+    assert!(err.contains("is already open in this process"), "{err}");
+    assert!(!err.contains("another process"), "{err}");
 }
 
 #[test]
@@ -256,7 +272,10 @@ fn writer_lock_released_after_process_kill() {
     let status = child.wait().expect("reap writer");
     killed.expect("kill live writer");
     assert!(!status.success());
-    assert_busy(attempted.expect("child never announced its lock"));
+    assert_busy_with(
+        attempted.expect("child never announced its lock"),
+        "is already open by another process (its lock file is held)",
+    );
     let next = TrajectEdgeDb::open_persistent(&path).expect("no stale lock after kill");
     assert_eq!(next.sync_manifest().span_ids, ["first"]);
 }

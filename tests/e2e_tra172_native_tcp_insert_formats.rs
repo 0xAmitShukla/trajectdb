@@ -7,9 +7,12 @@
 //! 1. `FORMAT JSONEachRow` writes exactly its rows.
 //! 2. `FORMAT CSV`, `FORMAT TSV`, `FORMAT TabSeparated` and `(id, name) FORMAT CSV` each write
 //!    exactly their rows.
-//! 3. The NDJSON example in docs/interfaces/clickhouse-native-tcp.md loads every line. The
-//!    verbatim `clickhouse-client ... < billing_events.ndjson` command runs when `clickhouse-client`
-//!    is on PATH; otherwise the driver sends the same query with the file's rows.
+//! 3. The NDJSON example in docs/interfaces/clickhouse-native-tcp.md loads every line. When
+//!    `clickhouse-client` is on PATH, the documented command runs as written
+//!    (`CLICKHOUSE_PASSWORD=<ingestor key> clickhouse-client ... --user ingestor ... < file`) and
+//!    must exit 0; a ProfileEvents block the client rejects fails it with code 102 after the rows
+//!    are stored. Without `clickhouse-client` the driver sends the same query with the file's rows,
+//!    unless `TRAJECTDB_REQUIRE_CLICKHOUSE_CLIENT=1` is set, in which case the test fails.
 //! 4. A read-only role gets ACCESS_DENIED (497), not a syntax error (62), and writes nothing.
 //! 5. Controls: streaming `VALUES` and `FORMAT Native` still stream, and inline `VALUES (...)` and
 //!    `INSERT ... SELECT` still go through SQL.
@@ -50,6 +53,7 @@ fn test_tra172_native_tcp_insert_any_format_name_real_client() {
     let tcp_port = free_port();
     let http_addr = format!("127.0.0.1:{http_port}");
     let admin_key = format!("tra172admin{}", SpanId::new_random().to_hex());
+    let ingestor_key = format!("tra172ingestor{}", SpanId::new_random().to_hex());
     let reader_key = format!("tra172reader{}", SpanId::new_random().to_hex());
     let bin = env!("CARGO_BIN_EXE_trajectdb");
 
@@ -67,7 +71,7 @@ fn test_tra172_native_tcp_insert_any_format_name_real_client() {
         .env_remove("TRAJECTDB_API_KEY")
         .env(
             "TRAJECTDB_API_KEYS",
-            format!("admin:{admin_key},reader:{reader_key}"),
+            format!("admin:{admin_key},ingestor:{ingestor_key},reader:{reader_key}"),
         )
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -110,6 +114,7 @@ fn test_tra172_native_tcp_insert_any_format_name_real_client() {
     let py_script = format!(
         r#"
 import json
+import os
 import shutil
 import subprocess
 from clickhouse_driver import Client
@@ -117,8 +122,10 @@ from clickhouse_driver.errors import ServerException
 
 PORT = {tcp_port}
 ADMIN_KEY = '{admin_key}'
+INGESTOR_KEY = '{ingestor_key}'
 READER_KEY = '{reader_key}'
 NDJSON = '{ndjson_path}'
+REQUIRE_CLI = os.environ.get('TRAJECTDB_REQUIRE_CLICKHOUSE_CLIENT') == '1'
 
 
 def client(user, key):
@@ -169,14 +176,21 @@ try:
                   'ENGINE = MergeTree ORDER BY event_id')
     with open(NDJSON) as fh:
         lines = [line for line in fh.read().splitlines() if line.strip()]
-    if shutil.which('clickhouse-client'):
+    cli = shutil.which('clickhouse-client')
+    if cli is None and REQUIRE_CLI:
+        raise SystemExit('TRAJECTDB_REQUIRE_CLICKHOUSE_CLIENT=1 but clickhouse-client is not on PATH')
+    if cli:
+        # The documented command: the ingestor key in CLICKHOUSE_PASSWORD, --user ingestor and
+        # the file on stdin. It must exit 0 (code 102 = a ProfileEvents block the client rejects).
         with open(NDJSON, 'rb') as fh:
-            subprocess.run(
-                ['clickhouse-client', '--host', '127.0.0.1', '--port', str(PORT),
-                 '--user', 'admin', '--password', ADMIN_KEY,
+            done = subprocess.run(
+                [cli, '--host', '127.0.0.1', '--port', str(PORT), '--user', 'ingestor',
                  '--query', 'INSERT INTO billing_events FORMAT JSONEachRow'],
-                stdin=fh, check=True, timeout=60)
-        print('ran the verbatim clickhouse-client upload')
+                stdin=fh, env=dict(os.environ, CLICKHOUSE_PASSWORD=INGESTOR_KEY),
+                capture_output=True, timeout=60)
+        err = done.stderr.decode('utf-8', 'replace')
+        assert done.returncode == 0, f'clickhouse-client exited {{done.returncode}}: {{err}}'
+        print('ran the documented clickhouse-client upload')
     else:
         admin.execute('INSERT INTO billing_events FORMAT JSONEachRow',
                       [json.loads(line) for line in lines])

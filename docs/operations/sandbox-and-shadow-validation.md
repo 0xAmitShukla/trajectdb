@@ -29,7 +29,7 @@ flowchart TB
         TDBCoord["trajectdb-sandbox Coordinator\nHTTPS :4318 | TCP :9000 | PG :5432"]
         TDBShards["3-Replica Multi-Raft Shards\nTLS 1.3 + mTLS + KMS"]
         ShadowCron["Shadow-Diff CronJob (*/15m)\n--shadow-diff -> JSON + Prometheus"]
-        SoakJob["Sandbox Soak & Chaos Job\n7-Gate Validation + Pod-Kill + RSS Check"]
+        SoakJob["Sandbox Soak Job\nEmbedded Gates + Cluster Load & RSS Check"]
 
         CHSand --> Migrate
         Migrate --> TDBCoord
@@ -37,7 +37,6 @@ flowchart TB
         CHSand --> ShadowCron
         TDBCoord --> ShadowCron
         SoakJob --> TDBCoord
-        SoakJob -. "Namespace-Scoped\nPod-Kill Chaos" .-> TDBShards
     end
 
     ShadowCron --> Prom["Monitoring Namespace\nPrometheus :8081 / :9108"]
@@ -51,7 +50,7 @@ flowchart TB
 | **Dedicated Namespace** | `trajectdb-sandbox` (`namespace.yaml`) | Shared secrets, PVCs, or accidental service-DNS collisions with production |
 | **Default-Deny Cross-NS Egress** | `NetworkPolicy/sandbox-isolate-egress-block-prod` | Blocks pod-to-pod egress to all other namespaces and blocks RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) cluster-internal production CIDRs; permits only intra-namespace traffic, CoreDNS (`kube-system:53`), and external HTTPS `:443` |
 | **Namespace ResourceQuota** | `ResourceQuota/trajectdb-sandbox-quota` | Caps total sandbox usage (`24` CPU req / `32` CPU limit, `48Gi` mem req / `64Gi` mem limit, `16` PVCs, `30` pods) so soak tests cannot starve a shared staging cluster |
-| **Scoped Chaos RBAC** | Namespace-scoped `Role/trajectdb-sandbox-pod-chaos` | Grants pod delete ONLY inside `trajectdb-sandbox` (zero cluster-wide permissions) |
+| **Zero Job K8s API Permissions** | `automountServiceAccountToken: false` on both sandbox Jobs (zero RBAC `Role` / `ClusterRole` bindings) | Prevents sandbox validation and shadow-diff Jobs from authenticating to the Kubernetes API or modifying pods in any namespace |
 | **Isolated Sandbox Bucket** | `objectStore.uri` in the sandbox overlay set to a dedicated bucket you own, for example `s3://my-sandbox-bucket` (`prefixRoot: sandbox-replay`) | Guarantees zero writes or GC sweeps against production S3 buckets |
 
 ---
@@ -86,13 +85,13 @@ uv run --with clickhouse-driver \
 | :--- | :--- | :--- |
 | `--bin PATH` | `./target/release/trajectdb` | Path to the compiled `trajectdb` binary |
 | `--migrations-dir DIR` | Built-in representative suite | Directory of `.sql` ClickHouse migration files to execute in Gate A & Gate G |
-| `--soak-secs N` | `60` | Duration of Gate F concurrent stress & RSS stability soak in seconds |
+| `--soak-secs N` | `60` | Duration of Gate F concurrent stress & RSS stability soak in seconds (minimum `6` to collect at least 2 post-warmup RSS samples) |
 | `--soak-writers N` | `4` | Number of concurrent writer workers during Gate F |
 | `--soak-readers N` | `4` | Number of concurrent SQL/`SEARCH_TEXT` reader workers during Gate F |
 | `--max-rss-growth-mb N` | `256` | Maximum permitted RSS growth ceiling during Gate F before failing |
 | `--report PATH` | Auto-generated temp prefix | Base path for `.json` and `.md` readiness reports |
 | `--cluster-url URL` | *(embedded mode)* | Optional target URL for running cluster-mode soak against a live Kubernetes staging cluster |
-| `--cluster-health-url URL` | — | Optional plaintext `:8081` health/metrics URL for cluster-mode RSS and health polling |
+| `--cluster-health-url URL` | — | Plaintext `:8081` health/metrics URL polled unauthenticated on `/metrics` for cluster-mode RSS (required when `--cluster-url` is set) |
 | `--api-key KEY` | `$TRAJECTDB_API_KEY` | Optional admin API key when targeting an authenticated cluster (also reads `TRAJECTDB_API_KEY` env var; redacted from error output) |
 
 ### The 7 Production Readiness Gates
@@ -121,7 +120,7 @@ Use `deploy/k8s-sandbox/` to run a production-mirrored staging environment on `k
 | `deploy/k8s-sandbox/clickhouse-sandbox.yaml` | Ephemeral ClickHouse `StatefulSet` + `Service` (`:8123` HTTP, `:9000` Native TCP) with `20Gi` PVC and `sandbox` user (`sandbox_ro` profile) |
 | `deploy/k8s-sandbox/trajectdb-values-sandbox.yaml` | Helm overlay for `deploy/helm/trajectdb`: 3-replica Multi-Raft (`:7200`), 2 Coordinators, TLS 1.3 mTLS, ClickHouse Native TCP (`:9000`), KMS encryption, Compactor, and Prometheus `ServiceMonitor` (`15s`) |
 | `deploy/k8s-sandbox/shadow-diff-cronjob.yaml` | `CronJob` running every 15 minutes (`*/15 * * * *`) executing `clickhouse_to_trajectdb.py --shadow-diff` and emitting Prometheus pass/mismatch metrics |
-| `deploy/k8s-sandbox/sandbox-soak-job.yaml` | Kubernetes `Job` supporting both `SOAK_MODE=embedded` (full 7-gate harness A–G) and `SOAK_MODE=cluster` (live cluster load + pod-kill chaos + RSS monitoring) |
+| `deploy/k8s-sandbox/sandbox-soak-job.yaml` | Kubernetes `Job` (`automountServiceAccountToken: false`, zero RBAC Roles) supporting `SOAK_MODE=embedded` (self-contained harness gates `A,C,D,E,F` by default, including in-pod process `SIGKILL` failover) and `SOAK_MODE=cluster` (sustained live coordinator HTTP/SQL load + `OPTIMIZE`/`CHECK` + RSS monitoring; no Kubernetes pod deletion) |
 | `deploy/k8s-sandbox/kustomization.yaml` | Kustomize assembly for `namespace.yaml`, `clickhouse-sandbox.yaml`, `shadow-diff-cronjob.yaml`, and `sandbox-soak-job.yaml` |
 
 ### Step-by-Step Deployment
@@ -134,7 +133,7 @@ helm template trajectdb-sandbox deploy/helm/trajectdb \
   -f deploy/k8s-sandbox/trajectdb-values-sandbox.yaml > /dev/null
 kubectl kustomize deploy/k8s-sandbox > /dev/null
 
-# 2. Verify you are on a staging or local `kind` kube-context (NEVER production!)
+# 2. Verify you are on a staging or local `kind` kube-context (never production)
 kubectl config current-context
 
 # 3. Apply namespace, NetworkPolicy, ResourceQuota, ClickHouse sandbox, and Job definitions
@@ -149,7 +148,7 @@ kubectl -n trajectdb-sandbox create configmap trajectdb-sandbox-harness \
   --from-file=run_full_sandbox_validation.py=deploy/sandbox/run_full_sandbox_validation.py \
   --dry-run=client -o yaml | kubectl apply -f -
 
-# 5. Provision ephemeral sandbox-only credentials (never copy production secrets!)
+# 5. Provision ephemeral sandbox-only credentials (never copy production secrets)
 #    TLS, mesh and Raft Secrets and IAM bindings: follow the Helm Secret inventory below.
 SANDBOX_ADMIN_KEY="tdb_sandbox_$(openssl rand -hex 16)"
 SANDBOX_KMS_KEY="$(openssl rand -hex 32)"

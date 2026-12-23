@@ -4,9 +4,10 @@
 //! nightly job runs). CI runs the script only against the real tree, so these tests also plant
 //! each kind of drift in a scratch tree and check both the exit status and the reported reason.
 //!
-//! The script imports PyYAML. CI runs it with the runner's system `python3`, which is the
-//! interpreter these tests use when it has the module; otherwise they use
-//! `uv run --with pyyaml python3`, and they fail rather than skip when neither works.
+//! The script imports PyYAML. In the Rust gate, `python3` is the pinned test venv
+//! (`tests/python/requirements-ci.txt` pins PyYAML); the container-and-k8s job runs the script
+//! with the runner's system `python3`. These tests use `python3` when it can import `yaml`,
+//! otherwise `uv run --with pyyaml python3`, and fail rather than skip when neither works.
 
 use std::fs;
 use std::path::{Path, PathBuf};

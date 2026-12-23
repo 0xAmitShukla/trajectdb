@@ -136,10 +136,9 @@ fn scrape(addr: &str) -> LagScrape {
     }
 }
 
+/// True when `TDB_STRICT_SKIPS` or `TDB_REQUIRE_LIVE_PG` is set (tests/support/require.rs).
 fn require_live_pg() -> bool {
-    std::env::var("TDB_REQUIRE_LIVE_PG")
-        .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
-        .unwrap_or(false)
+    crate::require::strict_var(crate::require::Capability::LivePg).is_some()
 }
 
 fn find_pg_bin(name: &str) -> Option<PathBuf> {

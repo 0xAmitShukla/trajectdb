@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::codec::json::JsonValue;
+use crate::error::Result;
 use crate::eval::stats::{
     holm_bonferroni_adjust, mean, mcnemar_test, paired_bootstrap_ci, paired_t_test, pass_pow_k,
     percentile, unbiased_pass_at_k, welch_t_test, BootstrapCi, McNemarResult, WelchTResult,
@@ -10,6 +11,7 @@ use crate::eval::stats::{
 use crate::model::eval::EvalScore;
 use crate::model::ids::TraceId;
 use crate::model::span::Span;
+use crate::query::executor::QueryExecutionContext;
 
 #[derive(Debug, Clone)]
 pub struct TraceSummaryForEval {
@@ -126,7 +128,14 @@ impl ExperimentDiffReport {
         m.insert("paired_t_test".into(), JsonValue::Object(pt));
 
         let mut wm = BTreeMap::new();
-        wm.insert("delta_b_minus_a".into(), JsonValue::Float(self.welch.delta_b_minus_a));
+        wm.insert(
+            "delta_b_minus_a".into(),
+            if self.welch.delta_b_minus_a.is_finite() {
+                JsonValue::Float(self.welch.delta_b_minus_a)
+            } else {
+                JsonValue::Null
+            },
+        );
         wm.insert("t_statistic".into(), JsonValue::Float(self.welch.t_statistic));
         wm.insert("df".into(), JsonValue::Float(self.welch.degrees_of_freedom));
         wm.insert("p_value".into(), JsonValue::Float(self.welch.p_value));
@@ -172,10 +181,19 @@ impl ExperimentDiffReport {
             .first()
             .copied()
             .unwrap_or(self.paired_t.p_value);
+        let fmt_score = |s: &ExperimentSummary| {
+            if s.scored_count > 0 && s.mean_score.is_finite() {
+                format!("{:.4}", s.mean_score)
+            } else {
+                "N/A".to_string()
+            }
+        };
+        let mean_a_str = fmt_score(&self.exp_a);
+        let mean_b_str = fmt_score(&self.exp_b);
         format!(
             "=== Experiment Diff: {} vs {} (metric='{}', paired={}) ===\n\
-             {:<20} | mean_score={:.4} | pass_rate={:.1}% | pass^3={:.1}% | mean_cost=${:.4} | p95={:.1}ms | steps={:.1}\n\
-             {:<20} | mean_score={:.4} | pass_rate={:.1}% | pass^3={:.1}% | mean_cost=${:.4} | p95={:.1}ms | steps={:.1}\n\
+             {:<20} | mean_score={} | pass_rate={:.1}% | pass^3={:.1}% | mean_cost=${:.4} | p95={:.1}ms | steps={:.1}\n\
+             {:<20} | mean_score={} | pass_rate={:.1}% | pass^3={:.1}% | mean_cost=${:.4} | p95={:.1}ms | steps={:.1}\n\
              Score Delta (B - A): {:+.4}  95% Bootstrap CI: [{:+.4}, {:+.4}] (excludes_zero={})\n\
              Paired t-test:       t={:.3}, df={:.1}, p={:.5}, holm_p={:.5} (significant={})\n\
              Welch's t-test:      t={:.3}, df={:.1}, p={:.5} (significant={})\n\
@@ -186,14 +204,14 @@ impl ExperimentDiffReport {
             self.metric_name,
             self.paired_items,
             self.exp_a.experiment_id,
-            self.exp_a.mean_score,
+            mean_a_str,
             self.exp_a.pass_rate * 100.0,
             self.exp_a.pass_pow_3 * 100.0,
             self.exp_a.mean_cost_usd,
             self.exp_a.p95_latency_ms,
             self.exp_a.mean_steps,
             self.exp_b.experiment_id,
-            self.exp_b.mean_score,
+            mean_b_str,
             self.exp_b.pass_rate * 100.0,
             self.exp_b.pass_pow_3 * 100.0,
             self.exp_b.mean_cost_usd,
@@ -228,7 +246,14 @@ fn summary_to_json(s: &ExperimentSummary) -> JsonValue {
     m.insert("experiment_id".into(), JsonValue::String(s.experiment_id.clone()));
     m.insert("trace_count".into(), JsonValue::Int(s.trace_count as i64));
     m.insert("scored_count".into(), JsonValue::Int(s.scored_count as i64));
-    m.insert("mean_score".into(), JsonValue::Float(s.mean_score));
+    m.insert(
+        "mean_score".into(),
+        if s.scored_count > 0 && s.mean_score.is_finite() {
+            JsonValue::Float(s.mean_score)
+        } else {
+            JsonValue::Null
+        },
+    );
     m.insert("pass_rate".into(), JsonValue::Float(s.pass_rate));
     m.insert("pass_at_1".into(), JsonValue::Float(s.pass_at_1));
     m.insert("pass_pow_3".into(), JsonValue::Float(s.pass_pow_3));
@@ -299,7 +324,11 @@ pub fn summarize_experiment(exp_id: &str, items: &[TraceSummaryForEval]) -> Expe
         experiment_id: exp_id.to_string(),
         trace_count: items.len(),
         scored_count: scores.len(),
-        mean_score: mean(&scores),
+        mean_score: if scores.is_empty() {
+            f64::NAN
+        } else {
+            mean(&scores)
+        },
         pass_rate: if n > 0 { c as f64 / n as f64 } else { 0.0 },
         pass_at_1: item_pass_at_1,
         pass_pow_3: item_pass_pow_3,
@@ -319,6 +348,27 @@ pub fn collect_experiment_traces(
     all_spans: &[Span],
     all_scores: &[EvalScore],
 ) -> Vec<TraceSummaryForEval> {
+    collect_experiment_traces_with_links(
+        exp_id,
+        metric_name,
+        all_spans,
+        all_scores,
+        &std::collections::HashSet::new(),
+    )
+}
+
+/// [`collect_experiment_traces`] where `score_linked` also names traces linked to `exp_id`
+/// through scores not passed in `all_scores`, such as its scores of other metrics. A trace
+/// belongs to the experiment through any span or score tagged with it, whatever the metric, so
+/// passing only the `metric_name` scores plus the trace ids of the others gives the same result
+/// as passing every score.
+pub fn collect_experiment_traces_with_links(
+    exp_id: &str,
+    metric_name: &str,
+    all_spans: &[Span],
+    all_scores: &[EvalScore],
+    score_linked: &std::collections::HashSet<TraceId>,
+) -> Vec<TraceSummaryForEval> {
     let mut matching_traces: std::collections::HashSet<TraceId> = all_spans
         .iter()
         .filter(|s| s.experiment_id == exp_id)
@@ -329,6 +379,7 @@ pub fn collect_experiment_traces(
             matching_traces.insert(sc.trace_id);
         }
     }
+    matching_traces.extend(score_linked.iter().copied());
 
     let mut by_trace: BTreeMap<TraceId, Vec<&Span>> = BTreeMap::new();
     for s in all_spans {
@@ -507,10 +558,16 @@ pub fn diff_experiments(
 }
 
 /// Pareto-optimal experiments across (higher mean_score, lower mean_cost_usd, lower p95_latency_ms).
+/// Ungraded experiments (`scored_count == 0` or non-finite `mean_score`) are excluded so they
+/// neither join the Pareto frontier nor dominate graded runs.
 pub fn pareto_frontier(summaries: &[ExperimentSummary]) -> Vec<String> {
+    let scored: Vec<&ExperimentSummary> = summaries
+        .iter()
+        .filter(|s| s.scored_count > 0 && s.mean_score.is_finite())
+        .collect();
     let mut frontier = Vec::new();
-    for (i, a) in summaries.iter().enumerate() {
-        let dominated = summaries.iter().enumerate().any(|(j, b)| {
+    for (i, a) in scored.iter().enumerate() {
+        let dominated = scored.iter().enumerate().any(|(j, b)| {
             i != j
                 && b.mean_score >= a.mean_score
                 && b.mean_cost_usd <= a.mean_cost_usd
@@ -615,7 +672,30 @@ impl TrajectoryDiffReport {
 
 /// Order spans by deterministic tree-DFS (preserving parent->child subagent hierarchy!)
 /// and return `(ordered_spans, depths)` so concurrent subagents never interleave arbitrarily.
-fn order_spans_tree_dfs(mut spans: Vec<Span>) -> (Vec<Span>, Vec<usize>) {
+fn order_spans_tree_dfs_with_ctx(
+    mut spans: Vec<Span>,
+    qctx: Option<&QueryExecutionContext>,
+) -> Result<(Vec<Span>, Vec<usize>)> {
+    if let Some(ctx) = qctx {
+        ctx.check()?;
+        let overhead = spans.len().saturating_mul(96);
+        ctx.reserve_memory(overhead)?;
+    }
+    struct ReleaseOnDrop<'a> {
+        qctx: Option<&'a QueryExecutionContext>,
+        bytes: usize,
+    }
+    impl Drop for ReleaseOnDrop<'_> {
+        fn drop(&mut self) {
+            if let Some(ctx) = self.qctx {
+                ctx.release_memory(self.bytes);
+            }
+        }
+    }
+    let _guard = ReleaseOnDrop {
+        qctx,
+        bytes: spans.len().saturating_mul(96),
+    };
     spans.sort_by(|x, y| {
         x.start_ns
             .cmp(&y.start_ns)
@@ -624,6 +704,11 @@ fn order_spans_tree_dfs(mut spans: Vec<Span>) -> (Vec<Span>, Vec<usize>) {
     let ids: std::collections::HashSet<_> = spans.iter().map(|s| s.span_id).collect();
     let mut children: HashMap<Option<crate::model::ids::SpanId>, Vec<usize>> = HashMap::new();
     for (idx, sp) in spans.iter().enumerate() {
+        if (idx & 4095) == 0
+            && let Some(ctx) = qctx
+        {
+            ctx.check()?;
+        }
         let parent = sp.parent_span_id.filter(|p| ids.contains(p) && *p != sp.span_id);
         children.entry(parent).or_default().push(idx);
     }
@@ -635,7 +720,14 @@ fn order_spans_tree_dfs(mut spans: Vec<Span>) -> (Vec<Span>, Vec<usize>) {
             stack.push((r, 0));
         }
     }
+    let mut steps = 0usize;
     while let Some((idx, depth)) = stack.pop() {
+        if (steps & 4095) == 0
+            && let Some(ctx) = qctx
+        {
+            ctx.check()?;
+        }
+        steps += 1;
         if visited[idx] {
             continue;
         }
@@ -663,16 +755,53 @@ fn order_spans_tree_dfs(mut spans: Vec<Span>) -> (Vec<Span>, Vec<usize>) {
             out_depths.push(depth);
         }
     }
-    (out_spans, out_depths)
+    Ok((out_spans, out_depths))
 }
 
-/// Linear-memory O(min(m, n)) two-row LCS length for huge (10k+ step) traces without 800MB DP table!
-fn lcs_len_linear_mem(a: &[String], b: &[String]) -> usize {
+/// Linear-memory O(min(m, n)) two-row LCS length for huge (10k+ step) traces without 800MB DP table,
+/// honoring cooperative query deadline and memory budget checks.
+fn lcs_len_linear_mem_with_ctx(
+    a: &[String],
+    b: &[String],
+    qctx: Option<&QueryExecutionContext>,
+) -> Result<usize> {
     let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let row_bytes = (short.len() + 1)
+        .saturating_mul(std::mem::size_of::<usize>())
+        .saturating_mul(2);
+    if let Some(ctx) = qctx {
+        ctx.check()?;
+        ctx.reserve_memory(row_bytes)?;
+    }
+    struct ReleaseRows<'a> {
+        qctx: Option<&'a QueryExecutionContext>,
+        bytes: usize,
+    }
+    impl Drop for ReleaseRows<'_> {
+        fn drop(&mut self) {
+            if let Some(ctx) = self.qctx {
+                ctx.release_memory(self.bytes);
+            }
+        }
+    }
+    let _rows_guard = ReleaseRows {
+        qctx,
+        bytes: row_bytes,
+    };
     let mut prev = vec![0usize; short.len() + 1];
     let mut curr = vec![0usize; short.len() + 1];
+    let mut iter_count = 0usize;
     for x in long {
+        if let Some(ctx) = qctx {
+            ctx.check()?;
+        }
         for (j, y) in short.iter().enumerate() {
+            if (iter_count & 4095) == 0
+                && let Some(ctx) = qctx
+            {
+                ctx.check()?;
+            }
+            iter_count = iter_count.wrapping_add(1);
             curr[j + 1] = if x == y {
                 prev[j] + 1
             } else {
@@ -682,7 +811,7 @@ fn lcs_len_linear_mem(a: &[String], b: &[String]) -> usize {
         std::mem::swap(&mut prev, &mut curr);
         curr.fill(0);
     }
-    prev[short.len()]
+    Ok(prev[short.len()])
 }
 
 /// Align two agent trajectories using tree-aware DFS + LCS dynamic programming (with automatic
@@ -693,12 +822,30 @@ pub fn diff_trajectories(
     trace_b: TraceId,
     spans_b: Vec<Span>,
 ) -> TrajectoryDiffReport {
-    let (spans_a, depths_a) = order_spans_tree_dfs(spans_a);
-    let (spans_b, depths_b) = order_spans_tree_dfs(spans_b);
+    diff_trajectories_with_ctx(trace_a, spans_a, trace_b, spans_b, None)
+        .expect("diff_trajectories with no QueryExecutionContext cannot fail")
+}
+
+/// Align two agent trajectories using tree-aware DFS + LCS dynamic programming while honoring
+/// cooperative `QueryExecutionContext` deadline and memory budget checks.
+pub fn diff_trajectories_with_ctx(
+    trace_a: TraceId,
+    spans_a: Vec<Span>,
+    trace_b: TraceId,
+    spans_b: Vec<Span>,
+    qctx: Option<&QueryExecutionContext>,
+) -> Result<TrajectoryDiffReport> {
+    if let Some(ctx) = qctx {
+        ctx.check()?;
+    }
+    let (spans_a, depths_a) = order_spans_tree_dfs_with_ctx(spans_a, qctx)?;
+    let (spans_b, depths_b) = order_spans_tree_dfs_with_ctx(spans_b, qctx)?;
 
     let sig = |(s, depth): (&Span, &usize)| -> String {
         let base = if !s.tool_name.is_empty() {
             format!("{}:{}", s.kind.as_str(), s.tool_name)
+        } else if !s.model.is_empty() && !s.name.is_empty() && s.name != s.model {
+            format!("{}:{}:{}", s.kind.as_str(), s.model, s.name)
         } else if !s.model.is_empty() {
             format!("{}:{}", s.kind.as_str(), s.model)
         } else {
@@ -711,30 +858,105 @@ pub fn diff_trajectories(
         }
     };
 
-    let la: Vec<String> = spans_a.iter().zip(&depths_a).map(sig).collect();
-    let lb: Vec<String> = spans_b.iter().zip(&depths_b).map(sig).collect();
+    let mut sig_bytes = 0usize;
+    let mut la = Vec::with_capacity(spans_a.len());
+    for (idx, pair) in spans_a.iter().zip(&depths_a).enumerate() {
+        if (idx & 4095) == 0
+            && let Some(ctx) = qctx
+        {
+            ctx.check()?;
+        }
+        let s = sig(pair);
+        let b = std::mem::size_of::<String>() + s.len();
+        if let Some(ctx) = qctx {
+            ctx.reserve_memory(b)?;
+            sig_bytes = sig_bytes.saturating_add(b);
+        }
+        la.push(s);
+    }
+    let mut lb = Vec::with_capacity(spans_b.len());
+    for (idx, pair) in spans_b.iter().zip(&depths_b).enumerate() {
+        if (idx & 4095) == 0
+            && let Some(ctx) = qctx
+        {
+            ctx.check()?;
+        }
+        let s = sig(pair);
+        let b = std::mem::size_of::<String>() + s.len();
+        if let Some(ctx) = qctx {
+            ctx.reserve_memory(b)?;
+            sig_bytes = sig_bytes.saturating_add(b);
+        }
+        lb.push(s);
+    }
+    struct ReleaseMem<'a> {
+        qctx: Option<&'a QueryExecutionContext>,
+        bytes: usize,
+    }
+    impl Drop for ReleaseMem<'_> {
+        fn drop(&mut self) {
+            if let Some(ctx) = self.qctx
+                && self.bytes > 0
+            {
+                ctx.release_memory(self.bytes);
+            }
+        }
+    }
+    let _sig_guard = ReleaseMem {
+        qctx,
+        bytes: sig_bytes,
+    };
     let m = la.len();
     let n = lb.len();
 
     // Linear-memory guard: if m*n > 200_000 (~1.6 MiB), compute exact LCS similarity in O(min(m,n)) RAM
     // and perform greedy lookahead alignment instead of allocating an 800MB table!
     if m.saturating_mul(n) > 200_000 {
-        let lcs_len = lcs_len_linear_mem(&la, &lb);
+        let lcs_len = lcs_len_linear_mem_with_ctx(&la, &lb, qctx)?;
         let lcs_similarity = (lcs_len as f64) / (m.max(n).max(1) as f64);
         let mut diffs = Vec::new();
         let mut i = 0usize;
         let mut j = 0usize;
         let mut first_div = None;
         while i < m && j < n && diffs.len() < 512 {
+            if let Some(ctx) = qctx {
+                ctx.check()?;
+            }
             if la[i] == lb[j] {
-                diffs.push(TrajectoryStepDiff {
-                    op: "SAME".into(),
-                    step_a: Some(i),
-                    step_b: Some(j),
-                    label_a: la[i].clone(),
-                    label_b: lb[j].clone(),
-                    detail: format!("status={}", spans_a[i].status.as_str()),
-                });
+                let status_diff = spans_a[i].status != spans_b[j].status;
+                let args_diff = spans_a[i].tool_args_ref != spans_b[j].tool_args_ref;
+                let prompt_diff = (spans_a[i].context_dag_head.is_some()
+                    || spans_b[j].context_dag_head.is_some())
+                    && spans_a[i].context_dag_head != spans_b[j].context_dag_head;
+                if status_diff || args_diff || prompt_diff {
+                    if first_div.is_none() {
+                        first_div = Some(i);
+                    }
+                    diffs.push(TrajectoryStepDiff {
+                        op: "CHANGED".into(),
+                        step_a: Some(i),
+                        step_b: Some(j),
+                        label_a: la[i].clone(),
+                        label_b: lb[j].clone(),
+                        detail: format!(
+                            "span={}, status {} -> {}, args_changed={}, prompt_changed={}",
+                            spans_a[i].name,
+                            spans_a[i].status.as_str(),
+                            spans_b[j].status.as_str(),
+                            args_diff,
+                            prompt_diff
+                        ),
+                    });
+                } else {
+                    diffs.push(TrajectoryStepDiff {
+                        op: "SAME".into(),
+                        step_a: Some(i),
+                        step_b: Some(j),
+                        label_a: la[i].clone(),
+                        label_b: lb[j].clone(),
+                        detail: format!("status={}", spans_a[i].status.as_str()),
+                    });
+                }
                 i += 1;
                 j += 1;
             } else {
@@ -766,7 +988,7 @@ pub fn diff_trajectories(
         }
         let cost_a: f64 = spans_a.iter().map(|s| s.cost_usd).sum();
         let cost_b: f64 = spans_b.iter().map(|s| s.cost_usd).sum();
-        return TrajectoryDiffReport {
+        return Ok(TrajectoryDiffReport {
             trace_a,
             trace_b,
             first_divergence_step: first_div,
@@ -775,11 +997,25 @@ pub fn diff_trajectories(
             steps_b: n,
             cost_delta_usd: cost_b - cost_a,
             diffs,
-        };
+        });
     }
 
+    let dp_bytes = (m + 1)
+        .saturating_mul(n + 1)
+        .saturating_mul(std::mem::size_of::<usize>());
+    if let Some(ctx) = qctx {
+        ctx.check()?;
+        ctx.reserve_memory(dp_bytes)?;
+    }
+    let _dp_guard = ReleaseMem {
+        qctx,
+        bytes: dp_bytes,
+    };
     let mut dp = vec![vec![0usize; n + 1]; m + 1];
     for i in (0..m).rev() {
+        if let Some(ctx) = qctx {
+            ctx.check()?;
+        }
         for j in (0..n).rev() {
             dp[i][j] = if la[i] == lb[j] {
                 dp[i + 1][j + 1] + 1
@@ -799,10 +1035,18 @@ pub fn diff_trajectories(
     let mut first_div = None;
 
     while i < m && j < n {
+        if ((i + j) & 4095) == 0
+            && let Some(ctx) = qctx
+        {
+            ctx.check()?;
+        }
         if la[i] == lb[j] {
             let status_diff = spans_a[i].status != spans_b[j].status;
             let args_diff = spans_a[i].tool_args_ref != spans_b[j].tool_args_ref;
-            if status_diff || args_diff {
+            let prompt_diff = (spans_a[i].context_dag_head.is_some()
+                || spans_b[j].context_dag_head.is_some())
+                && spans_a[i].context_dag_head != spans_b[j].context_dag_head;
+            if status_diff || args_diff || prompt_diff {
                 if first_div.is_none() {
                     first_div = Some(i);
                 }
@@ -813,10 +1057,12 @@ pub fn diff_trajectories(
                     label_a: la[i].clone(),
                     label_b: lb[j].clone(),
                     detail: format!(
-                        "status {} -> {}, args_changed={}",
+                        "span={}, status {} -> {}, args_changed={}, prompt_changed={}",
+                        spans_a[i].name,
                         spans_a[i].status.as_str(),
                         spans_b[j].status.as_str(),
-                        args_diff
+                        args_diff,
+                        prompt_diff
                     ),
                 });
             } else {
@@ -860,6 +1106,11 @@ pub fn diff_trajectories(
         }
     }
     while i < m {
+        if (i & 4095) == 0
+            && let Some(ctx) = qctx
+        {
+            ctx.check()?;
+        }
         if first_div.is_none() {
             first_div = Some(i);
         }
@@ -874,6 +1125,11 @@ pub fn diff_trajectories(
         i += 1;
     }
     while j < n {
+        if (j & 4095) == 0
+            && let Some(ctx) = qctx
+        {
+            ctx.check()?;
+        }
         if first_div.is_none() {
             first_div = Some(m);
         }
@@ -891,7 +1147,7 @@ pub fn diff_trajectories(
     let cost_a: f64 = spans_a.iter().map(|s| s.cost_usd).sum();
     let cost_b: f64 = spans_b.iter().map(|s| s.cost_usd).sum();
 
-    TrajectoryDiffReport {
+    Ok(TrajectoryDiffReport {
         trace_a,
         trace_b,
         first_divergence_step: first_div,
@@ -900,5 +1156,102 @@ pub fn diff_trajectories(
         steps_b: n,
         cost_delta_usd: cost_b - cost_a,
         diffs,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::eval::ScoreSource;
+    use crate::model::ids::SpanId;
+
+    fn span(tid: u8, exp: &str, item: &str) -> Span {
+        let start = 1_000 * u64::from(tid);
+        Span {
+            trace_id: TraceId([tid; 16]),
+            span_id: SpanId([tid; 8]),
+            start_ns: start,
+            end_ns: start + 500 * u64::from(tid),
+            name: "op".into(),
+            experiment_id: exp.into(),
+            dataset_item_id: item.into(),
+            cost_usd: 0.25,
+            ..Span::default()
+        }
+    }
+
+    fn score(id: &str, tid: u8, name: &str, exp: &str, val: f64, at: u64) -> EvalScore {
+        EvalScore {
+            score_id: id.into(),
+            trace_id: TraceId([tid; 16]),
+            span_id: None,
+            name: name.into(),
+            value_num: Some(val),
+            value_bool: Some(val >= 0.5),
+            value_cat: None,
+            source: ScoreSource::LlmJudge,
+            evaluator_version: "v1".into(),
+            rationale: String::new(),
+            experiment_id: exp.into(),
+            dataset_item_id: String::new(),
+            created_ns: at,
+            version_ns: at,
+        }
+    }
+
+    /// TRA-311: the scores of the requested metric plus the trace ids linked through the
+    /// experiment's scores of other metrics give the same traces as every score.
+    #[test]
+    fn metric_scores_with_links_match_collecting_over_all_scores() {
+        let spans = vec![
+            span(1, "e", "q1"),
+            span(2, "e", "q2"),
+            // Trace 3 has no tagged span: it belongs to `e` only through a `tone` score.
+            span(3, "", "q3"),
+            span(4, "", "q4"),
+            span(5, "f", "q1"),
+        ];
+        let all_scores = vec![
+            score("s1", 1, "acc", "e", 0.9, 10),
+            score("s2", 2, "acc", "e", 0.4, 11),
+            score("t1", 1, "tone", "e", 0.1, 12),
+            score("t3", 3, "tone", "e", 0.2, 13),
+            // An untagged `acc` score on trace 3 counts once trace 3 belongs to `e`.
+            score("s3", 3, "acc", "", 0.7, 14),
+            score("s4", 4, "acc", "f", 0.3, 15),
+            score("t4", 4, "tone", "f", 0.6, 16),
+            score("s5", 5, "acc", "f", 0.8, 17),
+        ];
+        let metric_only: Vec<EvalScore> = all_scores
+            .iter()
+            .filter(|sc| sc.name == "acc")
+            .cloned()
+            .collect();
+        for exp in ["e", "f", "absent"] {
+            let links: std::collections::HashSet<TraceId> = all_scores
+                .iter()
+                .filter(|sc| sc.experiment_id == exp)
+                .map(|sc| sc.trace_id)
+                .collect();
+            let want = collect_experiment_traces(exp, "acc", &spans, &all_scores);
+            let got =
+                collect_experiment_traces_with_links(exp, "acc", &spans, &metric_only, &links);
+            assert_eq!(format!("{got:?}"), format!("{want:?}"), "experiment {exp}");
+        }
+
+        // Trace 3 is a member of `e` only through its `tone` score: without the links the
+        // metric scores alone would drop it.
+        let want_e = collect_experiment_traces("e", "acc", &spans, &all_scores);
+        assert_eq!(want_e.len(), 3);
+        assert!(want_e.iter().any(|t| t.trace_id == TraceId([3; 16])
+            && t.score_value == Some(0.7)));
+        let unlinked = collect_experiment_traces("e", "acc", &spans, &metric_only);
+        assert_eq!(unlinked.len(), 2);
+        // The empty link set is `collect_experiment_traces`.
+        let empty = std::collections::HashSet::new();
+        assert_eq!(
+            format!("{:?}", collect_experiment_traces_with_links("e", "acc", &spans, &metric_only, &empty)),
+            format!("{unlinked:?}")
+        );
     }
 }

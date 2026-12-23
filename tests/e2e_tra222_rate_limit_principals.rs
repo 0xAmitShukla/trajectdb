@@ -280,6 +280,49 @@ fn test_rate_limiter_keys_all_auth_forms_and_oidc() {
     assert_ne!(http_status(&addr, "POST", "/", &[("X-API-Key", "key-pos-b")], b"SELECT 1"), 429);
 }
 
+/// TRA-364: the handler treats `GET /?%71uery=...` as ClickHouse SQL and reads `?password=` for
+/// it, so the rate limiter keys such a request on that principal, as for the plain `query=` form.
+#[test]
+fn test_rate_limiter_keys_password_for_encoded_query_name() {
+    let dir = make_temp_dir("encoded_query");
+    let mut db_cfg = DbConfig::new(&dir.0);
+    db_cfg.api_keys = vec![
+        "key-plain-a".into(),
+        "key-plain-b".into(),
+        "key-enc-a".into(),
+        "key-enc-b".into(),
+    ];
+    let db = TrajectDb::open(db_cfg).unwrap();
+    let mut hcfg = HttpServerConfig::new("127.0.0.1:0");
+    hcfg.rate_limit_rps = Some(1); // burst = 4
+    let http = spawn_server_with_config(db, hcfg).unwrap();
+    let addr = http.addr.clone();
+
+    // The plain name first (control), then the encoded name, each with two keys of its own. If
+    // the limiter missed the password, both keys would share the ip:<peer> bucket and the
+    // second key's first request would be 429.
+    for (name, key_a, key_b) in [
+        ("query", "key-plain-a", "key-plain-b"),
+        ("%71uery", "key-enc-a", "key-enc-b"),
+    ] {
+        let path = |key: &str| format!("/?{name}=SELECT%201&password={key}");
+        for i in 0..4 {
+            let st = http_status(&addr, "GET", &path(key_a), &[], b"");
+            assert_ne!(st, 429, "{name} burst req {i}");
+        }
+        assert_eq!(
+            http_status(&addr, "GET", &path(key_a), &[], b""),
+            429,
+            "{name}"
+        );
+        assert_ne!(
+            http_status(&addr, "GET", &path(key_b), &[], b""),
+            429,
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn test_cluster_coordinator_forwards_principal_so_shards_do_not_share_ip_bucket() {
     let dir = make_temp_dir("cluster");

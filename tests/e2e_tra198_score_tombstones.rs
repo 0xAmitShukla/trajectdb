@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -42,6 +42,24 @@ struct ChildGuard {
 impl ChildGuard {
     fn new(child: Child) -> Self {
         Self { child: Some(child) }
+    }
+
+    /// Exit status of the child if it has already exited. Never blocks.
+    fn try_wait(&mut self) -> Option<ExitStatus> {
+        self.child.as_mut().and_then(|c| c.try_wait().ok().flatten())
+    }
+}
+
+/// Panics with the exit status and captured stderr of `child` if it has already exited. A server
+/// this test launched must stay up for the whole test, so an early exit is the failure to report.
+fn panic_if_exited(child: &mut ChildGuard, label: &str, stderr_path: &Path) {
+    if let Some(status) = child.try_wait() {
+        let stderr = fs::read_to_string(stderr_path)
+            .unwrap_or_else(|e| format!("<cannot read {}: {e}>", stderr_path.display()));
+        panic!(
+            "{label} exited ({status}) before the cluster was healthy; stderr ({}):\n{stderr}",
+            stderr_path.display()
+        );
     }
 }
 
@@ -571,6 +589,7 @@ fn run_multiraft_score_tombstones(mode: &str) {
     );
 
     let mut shard_procs = Vec::new();
+    let mut shard_stderr_paths = Vec::new();
     for idx in 0..3usize {
         let node_id = (idx + 1) as u64;
         let data_dir = dir.join(format!("s0_n{node_id}"));
@@ -603,12 +622,17 @@ fn run_multiraft_score_tombstones(mode: &str) {
         if mode != "noauth" {
             cmd.args(["--api-keys-file", keys_file.to_str().unwrap()]);
         }
+        // Stderr goes to a file (not a pipe, which could fill and block the child), so a child
+        // that exits early can be reported with its error.
+        let stderr_path = dir.join(format!("s0_n{node_id}.stderr"));
+        let stderr_file = fs::File::create(&stderr_path).expect("create shard stderr file");
         shard_procs.push(ChildGuard::new(
             cmd.stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(Stdio::from(stderr_file))
                 .spawn()
                 .expect("spawn serve"),
         ));
+        shard_stderr_paths.push(stderr_path);
     }
 
     let mut coord_cmd = Command::new(bin);
@@ -626,19 +650,33 @@ fn run_multiraft_score_tombstones(mode: &str) {
     if mode != "noauth" {
         coord_cmd.args(["--api-keys-file", keys_file.to_str().unwrap()]);
     }
-    let _coord_proc = ChildGuard::new(
+    let coord_stderr_path = dir.join("coordinator.stderr");
+    let coord_stderr_file =
+        fs::File::create(&coord_stderr_path).expect("create coordinator stderr file");
+    let mut coord_proc = ChildGuard::new(
         coord_cmd
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::from(coord_stderr_file))
             .spawn()
             .expect("spawn coordinator"),
     );
 
     wait_until(Duration::from_secs(12), "cluster healthy", || {
-        http_addrs
+        let healthy = http_addrs
             .iter()
             .all(|a| http_request(a, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200))
-            && http_request(&coord_addr, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200)
+            && http_request(&coord_addr, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200);
+        if !healthy {
+            // A child that has exited can never become healthy: report its exit status and
+            // stderr now instead of the bare timeout.
+            for (idx, (child, stderr_path)) in
+                shard_procs.iter_mut().zip(&shard_stderr_paths).enumerate()
+            {
+                panic_if_exited(child, &format!("shard 0 node {}", idx + 1), stderr_path);
+            }
+            panic_if_exited(&mut coord_proc, "coordinator", &coord_stderr_path);
+        }
+        healthy
     });
     wait_until(Duration::from_secs(10), "leader elected", || {
         raft_addrs.iter().any(|ra| {

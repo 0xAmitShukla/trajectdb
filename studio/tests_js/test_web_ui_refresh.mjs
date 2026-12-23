@@ -54,10 +54,13 @@ async function api(sql) {
   return r.json();
 }
 const count = async () => (await api("SELECT COUNT(*) AS n FROM refresh_check")).rows[0].n;
-const nonSelectAudit = async () =>
-  (await (await fetch(`${base}/api/v1/audit/logs?action=sql.query&limit=10000`)).json()).entries.filter(
-    (e) => !/^\s*select\b/i.test(e.resource),
-  ).length;
+// Audit resources of sql.query entries other than SELECT. DESCRIBE is also left out: every header
+// Refresh runs the autocomplete lookup, which audits a read-only DESCRIBE of the table.
+const nonSelectResources = async () =>
+  (await (await fetch(`${base}/api/v1/audit/logs?action=sql.query&limit=10000`)).json()).entries
+    .filter((e) => !/^\s*(select|describe|desc)\b/i.test(e.resource))
+    .map((e) => e.resource);
+const nonSelectAudit = async () => (await nonSelectResources()).length;
 
 let browser;
 let failed = false;
@@ -149,11 +152,12 @@ try {
   }
   assert.equal(insertsSent(), 0, "no INSERT may reach the server from header buttons");
 
-  // 4. Audit trail: no non-SELECT sql.query event besides the one CREATE TABLE we ran.
+  // 4. Audit trail: no data-changing sql.query event besides the one CREATE TABLE we ran.
+  const afterButtons = await nonSelectResources();
   assert.equal(
-    await nonSelectAudit(),
+    afterButtons.length,
     auditBase,
-    "header buttons must not produce a non-SELECT sql.query audit event",
+    `header buttons must not produce a non-SELECT sql.query audit event: ${JSON.stringify(afterButtons)}`,
   );
   // 5. Positive controls.
   await page.eval(`showTab('console', document.querySelectorAll('.tab')[0]); true`);

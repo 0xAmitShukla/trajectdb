@@ -2,17 +2,16 @@
 //!
 //! Exposes the full TrajectDB SQL/ATQL, Merkle-DAG, Eval LSM, FST full-text, and disk-paged
 //! IVF-RaBitQ vector engine directly in-process via `libtrajectdb.{dylib,so,dll}` with zero
-//! server processes, zero network hops, and zero additional crate dependencies (`0 CVEs`).
+//! server processes, zero network hops, and zero additional crate dependencies.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
-use std::fs;
+use std::fs::{self, DirBuilder};
 use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::codec::json::{self, JsonValue};
 use crate::engine::{DbConfig, TrajectDb};
@@ -23,8 +22,53 @@ use crate::storage::bundle::{LockedBundle, pack_dir_to_tdb, unpack_tdb_to_dir};
 use crate::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
 use crate::storage::vector::DistanceMetric;
 
-static EMBEDDED_WORK_SEQ: AtomicU64 = AtomicU64::new(0);
 static VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
+
+/// Create an exclusive, private (`0700` on Unix) temporary directory for an embedded `:memory:`
+/// handle using 128-bit OS CSPRNG randomness. Never uses `create_dir_all` and never adopts an
+/// existing or pre-created directory or symlink.
+fn create_exclusive_memory_dir(base_dir: &Path) -> Result<PathBuf> {
+    const MAX_ATTEMPTS: usize = 64;
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    for _ in 0..MAX_ATTEMPTS {
+        let mut rnd = [0u8; 16];
+        getrandom::getrandom(&mut rnd).map_err(|e| {
+            DbError::Storage(format!(
+                "OS CSPRNG getrandom failed for :memory: temp dir: {e}"
+            ))
+        })?;
+        let mut hex = String::with_capacity(32);
+        for b in rnd {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        let candidate = base_dir.join(format!("trajectdb_mem_{hex}"));
+        match builder.create(&candidate) {
+            Ok(()) => {
+                let meta = fs::symlink_metadata(&candidate)?;
+                if !meta.file_type().is_dir() {
+                    return Err(DbError::Storage(format!(
+                        ":memory: work dir '{}' is not a real directory",
+                        candidate.display()
+                    )));
+                }
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(DbError::Storage(format!(
+        "failed to create exclusive :memory: work dir under '{}' after {MAX_ATTEMPTS} attempts",
+        base_dir.display()
+    )))
+}
 
 thread_local! {
     static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
@@ -93,15 +137,17 @@ impl TrajectDbHandle {
         if trimmed.is_empty() {
             return Err(DbError::InvalidArgument("path must not be empty".into()));
         }
-        let seq = EMBEDDED_WORK_SEQ.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-
         if trimmed == ":memory:" {
-            let work_dir = std::env::temp_dir().join(format!("trajectdb_mem_{pid}_{seq}"));
-            fs::create_dir_all(&work_dir)?;
+            let work_dir = create_exclusive_memory_dir(&std::env::temp_dir())?;
             let mut cfg = DbConfig::new(&work_dir);
             cfg.wal_sync_mode = crate::storage::wal::SyncMode::Buffered;
-            let db = TrajectDb::open(cfg)?;
+            let db = match TrajectDb::open(cfg) {
+                Ok(db) => db,
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&work_dir);
+                    return Err(e);
+                }
+            };
             return Ok(Self {
                 db: Some(db),
                 mode: HandleMode::Memory { work_dir },
@@ -436,20 +482,25 @@ pub unsafe extern "C" fn trajectdb_build_ivf_json(
             .ok_or_else(|| DbError::InvalidArgument("build_ivf requires 'items' array".into()))?;
         let mut items = Vec::with_capacity(items_arr.len());
         let mut inferred_dim = 0usize;
+        let mut raw_ids: Vec<(Option<String>, Option<String>)> =
+            Vec::with_capacity(items_arr.len());
+        let mut has_any_raw_id = false;
         for it in items_arr {
             let m = it
                 .as_object()
                 .ok_or_else(|| DbError::InvalidArgument("each IVF item must be JSON object".into()))?;
-            let tid = m
-                .get("trace_id")
-                .and_then(|v| v.as_str())
-                .map(|s| TraceId::parse_lossless(s).0)
-                .unwrap_or_else(TraceId::new_random);
-            let sid = m
-                .get("span_id")
-                .and_then(|v| v.as_str())
-                .map(|s| SpanId::parse_lossless(s).0)
-                .unwrap_or_else(SpanId::new_random);
+            let (tid, raw_tid) = match m.get("trace_id").and_then(|v| v.as_str()).map(str::trim) {
+                Some(s) => TraceId::parse_lossless(s),
+                None => (TraceId::new_random(), None),
+            };
+            let (sid, raw_sid) = match m.get("span_id").and_then(|v| v.as_str()).map(str::trim) {
+                Some(s) => SpanId::parse_lossless(s),
+                None => (SpanId::new_random(), None),
+            };
+            if raw_tid.is_some() || raw_sid.is_some() {
+                has_any_raw_id = true;
+            }
+            raw_ids.push((raw_tid, raw_sid));
             let tenant_id = m
                 .get("tenant_id")
                 .and_then(|v| v.as_str())
@@ -508,7 +559,8 @@ pub unsafe extern "C" fn trajectdb_build_ivf_json(
             store_exact_f32,
             ..IvfBuildConfig::default()
         };
-        let sum = h.db_ref()?.build_ivf_vector_index(&items, &cfg)?;
+        let raw_slice = has_any_raw_id.then_some(raw_ids.as_slice());
+        let sum = h.db_ref()?.build_ivf_vector_index_with_raw_ids(&items, raw_slice, &cfg)?;
         let mut out = BTreeMap::new();
         out.insert("dim".into(), JsonValue::Int(sum.dim as i64));
         out.insert("total_vectors".into(), JsonValue::Int(sum.total_vectors as i64));
@@ -535,7 +587,11 @@ pub unsafe extern "C" fn trajectdb_build_ivf_json(
     }
 }
 
-/// Search the disk-paged `.tivf` (or HNSW fallback) vector index in-process.
+/// Search the disk-paged `.tivf` (or HNSW fallback) vector index in-process. The response's
+/// `index` (repeated as `index_used`) is `ivf` for the `.tivf` index, or `hnsw` when none is
+/// attached and the in-memory HNSW index answered; `degraded_reason` says why when the answer
+/// did not come from an IVF index in good condition. With `"require_index":"ivf"` the call
+/// returns NULL with an error instead of an HNSW answer.
 ///
 /// # Safety
 /// `handle` must be live and `req_json` must be a valid NUL-terminated UTF-8 C string.
@@ -565,27 +621,64 @@ pub unsafe extern "C" fn trajectdb_vector_search_json(
             let f = x
                 .as_f64()
                 .ok_or_else(|| DbError::InvalidArgument("vector element must be number".into()))?;
-            q.push(f as f32);
+            let xf = f as f32;
+            if !xf.is_finite() {
+                return Err(DbError::InvalidArgument(
+                    "vector element must be finite".into(),
+                ));
+            }
+            q.push(xf);
         }
-        let k = obj
-            .get("k")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(10)
-            .clamp(1, 10_000) as usize;
-        let nprobe = obj
-            .get("nprobe")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0)
-            .max(0) as usize;
+        let k = match obj.get("k") {
+            None | Some(JsonValue::Null) => 10usize,
+            Some(JsonValue::Int(i)) if (1..=10_000).contains(i) => *i as usize,
+            Some(_) => {
+                return Err(DbError::InvalidArgument(
+                    "'k' must be an integer in 1..=10000".into(),
+                ));
+            }
+        };
+        let nprobe = match obj.get("nprobe") {
+            None | Some(JsonValue::Null) => 0usize,
+            Some(JsonValue::Int(i)) if *i >= 0 => (*i as u64).min(65_536) as usize,
+            Some(_) => {
+                return Err(DbError::InvalidArgument(
+                    "'nprobe' must be a non-negative integer".into(),
+                ));
+            }
+        };
         let tenant_id = obj.get("tenant_id").and_then(|v| v.as_str());
-        let (hits, stats) = h.db_ref()?.search_vector_ivf(&q, k, nprobe, tenant_id)?;
+        // `"ivf"` refuses an answer from the HNSW fallback when no IVF index is attached.
+        let require_ivf = match obj.get("require_index") {
+            None | Some(JsonValue::Null) => false,
+            Some(JsonValue::String(s)) if s.trim().eq_ignore_ascii_case("ivf") => true,
+            Some(_) => {
+                return Err(DbError::InvalidArgument(
+                    "require_index must be \"ivf\" when present".into(),
+                ));
+            }
+        };
+        let db = h.db_ref()?;
+        let Some(outcome) = db.search_vector_index(&q, k, nprobe, tenant_id, require_ivf)? else {
+            let reason = db.ivf_unavailable_reason()?.unwrap_or("ivf_not_attached");
+            return Err(DbError::NotFound(format!(
+                "IVF vector index unavailable ({reason}); require_index is \"ivf\", so the search \
+                 was not answered from HNSW"
+            )));
+        };
+        let crate::engine::VectorSearchOutcome {
+            hits,
+            stats,
+            index,
+            degraded_reason,
+        } = outcome;
 
         let hits_json: Vec<JsonValue> = hits
             .into_iter()
             .map(|hit| {
                 let mut m = BTreeMap::new();
-                m.insert("trace_id".into(), JsonValue::String(hit.trace_id.to_hex()));
-                m.insert("span_id".into(), JsonValue::String(hit.span_id.to_hex()));
+                m.insert("trace_id".into(), JsonValue::String(hit.display_trace_id()));
+                m.insert("span_id".into(), JsonValue::String(hit.display_span_id()));
                 m.insert("distance".into(), JsonValue::Float(hit.distance as f64));
                 m.insert("similarity".into(), JsonValue::Float(hit.similarity as f64));
                 JsonValue::Object(m)
@@ -613,6 +706,13 @@ pub unsafe extern "C" fn trajectdb_vector_search_json(
         let mut out = BTreeMap::new();
         out.insert("hits".into(), JsonValue::Array(hits_json));
         out.insert("stats".into(), JsonValue::Object(st));
+        out.insert("index".into(), JsonValue::String(index.as_str().into()));
+        // `index_used` repeats `index` for callers written against the earlier field name.
+        out.insert("index_used".into(), JsonValue::String(index.as_str().into()));
+        out.insert(
+            "degraded_reason".into(),
+            degraded_reason.map_or(JsonValue::Null, |r| JsonValue::String(r.into())),
+        );
         Ok(JsonValue::Object(out).to_canonical_string())
     }));
     match res {
@@ -712,5 +812,61 @@ pub unsafe extern "C" fn trajectdb_unpack_tdb(
             set_last_error("panic inside trajectdb_unpack_tdb");
             -1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+
+    #[test]
+    fn test_ffi_build_ivf_empty_string_ids_produce_deterministic_zero() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_ffi_ivf_zero_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path_c = CString::new(dir.to_string_lossy().as_ref()).unwrap();
+        let handle = unsafe { trajectdb_open(path_c.as_ptr()) };
+        assert!(!handle.is_null(), "trajectdb_open failed");
+
+        let req = CString::new(
+            r#"{"items":[{"trace_id":"","span_id":"   ","vector":[1.0,0.0,0.0,0.0]}],"nlist":1,"nprobe":1}"#,
+        )
+        .unwrap();
+        let build_ptr = unsafe { trajectdb_build_ivf_json(handle, req.as_ptr()) };
+        assert!(!build_ptr.is_null(), "trajectdb_build_ivf_json must succeed");
+        unsafe { trajectdb_free_string(build_ptr) };
+
+        let search_req = CString::new(r#"{"vector":[1.0,0.0,0.0,0.0],"k":1}"#).unwrap();
+        let search_ptr = unsafe { trajectdb_vector_search_json(handle, search_req.as_ptr()) };
+        assert!(!search_ptr.is_null(), "trajectdb_vector_search_json must succeed");
+        let search_str = unsafe { std::ffi::CStr::from_ptr(search_ptr) }
+            .to_str()
+            .unwrap()
+            .to_string();
+        unsafe { trajectdb_free_string(search_ptr) };
+
+        let parsed = json::parse(&search_str).unwrap();
+        let hits = parsed.get("hits").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0].get("trace_id").and_then(|v| v.as_str()),
+            Some(TraceId::ZERO.to_hex().as_str()),
+            "empty string trace_id in FFI build_ivf must map deterministically to TraceId::ZERO"
+        );
+        assert_eq!(
+            hits[0].get("span_id").and_then(|v| v.as_str()),
+            Some(SpanId::ZERO.to_hex().as_str()),
+            "whitespace span_id in FFI build_ivf must map deterministically to SpanId::ZERO"
+        );
+
+        unsafe { trajectdb_close(handle) };
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

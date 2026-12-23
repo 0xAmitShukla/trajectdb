@@ -274,7 +274,7 @@ fn find_pg_bin(name: &str) -> Option<PathBuf> {
 fn test_01_live_postgres17_snapshot_wal_toast_pk_change_schema_evo_crash_resume_and_parity() {
     let dir = temp_dir("live_pg17");
     let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
-        if std::env::var("TDB_REQUIRE_LIVE_PG").as_deref() == Ok("1") {
+        if crate::require::strict_var(crate::require::Capability::LivePg).is_some() {
             let _ = fs::remove_dir_all(&dir);
             panic!("TDB_REQUIRE_LIVE_PG=1 set but local postgres/initdb binaries not found");
         }
@@ -873,6 +873,13 @@ fn test_02_mock_pg_two_phase_flush_before_ack_failover_reconnect_and_security_gu
                                 } else {
                                     let _ = send_simple_rows(&mut s, &["slot_name"], &[], "SELECT 0");
                                 }
+                            } else if sql.contains("pg_current_wal_lsn") {
+                                let _ = send_simple_rows(
+                                    &mut s,
+                                    &["pg_current_wal_lsn"],
+                                    &[vec![Some("0/100")]],
+                                    "SELECT 1",
+                                );
                             } else if sql == "IDENTIFY_SYSTEM" {
                                 let _ = send_simple_rows(
                                     &mut s,
@@ -1097,7 +1104,7 @@ fn test_03_live_pg17_redteam_regressions_toast_pk_change_same_tx_numeric_generat
 {
     let dir = temp_dir("live_pg17_rt");
     let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
-        if std::env::var("TDB_REQUIRE_LIVE_PG").as_deref() == Ok("1") {
+        if crate::require::strict_var(crate::require::Capability::LivePg).is_some() {
             let _ = fs::remove_dir_all(&dir);
             panic!("TDB_REQUIRE_LIVE_PG=1 set but local postgres/initdb binaries not found");
         }
@@ -1107,7 +1114,7 @@ fn test_03_live_pg17_redteam_regressions_toast_pk_change_same_tx_numeric_generat
 
     // Setup tables testing:
     //  - NUMERIC(38, 12) lossless precision
-    //  - GENERATED ALWAYS AS (...) STORED skipped cleanly during snapshot & WAL
+    //  - GENERATED ALWAYS AS (...) STORED rejected when unpublished and excluded cleanly via a PG 15+ publication column list
     //  - SET STORAGE EXTERNAL 36 KiB TOAST for same-TX INSERT+UPDATE 'u' & PK-change + 'u' TOAST
     //  - Two-table mid-snapshot crash recovery (t_alpha + t_beta)
     //  - Keyless table & cross-schema collision fail-closed guards
@@ -1133,7 +1140,8 @@ fn test_03_live_pg17_redteam_regressions_toast_pk_change_same_tx_numeric_generat
         CREATE TABLE s1.dup_tbl (id BIGINT PRIMARY KEY, v TEXT);
         CREATE TABLE s2.dup_tbl (id BIGINT PRIMARY KEY, v TEXT);
 
-        CREATE PUBLICATION rt_pub FOR TABLE rt_ledger, rt_alpha, rt_beta;
+        CREATE PUBLICATION rt_pub_gencol_unlisted FOR TABLE rt_ledger;
+        CREATE PUBLICATION rt_pub FOR TABLE rt_ledger (id, amount, status, big_blob), rt_alpha, rt_beta;
         "#,
     );
 
@@ -1174,6 +1182,24 @@ fn test_03_live_pg17_redteam_regressions_toast_pk_change_same_tx_numeric_generat
         assert!(
             matches!(err, DbError::InvalidArgument(_)) && err.to_string().contains("no PRIMARY KEY"),
             "expected keyless table fail-closed InvalidArgument, got {err:?}"
+        );
+    }
+
+    // --- Guard 1b: Unpublished STORED generated column without column list MUST fail closed! ---
+    {
+        let cfg = make_cfg(
+            "rt_slot_gencol",
+            "rt_pub_gencol_unlisted",
+            vec![],
+            dir.join("gencol.pgcd"),
+        );
+        let r = PgMirrorRunner::new(cfg, Arc::clone(&sink)).unwrap();
+        let err = r.run_single_session(&AtomicBool::new(false)).unwrap_err();
+        assert!(
+            matches!(err, DbError::InvalidArgument(_))
+                && err.to_string().contains("rt_ledger")
+                && err.to_string().contains("computed_tag"),
+            "expected unpublished generated column fail-closed InvalidArgument, got {err:?}"
         );
     }
 
@@ -1556,6 +1582,13 @@ fn test_04_mock_pg_redteam_scram_bypass_cleartext_keepalive_truncate_replay_copy
                                     let _ = send_simple_rows(&mut s, &["pubname"], &[vec![Some("rt_pub")]], "SELECT 1");
                                 } else if sql.contains("FROM pg_replication_slots") {
                                     let _ = send_simple_rows(&mut s, &["slot_name"], &[vec![Some("rt_slot")]], "SELECT 1");
+                                } else if sql.contains("pg_current_wal_lsn") {
+                                    let _ = send_simple_rows(
+                                        &mut s,
+                                        &["pg_current_wal_lsn"],
+                                        &[vec![Some("0/100")]],
+                                        "SELECT 1",
+                                    );
                                 } else if sql == "IDENTIFY_SYSTEM" {
                                     let _ = send_simple_rows(
                                         &mut s,
@@ -1745,7 +1778,7 @@ fn test_04_mock_pg_redteam_scram_bypass_cleartext_keepalive_truncate_replay_copy
 fn test_05_live_pg17_replica_identity_full_mixed_case_http_utc_options_and_readonly_parity() {
     let dir = temp_dir("live_pg17_truth_audit");
     let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
-        if std::env::var("TDB_REQUIRE_LIVE_PG").as_deref() == Ok("1") {
+        if crate::require::strict_var(crate::require::Capability::LivePg).is_some() {
             let _ = fs::remove_dir_all(&dir);
             panic!("TDB_REQUIRE_LIVE_PG=1 set but local postgres/initdb binaries not found");
         }
@@ -2375,7 +2408,7 @@ fn test_06_coordinator_tombstone_broadcast_x_ch_db_forwarding_and_remote_sink_40
                 let resp = match idx {
                     0 => "HTTP/1.1 409 Conflict\r\nContent-Length: 9\r\nConnection: close\r\n\r\nin-flight",
                     1 => "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nOK 1\n",
-                    2 => "HTTP/1.1 200 OK\r\nContent-Length: 19\r\nConnection: close\r\n\r\n{\"id\":1,\"v\":\"ok\"}\n",
+                    2 => "HTTP/1.1 200 OK\r\nContent-Length: 18\r\nConnection: close\r\n\r\n{\"id\":1,\"v\":\"ok\"}\n",
                     3 => "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"cnt\":42}\n",
                     _ => "HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"other\":123}\n",
                 };
@@ -2448,7 +2481,7 @@ fn test_06_coordinator_tombstone_broadcast_x_ch_db_forwarding_and_remote_sink_40
 fn test_07_tra31_missing_checkpoint_fail_closed_and_rebootstrap() {
     let dir = temp_dir("tra31_missing_ck");
     let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
-        if std::env::var("TDB_REQUIRE_LIVE_PG").as_deref() == Ok("1") {
+        if crate::require::strict_var(crate::require::Capability::LivePg).is_some() {
             let _ = fs::remove_dir_all(&dir);
             panic!("TDB_REQUIRE_LIVE_PG=1 set but local postgres/initdb binaries not found");
         }
@@ -2758,7 +2791,7 @@ fn test_08_tra93_mid_snapshot_reset_interrupted_at_every_step() {
 
     let dir = temp_dir("tra93_reset");
     let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
-        if std::env::var("TDB_REQUIRE_LIVE_PG").as_deref() == Ok("1") {
+        if crate::require::strict_var(crate::require::Capability::LivePg).is_some() {
             panic!("TDB_REQUIRE_LIVE_PG=1 set but local postgres/initdb binaries not found");
         }
         eprintln!("SKIPPING test_08_tra93_mid_snapshot_reset_interrupted_at_every_step: local postgres/initdb not found");
@@ -3045,7 +3078,7 @@ fn test_08_tra93_mid_snapshot_reset_interrupted_at_every_step() {
 fn test_08_tra31_rebootstrap_over_http_sink_within_idempotency_ttl() {
     let dir = temp_dir("tra31_http_rebootstrap");
     let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
-        if std::env::var("TDB_REQUIRE_LIVE_PG").as_deref() == Ok("1") {
+        if crate::require::strict_var(crate::require::Capability::LivePg).is_some() {
             let _ = fs::remove_dir_all(&dir);
             panic!(
                 "TDB_REQUIRE_LIVE_PG=1 is set but local postgres/initdb binaries are unavailable for test_08_tra31_rebootstrap_over_http_sink_within_idempotency_ttl"
@@ -3156,7 +3189,7 @@ fn test_08_tra31_rebootstrap_over_http_sink_within_idempotency_ttl() {
 fn live_pg_missing_checkpoint_preserves_slots_and_rebootstrap_clears_all_targets() {
     let dir = temp_dir("missing_checkpoint");
     let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
-        if std::env::var("TDB_REQUIRE_LIVE_PG").as_deref() == Ok("1") {
+        if crate::require::strict_var(crate::require::Capability::LivePg).is_some() {
             let _ = fs::remove_dir_all(&dir);
             panic!("TDB_REQUIRE_LIVE_PG=1 set but local postgres/initdb binaries not found");
         }

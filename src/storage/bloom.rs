@@ -121,9 +121,10 @@ impl BloomFilter {
         self.may_contain_digest(&blake3::hash(key))
     }
 
-    /// Tape erasure records retain the digest, not the original Bloom key.
+    /// [`Self::may_contain`] for a key's BLAKE3 digest. Tape erasure records retain the digest,
+    /// not the original Bloom key, and a caller probing many filters hashes each key once.
     #[inline]
-    pub(super) fn may_contain_digest(&self, h: &[u8; 32]) -> bool {
+    pub(crate) fn may_contain_digest(&self, h: &[u8; 32]) -> bool {
         match &self.repr {
             BloomRepr::SplitBlock { blocks } => {
                 if blocks.is_empty() {

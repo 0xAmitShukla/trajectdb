@@ -1024,6 +1024,30 @@ fn run_tra15_auth_mode_suite(mode: &str) {
         assert!(ci_post > ci_pre, "[{mode}] commit_index MUST advance on {ep}");
     }
 
+    // A raw image that names its trace is recorded as a media asset row on every replica, with
+    // the same asset_id and timestamp_ns (compared with the other media_assets rows below).
+    let ci_pre_img = max_raft_commit_index(&raft_addrs, 0);
+    let owned_image = format!(
+        r#"{{"trace_id":"{sample_tid}","width":2,"height":1,"pixel_format":"rgb8","pixels_b64":"{}"}}"#,
+        trajectdb::codec::base64::base64_encode(&[11u8, 22, 33, 44, 55, 66])
+    );
+    let (st, resp) = http_req(
+        &coord_addr,
+        "POST",
+        "/api/v1/media/image",
+        &admin_hdrs,
+        Some(owned_image.as_bytes()),
+    )
+    .expect("owned image POST");
+    assert!(
+        (200..300).contains(&st),
+        "[{mode}] POST /api/v1/media/image with a trace_id failed HTTP {st}: {resp}"
+    );
+    assert!(
+        max_raft_commit_index(&raft_addrs, 0) > ci_pre_img,
+        "[{mode}] commit_index MUST advance on /api/v1/media/image"
+    );
+
     // 3. CREATE TABLE + INSERT (SQL + ClickHouse HTTP POST / via coordinator!)
     let ddl_hdrs = if mode == "api_key" {
         // Non-admin writer_role may not own DDL unless granted; test DDL with admin_hdrs AND
@@ -1185,8 +1209,8 @@ fn run_tra15_auth_mode_suite(mode: &str) {
         }
         assert_eq!(
             sql_query_count(addr, &admin_hdrs, "SELECT count() FROM media_assets").unwrap(),
-            1,
-            "[{mode}] replica {i} media_assets count"
+            2,
+            "[{mode}] replica {i} media_assets count (one media upload, one owned image)"
         );
         assert_eq!(
             sql_query_count(addr, &admin_hdrs, "SELECT count() FROM t_replicated").unwrap(),
@@ -1208,7 +1232,10 @@ fn run_tra15_auth_mode_suite(mode: &str) {
         let v = json::parse(&resp).unwrap();
         v.get("rows").cloned().unwrap_or(JsonValue::Null).to_canonical_string()
     };
-    let media_r0 = fetch_rows_canonical(&http_addrs[0], "SELECT asset_id, timestamp_ns FROM media_assets");
+    let media_r0 = fetch_rows_canonical(
+        &http_addrs[0],
+        "SELECT asset_id, timestamp_ns FROM media_assets ORDER BY asset_id",
+    );
     // `recorded_ns` is not a column of the `memories` table, so read it (with `valid_from_ns`)
     // from the stored record that recall returns on each replica.
     let fetch_mem_times = |addr: &str| -> (i64, i64) {
@@ -1240,7 +1267,10 @@ fn run_tra15_auth_mode_suite(mode: &str) {
     };
     let mem_r0 = fetch_mem_times(&http_addrs[0]);
     for (i, addr) in http_addrs.iter().enumerate().skip(1) {
-        let media_ri = fetch_rows_canonical(addr, "SELECT asset_id, timestamp_ns FROM media_assets");
+        let media_ri = fetch_rows_canonical(
+            addr,
+            "SELECT asset_id, timestamp_ns FROM media_assets ORDER BY asset_id",
+        );
         assert_eq!(
             media_ri, media_r0,
             "[{mode}] replica {i} media_assets diverged from replica 0! r0={media_r0} r{i}={media_ri}"
@@ -1406,7 +1436,7 @@ fn run_tra15_auth_mode_suite(mode: &str) {
     );
     assert_eq!(
         sql_query_count(&coord_addr, &admin_hdrs, "SELECT count() FROM media_assets").unwrap(),
-        1,
+        2,
         "[{mode}] coordinator media_assets count after leader SIGKILL"
     );
     assert_eq!(
@@ -2296,9 +2326,9 @@ fn test_07_tra15_partial_migration_rollback_across_two_shards() {
                     "--multi-raft-peers",
                     &peers_spec,
                     "--multi-raft-heartbeat-ms",
-                    "30",
+                    "60",
                     "--multi-raft-election-timeout-ms",
-                    "180",
+                    "600",
                 ])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -2353,42 +2383,117 @@ fn test_07_tra15_partial_migration_rollback_across_two_shards() {
     // and shard 1 fails during the 2-statement migration!
     let admin_auth = format!("Bearer {admin_key}");
     let hdrs = [("Authorization", admin_auth.as_str()), ("Content-Type", "application/json")];
-    let s1_leader_raft = s1_raft
-        .iter()
-        .find(|a| raft_commit_index(a, 1).is_some_and(|(r, _, _)| r.eq_ignore_ascii_case("LEADER")))
-        .unwrap();
-    let ddl_prop = br#"{"cmd":{"op":"execute_ddl","sql":"CREATE TABLE t_conflict (k Int64) ENGINE=MergeTree ORDER BY k","caller_role":null},"timeout_ms":5000}"#;
-    let (st_pre, resp_pre) = http_req(
-        s1_leader_raft,
-        "POST",
-        "/raft/group/1/propose",
-        &[],
-        Some(ddl_prop),
-    )
-    .expect("precreate conflict on shard 1");
-    assert_eq!(st_pre, 200, "precreate failed: {resp_pre}");
+    let wait_shard_leader = |raft_addrs: &[String], shard_id: u32, deadline: Instant| -> usize {
+        loop {
+            if let Some((idx, _)) = raft_addrs.iter().enumerate().find(|(_, a)| {
+                raft_commit_index(a, shard_id)
+                    .is_some_and(|(r, _, _)| r.eq_ignore_ascii_case("LEADER"))
+            }) {
+                return idx;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for shard {shard_id} leader"
+            );
+            thread::sleep(Duration::from_millis(40));
+        }
+    };
+    let propose_idempotent_on_leader =
+        |raft_addrs: &[String], shard_id: u32, prop: &[u8], what: &str| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let path = format!("/raft/group/{shard_id}/propose");
+            loop {
+                let leader_idx = wait_shard_leader(raft_addrs, shard_id, deadline);
+                let (st, resp) =
+                    http_req(&raft_addrs[leader_idx], "POST", &path, &[], Some(prop)).expect(what);
+                if st == 500
+                    && resp.contains("leader stepped down before proposal index")
+                    && Instant::now() < deadline
+                {
+                    thread::sleep(Duration::from_millis(40));
+                    continue;
+                }
+                assert_eq!(st, 200, "{what} failed: {resp}");
+                return;
+            }
+        };
+    // Role-less proposals state the administrator they are issued for (`admin_assertion`), as the
+    // coordinator does after verifying an admin key.
+    let ddl_prop = br#"{"cmd":{"op":"execute_ddl","sql":"CREATE TABLE IF NOT EXISTS t_conflict (k Int64) ENGINE=MergeTree ORDER BY k","caller_role":null},"admin_assertion":{"actor":"api_key_role:admin","reason":"test setup"},"timeout_ms":5000}"#;
+    propose_idempotent_on_leader(&s1_raft, 1, ddl_prop, "precreate conflict on shard 1");
     let ci1 = max_raft_commit_index(&s1_raft, 1);
     wait_all_replicas_applied(&s1_raft, 1, ci1);
 
     // TRA-404: pre-create and populate `t_keep` ONLY on shard 0. The migration names it with
     // `CREATE TABLE IF NOT EXISTS`, so shard 0's rollback must leave the table and its row alone.
-    let s0_leader_raft = s0_raft
-        .iter()
-        .find(|a| raft_commit_index(a, 0).is_some_and(|(r, _, _)| r.eq_ignore_ascii_case("LEADER")))
-        .unwrap();
-    for (what, prop) in [
-        (
-            "precreate t_keep on shard 0",
-            &br#"{"cmd":{"op":"execute_ddl","sql":"CREATE TABLE t_keep (k Int64) ENGINE=MergeTree ORDER BY k","caller_role":null},"timeout_ms":5000}"#[..],
-        ),
-        (
-            "populate t_keep on shard 0",
-            &br#"{"cmd":{"op":"insert_custom_rows","table":"t_keep","rows_json":"[{\"k\":7}]","caller_role":null},"timeout_ms":5000}"#[..],
-        ),
-    ] {
-        let (st, resp) =
-            http_req(s0_leader_raft, "POST", "/raft/group/0/propose", &[], Some(prop)).expect(what);
-        assert_eq!(st, 200, "{what} failed: {resp}");
+    let t_keep_ddl_prop = br#"{"cmd":{"op":"execute_ddl","sql":"CREATE TABLE IF NOT EXISTS t_keep (k Int64) ENGINE=MergeTree ORDER BY k","caller_role":null},"admin_assertion":{"actor":"api_key_role:admin","reason":"test setup"},"timeout_ms":5000}"#;
+    propose_idempotent_on_leader(&s0_raft, 0, t_keep_ddl_prop, "precreate t_keep on shard 0");
+    let ci0_tbl = max_raft_commit_index(&s0_raft, 0);
+    wait_all_replicas_applied(&s0_raft, 0, ci0_tbl);
+
+    let t_keep_insert_prop = br#"{"cmd":{"op":"insert_custom_rows","table":"t_keep","rows_json":"[{\"k\":7}]","caller_role":null},"admin_assertion":{"actor":"api_key_role:admin","reason":"test setup"},"timeout_ms":5000}"#;
+    {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut pre_attempt_ci = ci0_tbl;
+        let mut check_absent = false;
+        loop {
+            let leader_idx = wait_shard_leader(&s0_raft, 0, deadline);
+            if check_absent {
+                // Wait for the new leader to commit and apply its current-term no-op so any
+                // prior-term insert that survived election is visible before retrying.
+                let mut leader_ready = false;
+                while Instant::now() < deadline {
+                    match raft_commit_index(&s0_raft[leader_idx], 0) {
+                        Some((role, ci, ai))
+                            if role.eq_ignore_ascii_case("LEADER")
+                                && ci > pre_attempt_ci
+                                && ai >= ci =>
+                        {
+                            pre_attempt_ci = ci;
+                            leader_ready = true;
+                            break;
+                        }
+                        Some((role, _, _)) if !role.eq_ignore_ascii_case("LEADER") => break,
+                        _ => thread::sleep(Duration::from_millis(40)),
+                    }
+                }
+                if !leader_ready {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for shard 0 leader to apply after step-down"
+                    );
+                    continue;
+                }
+                let count =
+                    sql_query_count(&s0_http[leader_idx], &hdrs, "SELECT count() FROM t_keep")
+                        .expect("check t_keep row before retrying insert");
+                if count > 0 {
+                    assert_eq!(
+                        count, 1,
+                        "t_keep should contain exactly one row after leader step-down"
+                    );
+                    break;
+                }
+            }
+            let (st, resp) = http_req(
+                &s0_raft[leader_idx],
+                "POST",
+                "/raft/group/0/propose",
+                &[],
+                Some(t_keep_insert_prop),
+            )
+            .expect("populate t_keep on shard 0");
+            if st == 500
+                && resp.contains("leader stepped down before proposal index")
+                && Instant::now() < deadline
+            {
+                check_absent = true;
+                thread::sleep(Duration::from_millis(40));
+                continue;
+            }
+            assert_eq!(st, 200, "populate t_keep on shard 0 failed: {resp}");
+            break;
+        }
     }
     let ci0_pre = max_raft_commit_index(&s0_raft, 0);
     wait_all_replicas_applied(&s0_raft, 0, ci0_pre);
@@ -2462,6 +2567,299 @@ fn test_07_tra15_partial_migration_rollback_across_two_shards() {
         );
     }
 
+    // A role-less proposal without an `admin_assertion` is still accepted in this release (an
+    // earlier coordinator sends none), and the leader counts it in
+    // `trajectdb_multi_raft_roleless_without_assertion_total`.
+    let roleless_without_assertion = |http_addr: &str| -> Option<u64> {
+        let (st, body) = http_req(http_addr, "GET", "/metrics", &hdrs, None).ok()?;
+        if st != 200 {
+            return None;
+        }
+        body.lines()
+            .find_map(|l| l.strip_prefix("trajectdb_multi_raft_roleless_without_assertion_total "))
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    };
+    let bare_prop = br#"{"cmd":{"op":"execute_ddl","sql":"CREATE TABLE IF NOT EXISTS t_no_assertion (k Int64) ENGINE=MergeTree ORDER BY k","caller_role":null},"timeout_ms":5000}"#;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (leader_idx, before) = loop {
+        let leader_idx = wait_shard_leader(&s1_raft, 1, deadline);
+        let before = roleless_without_assertion(&s1_http[leader_idx])
+            .expect("shard 1 leader exports the role-less proposal counter");
+        let (st_bare, resp_bare) = http_req(
+            &s1_raft[leader_idx],
+            "POST",
+            "/raft/group/1/propose",
+            &[],
+            Some(bare_prop),
+        )
+        .expect("role-less proposal without an assertion");
+        if st_bare == 500
+            && resp_bare.contains("leader stepped down before proposal index")
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(40));
+            continue;
+        }
+        assert_eq!(
+            st_bare, 200,
+            "a role-less proposal without admin_assertion is accepted in this release: {resp_bare}"
+        );
+        break (leader_idx, before);
+    };
+    let after = roleless_without_assertion(&s1_http[leader_idx])
+        .expect("shard 1 leader exports the role-less proposal counter");
+    assert!(
+        after > before,
+        "the leader counts the unasserted role-less proposal (before={before}, after={after})"
+    );
+    let ci1_bare = max_raft_commit_index(&s1_raft, 1);
+    wait_all_replicas_applied(&s1_raft, 1, ci1_bare);
+    for (i, addr) in s1_http.iter().enumerate() {
+        let (st_q, body_q) = sql_exec(addr, &hdrs, "SELECT count() FROM t_no_assertion");
+        assert_eq!(
+            st_q, 200,
+            "the unasserted role-less DDL applies on shard 1 replica {i}: {body_q}"
+        );
+    }
+
+    // A view, materialized view and dictionary created under a qualified `default.` name. Inside
+    // Raft apply each shard reports their inverses with the joined name quoted whole, which DROP
+    // cannot parse; the coordinator quotes each part before it proposes the rollback. Shard 0
+    // applies all four statements and shard 1 fails on `t_conflict` (which it still holds), so
+    // both shards must be rolled back and the three objects must be gone from every replica.
+    //
+    // A control dictionary created the same way, by a migration that succeeds on both shards,
+    // must be found by the same name probe, so the probe below cannot pass only because a
+    // qualified name is stored under a spelling it does not look for.
+    let ctl_body = br#"{"version":"20261216_ctl","name":"qualified_ctl","statements":["CREATE DICTIONARY default.d_ctl (id String, label String DEFAULT '') PRIMARY KEY id LAYOUT(HASHED())"]}"#;
+    let (st_ctl, resp_ctl) = http_req(
+        &coord_addr,
+        "POST",
+        "/api/v1/admin/migrations/record",
+        &hdrs,
+        Some(ctl_body),
+    )
+    .expect("control dictionary migration request");
+    assert!(
+        (200..300).contains(&st_ctl),
+        "the control dictionary migration MUST succeed: {st_ctl} {resp_ctl}"
+    );
+    let qual_body = br#"{"version":"20261216_qual","name":"qualified_rb","statements":["CREATE VIEW default.v_q AS SELECT count() AS n FROM spans","CREATE MATERIALIZED VIEW default.chmv_q ENGINE = AggregatingMergeTree() ORDER BY model AS SELECT model, countState() AS c FROM spans GROUP BY model","CREATE DICTIONARY default.d_q (id String, label String DEFAULT '') PRIMARY KEY id LAYOUT(HASHED())","CREATE TABLE t_conflict (k Int64) ENGINE=MergeTree ORDER BY k"]}"#;
+    let (st_q, resp_q) = http_req(
+        &coord_addr,
+        "POST",
+        "/api/v1/admin/migrations/record",
+        &hdrs,
+        Some(qual_body),
+    )
+    .expect("qualified-name migration request");
+    assert!(
+        !(200..300).contains(&st_q),
+        "the qualified-name migration fails on shard 1, so it MUST NOT return 2xx: {st_q} {resp_q}"
+    );
+    assert!(
+        resp_q.contains("\"rolled_back_shards\":[0,1]")
+            || resp_q.contains("\"rolled_back_shards\": [0, 1]"),
+        "both shards MUST be rolled back through their Raft logs, got: {resp_q}"
+    );
+    for (sid, (https, rafts)) in [(&s0_http, &s0_raft), (&s1_http, &s1_raft)]
+        .into_iter()
+        .enumerate()
+    {
+        let ci = max_raft_commit_index(rafts, sid as u32);
+        wait_all_replicas_applied(rafts, sid as u32, ci);
+        for (i, addr) in https.iter().enumerate() {
+            for probe in ["SELECT count() FROM v_q", "SELECT count() FROM chmv_q"] {
+                let (st_p, body_p) = sql_exec(addr, &hdrs, probe);
+                assert_ne!(
+                    st_p, 200,
+                    "rolled-back qualified object MUST be gone on shard {sid} replica {i} ({probe}): {body_p}"
+                );
+            }
+            // `dictGet` on a dictionary that does not exist answers NULL with HTTP 200, so the
+            // dictionary is looked up by name instead, stored unqualified or qualified. The
+            // control dictionary, which was not rolled back, is found by the same probe.
+            let ctl_probe =
+                "SELECT count() FROM system.dictionaries WHERE name IN ('d_ctl', 'default.d_ctl')";
+            assert_eq!(
+                sql_query_count(addr, &hdrs, ctl_probe),
+                Ok(1),
+                "control dictionary d_ctl MUST be found on shard {sid} replica {i} ({ctl_probe})"
+            );
+            let dict_probe =
+                "SELECT count() FROM system.dictionaries WHERE name IN ('d_q', 'default.d_q')";
+            assert_eq!(
+                sql_query_count(addr, &hdrs, dict_probe),
+                Ok(0),
+                "rolled-back qualified dictionary d_q MUST be gone on shard {sid} replica {i} ({dict_probe})"
+            );
+            let (st_m, body_m) =
+                http_req(addr, "GET", "/api/v1/admin/migrations", &hdrs, None).unwrap();
+            assert_eq!(st_m, 200);
+            assert!(
+                !body_m.contains("20261216_qual"),
+                "shard {sid} replica {i} MUST hold no record of the rolled-back migration: {body_m}"
+            );
+        }
+    }
+    // The pre-existing table on shard 1 is untouched.
+    for (i, addr) in s1_http.iter().enumerate() {
+        let (st_c, body_c) = sql_exec(addr, &hdrs, "SELECT count() FROM t_conflict");
+        assert_eq!(st_c, 200, "t_conflict MUST survive on shard 1 replica {i}: {body_c}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A migration statement that fails with a query execution error (an unknown function) is
+/// recorded as the outcome of its log entry on every replica. The caller gets the error, no
+/// replica halts, and a later write applies on all three replicas.
+#[test]
+fn test_07b_deterministic_migration_failure_does_not_halt_replicas() {
+    let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let dir = make_temp_dir("tra15_mig_det_fail");
+
+    let mut http = Vec::new();
+    let mut raft = Vec::new();
+    for _ in 0..3 {
+        http.push(format!("127.0.0.1:{}", free_port()));
+        raft.push(format!("127.0.0.1:{}", free_port()));
+    }
+    let coord_addr = format!("127.0.0.1:{}", free_port());
+    let admin_key = "tra15_det_admin";
+    let keys_path = dir.join("keys.txt");
+    fs::write(&keys_path, format!("admin:{admin_key}\n")).unwrap();
+
+    let peers_spec = format!("1={},2={},3={}", raft[0], raft[1], raft[2]);
+    let mut procs = Vec::new();
+    for i in 0..3usize {
+        let nid = i + 1;
+        let c = Command::new(bin)
+            .args([
+                "serve",
+                "--data",
+                dir.join(format!("s0_n{nid}")).to_str().unwrap(),
+                "--bind",
+                &http[i],
+                "--api-keys-file",
+                keys_path.to_str().unwrap(),
+                "--workers",
+                "4",
+                "--drain-secs",
+                "0",
+                "--scrub-interval-secs",
+                "0",
+                "--multi-raft-shard-id",
+                "0",
+                "--multi-raft-node-id",
+                &nid.to_string(),
+                "--multi-raft-bind",
+                &raft[i],
+                "--multi-raft-peers",
+                &peers_spec,
+                "--multi-raft-heartbeat-ms",
+                "30",
+                "--multi-raft-election-timeout-ms",
+                "180",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn shard replica");
+        procs.push(ChildGuard::new(c));
+    }
+    let mr_spec = format!(
+        "0=1@http://{}|{}+2@http://{}|{}+3@http://{}|{}",
+        http[0], raft[0], http[1], raft[1], http[2], raft[2],
+    );
+    let coord = Command::new(bin)
+        .args([
+            "coordinator",
+            "--bind",
+            &coord_addr,
+            "--multi-raft-shards",
+            &mr_spec,
+            "--api-keys-file",
+            keys_path.to_str().unwrap(),
+            "--workers",
+            "8",
+            "--drain-secs",
+            "0",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn coord");
+    let _cg = ChildGuard::new(coord);
+
+    for addr in &http {
+        wait_until(Duration::from_secs(10), "shard healthy", || {
+            http_req(addr, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200)
+        });
+    }
+    wait_until(Duration::from_secs(10), "coord ready", || {
+        http_req(&coord_addr, "GET", "/readyz", &[], None).is_ok_and(|(c, _)| c == 200)
+    });
+    wait_until(Duration::from_secs(10), "shard 0 leader", || {
+        raft.iter().any(|a| {
+            raft_commit_index(a, 0).is_some_and(|(r, _, _)| r.eq_ignore_ascii_case("LEADER"))
+        })
+    });
+
+    let admin_auth = format!("Bearer {admin_key}");
+    let hdrs = [("Authorization", admin_auth.as_str()), ("Content-Type", "application/json")];
+    let mig_body = br#"{"version":"20261215_det_fail","name":"det_fail","statements":["CREATE TABLE t_det_created (k Int64) ENGINE=MergeTree ORDER BY k","SELECT tdb_e2e_no_such_fn(1)"]}"#;
+    let (st_mig, resp_mig) = http_req(
+        &coord_addr,
+        "POST",
+        "/api/v1/admin/migrations/record",
+        &hdrs,
+        Some(mig_body),
+    )
+    .expect("migration request");
+    assert!(
+        !(200..300).contains(&st_mig),
+        "a failing migration must not return 2xx: {st_mig} {resp_mig}"
+    );
+    assert!(
+        resp_mig.to_ascii_lowercase().contains("tdb_e2e_no_such_fn"),
+        "the caller must see the statement error: {resp_mig}"
+    );
+
+    // A later write through the same shard log.
+    let (st_ddl, resp_ddl) = sql_exec(
+        &coord_addr,
+        &hdrs,
+        "CREATE TABLE t_det_after (k Int64) ENGINE=MergeTree ORDER BY k",
+    );
+    assert_eq!(st_ddl, 200, "later DDL failed: {resp_ddl}");
+
+    let ci = max_raft_commit_index(&raft, 0);
+    wait_all_replicas_applied(&raft, 0, ci);
+    for (i, addr) in http.iter().enumerate() {
+        let (st_c, body_c) = sql_exec(addr, &hdrs, "SELECT count() FROM t_det_created");
+        assert_ne!(
+            st_c, 200,
+            "replica {i} must drop the table the failed migration created: {body_c}"
+        );
+        assert_eq!(
+            sql_query_count(addr, &hdrs, "SELECT count() FROM t_det_after"),
+            Ok(0),
+            "replica {i} must apply the write after the failed migration"
+        );
+        let (st_m, body_m) =
+            http_req(addr, "GET", "/api/v1/admin/migrations", &hdrs, None).unwrap();
+        assert_eq!(st_m, 200);
+        assert!(
+            !body_m.contains("20261215_det_fail"),
+            "replica {i} must not record the failed migration: {body_m}"
+        );
+        let (st_r, body_r) = http_req(addr, "GET", "/readyz", &[], None).unwrap();
+        assert_eq!(st_r, 200, "replica {i} must not halt apply: {body_r}");
+    }
+
+    drop(procs);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -2740,9 +3138,408 @@ fn test_08_tra229_multiraft_coordinator_pgwire_sqlstates() {
             "TRA-229 Multi-Raft coordinator PGwire `{sql}` must return SQLSTATE 42601, got {err_txt:?}"
         );
     }
+    // A missing table or database is a definite answer from the shard leader: 42P01 / 3D000
+    // at once, not a retry until the 30 s proposal deadline.
+    for (sql, code) in [
+        ("DROP TABLE no_such_table_drop", "C42P01"),
+        ("DROP DATABASE no_such_db_drop", "C3D000"),
+    ] {
+        let started = Instant::now();
+        let err_txt = pg_simple_query_expect_error(&coord_pg_addr, "postgres", sql);
+        assert!(
+            err_txt.contains(code),
+            "Multi-Raft coordinator PGwire `{sql}` must return SQLSTATE {code}, got {err_txt:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "`{sql}` must fail within 2 s, took {:?}",
+            started.elapsed()
+        );
+    }
+    pg_simple_query_expect_ok(
+        &coord_pg_addr,
+        "postgres",
+        "DROP TABLE IF EXISTS no_such_table_drop",
+    );
     // Positive control: a read on the same listener still succeeds.
     pg_simple_query_expect_ok(&coord_pg_addr, "postgres", "SELECT 1");
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Compaction statements sent through the coordinator leave identical rows on all three voters
+/// of a shard, on both log paths: the direct DDL proposal of an open cluster (`ExecuteDdl`) and
+/// the replayed HTTP request the coordinator uses for OIDC callers (`ApplyLocalHttpWrite`).
+/// `OPTIMIZE TABLE ... FINAL` keeps the winning `ReplacingMergeTree` delete row, so a late
+/// lower-version row stays hidden on every voter; `FINAL CLEANUP` then drops the key on every
+/// voter; and a TTL table loses the same expired row on every voter.
+#[test]
+fn test_09_multiraft_compaction_leaves_identical_rows_on_every_voter() {
+    let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for oidc in [false, true] {
+        run_compaction_on_three_voters(oidc);
+    }
+}
+
+fn run_compaction_on_three_voters(oidc: bool) {
+    fn rows_of(addr: &str, headers: &[(&str, &str)], sql: &str) -> Vec<JsonValue> {
+        let mut m = BTreeMap::new();
+        m.insert("query".into(), JsonValue::String(sql.into()));
+        let body = JsonValue::Object(m).to_canonical_string();
+        let (st, resp) = http_req(addr, "POST", "/api/v1/query", headers, Some(body.as_bytes()))
+            .unwrap_or_else(|e| panic!("{sql} on {addr}: {e}"));
+        assert_eq!(st, 200, "{sql} on {addr}: {resp}");
+        let val = json::parse(&resp).unwrap_or_else(|e| panic!("bad JSON ({e}): {resp}"));
+        val.get("rows")
+            .and_then(|v| v.as_array())
+            .unwrap_or_else(|| panic!("missing rows: {resp}"))
+            .to_vec()
+    }
+
+    let label = if oidc { "OIDC caller" } else { "open cluster" };
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let dir = make_temp_dir(if oidc { "compaction_voters_oidc" } else { "compaction_voters_open" });
+    let http_addrs: Vec<String> = (0..3).map(|_| format!("127.0.0.1:{}", free_port())).collect();
+    let raft_addrs: Vec<String> = (0..3).map(|_| format!("127.0.0.1:{}", free_port())).collect();
+    let coord_addr = format!("127.0.0.1:{}", free_port());
+    let peers_spec = format!("1={},2={},3={}", raft_addrs[0], raft_addrs[1], raft_addrs[2]);
+    let mr_spec = format!(
+        "0=1@http://{}|{}+2@http://{}|{}+3@http://{}|{}",
+        http_addrs[0], raft_addrs[0], http_addrs[1], raft_addrs[1], http_addrs[2], raft_addrs[2]
+    );
+
+    let oidc_secret = "compaction-voters-hs256-secret-32-bytes!";
+    let oidc_issuer = "https://idp.compaction.local";
+    let oidc_aud = "trajectdb-compaction";
+    let oidc_flag_list = [
+        "--oidc-issuer",
+        oidc_issuer,
+        "--oidc-audience",
+        oidc_aud,
+        "--oidc-hs256-secret",
+        oidc_secret,
+        "--oidc-admin-roles",
+        "platform_admin",
+        "--oidc-write-roles",
+        "writer",
+    ];
+    let oidc_flags: &[&str] = if oidc { &oidc_flag_list } else { &[] };
+
+    let mut shards = Vec::new();
+    for (i, (http_addr, raft_addr)) in http_addrs.iter().zip(&raft_addrs).enumerate() {
+        let nid = i + 1;
+        let child = Command::new(bin)
+            .args([
+                "serve",
+                "--data",
+                dir.join(format!("s{nid}")).to_str().unwrap(),
+                "--bind",
+                http_addr,
+                "--workers",
+                "4",
+                "--drain-secs",
+                "0",
+                "--scrub-interval-secs",
+                "0",
+                "--multi-raft-shard-id",
+                "0",
+                "--multi-raft-node-id",
+                &nid.to_string(),
+                "--multi-raft-bind",
+                raft_addr,
+                "--multi-raft-peers",
+                &peers_spec,
+                "--multi-raft-heartbeat-ms",
+                "30",
+                "--multi-raft-election-timeout-ms",
+                "180",
+            ])
+            .args(oidc_flags)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn replica");
+        shards.push(ChildGuard::new(child));
+    }
+    let _coord = ChildGuard::new(
+        Command::new(bin)
+            .args([
+                "coordinator",
+                "--bind",
+                &coord_addr,
+                "--workers",
+                "8",
+                "--drain-secs",
+                "0",
+                "--multi-raft-shards",
+                &mr_spec,
+            ])
+            .args(oidc_flags)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn coordinator"),
+    );
+
+    wait_until(Duration::from_secs(12), "3 replicas + coordinator healthy", || {
+        http_addrs
+            .iter()
+            .all(|a| http_req(a, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200))
+            && http_req(&coord_addr, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200)
+    });
+    wait_until(Duration::from_secs(12), "Multi-Raft leader elected", || {
+        raft_addrs.iter().any(|a| {
+            raft_commit_index(a, 0)
+                .is_some_and(|(r, ci, _)| r.eq_ignore_ascii_case("LEADER") && ci >= 1)
+        })
+    });
+
+    let jwt = build_hs256_jwt(
+        oidc_secret,
+        oidc_issuer,
+        oidc_aud,
+        "ops@compaction.local",
+        &["platform_admin", "writer"],
+    );
+    let auth = format!("Bearer {jwt}");
+    let auth_hdr = [("Authorization", auth.as_str())];
+    let hdrs: &[(&str, &str)] = if oidc { &auth_hdr } else { &[] };
+
+    let run_all = |stmts: &[String]| {
+        for sql in stmts {
+            let (st, resp) = sql_exec(&coord_addr, hdrs, sql);
+            assert!(
+                (200..300).contains(&st),
+                "{label}: `{sql}` through the coordinator: HTTP {st}: {resp}"
+            );
+        }
+        wait_all_replicas_applied(&raft_addrs, 0, max_raft_commit_index(&raft_addrs, 0));
+    };
+    // The rows `sql` returns, after checking that every voter returns the same ones.
+    let same_on_every_voter = |sql: &str| -> Vec<JsonValue> {
+        let per_voter: Vec<Vec<JsonValue>> =
+            http_addrs.iter().map(|a| rows_of(a, hdrs, sql)).collect();
+        let texts: Vec<String> = per_voter
+            .iter()
+            .map(|rows| JsonValue::Array(rows.clone()).to_canonical_string())
+            .collect();
+        assert!(
+            texts.iter().all(|t| t == &texts[0]),
+            "{label}: `{sql}` differs across voters: {texts:?}"
+        );
+        per_voter[0].clone()
+    };
+
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let old_ts = now_secs - 5 * 86_400;
+    run_all(&[
+        "CREATE TABLE cdc (id Int64, ver UInt64, is_deleted UInt8) \
+         ENGINE = ReplacingMergeTree(ver, is_deleted) ORDER BY id \
+         SETTINGS allow_experimental_replacing_merge_with_cleanup = 1"
+            .to_string(),
+        "CREATE TABLE ev (id Int64, ts Int64) ENGINE = MergeTree ORDER BY id \
+         TTL ts + INTERVAL 1 DAY"
+            .to_string(),
+        "INSERT INTO cdc VALUES (1, 9, 0), (2, 1, 0)".to_string(),
+        "INSERT INTO cdc VALUES (1, 10, 1)".to_string(),
+        format!("INSERT INTO ev VALUES (1, {old_ts}), (2, {now_secs})"),
+        "OPTIMIZE TABLE cdc FINAL".to_string(),
+        "OPTIMIZE TABLE ev FINAL".to_string(),
+        // A late CDC row with a lower version than the delete.
+        "INSERT INTO cdc VALUES (1, 8, 0)".to_string(),
+    ]);
+    // SQL reads of a ReplacingMergeTree resolve versions with or without FINAL, so the rows each
+    // voter stores (segments plus memtable, no resolution) are read from `system.tables`.
+    let stored_sql = "SELECT total_rows FROM system.tables WHERE name = 'cdc'";
+    let stored_on_every_voter = || -> Vec<i64> {
+        http_addrs
+            .iter()
+            .map(|a| {
+                sql_query_count(a, hdrs, stored_sql)
+                    .unwrap_or_else(|e| panic!("{label}: stored rows of cdc on {a}: {e}"))
+            })
+            .collect()
+    };
+    let stored = stored_on_every_voter();
+    assert_eq!(
+        stored,
+        vec![3; http_addrs.len()],
+        "{label}: every voter keeps the delete row beside the late row"
+    );
+    let live = same_on_every_voter("SELECT id FROM cdc FINAL ORDER BY id");
+    assert_eq!(live.len(), 1, "{label}: key 1 stays deleted under FINAL: {live:?}");
+    let ev = same_on_every_voter("SELECT id FROM ev ORDER BY id");
+    assert_eq!(ev.len(), 1, "{label}: the expired row is gone on every voter: {ev:?}");
+
+    run_all(&["OPTIMIZE TABLE cdc FINAL CLEANUP".to_string()]);
+    let cleaned = same_on_every_voter("SELECT id, ver, is_deleted FROM cdc ORDER BY id, ver");
+    assert_eq!(cleaned.len(), 1, "{label}: CLEANUP drops key 1 on every voter: {cleaned:?}");
+    let stored = stored_on_every_voter();
+    assert_eq!(
+        stored,
+        vec![1; http_addrs.len()],
+        "{label}: CLEANUP leaves only the row of key 2 on every voter"
+    );
+
+    drop(shards);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A follower that restarts around a committed `DROP TABLE` applies it from the log without an
+/// error, and every replica ends with the same catalog. The follower is stopped before one
+/// `DROP` and restarted after it commits. Another follower is killed right after a second `DROP`
+/// returns, while its apply of that entry may still be running, and restarted.
+#[test]
+fn test_09_multiraft_follower_restart_around_drop_table_keeps_catalogs_identical() {
+    let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let dir = make_temp_dir("mr_drop_follower_restart");
+
+    let http_addrs: Vec<String> = (0..3).map(|_| format!("127.0.0.1:{}", free_port())).collect();
+    let raft_addrs: Vec<String> = (0..3).map(|_| format!("127.0.0.1:{}", free_port())).collect();
+    let coord_addr = format!("127.0.0.1:{}", free_port());
+    let peers_spec = format!("1={},2={},3={}", raft_addrs[0], raft_addrs[1], raft_addrs[2]);
+    let mr_spec = format!(
+        "0=1@http://{}|{}+2@http://{}|{}+3@http://{}|{}",
+        http_addrs[0], raft_addrs[0], http_addrs[1], raft_addrs[1], http_addrs[2], raft_addrs[2]
+    );
+    let spawn_shard = |i: usize| -> ChildGuard {
+        let nid = (i + 1).to_string();
+        let child = Command::new(bin)
+            .args([
+                "serve",
+                "--data",
+                dir.join(format!("s{nid}")).to_str().unwrap(),
+                "--bind",
+                &http_addrs[i],
+                "--workers",
+                "4",
+                "--drain-secs",
+                "0",
+                "--scrub-interval-secs",
+                "0",
+                "--multi-raft-shard-id",
+                "0",
+                "--multi-raft-node-id",
+                &nid,
+                "--multi-raft-bind",
+                &raft_addrs[i],
+                "--multi-raft-peers",
+                &peers_spec,
+                "--multi-raft-heartbeat-ms",
+                "30",
+                "--multi-raft-election-timeout-ms",
+                "180",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn open shard");
+        ChildGuard::new(child)
+    };
+    let wait_healthy = |i: usize| {
+        wait_until(Duration::from_secs(10), "open shard healthy", || {
+            http_req(&http_addrs[i], "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200)
+        });
+    };
+
+    let mut shards: Vec<ChildGuard> = (0..3).map(spawn_shard).collect();
+    let coord = Command::new(bin)
+        .args([
+            "coordinator",
+            "--bind",
+            &coord_addr,
+            "--multi-raft-shards",
+            &mr_spec,
+            "--workers",
+            "8",
+            "--drain-secs",
+            "0",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn Multi-Raft coordinator");
+    let _cg = ChildGuard::new(coord);
+
+    for i in 0..3 {
+        wait_healthy(i);
+    }
+    wait_until(Duration::from_secs(10), "coord ready", || {
+        http_req(&coord_addr, "GET", "/readyz", &[], None).is_ok_and(|(c, _)| c == 200)
+    });
+    wait_until(Duration::from_secs(10), "raft leader elected", || {
+        raft_addrs
+            .iter()
+            .any(|a| raft_commit_index(a, 0).is_some_and(|(r, _, _)| r.eq_ignore_ascii_case("LEADER")))
+    });
+
+    for table in ["kept_next_to_drops", "dropped_while_stopped", "dropped_before_kill"] {
+        let (st, body) = sql_exec(
+            &coord_addr,
+            &[],
+            &format!("CREATE TABLE {table} (id Int64) ENGINE=MergeTree ORDER BY id"),
+        );
+        assert_eq!(st, 200, "CREATE TABLE {table} failed: {body}");
+    }
+    let ci = max_raft_commit_index(&raft_addrs, 0);
+    wait_all_replicas_applied(&raft_addrs, 0, ci);
+
+    let follower = || -> usize {
+        let mut found = None;
+        wait_until(Duration::from_secs(10), "a follower is known", || {
+            found = (0..3).find(|&i| {
+                raft_commit_index(&raft_addrs[i], 0)
+                    .is_some_and(|(r, _, _)| !r.eq_ignore_ascii_case("LEADER"))
+            });
+            found.is_some()
+        });
+        found.expect("a follower is known")
+    };
+    let assert_same_catalogs = |dropped: &[&str], label: &str| {
+        let ci = max_raft_commit_index(&raft_addrs, 0);
+        wait_all_replicas_applied(&raft_addrs, 0, ci);
+        for (i, addr) in http_addrs.iter().enumerate() {
+            assert_eq!(
+                sql_query_count(addr, &[], "SELECT count() FROM kept_next_to_drops"),
+                Ok(0),
+                "{label}: replica {i} must still list the table that was not dropped"
+            );
+            for table in dropped {
+                let (st, body) = sql_exec(addr, &[], &format!("SELECT count() FROM {table}"));
+                assert_ne!(
+                    st, 200,
+                    "{label}: replica {i} must not list the dropped table {table}: {body}"
+                );
+            }
+        }
+    };
+
+    // The follower is down while the DROP commits on the other two replicas, then replays it.
+    let f = follower();
+    shards[f].kill_now();
+    let (st, body) = sql_exec(&coord_addr, &[], "DROP TABLE dropped_while_stopped");
+    assert_eq!(st, 200, "DROP TABLE with one follower down must commit: {body}");
+    shards[f] = spawn_shard(f);
+    wait_healthy(f);
+    assert_same_catalogs(&["dropped_while_stopped"], "follower stopped before the DROP");
+
+    // The follower is killed right after the DROP returns, while it may still be applying it.
+    let f = follower();
+    let (st, body) = sql_exec(&coord_addr, &[], "DROP TABLE dropped_before_kill");
+    shards[f].kill_now();
+    assert_eq!(st, 200, "DROP TABLE must commit: {body}");
+    shards[f] = spawn_shard(f);
+    wait_healthy(f);
+    assert_same_catalogs(
+        &["dropped_while_stopped", "dropped_before_kill"],
+        "follower killed right after the DROP",
+    );
+
+    drop(shards);
     let _ = fs::remove_dir_all(&dir);
 }
 

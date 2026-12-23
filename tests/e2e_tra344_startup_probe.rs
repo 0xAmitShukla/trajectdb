@@ -850,6 +850,146 @@ fn bin_serve_slow_gcs_mount_answers_healthz_while_readyz_waits() {
     );
 }
 
+/// Segments seeded for the TRA-370 shutdown check: one background scrub pass opens each one
+/// with at least `DELAYED_READS_PER_OPEN` delayed ranged reads, so a full pass takes at least
+/// 40 x 4 x 0.2 s = 32 s, far longer than the 5 s shutdown budget.
+#[cfg(unix)]
+const SCRUB_SHUTDOWN_SEGMENTS: usize = 40;
+/// Ranged-read delay for the TRA-370 shutdown check. Shorter than `SLOW_RANGE_MS` so the segment
+/// open in flight at the signal finishes well inside the 5 s budget.
+#[cfg(unix)]
+const SCRUB_SHUTDOWN_RANGE_MS: u64 = 200;
+
+/// TRA-370 check 2: `serve` stops within 5 s of SIGTERM while a background scrub pass is in
+/// its slow remote segment reads, and still runs the final flush and exits 0. Before the scrub
+/// pass checked the stop flag, shutdown joined the scrub thread first and waited for the whole
+/// pass (over 30 s here), so the final flush lines and the exit came far too late.
+#[cfg(unix)]
+#[test]
+fn bin_serve_sigterm_during_slow_remote_scrub_pass_flushes_and_exits_promptly() {
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let tmp = DirGuard::new("bin_scrub_sigterm");
+    let gcs = SlowGcsStub::start();
+    seed_gcs_prefix(
+        &gcs.store(),
+        &tmp.path().join("seed"),
+        "scrub-shard",
+        "tra370-scrub",
+        SCRUB_SHUTDOWN_SEGMENTS,
+    );
+
+    let data_dir = tmp.path().join("serve-data");
+    let api = format!("127.0.0.1:{}", free_port());
+    let health = format!("127.0.0.1:{}", free_port());
+    let log_path = tmp.path().join("serve.log");
+    let mut child = ChildGuard(
+        Command::new(bin)
+            .env("TRAJECTDB_DISABLE_HEDGE", "1")
+            .args([
+                "serve",
+                "--node-id",
+                "tra370-scrub",
+                "--data",
+                data_dir.to_str().unwrap(),
+                "--bind",
+                &api,
+                "--health-bind",
+                &health,
+                "--object-store",
+                &format!("gs://{GCS_BUCKET}"),
+                "--object-store-prefix",
+                "scrub-shard",
+                "--gcs-endpoint",
+                &gcs.endpoint(),
+                "--gcs-access-token",
+                GCS_TOKEN,
+                "--object-store-primary",
+                "--block-cache-mb",
+                "0",
+                "--scrub-interval-secs",
+                "5",
+                "--drain-secs",
+                "0",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(std::fs::File::create(&log_path).unwrap()))
+            .spawn()
+            .unwrap(),
+    );
+
+    // The mount runs without injected latency. Only after /readyz is 200 do ranged reads slow
+    // down, so every delayed read counted below comes from work started after startup.
+    let t0 = Instant::now();
+    wait_readyz(&mut child.0, &health, t0, &log_path, "serve");
+    let ready_at = Instant::now();
+    gcs.state
+        .range_delay_ms
+        .store(SCRUB_SHUTDOWN_RANGE_MS, Ordering::Release);
+
+    // The scrubber's first pass is due 5 s after it starts. Wait until the pass is in its remote
+    // segment opens: delayed ranged reads are arriving and the interval has elapsed.
+    let pass_deadline = ready_at + Duration::from_secs(40);
+    while gcs.delayed_range_gets() == 0 || ready_at.elapsed() < Duration::from_secs(6) {
+        if let Ok(Some(status)) = child.0.try_wait() {
+            panic!("serve exited before the scrub pass ({status}){}", log_tail(&log_path));
+        }
+        assert!(
+            Instant::now() < pass_deadline,
+            "no background scrub pass reached the remote segment reads{}",
+            log_tail(&log_path)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let reads_before_signal = gcs.delayed_range_gets();
+
+    // The delay stays on through shutdown: the pass must stop, not finish faster.
+    let signalled_at = Instant::now();
+    unsafe {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        assert_eq!(kill(child.0.id() as i32, 15), 0, "SIGTERM delivery failed");
+    }
+    let exit_deadline = signalled_at + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().expect("poll serve") {
+            break status;
+        }
+        assert!(
+            Instant::now() < exit_deadline,
+            "serve still running 5 s after SIGTERM during a scrub pass ({} delayed reads at \
+             the signal, {} now){}",
+            reads_before_signal,
+            gcs.delayed_range_gets(),
+            log_tail(&log_path)
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(
+        status.success(),
+        "serve exit status after SIGTERM: {status}{}",
+        log_tail(&log_path)
+    );
+    assert!(
+        log.contains("flushing memtable"),
+        "the final flush must run after SIGTERM{}",
+        log_tail(&log_path)
+    );
+    assert!(
+        log.contains("shutdown complete."),
+        "serve must finish its shutdown{}",
+        log_tail(&log_path)
+    );
+    // The pass was cut short: far fewer delayed reads than a full pass makes.
+    assert!(
+        gcs.delayed_range_gets() < DELAYED_READS_PER_OPEN * SCRUB_SHUTDOWN_SEGMENTS,
+        "the scrub pass ran to the end ({} delayed reads for {} segments)",
+        gcs.delayed_range_gets(),
+        SCRUB_SHUTDOWN_SEGMENTS
+    );
+}
+
 #[test]
 fn bin_reader_slow_gcs_mount_of_three_prefixes_answers_healthz_while_readyz_waits() {
     let bin = env!("CARGO_BIN_EXE_trajectdb");

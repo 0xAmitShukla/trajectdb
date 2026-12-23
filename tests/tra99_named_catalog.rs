@@ -9,7 +9,7 @@ use trajectdb::crypto::aead::{CipherSuite, KeyRing};
 use trajectdb::security::compliance::{
     evaluate_compliance_controls, run_power_on_crypto_self_tests, SecurityPostureSnapshot,
 };
-use trajectdb::{DbConfig, DbError, SpanId, TrajectDb};
+use trajectdb::{DbConfig, DbError, Span, SpanId, TraceId, TrajectDb};
 
 struct Fixture(PathBuf);
 impl Fixture {
@@ -237,9 +237,11 @@ fn assert_backup_caveat_published() {
     assert!(art.evidence.contains("pre-shred backups still hold the sealed key"));
 }
 
-/// Repro A from the ticket. Either SHRED reaches the restored copy (the SELECT fails), or the
-/// restored copy reads the canary and the backup limit is published at every claim site; then
-/// the documented remedy (SHRED again on the restored copy) must seal the column.
+/// Repro A from the ticket, pinned to the documented outcome: a plain restore of a backup taken
+/// before SHRED brings the sealed key back, so the restored copy reads the canary. The backup
+/// limit must be published at every claim site, and the documented remedy (SHRED again on the
+/// restored copy) must seal the column. An error from the restored SELECT is a broken restore,
+/// not an erasure, and fails this test.
 #[test]
 fn tra99_repro_a_pre_shred_backup_restored_with_same_master_key() {
     let dir = Fixture::new();
@@ -261,24 +263,500 @@ fn tra99_repro_a_pre_shred_backup_restored_with_same_master_key() {
     let restored_dir = dir.0.join("restored");
     TrajectDb::restore_from_backup(&backup, &restored_dir).unwrap();
     let restored = open_with_fixture_master(&restored_dir);
-    match restored.query("SELECT s FROM t") {
-        Err(DbError::PermissionDenied(_) | DbError::Corruption(_)) => {}
-        Err(error) => panic!("unexpected restored SELECT error: {error}"),
-        Ok(result) => {
-            let value = result
-                .rows
-                .first()
-                .and_then(|row| row.first())
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            assert_eq!(value.as_deref(), Some("CANARY"), "restored copy returned other rows");
-            println!("TRA-99 A: the pre-shred backup still opens the key; checking the published limit");
-            assert_backup_caveat_published();
-            restored.query("SHRED ENCRYPTION KEY 'pii'").unwrap();
-            assert_unreadable(restored.query("SELECT s FROM t"));
-            assert_eq!(restored.prove_erasure("pii").unwrap().key_name, "pii");
+    let result = restored
+        .query("SELECT s FROM t")
+        .unwrap_or_else(|error| panic!("restored copy of a pre-shred backup must read: {error}"));
+    assert_eq!(result.rows.len(), 1, "restored copy returned other rows");
+    let value = result.rows[0]
+        .first()
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    assert_eq!(value.as_deref(), Some("CANARY"), "restored copy returned other rows");
+    assert_backup_caveat_published();
+    restored.query("SHRED ENCRYPTION KEY 'pii'").unwrap();
+    assert_unreadable(restored.query("SELECT s FROM t"));
+    assert_eq!(restored.prove_erasure("pii").unwrap().key_name, "pii");
+}
+
+/// Writes the repro A table under named key `pii`, takes a backup, then shreds `pii` and
+/// retires the name `spare`, which had no key in the backup. Returns the backup path.
+fn backup_then_shred(dir: &Fixture) -> PathBuf {
+    let db = dir.open();
+    db.query("CREATE ENCRYPTION KEY 'pii'").unwrap();
+    db.query(
+        "CREATE TABLE t (id Int64, s String ENCRYPTED WITH KEY 'pii') ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query("INSERT INTO t VALUES (1, 'CANARY')").unwrap();
+    db.custom_tables().flush_table("t").unwrap();
+    let backup = dir.0.join("bk-ledger");
+    db.backup_to(&backup).unwrap();
+    db.query("SHRED ENCRYPTION KEY 'pii'").unwrap();
+    db.query("CREATE ENCRYPTION KEY 'spare'").unwrap();
+    db.query("SHRED ENCRYPTION KEY 'spare'").unwrap();
+    drop(db);
+    backup
+}
+
+/// Restore with the live catalog's erasure ledger re-applies the shred before the restored
+/// copy serves a query: the column sealed under `pii` stays unreadable, both names stay
+/// retired after reopen, and `PROVE ERASURE` on the restored copy issues a receipt.
+#[test]
+fn tra99_restore_with_erasure_ledger_reapplies_shred() {
+    let dir = Fixture::new();
+    let backup = backup_then_shred(&dir);
+
+    let restored_dir = dir.0.join("restored-ledger");
+    let mut config = DbConfig::new(&restored_dir);
+    config.key_ring = Some(KeyRing::new(1, [0x14; 32]));
+    let report =
+        TrajectDb::restore_from_backup_with_erasure_ledger(&backup, dir.0.join("db"), config)
+            .unwrap();
+    assert_eq!(report.erasures_reapplied, 1);
+    assert_eq!(report.names_reserved, 1);
+    assert!(report.restore.files_copied > 0);
+
+    let restored = open_with_fixture_master(&restored_dir);
+    assert_unreadable(restored.query("SELECT s FROM t"));
+    assert!(restored.list_named_encryption_keys().unwrap().is_empty());
+    assert_retired(restored.query("CREATE ENCRYPTION KEY 'pii'"));
+    assert_retired(restored.query("CREATE ENCRYPTION KEY 'spare'"));
+    assert_eq!(restored.prove_erasure("pii").unwrap().key_name, "pii");
+    drop(restored);
+
+    let reopened = open_with_fixture_master(&restored_dir);
+    assert_unreadable(reopened.query("SELECT s FROM t"));
+    assert_retired(reopened.query("CREATE ENCRYPTION KEY 'pii'"));
+}
+
+/// A ledger that fails authentication refuses the restore before the target is written, and
+/// a directory with neither a ledger nor WAL segment files is refused instead of re-applying
+/// nothing.
+#[test]
+fn tra99_restore_with_tampered_or_missing_erasure_ledger_is_refused() {
+    let dir = Fixture::new();
+    let backup = backup_then_shred(&dir);
+
+    let ledger_dir = dir.0.join("ledger-copy");
+    fs::create_dir_all(ledger_dir.join("kms")).unwrap();
+    let mut sealed = fs::read(dir.0.join("db/kms/shredded_keys.tae2")).unwrap();
+    let last = sealed.len() - 1;
+    sealed[last] ^= 0x01;
+    fs::write(ledger_dir.join("kms/shredded_keys.tae2"), &sealed).unwrap();
+
+    let restored_dir = dir.0.join("restored-tampered");
+    let mut config = DbConfig::new(&restored_dir);
+    config.key_ring = Some(KeyRing::new(1, [0x14; 32]));
+    assert!(
+        TrajectDb::restore_from_backup_with_erasure_ledger(&backup, &ledger_dir, config).is_err(),
+        "a tampered erasure ledger must refuse the restore"
+    );
+    assert!(!restored_dir.exists(), "a refused restore must not write the target");
+
+    let empty_dir = dir.0.join("no-ledger");
+    fs::create_dir_all(&empty_dir).unwrap();
+    let mut config = DbConfig::new(&restored_dir);
+    config.key_ring = Some(KeyRing::new(1, [0x14; 32]));
+    assert!(matches!(
+        TrajectDb::restore_from_backup_with_erasure_ledger(&backup, &empty_dir, config),
+        Err(DbError::InvalidArgument(_))
+    ));
+    assert!(!restored_dir.exists());
+}
+
+fn fixture_master_config(path: &Path) -> DbConfig {
+    let mut config = DbConfig::new(path);
+    config.key_ring = Some(KeyRing::new(1, [0x14; 32]));
+    config
+}
+
+/// The ledger directory must not be the restore target, contain it or sit inside it: the
+/// restore would replace the only current ledger with the backup's older copy. The call
+/// refuses before writing, and the live ledger and its shred stay as they were.
+#[test]
+fn restore_with_erasure_ledger_refuses_ledger_overlapping_target() {
+    let dir = Fixture::new();
+    let backup = backup_then_shred(&dir);
+    let live = dir.0.join("db");
+    let ledger_before = fs::read(live.join("kms/shredded_keys.tae2")).unwrap();
+    let inside_ledger = live.join("nested-restore");
+    for target in [live.clone(), dir.0.clone(), inside_ledger.clone()] {
+        let result = TrajectDb::restore_from_backup_with_erasure_ledger(
+            &backup,
+            &live,
+            fixture_master_config(&target),
+        );
+        assert!(
+            matches!(&result, Err(DbError::InvalidArgument(m)) if m.contains("erasure ledger directory")),
+            "target {} overlapping the ledger must be refused, got {result:?}",
+            target.display()
+        );
+    }
+    assert!(!inside_ledger.exists());
+    assert_eq!(fs::read(live.join("kms/shredded_keys.tae2")).unwrap(), ledger_before);
+    let db = dir.open();
+    assert_unreadable(db.query("SELECT s FROM t"));
+    assert_retired(db.query("CREATE ENCRYPTION KEY 'pii'"));
+}
+
+/// Inputs that cannot authenticate the ledger or durably re-apply it are refused with
+/// `InvalidArgument` before the target is written: no master key, a read-only configuration,
+/// and a ledger directory that holds only a plaintext `kms/shredded_keys.json`.
+#[test]
+fn restore_with_erasure_ledger_refuses_unsafe_inputs_before_writing() {
+    let dir = Fixture::new();
+    let backup = backup_then_shred(&dir);
+    let live = dir.0.join("db");
+    let target = dir.0.join("restored-refused");
+
+    let no_master = DbConfig::new(&target);
+    let mut read_only = fixture_master_config(&target);
+    read_only.read_only = true;
+    for (case, config) in [("no master key", no_master), ("read-only", read_only)] {
+        let result = TrajectDb::restore_from_backup_with_erasure_ledger(&backup, &live, config);
+        assert!(
+            matches!(result, Err(DbError::InvalidArgument(_))),
+            "{case}: expected InvalidArgument, got {result:?}"
+        );
+        assert!(!target.exists(), "{case}: a refused restore must not write the target");
+    }
+
+    let plaintext_ledger = dir.0.join("plaintext-ledger");
+    fs::create_dir_all(plaintext_ledger.join("kms")).unwrap();
+    fs::write(
+        plaintext_ledger.join("kms/shredded_keys.json"),
+        r#"{"records":[],"version":1}"#,
+    )
+    .unwrap();
+    for config in [DbConfig::new(&target), fixture_master_config(&target)] {
+        let result =
+            TrajectDb::restore_from_backup_with_erasure_ledger(&backup, &plaintext_ledger, config);
+        assert!(
+            matches!(result, Err(DbError::InvalidArgument(_))),
+            "a plaintext ledger must be refused, got {result:?}"
+        );
+        assert!(!target.exists());
+    }
+}
+
+fn user_span(user: &str, trace_id: TraceId) -> Span {
+    Span {
+        trace_id,
+        span_id: SpanId::new_random(),
+        name: format!("{user}-span"),
+        user_id: user.into(),
+        ..Default::default()
+    }
+}
+
+fn user_span_count(db: &TrajectDb, user: &str) -> i64 {
+    db.query(&format!("SELECT COUNT(*) FROM spans WHERE user_id = '{user}'"))
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap()
+}
+
+/// `DELETE USER` and `PURGE TRACE` run on the live node after the backup are re-applied from the
+/// ledger directory's WAL before the restored copy serves a query, also after reopen. A
+/// `DELETE USER` that the backup already holds is not run again, so the spans that user wrote
+/// after it survive. A plain restore of the same backup still returns the erased rows (control).
+#[test]
+fn restore_with_erasure_ledger_reapplies_later_delete_user_and_purge_trace() {
+    let dir = Fixture::new();
+    let backup = dir.0.join("bk-wal-erasures");
+    let purged = TraceId::new_random();
+    {
+        let db = dir.open();
+        // The sealed ledger file exists once a name has been retired.
+        db.query("CREATE ENCRYPTION KEY 'spare'").unwrap();
+        db.query("SHRED ENCRYPTION KEY 'spare'").unwrap();
+        db.ingest_spans(vec![user_span("returning", TraceId::new_random())])
+            .unwrap();
+        db.delete_user_data("returning").unwrap();
+        db.ingest_spans(vec![
+            user_span("returning", TraceId::new_random()),
+            user_span("alice", TraceId::new_random()),
+            user_span("bob", TraceId::new_random()),
+            user_span("carol", purged),
+        ])
+        .unwrap();
+        assert_eq!(user_span_count(&db, "returning"), 1);
+        db.backup_to(&backup).unwrap();
+        db.delete_user_data("alice").unwrap();
+        db.purge_trace(&purged).unwrap();
+        assert_eq!(user_span_count(&db, "alice"), 0);
+        assert_eq!(user_span_count(&db, "carol"), 0);
+    }
+
+    let restored_dir = dir.0.join("restored-wal-erasures");
+    let report = TrajectDb::restore_from_backup_with_erasure_ledger(
+        &backup,
+        dir.0.join("db"),
+        fixture_master_config(&restored_dir),
+    )
+    .unwrap();
+    assert!(report.erasure_history_checked);
+    assert_eq!(report.user_erasures_reapplied, 1);
+    assert_eq!(report.trace_purges_reapplied, 1);
+    assert_eq!((report.erasures_reapplied, report.names_reserved), (0, 0));
+    let restored = open_with_fixture_master(&restored_dir);
+    assert_eq!(user_span_count(&restored, "alice"), 0);
+    assert_eq!(user_span_count(&restored, "carol"), 0);
+    assert_eq!(user_span_count(&restored, "bob"), 1);
+    assert_eq!(user_span_count(&restored, "returning"), 1);
+    drop(restored);
+    let reopened = open_with_fixture_master(&restored_dir);
+    assert_eq!(user_span_count(&reopened, "alice"), 0);
+    assert_eq!(user_span_count(&reopened, "carol"), 0);
+    assert_eq!(user_span_count(&reopened, "returning"), 1);
+    drop(reopened);
+
+    let plain_dir = dir.0.join("restored-plain");
+    TrajectDb::restore_from_backup(&backup, &plain_dir).unwrap();
+    let plain = open_with_fixture_master(&plain_dir);
+    assert_eq!(user_span_count(&plain, "alice"), 1);
+    assert_eq!(user_span_count(&plain, "carol"), 1);
+}
+
+/// A ledger directory holding only `kms/shredded_keys.tae2` has no WAL: the named-key shred is
+/// re-applied, the report says the erasure history was not checked, and a later `DELETE USER`
+/// is not known to the restore.
+#[test]
+fn restore_with_kms_only_erasure_ledger_reports_unchecked_history() {
+    let dir = Fixture::new();
+    let backup = dir.0.join("bk-kms-only");
+    {
+        let db = dir.open();
+        db.query("CREATE ENCRYPTION KEY 'pii'").unwrap();
+        db.ingest_spans(vec![user_span("alice", TraceId::new_random())])
+            .unwrap();
+        db.backup_to(&backup).unwrap();
+        db.query("SHRED ENCRYPTION KEY 'pii'").unwrap();
+        db.delete_user_data("alice").unwrap();
+    }
+    let kms_only = dir.0.join("kms-only-ledger");
+    fs::create_dir_all(kms_only.join("kms")).unwrap();
+    fs::copy(
+        dir.0.join("db/kms/shredded_keys.tae2"),
+        kms_only.join("kms/shredded_keys.tae2"),
+    )
+    .unwrap();
+
+    let restored_dir = dir.0.join("restored-kms-only");
+    let report = TrajectDb::restore_from_backup_with_erasure_ledger(
+        &backup,
+        &kms_only,
+        fixture_master_config(&restored_dir),
+    )
+    .unwrap();
+    assert!(!report.erasure_history_checked);
+    assert_eq!(report.erasures_reapplied, 1);
+    assert_eq!(
+        (report.user_erasures_reapplied, report.trace_purges_reapplied),
+        (0, 0)
+    );
+    let restored = open_with_fixture_master(&restored_dir);
+    assert!(restored.list_named_encryption_keys().unwrap().is_empty());
+    assert_retired(restored.query("CREATE ENCRYPTION KEY 'pii'"));
+    assert_eq!(user_span_count(&restored, "alice"), 1);
+}
+
+/// A ledger directory from another database under the same master key is refused before the
+/// target is written, so its erasures are not applied to an unrelated copy: one whose WAL
+/// reaches past the backup with different records, and one whose WAL ends before the backup's
+/// last WAL record.
+#[test]
+fn restore_with_erasure_ledger_from_another_database_is_refused() {
+    let dir = Fixture::new();
+    let longer = Fixture::new();
+    let shorter = Fixture::new();
+    let backup = dir.0.join("bk-other-ledger");
+    {
+        let db = dir.open();
+        for _ in 0..8 {
+            db.ingest_spans(vec![user_span("alice", TraceId::new_random())])
+                .unwrap();
+        }
+        db.backup_to(&backup).unwrap();
+    }
+    {
+        let db = longer.open();
+        db.query("CREATE ENCRYPTION KEY 'spare'").unwrap();
+        db.query("SHRED ENCRYPTION KEY 'spare'").unwrap();
+        for _ in 0..32 {
+            db.ingest_spans(vec![user_span("mallory", TraceId::new_random())])
+                .unwrap();
+        }
+        db.delete_user_data("alice").unwrap();
+    }
+    {
+        let db = shorter.open();
+        db.query("CREATE ENCRYPTION KEY 'spare'").unwrap();
+        db.query("SHRED ENCRYPTION KEY 'spare'").unwrap();
+    }
+    for (case, other) in [("longer WAL", &longer), ("shorter WAL", &shorter)] {
+        let restored_dir = dir.0.join("restored-other-ledger");
+        let result = TrajectDb::restore_from_backup_with_erasure_ledger(
+            &backup,
+            other.0.join("db"),
+            fixture_master_config(&restored_dir),
+        );
+        assert!(
+            matches!(&result, Err(DbError::InvalidArgument(m)) if m.contains("does not match the backup")),
+            "{case}: a ledger from another database must be refused, got {result:?}"
+        );
+        assert!(!restored_dir.exists(), "{case}: a refused restore must not write the target");
+    }
+}
+
+/// A ledger directory whose WAL lacks a record after the backup's LSN (here the segment that
+/// held the first record after the backup was removed, as archive pruning would) is refused
+/// before the target is written, because a `DELETE USER` in the missing range could not be
+/// re-applied.
+#[test]
+fn restore_with_erasure_ledger_refuses_wal_gap_after_backup() {
+    use trajectdb::storage::wal::{list_wal_segments, scan_segment_max_lsn};
+    let dir = Fixture::new();
+    let backup = dir.0.join("bk-gap");
+    let backup_lsn;
+    {
+        let db = dir.open();
+        db.query("CREATE ENCRYPTION KEY 'spare'").unwrap();
+        db.query("SHRED ENCRYPTION KEY 'spare'").unwrap();
+        db.ingest_spans(vec![user_span("alice", TraceId::new_random())])
+            .unwrap();
+        db.backup_to(&backup).unwrap();
+        backup_lsn = db.wal_last_lsn();
+        db.ingest_spans(vec![user_span("bob", TraceId::new_random())])
+            .unwrap();
+        db.flush().unwrap();
+        db.delete_user_data("alice").unwrap();
+        db.flush().unwrap();
+    }
+    let live = dir.0.join("db");
+    let ledger = dir.0.join("ledger-with-gap");
+    let mut copied = Vec::new();
+    for sub in ["kms", "wal", "wal_archive"] {
+        let from = live.join(sub);
+        if !from.exists() {
+            continue;
+        }
+        fs::create_dir_all(ledger.join(sub)).unwrap();
+        for entry in fs::read_dir(&from).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                fs::copy(entry.path(), ledger.join(sub).join(entry.file_name())).unwrap();
+            }
+        }
+        if sub != "kms" {
+            copied.extend(
+                list_wal_segments(&ledger.join(sub))
+                    .unwrap()
+                    .into_iter()
+                    .map(|(_, path)| path),
+            );
         }
     }
+    let holder = copied
+        .iter()
+        .filter(|path| scan_segment_max_lsn(path) > backup_lsn)
+        .min_by_key(|path| scan_segment_max_lsn(path))
+        .expect("a WAL segment holds the first record after the backup")
+        .clone();
+    for path in &copied {
+        if path.file_name() == holder.file_name() {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    let restored_dir = dir.0.join("restored-gap");
+    let result = TrajectDb::restore_from_backup_with_erasure_ledger(
+        &backup,
+        &ledger,
+        fixture_master_config(&restored_dir),
+    );
+    assert!(
+        matches!(&result, Err(DbError::InvalidArgument(m)) if m.contains("has no record at LSN")),
+        "a ledger WAL with a gap after the backup must be refused, got {result:?}"
+    );
+    assert!(!restored_dir.exists());
+}
+
+/// A database that never retired a named key has no `kms/shredded_keys.tae2`. Its WAL still
+/// records the later erasures, so the restore re-applies a `DELETE USER` run after the backup
+/// and reports no named-key shred.
+#[test]
+fn restore_with_erasure_ledger_without_named_keys_reapplies_later_delete_user() {
+    let dir = Fixture::new();
+    let backup = dir.0.join("bk-no-named-keys");
+    {
+        let db = dir.open();
+        db.ingest_spans(vec![
+            user_span("alice", TraceId::new_random()),
+            user_span("bob", TraceId::new_random()),
+        ])
+        .unwrap();
+        db.backup_to(&backup).unwrap();
+        db.delete_user_data("alice").unwrap();
+    }
+    let live = dir.0.join("db");
+    assert!(!live.join("kms/shredded_keys.tae2").exists());
+    let restored_dir = dir.0.join("restored-no-named-keys");
+    let report = TrajectDb::restore_from_backup_with_erasure_ledger(
+        &backup,
+        &live,
+        fixture_master_config(&restored_dir),
+    )
+    .unwrap();
+    assert!(report.erasure_history_checked);
+    assert_eq!(report.user_erasures_reapplied, 1);
+    assert_eq!((report.erasures_reapplied, report.names_reserved), (0, 0));
+    let restored = open_with_fixture_master(&restored_dir);
+    assert_eq!(user_span_count(&restored, "alice"), 0);
+    assert_eq!(user_span_count(&restored, "bob"), 1);
+}
+
+/// A database upgraded to at-rest encryption keeps in `wal_archive/` the plaintext segments it
+/// archived before the upgrade. Here they are among the backup's last WAL LSNs: the restore
+/// compares them with the ledger directory's copies and still re-applies the encrypted
+/// `DELETE USER` run after the backup.
+#[test]
+fn restore_with_erasure_ledger_reads_wal_archived_before_encryption() {
+    use trajectdb::storage::wal::{list_wal_segments, read_wal_segment_entries};
+    let dir = Fixture::new();
+    let live = dir.0.join("db");
+    let backup = dir.0.join("bk-pre-encryption");
+    {
+        let db = TrajectDb::open(DbConfig::new(&live)).unwrap();
+        db.ingest_spans(vec![
+            user_span("alice", TraceId::new_random()),
+            user_span("bob", TraceId::new_random()),
+        ])
+        .unwrap();
+        db.flush().unwrap();
+        db.rotate_encryption_key(1, [0x14; 32]).unwrap();
+        db.backup_to(&backup).unwrap();
+        db.delete_user_data("alice").unwrap();
+    }
+    assert!(
+        list_wal_segments(&backup.join("wal_archive"))
+            .unwrap()
+            .iter()
+            .any(|(_, path)| read_wal_segment_entries(path).is_ok_and(|e| !e.is_empty())),
+        "the backup's wal_archive/ must hold a plaintext segment from before the upgrade"
+    );
+    let restored_dir = dir.0.join("restored-pre-encryption");
+    let report = TrajectDb::restore_from_backup_with_erasure_ledger(
+        &backup,
+        &live,
+        fixture_master_config(&restored_dir),
+    )
+    .unwrap();
+    assert!(report.erasure_history_checked);
+    assert_eq!(report.user_erasures_reapplied, 1);
+    let restored = open_with_fixture_master(&restored_dir);
+    assert_eq!(user_span_count(&restored, "alice"), 0);
+    assert_eq!(user_span_count(&restored, "bob"), 1);
 }
 
 /// Repro B from the ticket: the same name and the same `FROM SECRET` passphrase after SHRED

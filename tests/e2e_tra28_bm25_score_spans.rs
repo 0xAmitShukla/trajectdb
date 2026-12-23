@@ -884,6 +884,116 @@ fn test_tra28_stateless_reader_bm25_uses_full_corpus() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// A JOIN, the left-only `WHERE` prefilter that runs before a join, an ARRAY JOIN and SAMPLE all
+/// change the rows the projection sees. `N`, `df` and `avgdl` must still cover every span the
+/// caller can see, so row x scores as in the plain projection (about 2.346 for 'zzqx'), not over
+/// the joined, expanded or sampled rows.
+#[test]
+fn test_tra28_join_array_join_and_sample_keep_the_span_corpus() {
+    let dir = temp_dir("join_sample");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let mut spans = Vec::with_capacity(100);
+    for i in 0..99u32 {
+        spans.push(make_span(i + 1, &format!("s{i:02}"), "aaaa filler"));
+    }
+    spans.push(make_span(100, "x", "aaaa zzqx alpha bravo charlie delta"));
+    db.ingest_spans(spans).unwrap();
+
+    let avgdl = (99.0 * 2.0 + 6.0) / 100.0;
+    let exp_z = okapi_bm25_single_term(100.0, 1.0, 1.0, 6.0, avgdl, 1.2, 0.75);
+    let exp_a_x = okapi_bm25_single_term(100.0, 100.0, 1.0, 6.0, avgdl, 1.2, 0.75);
+    let exp_a_bg = okapi_bm25_single_term(100.0, 100.0, 1.0, 2.0, avgdl, 1.2, 0.75);
+    let close = |got: f64, want: f64, what: &str| {
+        assert!((got - want).abs() < 1e-9, "{what}: got {got}, full-corpus Okapi {want}");
+    };
+    let query = |sql: &str, phase: &str| {
+        db.query(sql)
+            .unwrap_or_else(|e| panic!("[{phase}] {sql}: {e}"))
+            .rows
+    };
+    let only_x = |sql: &str, phase: &str| -> f64 {
+        let rows = query(sql, phase);
+        assert_eq!(rows.len(), 1, "[{phase}] {sql}: {rows:?}");
+        assert_eq!(rows[0][0].as_str(), Some("x"), "[{phase}] {sql}");
+        rows[0][1]
+            .as_f64()
+            .unwrap_or_else(|| panic!("[{phase}] {sql}: score is not a float: {:?}", rows[0]))
+    };
+    // An inner join to a derived table that keeps only row x.
+    let from_x = "FROM spans s INNER JOIN (SELECT span_id FROM spans WHERE name = 'x') k \
+                  ON s.span_id = k.span_id";
+
+    for phase in ["pre_flush", "post_flush"] {
+        // The join, with the column qualified and unqualified, and a left-only WHERE, which is
+        // applied to the FROM rows before a self-join.
+        let qualified = format!("SELECT s.name, BM25_SCORE(s.output_text, 'zzqx') AS z {from_x}");
+        let unqualified = format!("SELECT s.name, BM25_SCORE(output_text, 'zzqx') AS z {from_x}");
+        let prefiltered = "SELECT s.name, BM25_SCORE(s.output_text, 'zzqx') AS z FROM spans s \
+                           INNER JOIN spans k ON s.span_id = k.span_id WHERE s.name = 'x'";
+        for sql in [qualified.as_str(), unqualified.as_str(), prefiltered] {
+            close(only_x(sql, phase), exp_z, &format!("[{phase}] {sql}"));
+        }
+
+        // A light column (one token per name) under a self-join with a left-only WHERE: the
+        // corpus is all 100 names (`df` 1, `dl` = `avgdl` = 1), not the one row the WHERE keeps
+        // (which would give `ln(4/3)`, about 0.2877).
+        let light = "SELECT s.name, BM25_SCORE(s.name, 'x') AS z FROM spans s \
+                     INNER JOIN spans k ON s.span_id = k.span_id WHERE s.name = 'x'";
+        let exp_light = okapi_bm25_single_term(100.0, 1.0, 1.0, 1.0, 1.0, 1.2, 0.75);
+        close(only_x(light, phase), exp_light, &format!("[{phase}] {light}"));
+
+        // The column-less form under the same join equals its plain projection.
+        let plain_rows = query("SELECT name, BM25_SCORE('zzqx') AS s FROM spans", phase);
+        let plain_x = plain_rows
+            .iter()
+            .find(|r| r[0].as_str() == Some("x"))
+            .expect("row x in the plain projection")[1]
+            .as_f64()
+            .expect("plain 1-arg score");
+        assert!(plain_x > 1.0, "[{phase}] plain 1-arg score on x: {plain_x}");
+        let sql = format!("SELECT s.name, BM25_SCORE('zzqx') AS z {from_x}");
+        close(only_x(&sql, phase), plain_x, &format!("[{phase}] {sql}"));
+
+        // ARRAY JOIN doubles every row; the corpus still holds 100 documents.
+        let sql = "SELECT name, BM25_SCORE(output_text, 'zzqx') AS z FROM spans \
+                   ARRAY JOIN ['a', 'b'] AS dup";
+        let rows = query(sql, phase);
+        assert_eq!(rows.len(), 200, "[{phase}] {sql}");
+        let x_scores: Vec<f64> = rows
+            .iter()
+            .filter(|r| r[0].as_str() == Some("x"))
+            .map(|r| r[1].as_f64().expect("ARRAY JOIN score"))
+            .collect();
+        assert_eq!(x_scores.len(), 2, "[{phase}] {sql}: rows of x");
+        for z in x_scores {
+            close(z, exp_z, &format!("[{phase}] {sql}"));
+        }
+
+        // SAMPLE keeps half of the rows; each kept row scores as over the whole corpus.
+        let sql = "SELECT name, BM25_SCORE(output_text, 'aaaa') AS a, \
+                          BM25_SCORE(output_text, 'zzqx') AS z \
+                   FROM spans SAMPLE 0.5";
+        let rows = query(sql, phase);
+        assert_eq!(rows.len(), 50, "[{phase}] {sql}");
+        for row in &rows {
+            let a = row[1].as_f64().expect("sampled a");
+            let what = format!("[{phase}] {sql} on {:?}", row[0]);
+            if row[0].as_str() == Some("x") {
+                close(a, exp_a_x, &what);
+                close(row[2].as_f64().expect("sampled z"), exp_z, &what);
+            } else {
+                close(a, exp_a_bg, &what);
+                assert_eq!(row[2].as_f64(), Some(0.0), "{what}: 'zzqx' is not in this row");
+            }
+        }
+
+        if phase == "pre_flush" {
+            db.flush().unwrap();
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// The top-k routes return the same operator-query score as the plain projection. Rows that an
 /// operator excludes stay in `N` and `avgdl`; they only drop out of the result.
 #[test]

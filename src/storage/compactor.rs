@@ -26,7 +26,7 @@ use crate::error::{DbError, Result};
 use crate::model::ids::{
     now_unix_nanos, SpanId, TraceId, ATTR_RAW_SPAN_ID, ATTR_RLS_TENANT_SCOPE,
 };
-use crate::model::span::{lww_winner_replaces, Span, SpanLwwKey};
+use crate::model::span::{lww_winner_replaces, Span, SpanLwwKey, SpanLwwMerger};
 use crate::storage::catalog_v3::{CatalogV3, SegmentCatalogInput, DEFAULT_MAX_CACHED_LEAVES};
 use crate::storage::columnar_seg::{ColMask, ColumnarSegment, ColumnarStore};
 use crate::storage::eval_lsm::EvalLsmStore;
@@ -253,13 +253,42 @@ pub struct ObjectStoreManifest {
     /// Optional object-store custom tables manifest key (`{prefix}/custom_tables/...`) protected from GC
     /// while referenced by surviving epochs within the reader grace window.
     pub custom_tables_manifest_key: Option<String>,
+    /// Whether segments under this manifest may require read-time span deduplication (LWW versions,
+    /// tombstones, or unversioned duplicate `(trace_id, span_id)` rewrites).
+    /// - `Some(false)`: every writer publishing to this manifest tracked unversioned rewrites and
+    ///   observed zero duplicates or LWW rows.
+    /// - `Some(true)`: at least one writer observed an LWW row or unversioned duplicate rewrite;
+    ///   stateless readers must enable read-time dedup.
+    /// - `None`: legacy manifest written before this field existed (unknown duplicate state).
+    pub span_dedup_needed: Option<bool>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub struct RaftCheckpoint {
     pub shard_id: u32,
     pub applied_index: u64,
+    /// Wall-clock time (Unix nanoseconds) up to which the writer had applied every entry its Raft
+    /// group had committed, taken when it captured this checkpoint; 0 when unknown. On a
+    /// follower it is the time the follower received, from its current-term leader, a commit
+    /// index it has since applied; on a leader it is the time of an apply pass that ended
+    /// caught up while the leader held a quorum. It never advances without leader or quorum
+    /// contact. The published data therefore holds every write the leader had committed when it
+    /// sent that index (up to the transit time of that message), so a reader reports
+    /// `now - captured_ns` as a bound on its staleness. Stored in the manifest as
+    /// `raft_checkpoint_ns`, which earlier releases ignore. It is advisory: two checkpoints that
+    /// name the same shard and index are equal whatever their times, so compaction and
+    /// garbage collection carry it forward unchanged and a flush without new entries does not
+    /// publish a new manifest just to refresh it.
+    pub captured_ns: u64,
 }
+
+impl PartialEq for RaftCheckpoint {
+    fn eq(&self, other: &Self) -> bool {
+        self.shard_id == other.shard_id && self.applied_index == other.applied_index
+    }
+}
+
+impl Eq for RaftCheckpoint {}
 
 impl RaftCheckpoint {
     pub(crate) fn validate_successor(self, next: Option<Self>) -> Result<()> {
@@ -290,6 +319,27 @@ impl ObjectStoreManifest {
             retired_segments: Vec::new(),
             catalog_v3_root_key: None,
             custom_tables_manifest_key: None,
+            span_dedup_needed: Some(false),
+        }
+    }
+
+    /// Combine this manifest's `span_dedup_needed` state with a newly appended batch whose writer
+    /// reports `writer_dedup_needed`:
+    /// - `Some(true)` if either side needs dedup.
+    /// - `Some(false)` only when `self` is empty or `Some(false)` and `writer_dedup_needed` is
+    ///   `Some(false)`.
+    /// - `None` otherwise (preserving unknown status for legacy non-empty manifests or unchecked
+    ///   writers).
+    pub fn merge_span_dedup_needed(&self, writer_dedup_needed: Option<bool>) -> Option<bool> {
+        if self.span_dedup_needed == Some(true) || writer_dedup_needed == Some(true) {
+            return Some(true);
+        }
+        let base_known_clean = self.span_dedup_needed == Some(false)
+            || (self.segments.is_empty() && self.segment_list_refs.is_empty());
+        if base_known_clean && writer_dedup_needed == Some(false) {
+            Some(false)
+        } else {
+            None
         }
     }
 
@@ -354,6 +404,12 @@ impl ObjectStoreManifest {
         if let Some(cp) = self.raft_checkpoint {
             m.insert("raft_shard_id".into(), JsonValue::Int(i64::from(cp.shard_id)));
             m.insert("raft_applied_index".into(), JsonValue::String(cp.applied_index.to_string()));
+            if cp.captured_ns > 0 {
+                m.insert(
+                    "raft_checkpoint_ns".into(),
+                    JsonValue::String(cp.captured_ns.to_string()),
+                );
+            }
         }
         m.insert("flushed_lsn".into(), JsonValue::Int(self.flushed_lsn as i64));
         m.insert(
@@ -409,6 +465,9 @@ impl ObjectStoreManifest {
                 JsonValue::String(ct_key.clone()),
             );
         }
+        if let Some(dedup) = self.span_dedup_needed {
+            m.insert("span_dedup_needed".into(), JsonValue::Bool(dedup));
+        }
         JsonValue::Object(m).to_canonical_string().into_bytes()
     }
 
@@ -428,6 +487,11 @@ impl ObjectStoreManifest {
                     .ok_or_else(|| DbError::Corruption("invalid manifest Raft shard".into()))?,
                 applied_index: index.as_str().and_then(|n| n.parse().ok())
                     .ok_or_else(|| DbError::Corruption("invalid manifest Raft index".into()))?,
+                // Advisory freshness time; a missing or unreadable value means unknown.
+                captured_ns: v
+                    .get("raft_checkpoint_ns")
+                    .and_then(|t| t.as_str().and_then(|n| n.parse().ok()).or_else(|| t.as_u64()))
+                    .unwrap_or(0),
             }),
             _ => return Err(DbError::Corruption("incomplete manifest Raft checkpoint".into())),
         };
@@ -491,6 +555,7 @@ impl ObjectStoreManifest {
             .and_then(|x| x.as_str())
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let span_dedup_needed = v.get("span_dedup_needed").and_then(|x| x.as_bool());
         Ok(Self {
             epoch,
             parent_epoch,
@@ -507,6 +572,7 @@ impl ObjectStoreManifest {
             retired_segments,
             catalog_v3_root_key,
             custom_tables_manifest_key,
+            span_dedup_needed,
         })
     }
 }
@@ -516,6 +582,8 @@ impl ObjectStoreManifest {
 pub struct ManifestCatalog {
     /// Pending writer checkpoint and whether custom tables still need to be published.
     pub(crate) raft_publish: Option<(RaftCheckpoint, bool)>,
+    /// Writer-reported span deduplication status for the segments appended in the next commit.
+    pub(crate) span_dedup_needed: Option<bool>,
     store: Arc<dyn ObjectStore>,
     prefix: String,
     key_ring: Option<KeyRing>,
@@ -527,6 +595,7 @@ impl ManifestCatalog {
         let clean = prefix.into().trim_matches('/').to_string();
         Self {
             raft_publish: None,
+            span_dedup_needed: None,
             store,
             prefix: if clean.is_empty() {
                 "trajectdb".into()
@@ -1126,6 +1195,7 @@ impl ManifestCatalog {
                 base.catalog_v3_root_key.clone()
             };
 
+            let span_dedup_needed = base.merge_span_dedup_needed(self.span_dedup_needed);
             let next = ObjectStoreManifest {
                 epoch: next_epoch,
                 parent_epoch: base.epoch,
@@ -1142,6 +1212,7 @@ impl ManifestCatalog {
                 retired_segments: base.retired_segments,
                 catalog_v3_root_key,
                 custom_tables_manifest_key: base.custom_tables_manifest_key,
+                span_dedup_needed,
             };
             if self.try_commit(&next)? {
                 if let Some((ref cat, _)) = published_catv3 {
@@ -1323,6 +1394,7 @@ impl ManifestCatalog {
                 retired_segments: next_retired,
                 catalog_v3_root_key,
                 custom_tables_manifest_key: base.custom_tables_manifest_key,
+                span_dedup_needed: base.span_dedup_needed,
             };
             if self.try_commit(&next)? {
                 if let Some((ref cat, _)) = published_catv3 {
@@ -1715,6 +1787,26 @@ impl StatelessCompactor {
         Ok((segments, rows, gc.orphans_deleted))
     }
 
+    /// Switch this prefix's stateless ingest manifest to the queued format, in which
+    /// compaction queues retired segments and orphan GC keeps them for the grace period after
+    /// their retirement. Run it only once every pod that reads or writes the prefix runs a
+    /// release that reads the format. Returns the version of the first manifest in the format
+    /// (or of the latest one if the prefix already uses it), or `None` when the prefix has no
+    /// stateless ingest manifest.
+    pub fn finalize_stateless_manifest(&self, grace_secs: u64) -> Result<Option<u64>> {
+        use crate::storage::stateless_ingest::{
+            load_latest_stateless_manifest, StatelessS3Config, StatelessS3Ingestor,
+        };
+        if load_latest_stateless_manifest(self.store.as_ref(), &self.catalog.prefix, 0)?.is_none() {
+            return Ok(None);
+        }
+        let config = StatelessS3Config::new(&self.catalog.prefix, &self.scratch_dir)
+            .with_gc_grace_secs(grace_secs);
+        StatelessS3Ingestor::new(self.store.clone(), config)
+            .finalize_retired_segment_queue()
+            .map(Some)
+    }
+
     /// Spawn a continuous background compaction + deferred GC + manifest pruning daemon loop!
     pub fn spawn_daemon(
         self: Arc<Self>,
@@ -2102,7 +2194,8 @@ impl StatelessCompactor {
         }
 
         let mut seg_base_rank = vec![0usize; cursors.len()];
-        let global_lww_winners: Option<HashMap<SpanLwwKey, (u64, bool, usize)>> = if has_any_lww {
+        let global_lww_winners: Option<HashMap<SpanLwwKey, (u64, bool, usize, bool)>> =
+            if has_any_lww {
             let mut order: Vec<(u64, usize)> = cursor_seg_ids
                 .iter()
                 .enumerate()
@@ -2123,8 +2216,9 @@ impl StatelessCompactor {
                 "org_id".to_string(),
                 "workspace_id".to_string(),
                 ATTR_RAW_SPAN_ID.to_string(),
+                crate::model::ids::ATTR_PARTIAL_MASK.to_string(),
             ];
-            let mut winners: HashMap<SpanLwwKey, (u64, bool, usize)> =
+            let mut winners: HashMap<SpanLwwKey, (u64, bool, usize, bool)> =
                 HashMap::with_capacity(selected_rows);
 
             for (idx, c) in cursors.iter().enumerate() {
@@ -2149,6 +2243,16 @@ impl StatelessCompactor {
                 let col_org = extra_cols.get("org_id");
                 let col_ws = extra_cols.get("workspace_id");
                 let col_raw_sid = extra_cols.get(ATTR_RAW_SPAN_ID);
+                let col_partial_mask = extra_cols.get(crate::model::ids::ATTR_PARTIAL_MASK);
+                // If `ATTR_PARTIAL_MASK` could live in unindexed overflow attributes (segments
+                // exceeding `DEFAULT_MAX_DYNAMIC_PATHS` or truncated attribute indexes), treat
+                // live rows as potential partial-mask carriers so streaming resolution never drops
+                // older fields on overflowed segments.
+                let partial_mask_may_overflow = col_partial_mask.is_none()
+                    && !matches!(
+                        c.seg.has_any_shredded_attr_key(&[crate::model::ids::ATTR_PARTIAL_MASK]),
+                        Ok(Some(false))
+                    );
 
                 let mut live_ord = 0usize;
                 let row_count = trace_ids.len().min(span_ids.len());
@@ -2166,6 +2270,10 @@ impl StatelessCompactor {
                             JsonValue::String(s) if !s.is_empty() => Some(s),
                             _ => None,
                         });
+                    let has_partial = partial_mask_may_overflow
+                        || col_partial_mask
+                            .and_then(|col| col.get_row(r))
+                            .is_some_and(|v| matches!(v, JsonValue::String(s) if !s.is_empty()));
                     // Projected columns follow the same precedence and parsing as reads.
                     let ver = crate::model::span::lww_version_from_fields(
                         col_ver.and_then(|col| col.get_row(r)).as_ref(),
@@ -2189,10 +2297,10 @@ impl StatelessCompactor {
                         .entry(key)
                         .and_modify(|cur| {
                             if lww_winner_replaces(cur.0, cur.1, cur.2, ver, is_del, rank) {
-                                *cur = (ver, is_del, rank);
+                                *cur = (ver, is_del, rank, has_partial);
                             }
                         })
-                        .or_insert((ver, is_del, rank));
+                        .or_insert((ver, is_del, rank, has_partial));
                 }
             }
             Some(winners)
@@ -2200,6 +2308,83 @@ impl StatelessCompactor {
             None
         };
         drop(seg_lww_probe);
+
+        // Pre-resolve partial-span winners across all selected segments in strictly version-DESC
+        // order using projected `(trace_id, span_id)` + chunked `read_spans_at_rows` so memory
+        // stays strictly bounded by the partial-update keys rather than full segment size.
+        let mut resolved_streaming_partials: HashMap<SpanLwwKey, Span> = HashMap::new();
+        if let Some(ref winners) = global_lww_winners {
+            let partial_keys: HashSet<SpanLwwKey> = winners
+                .iter()
+                .filter(|&(_, &(_, del, _, has_p))| !del && has_p)
+                .map(|(k, _)| k.clone())
+                .collect();
+            if !partial_keys.is_empty() {
+                let partial_id_pairs: HashSet<(TraceId, SpanId)> = partial_keys
+                    .iter()
+                    .map(|k| (k.trace_id, k.span_id))
+                    .collect();
+                let mut mergers: HashMap<SpanLwwKey, SpanLwwMerger> =
+                    HashMap::with_capacity(partial_keys.len());
+                for (idx, c) in cursors.iter().enumerate() {
+                    let any_bloom = partial_id_pairs.iter().any(|(tid, sid)| {
+                        c.seg.zonemap.may_match_trace(tid) && c.seg.zonemap.may_match_span(sid)
+                    });
+                    if !any_bloom {
+                        continue;
+                    }
+                    let cols = c
+                        .seg
+                        .read_projected_columns(ColMask(ColMask::TRACE_ID | ColMask::SPAN_ID))?;
+                    let (Some(tids), Some(sids)) =
+                        (cols.trace_ids.as_deref(), cols.span_ids.as_deref())
+                    else {
+                        continue;
+                    };
+                    let row_count = tids.len().min(sids.len());
+                    let mut live_ord = 0usize;
+                    let mut matched: Vec<(u32, usize)> = Vec::new();
+                    for row_idx in 0..row_count {
+                        if c.seg.is_row_deleted(row_idx) {
+                            continue;
+                        }
+                        let cur_ord = live_ord;
+                        live_ord += 1;
+                        if partial_id_pairs.contains(&(tids[row_idx], sids[row_idx])) {
+                            matched.push((row_idx as u32, cur_ord));
+                        }
+                    }
+                    for chunk in matched.chunks(1024) {
+                        let rids: Vec<u32> = chunk.iter().map(|&(r, _)| r).collect();
+                        let spans = c.seg.read_spans_at_rows(&rids)?;
+                        for (&(_, cur_ord), sp) in chunk.iter().zip(spans) {
+                            let key = sp.lww_key();
+                            if !partial_keys.contains(&key) {
+                                continue;
+                            }
+                            let rank = seg_base_rank[idx] + cur_ord;
+                            let ver = sp.lww_version();
+                            let del = sp.is_lww_deleted();
+                            match mergers.get_mut(&key) {
+                                Some(m) => {
+                                    m.push(ver, del, rank as u128, sp);
+                                }
+                                None => {
+                                    mergers
+                                        .insert(key, SpanLwwMerger::new(ver, del, rank as u128, sp));
+                                }
+                            }
+                        }
+                    }
+                }
+                for (k, m) in mergers {
+                    let (_, del, _, merged_sp) = m.finalize();
+                    if !del {
+                        resolved_streaming_partials.insert(k, merged_sp);
+                    }
+                }
+            }
+        }
 
         // Determine whether OTHER uncompacted segments / time buckets exist outside `selected`:
         // whenever ANY segment remains outside `selected` (another time bucket, a large segment
@@ -2396,7 +2581,7 @@ impl StatelessCompactor {
                 // or pinned segments regardless of event-time age!
                 if let Some(ref winners) = global_lww_winners {
                     let rank = seg_base_rank[idx] + row_ord;
-                    let Some(&(win_ver, win_del, win_rank)) = winners.get(&k) else {
+                    let Some(&(win_ver, win_del, win_rank, _)) = winners.get(&k) else {
                         continue;
                     };
                     if ver != win_ver || rank != win_rank {
@@ -2408,6 +2593,8 @@ impl StatelessCompactor {
                         } else {
                             continue;
                         }
+                    } else if let Some(merged_sp) = resolved_streaming_partials.remove(&k) {
+                        merged_sp
                     } else {
                         sp
                     };
@@ -2679,6 +2866,7 @@ impl StatelessCompactor {
             retired_segments: next_retired,
             catalog_v3_root_key: Some(catv3_root_key.clone()),
             custom_tables_manifest_key: base.custom_tables_manifest_key,
+            span_dedup_needed: base.span_dedup_needed,
         };
 
         // Atomic S3 Conditional CAS commit with commit_nonce ambiguity resolution!
@@ -2766,6 +2954,7 @@ impl StatelessCompactor {
             retired_segments: keep_retired,
             catalog_v3_root_key: base.catalog_v3_root_key,
             custom_tables_manifest_key: base.custom_tables_manifest_key,
+            span_dedup_needed: base.span_dedup_needed,
         };
         if !self.catalog.try_commit(&next)? {
             return Ok(Vec::new());
@@ -2916,9 +3105,18 @@ pub struct AutoCompactionPassResult {
 
 /// Off-lock tenant-partitioned compaction artifact built without holding any `ColumnarStore` write lock.
 ///
+struct ReplacedSegmentMeta {
+    segment_id: u64,
+    path: PathBuf,
+    row_count: u32,
+    deleted_rows: u64,
+    non_lww_tdv_revision: u64,
+}
+
 /// Call [`PlannedTenantRepack::commit_to_columnar_store`] under a brief write lock to validate no
-/// concurrent soft-deletes/compactions raced on the input segments, publish new segments to `MANIFEST`,
-/// and retire replaced segments safely via refcounted `SegmentDropGuard` (zero reader stalls!).
+/// concurrent non-LWW soft-deletes/compactions raced on the input segments (while carrying forward
+/// concurrent LWW supersession `.tdv` deltas), publish new segments to `MANIFEST`, and retire
+/// replaced segments safely via refcounted `SegmentDropGuard` (zero reader stalls!).
 pub struct PlannedTenantRepack {
     /// Input `(segment_id, deleted_row_count_snapshot)` verified before atomic commit.
     pub replaced_segments: Vec<(u64, u64)>,
@@ -2927,22 +3125,28 @@ pub struct PlannedTenantRepack {
     pub max_lsn: u64,
     pub rows_repacked: usize,
     pub tenant_pure_segments_created: usize,
+    pub(crate) superseded_refs: Vec<crate::model::ids::Hash256>,
+    replaced_meta: Vec<ReplacedSegmentMeta>,
+    row_sources: Vec<Vec<(u64, u32)>>,
 }
 
 impl PlannedTenantRepack {
-    /// Remove all newly built `.tseg` and `.tidx` files from disk (e.g. if optimistic validation failed).
+    /// Remove all newly built `.tseg`, `.tidx`, and `.tdv` files from disk (e.g. if optimistic validation failed).
     pub fn cleanup_files(self) {
         for seg in self.new_segments {
             let p = seg.path.clone();
             drop(seg);
             let _ = fs::remove_file(&p);
             let _ = fs::remove_file(crate::storage::fst_index::tidx_path_for_segment(&p));
+            let _ = fs::remove_file(crate::storage::deletion_vec::tdv_path_for_segment(&p));
+            let _ = fs::remove_file(crate::storage::deletion_vec::staged_tdv_path_for_segment(&p));
         }
     }
 
-    /// Optimistically validate that all `replaced_segments` are still live with unchanged `.tdv`
-    /// deletion counts, commit every new segment to `store`, and retire replaced segments safely
-    /// via `remove_segment_by_id` (deferred unlink on last reader `Arc` drop).
+    /// Optimistically validate that all `replaced_segments` are still live with unchanged non-LWW
+    /// `.tdv` state (carrying forward concurrent LWW `.tdv` deltas onto staged outputs), commit
+    /// every new segment to `store`, and retire replaced segments safely via `swap_segments`
+    /// (deferred unlink on last reader `Arc` drop).
     ///
     /// Returns `Ok(true)` if swapped cleanly, or `Ok(false)` if a concurrent modification raced
     /// (cleaning up all temporary built segment files automatically).
@@ -2951,8 +3155,9 @@ impl PlannedTenantRepack {
     }
 
     /// Optimistically validate that all `replaced_segments` are still live, unpinned by any
-    /// active CoW branch (`!is_pinned(old_id)`), and have unchanged `.tdv` deletion counts before
-    /// atomically committing new segments and retiring replaced segments.
+    /// active CoW branch (`!is_pinned(old_id)`), and unchanged except for monotonic LWW `.tdv`
+    /// deltas before carrying forward any LWW `.tdv` deltas, committing new segments, and
+    /// retiring replaced segments.
     pub fn commit_to_columnar_store_with_pin_check<F>(
         self,
         store: &mut ColumnarStore,
@@ -2961,21 +3166,60 @@ impl PlannedTenantRepack {
     where
         F: Fn(u64) -> bool,
     {
-        for &(old_id, expected_del) in &self.replaced_segments {
-            if is_pinned(old_id) {
-                self.cleanup_files();
-                return Ok(false);
+        let delta_per_out: Option<Vec<Vec<u32>>> = {
+            let mut lww_mutated: HashMap<u64, &ColumnarSegment> = HashMap::new();
+            let mut valid = true;
+            for meta in &self.replaced_meta {
+                if is_pinned(meta.segment_id) {
+                    valid = false;
+                    break;
+                }
+                let Some(cur) = store
+                    .segments
+                    .iter()
+                    .find(|s| s.zonemap.segment_id == meta.segment_id)
+                else {
+                    valid = false;
+                    break;
+                };
+                if cur.is_remote()
+                    || cur.path != meta.path
+                    || cur.zonemap.row_count != meta.row_count
+                    || cur.non_lww_tdv_revision() != meta.non_lww_tdv_revision
+                    || cur.deleted_row_count() < meta.deleted_rows
+                {
+                    valid = false;
+                    break;
+                }
+                if cur.deleted_row_count() > meta.deleted_rows {
+                    lww_mutated.insert(meta.segment_id, cur.as_ref());
+                }
             }
-            let still_valid = store.segments.iter().any(|s| {
-                !s.is_remote()
-                    && s.zonemap.segment_id == old_id
-                    && s.deleted_row_count() == expected_del
-            });
-            if !still_valid {
-                self.cleanup_files();
-                return Ok(false);
+            if !valid {
+                None
+            } else if lww_mutated.is_empty() {
+                Some(Vec::new())
+            } else {
+                let mut deltas = Vec::with_capacity(self.row_sources.len());
+                for sources in &self.row_sources {
+                    let mut rows = Vec::new();
+                    for (out_row, &(src_seg_id, src_row)) in sources.iter().enumerate() {
+                        if let Some(cur_seg) = lww_mutated.get(&src_seg_id)
+                            && cur_seg.is_row_deleted(src_row as usize)
+                        {
+                            rows.push(out_row as u32);
+                        }
+                    }
+                    deltas.push(rows);
+                }
+                Some(deltas)
             }
-        }
+        };
+
+        let Some(delta_per_out) = delta_per_out else {
+            self.cleanup_files();
+            return Ok(false);
+        };
 
         let Self {
             replaced_segments,
@@ -2984,12 +3228,67 @@ impl PlannedTenantRepack {
             ..
         } = self;
 
+        let kept_new_segments = if delta_per_out.is_empty() {
+            new_segments
+        } else {
+            let mut kept = Vec::with_capacity(new_segments.len());
+            let mut to_cleanup = Vec::new();
+            let mut apply_err: Option<DbError> = None;
+            for (mut seg, delta_rows) in new_segments.into_iter().zip(delta_per_out) {
+                if apply_err.is_some() {
+                    to_cleanup.push(seg);
+                    continue;
+                }
+                if delta_rows.is_empty() {
+                    kept.push(seg);
+                } else if delta_rows.len() as u64 >= seg.zonemap.row_count as u64 {
+                    to_cleanup.push(seg);
+                } else {
+                    match seg.stage_lww_superseded_rows(&delta_rows) {
+                        Ok(_) => kept.push(seg),
+                        Err(e) => {
+                            to_cleanup.push(seg);
+                            apply_err = Some(e);
+                        }
+                    }
+                }
+            }
+            if let Some(e) = apply_err {
+                for seg in kept.into_iter().chain(to_cleanup) {
+                    let p = seg.path.clone();
+                    drop(seg);
+                    let _ = fs::remove_file(&p);
+                    let _ = fs::remove_file(crate::storage::fst_index::tidx_path_for_segment(&p));
+                    let _ = fs::remove_file(crate::storage::deletion_vec::tdv_path_for_segment(&p));
+                    let _ = fs::remove_file(
+                        crate::storage::deletion_vec::staged_tdv_path_for_segment(&p),
+                    );
+                }
+                return Err(e);
+            }
+            for seg in to_cleanup {
+                let p = seg.path.clone();
+                drop(seg);
+                let _ = fs::remove_file(&p);
+                let _ = fs::remove_file(crate::storage::fst_index::tidx_path_for_segment(&p));
+                let _ = fs::remove_file(crate::storage::deletion_vec::tdv_path_for_segment(&p));
+                let _ = fs::remove_file(
+                    crate::storage::deletion_vec::staged_tdv_path_for_segment(&p),
+                );
+            }
+            kept
+        };
+
         let remove_ids: Vec<u64> = replaced_segments.iter().map(|(id, _)| *id).collect();
-        let new_paths: Vec<PathBuf> = new_segments.iter().map(|s| s.path.clone()).collect();
-        if let Err(e) = store.swap_segments(new_segments, &remove_ids, max_lsn) {
+        let new_paths: Vec<PathBuf> = kept_new_segments.iter().map(|s| s.path.clone()).collect();
+        if let Err(e) = store.swap_segments(kept_new_segments, &remove_ids, max_lsn) {
             for p in new_paths {
                 let _ = fs::remove_file(&p);
                 let _ = fs::remove_file(crate::storage::fst_index::tidx_path_for_segment(&p));
+                let _ = fs::remove_file(crate::storage::deletion_vec::tdv_path_for_segment(&p));
+                let _ = fs::remove_file(
+                    crate::storage::deletion_vec::staged_tdv_path_for_segment(&p),
+                );
             }
             return Err(e);
         }
@@ -3099,6 +3398,13 @@ where
     const MAX_SPANS_PER_COMPACTED_SEG: usize = 131_072;
     const MAX_SPANS_PER_COMPACTION_BATCH: usize = 262_144;
     const MAX_DISK_BYTES_PER_COMPACTED_SEG: u64 = 96 * 1024 * 1024;
+    let tidx_batch_budget =
+        (crate::storage::fst_index::max_tidx_file_bytes() / 4).saturating_mul(3).max(1);
+    let seg_tidx_bytes = |s: &ColumnarSegment| -> u64 {
+        std::fs::metadata(crate::storage::fst_index::tidx_path_for_segment(&s.path))
+            .map(|m| m.len())
+            .unwrap_or(0)
+    };
 
     let snapshot = columnar.snapshot_segments();
     let total_segments_before = snapshot.len();
@@ -3110,6 +3416,7 @@ where
             && !is_pinned(s.zonemap.segment_id)
             && (s.zonemap.row_count as usize) < MAX_SPANS_PER_COMPACTED_SEG
             && s.file_size_bytes < MAX_DISK_BYTES_PER_COMPACTED_SEG
+            && seg_tidx_bytes(s) < tidx_batch_budget
             && let Some(bucket) = crate::storage::columnar_seg::segment_watermark_bucket(
                 s.zonemap.min_lsn,
                 s.zonemap.max_lsn,
@@ -3128,20 +3435,25 @@ where
         let mut curr_batch: Vec<usize> = Vec::new();
         let mut curr_rows = 0usize;
         let mut curr_bytes = 0u64;
+        let mut curr_tidx_bytes = 0u64;
         for idx in small_hot_indices {
             let rc = snapshot[idx].zonemap.row_count as usize;
             let sz = snapshot[idx].file_size_bytes;
+            let tidx_sz = seg_tidx_bytes(&snapshot[idx]);
             if !curr_batch.is_empty()
                 && (curr_rows + rc > MAX_SPANS_PER_COMPACTION_BATCH
-                    || curr_bytes.saturating_add(sz) > MAX_DISK_BYTES_PER_COMPACTED_SEG)
+                    || curr_bytes.saturating_add(sz) > MAX_DISK_BYTES_PER_COMPACTED_SEG
+                    || curr_tidx_bytes.saturating_add(tidx_sz) > tidx_batch_budget)
             {
                 batches.push(std::mem::take(&mut curr_batch));
                 curr_rows = 0;
                 curr_bytes = 0;
+                curr_tidx_bytes = 0;
             }
             curr_batch.push(idx);
             curr_rows += rc;
             curr_bytes = curr_bytes.saturating_add(sz);
+            curr_tidx_bytes = curr_tidx_bytes.saturating_add(tidx_sz);
         }
         if !curr_batch.is_empty() {
             batches.push(curr_batch);
@@ -3154,6 +3466,7 @@ where
 
     let out_dir = columnar.dir().to_path_buf();
     let key_ring = columnar.key_ring_clone();
+    let compression_profile = columnar.compression_profile();
     let mut new_segs: Vec<ColumnarSegment> = Vec::new();
     let mut created_paths: Vec<PathBuf> = Vec::new();
     let mut remove_ids: Vec<u64> = Vec::new();
@@ -3167,7 +3480,7 @@ where
             let retain_tombstones =
                 ordered_batch.len() < total_segments_before || has_pending_cold;
 
-            let mut merged: HashMap<SpanLwwKey, (u64, bool, usize, Span)> = HashMap::new();
+            let mut merged: HashMap<SpanLwwKey, SpanLwwMerger> = HashMap::new();
             let mut min_lsn = u64::MAX;
             let mut max_lsn = 0u64;
             let mut next_rank = 0usize;
@@ -3184,13 +3497,10 @@ where
                     next_rank += 1;
                     match merged.entry(key) {
                         std::collections::hash_map::Entry::Vacant(v) => {
-                            v.insert((ver, del, rank, sp));
+                            v.insert(SpanLwwMerger::new(ver, del, rank as u128, sp));
                         }
                         std::collections::hash_map::Entry::Occupied(mut o) => {
-                            let (cur_ver, cur_del, cur_rank, _) = o.get();
-                            if lww_winner_replaces(*cur_ver, *cur_del, *cur_rank, ver, del, rank) {
-                                o.insert((ver, del, rank, sp));
-                            }
+                            o.get_mut().push(ver, del, rank as u128, sp);
                         }
                     }
                 }
@@ -3202,7 +3512,8 @@ where
             }
             let mut spans: Vec<Span> = merged
                 .into_values()
-                .filter_map(|(_, del, _, sp)| {
+                .filter_map(|merger| {
+                    let (_, del, _, sp) = merger.finalize();
                     if del {
                         if retain_tombstones {
                             Some(sp.compact_tombstone_copy())
@@ -3236,19 +3547,20 @@ where
                     .then_with(|| a.span_id.cmp(&b.span_id))
             });
             for chunk in spans.chunks(MAX_SPANS_PER_COMPACTED_SEG) {
-                let (seg_id, allow_mmap) = columnar.reserve_offlock_flush_slot();
-                let new_seg = ColumnarSegment::write_with_options_handle(
+                let segs = ColumnarSegment::write_bounded_segments(
                     &out_dir,
-                    seg_id,
                     min_lsn,
                     max_lsn,
                     chunk,
                     key_ring.clone(),
                     merkle_handle,
-                    allow_mmap,
+                    compression_profile,
+                    || Ok(Some(columnar.reserve_offlock_flush_slot())),
                 )?;
-                created_paths.push(new_seg.path.clone());
-                new_segs.push(new_seg);
+                for new_seg in segs {
+                    created_paths.push(new_seg.path.clone());
+                    new_segs.push(new_seg);
+                }
             }
         }
         Ok(())
@@ -3295,22 +3607,23 @@ pub fn compact_local_tenant_partitioned_unpinned<F>(
 where
     F: Fn(u64) -> bool,
 {
-    compact_local_tenant_partitioned_unpinned_with_barriers(
+    Ok(compact_local_tenant_partitioned_unpinned_with_reclaim_and_barriers(
         columnar,
         merkle_handle,
         target_rows,
         is_pinned,
         &[],
-    )
+    )?
+    .0)
 }
 
-pub(crate) fn compact_local_tenant_partitioned_unpinned_with_barriers<F>(
+pub(crate) fn compact_local_tenant_partitioned_unpinned_with_reclaim_and_barriers<F>(
     columnar: &mut ColumnarStore,
     merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
     target_rows: usize,
     is_pinned: F,
     watermark_barriers: &[u64],
-) -> Result<usize>
+) -> Result<(usize, Vec<crate::model::ids::Hash256>)>
 where
     F: Fn(u64) -> bool,
 {
@@ -3334,6 +3647,7 @@ where
     }
     drop(snapshot);
     let mut total_repacked = 0usize;
+    let mut all_superseded = Vec::new();
     let force_keep_tombstones = by_bucket.len() > 1 || watermark_barriers.iter().any(|&w| w > 0);
     let total_arg = if force_keep_tombstones {
         usize::MAX
@@ -3351,25 +3665,29 @@ where
             .with_max_segments_per_cycle(unpinned.len().max(1));
         let out_dir = columnar.dir().to_path_buf();
         let key_ring = columnar.key_ring_clone();
-        let Some(plan) = build_tenant_repack_offlock(
+        let compression_profile = columnar.compression_profile();
+        let Some(mut plan) = build_tenant_repack_offlock_with_profile(
             &unpinned,
             total_arg,
             &out_dir,
             &cfg,
             key_ring,
             merkle_handle,
+            compression_profile,
             || Ok(columnar.reserve_offlock_flush_slot()),
         )?
         else {
             continue;
         };
         let in_cnt = plan.replaced_segments.len();
+        let superseded_refs = std::mem::take(&mut plan.superseded_refs);
         drop(unpinned);
         if plan.commit_to_columnar_store_with_pin_check(columnar, &is_pinned)? {
             total_repacked = total_repacked.saturating_add(in_cnt);
+            all_superseded.extend(superseded_refs);
         }
     }
-    Ok(total_repacked)
+    Ok((total_repacked, all_superseded))
 }
 
 fn fill_tenant_attr_column(
@@ -3538,6 +3856,32 @@ pub fn build_tenant_repack_offlock<F>(
     config: &AutoTenantCompactorConfig,
     key_ring: Option<KeyRing>,
     merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
+    reserve_slot: F,
+) -> Result<Option<PlannedTenantRepack>>
+where
+    F: FnMut() -> Result<(u64, bool)>,
+{
+    build_tenant_repack_offlock_with_profile(
+        selected,
+        total_store_segments,
+        output_dir,
+        config,
+        key_ring,
+        merkle_handle,
+        crate::codec::compress::CompressionProfile::Balanced,
+        reserve_slot,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_tenant_repack_offlock_with_profile<F>(
+    selected: &[Arc<ColumnarSegment>],
+    total_store_segments: usize,
+    output_dir: &Path,
+    config: &AutoTenantCompactorConfig,
+    key_ring: Option<KeyRing>,
+    merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
+    compression_profile: crate::codec::compress::CompressionProfile,
     mut reserve_slot: F,
 ) -> Result<Option<PlannedTenantRepack>>
 where
@@ -3626,12 +3970,24 @@ where
         .iter()
         .map(|s| (s.zonemap.segment_id, s.deleted_row_count()))
         .collect();
+    let replaced_meta: Vec<ReplacedSegmentMeta> = selected
+        .iter()
+        .map(|s| ReplacedSegmentMeta {
+            segment_id: s.zonemap.segment_id,
+            path: s.path.clone(),
+            row_count: s.zonemap.row_count,
+            deleted_rows: s.deleted_row_count(),
+            non_lww_tdv_revision: s.non_lww_tdv_revision(),
+        })
+        .collect();
 
     let mut new_segments: Vec<ColumnarSegment> = Vec::new();
+    let mut row_sources: Vec<Vec<(u64, u32)>> = Vec::new();
     let mut created_paths: Vec<PathBuf> = Vec::new();
     let mut rows_repacked = 0usize;
     let mut tenant_pure_segments_created = 0usize;
 
+    let mut superseded_refs: Vec<crate::model::ids::Hash256> = Vec::new();
     let build_res: Result<()> = (|| {
         // P1-4: Global cross-group LWW reconciliation across ALL selected segments BEFORE
         // partitioning into tenant groups, so a tombstone in group `""` (or a migrated tenant)
@@ -3643,7 +3999,7 @@ where
             .collect();
         ordered_selected.sort_by_key(|&(sid, _)| sid);
 
-        let mut global_lww: HashMap<SpanLwwKey, (u64, bool, usize)> = HashMap::new();
+        let mut global_lww: HashMap<SpanLwwKey, (u64, bool, usize, bool)> = HashMap::new();
         let mut global_rank = 0usize;
         for &(_, seg_idx) in &ordered_selected {
             let seg = &selected[seg_idx];
@@ -3658,18 +4014,69 @@ where
                     let k = sp.lww_key();
                     let v = sp.lww_version();
                     let del = sp.is_lww_deleted();
+                    let is_partial = !del && sp.has_incomplete_partial_mask();
                     match global_lww.get_mut(&k) {
-                        Some((ev, edel, erank)) => {
+                        Some((ev, edel, erank, epartial)) => {
                             if lww_winner_replaces(*ev, *edel, *erank, v, del, global_rank) {
                                 *ev = v;
                                 *edel = del;
                                 *erank = global_rank;
+                                *epartial = is_partial;
                             }
                         }
                         None => {
-                            global_lww.insert(k, (v, del, global_rank));
+                            global_lww.insert(k, (v, del, global_rank, is_partial));
                         }
                     }
+                }
+            }
+        }
+
+        // Resolve keys whose global winner is a partial span across ALL selected segments BEFORE
+        // per-group LWW suppression so older versions (in earlier segments or tenant groups) are
+        // folded in strictly version-DESC order instead of being dropped!
+        let partial_winner_keys: HashSet<SpanLwwKey> = global_lww
+            .iter()
+            .filter(|&(_, &(_, del, _, is_p))| !del && is_p)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut resolved_repack_partials: HashMap<SpanLwwKey, Span> = HashMap::new();
+        if !partial_winner_keys.is_empty() {
+            let mut partial_mergers: HashMap<SpanLwwKey, SpanLwwMerger> =
+                HashMap::with_capacity(partial_winner_keys.len());
+            let mut p_rank = 0usize;
+            for &(_, seg_idx) in &ordered_selected {
+                let seg = &selected[seg_idx];
+                let live_rows = seg.zonemap.row_count;
+                let all_rids: Vec<u32> = (0..live_rows)
+                    .filter(|&r| !seg.is_row_deleted(r as usize))
+                    .collect();
+                for chunk_rids in all_rids.chunks(8_192) {
+                    let spans = seg.read_spans_at_rows(chunk_rids)?;
+                    for sp in spans {
+                        p_rank += 1;
+                        let k = sp.lww_key();
+                        if !partial_winner_keys.contains(&k) {
+                            continue;
+                        }
+                        let v = sp.lww_version();
+                        let del = sp.is_lww_deleted();
+                        match partial_mergers.get_mut(&k) {
+                            Some(m) => {
+                                m.push_tracking_refs(v, del, p_rank as u128, sp, &mut superseded_refs);
+                            }
+                            None => {
+                                partial_mergers.insert(k, SpanLwwMerger::new(v, del, p_rank as u128, sp));
+                            }
+                        }
+                    }
+                }
+            }
+            for (k, m) in partial_mergers {
+                let (_, del, _, merged_sp) =
+                    m.finalize_with_superseded_refs(&mut superseded_refs);
+                if !del {
+                    resolved_repack_partials.insert(k, merged_sp);
                 }
             }
         }
@@ -3700,62 +4107,95 @@ where
                 .collect();
             ordered_seg_rids.sort_by_key(|&(sid, _, _)| sid);
 
-            let mut merged: HashMap<SpanLwwKey, (u64, bool, usize, Span)> = HashMap::new();
+            struct RepackMergedRow {
+                merger: SpanLwwMerger,
+                source: (u64, u32),
+            }
+            let mut merged: HashMap<SpanLwwKey, RepackMergedRow> = HashMap::new();
             let mut rank = 0usize;
-            for &(_, seg_idx, ref rids) in &ordered_seg_rids {
+            for &(src_seg_id, seg_idx, ref rids) in &ordered_seg_rids {
                 let seg = &selected[seg_idx];
                 for chunk_rids in rids.chunks(8_192) {
-                    let spans = seg.read_spans_at_rows(chunk_rids)?;
-                    for sp in spans {
+                    let live_chunk: Vec<usize> = chunk_rids.iter().map(|&r| r as usize).collect();
+                    seg.visit_live_span_rows(&live_chunk, |row_idx, sp| {
                         rank += 1;
                         let k = sp.lww_key();
                         let v = sp.lww_version();
                         let del = sp.is_lww_deleted();
                         // Suppress any span shadowed by a newer version or tombstone in another tenant group!
-                        if let Some(&(gv, gdel, _)) = global_lww.get(&k)
+                        if let Some(&(gv, gdel, _, _)) = global_lww.get(&k)
                             && (gv > v || (gv == v && gdel && !del))
                         {
-                            continue;
+                            if !partial_winner_keys.contains(&k) {
+                                superseded_refs.extend(
+                                    crate::storage::merkle_dag::span_merkle_refs(&sp),
+                                );
+                            }
+                            return;
+                        }
+                        let src = (src_seg_id, row_idx as u32);
+                        if partial_winner_keys.contains(&k) {
+                            if let Some(resolved_sp) = resolved_repack_partials.remove(&k) {
+                                merged.insert(
+                                    k,
+                                    RepackMergedRow {
+                                        merger: SpanLwwMerger::new(v, del, rank as u128, resolved_sp),
+                                        source: src,
+                                    },
+                                );
+                            }
+                            return;
                         }
                         match merged.get_mut(&k) {
-                            Some((ev, edel, erank, esp)) => {
-                                if lww_winner_replaces(*ev, *edel, *erank, v, del, rank) {
-                                    *ev = v;
-                                    *edel = del;
-                                    *erank = rank;
-                                    *esp = sp;
+                            Some(cur) => {
+                                if cur.merger.push_tracking_refs(
+                                    v,
+                                    del,
+                                    rank as u128,
+                                    sp,
+                                    &mut superseded_refs,
+                                ) {
+                                    cur.source = src;
                                 }
                             }
                             None => {
-                                merged.insert(k, (v, del, rank, sp));
+                                merged.insert(
+                                    k,
+                                    RepackMergedRow {
+                                        merger: SpanLwwMerger::new(v, del, rank as u128, sp),
+                                        source: src,
+                                    },
+                                );
                             }
                         }
-                    }
+                    })?;
                 }
             }
 
-            let mut spans: Vec<Span> = merged
+            let mut entries: Vec<(Span, (u64, u32))> = merged
                 .into_values()
-                .filter_map(|(_, del, _, sp)| {
+                .filter_map(|row| {
+                    let (_, del, _, sp) =
+                        row.merger.finalize_with_superseded_refs(&mut superseded_refs);
                     if del {
                         if retain_tombstones {
-                            Some(sp.compact_tombstone_copy())
+                            Some((sp.compact_tombstone_copy(), row.source))
                         } else {
                             None
                         }
                     } else {
-                        Some(sp)
+                        Some((sp, row.source))
                     }
                 })
                 .collect();
-            if spans.is_empty() {
+            if entries.is_empty() {
                 continue;
             }
 
             // Sort by 4-level tenant hierarchy keeping every trace 100% contiguous.
             let mut trace_t: HashMap<TraceId, (String, String, String, String)> =
-                HashMap::with_capacity(spans.len() / 4 + 1);
-            for s in &spans {
+                HashMap::with_capacity(entries.len() / 4 + 1);
+            for (s, _) in &entries {
                 let tt = compact_span_tenant_tuple(s);
                 trace_t
                     .entry(s.trace_id)
@@ -3782,7 +4222,7 @@ where
                         )
                     });
             }
-            spans.sort_by(|a, b| {
+            entries.sort_by(|(a, _), (b, _)| {
                 let ta = trace_t.get(&a.trace_id);
                 let tb = trace_t.get(&b.trace_id);
                 ta.cmp(&tb)
@@ -3794,22 +4234,24 @@ where
 
             // Split cleanly at `trace_id` boundaries around `target_rows`.
             let max_hard = target_rows.saturating_mul(2);
-            while !spans.is_empty() {
-                let mut end = target_rows.min(spans.len());
-                if end < spans.len() {
-                    let boundary_tid = spans[end - 1].trace_id;
+            while !entries.is_empty() {
+                let mut end = target_rows.min(entries.len());
+                if end < entries.len() {
+                    let boundary_tid = entries[end - 1].0.trace_id;
                     let mut ext = end;
-                    while ext < spans.len()
+                    while ext < entries.len()
                         && ext < max_hard
-                        && spans[ext].trace_id == boundary_tid
+                        && entries[ext].0.trace_id == boundary_tid
                     {
                         ext += 1;
                     }
-                    if ext == spans.len() || spans[ext].trace_id != boundary_tid {
+                    if ext == entries.len() || entries[ext].0.trace_id != boundary_tid {
                         end = ext;
                     } else {
                         let mut back = end;
-                        while back > target_rows / 2 && spans[back - 1].trace_id == boundary_tid {
+                        while back > target_rows / 2
+                            && entries[back - 1].0.trace_id == boundary_tid
+                        {
                             back -= 1;
                         }
                         if back > target_rows / 2 {
@@ -3817,9 +4259,14 @@ where
                         }
                     }
                 }
-                let chunk_spans: Vec<Span> = spans.drain(..end).collect();
+                let mut chunk_spans = Vec::with_capacity(end);
+                let mut chunk_sources = Vec::with_capacity(end);
+                for (sp, src) in entries.drain(..end) {
+                    chunk_spans.push(sp);
+                    chunk_sources.push(src);
+                }
                 let (seg_id, allow_mmap) = reserve_slot()?;
-                let new_seg = ColumnarSegment::write_with_options_handle(
+                let (new_seg, order) = ColumnarSegment::write_with_options_handle_returning_order(
                     output_dir,
                     seg_id,
                     min_lsn,
@@ -3828,13 +4275,17 @@ where
                     key_ring.clone(),
                     merkle_handle,
                     allow_mmap,
+                    compression_profile,
                 )?;
+                let aligned_sources: Vec<(u64, u32)> =
+                    order.into_iter().map(|i| chunk_sources[i]).collect();
                 rows_repacked = rows_repacked.saturating_add(chunk_spans.len());
                 if *is_dedicated_pure && !is_mixed_tenant_segment(&new_seg) {
                     tenant_pure_segments_created += 1;
                 }
                 created_paths.push(new_seg.path.clone());
                 new_segments.push(new_seg);
+                row_sources.push(aligned_sources);
             }
         }
         Ok(())
@@ -3857,6 +4308,9 @@ where
         max_lsn,
         rows_repacked,
         tenant_pure_segments_created,
+        superseded_refs,
+        replaced_meta,
+        row_sources,
     }))
 }
 
@@ -3887,13 +4341,15 @@ pub fn run_auto_compaction_pass_on_stores(
     if !selected.is_empty() {
         let dir = columnar.dir().to_path_buf();
         let kr = columnar.key_ring_clone();
-        if let Some(plan) = build_tenant_repack_offlock(
+        let compression_profile = columnar.compression_profile();
+        if let Some(plan) = build_tenant_repack_offlock_with_profile(
             &selected,
             total_segs,
             &dir,
             config,
             kr,
             None,
+            compression_profile,
             || Ok(columnar.reserve_offlock_flush_slot()),
         )? {
             let in_cnt = plan.replaced_segments.len();
@@ -4657,6 +5113,108 @@ mod tests {
             "retired .tseg must unlink automatically once last reader Arc drops"
         );
 
+        let _ = fs::remove_dir_all(&segs_dir);
+    }
+
+    #[test]
+    fn auto_tenant_repack_carries_forward_concurrent_lww_tdv_deltas() {
+        let segs_dir = std::env::temp_dir().join(format!(
+            "auto-repack-lww-delta-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let mut store = ColumnarStore::open(&segs_dir).unwrap();
+        for round in 0u64..2 {
+            let mut batch = Vec::new();
+            for i in 0u64..20 {
+                let proj = if i.is_multiple_of(2) {
+                    "proj-alpha"
+                } else {
+                    "proj-beta"
+                };
+                let start_ns = 1_000 + round * 100 + i;
+                let mut sp = Span {
+                    trace_id: TraceId(((round * 100 + i + 1) as u128).to_be_bytes()),
+                    span_id: SpanId((round * 100 + i + 1).to_be_bytes()),
+                    start_ns,
+                    end_ns: start_ns + 10,
+                    name: format!("r{round}-s{i}"),
+                    ..Span::default()
+                };
+                sp.attributes
+                    .insert("project_id".into(), JsonValue::String(proj.into()));
+                sp.attributes.insert("_version".into(), JsonValue::Int(1));
+                batch.push(sp);
+            }
+            store
+                .flush_spans(&batch, round * 50 + 1, round * 50 + 20)
+                .unwrap();
+        }
+
+        let cfg = AutoTenantCompactorConfig::default()
+            .with_min_mixed_segments(2)
+            .with_tenant_split_threshold_rows(15);
+        let snap = store.snapshot_segments();
+        let selected = select_mixed_segments_for_cycle(&snap, &cfg);
+        assert_eq!(selected.len(), 2);
+        let seg0_id = selected[0].zonemap.segment_id;
+        let seg1_id = selected[1].zonemap.segment_id;
+        let deleted_sids: HashSet<SpanId> = [
+            selected[0].read_span_at(0).unwrap().unwrap().span_id,
+            selected[0].read_span_at(5).unwrap().unwrap().span_id,
+            selected[1].read_span_at(3).unwrap().unwrap().span_id,
+        ]
+        .into_iter()
+        .collect();
+
+        let plan = build_tenant_repack_offlock(
+            &selected,
+            snap.len(),
+            &segs_dir,
+            &cfg,
+            None,
+            None,
+            || Ok(store.reserve_offlock_flush_slot()),
+        )
+        .unwrap()
+        .expect("expected repack plan");
+
+        // Concurrent LWW supersession `.tdv` updates mutate both input segments before commit.
+        store
+            .soft_delete_lww_superseded_rows_in_segment(seg0_id, &[0, 5])
+            .unwrap();
+        store
+            .soft_delete_lww_superseded_rows_in_segment(seg1_id, &[3])
+            .unwrap();
+        drop(selected);
+        drop(snap);
+
+        let committed = plan.commit_to_columnar_store(&mut store).unwrap();
+        assert!(
+            committed,
+            "auto-tenant repack must commit by carrying forward concurrent LWW .tdv deltas"
+        );
+        assert_eq!(store.total_rows(), 37);
+
+        let verify_store = |cs: &ColumnarStore| {
+            let mut live_ids = HashSet::new();
+            for seg in &cs.segments {
+                for sp in seg.read_all_spans().unwrap() {
+                    assert!(
+                        !deleted_sids.contains(&sp.span_id),
+                        "superseded span {:?} resurrected after repack",
+                        sp.span_id
+                    );
+                    live_ids.insert(sp.span_id);
+                }
+            }
+            assert_eq!(live_ids.len(), 37);
+        };
+        verify_store(&store);
+        drop(store);
+
+        let reopened = ColumnarStore::open(&segs_dir).unwrap();
+        verify_store(&reopened);
+        drop(reopened);
         let _ = fs::remove_dir_all(&segs_dir);
     }
 }

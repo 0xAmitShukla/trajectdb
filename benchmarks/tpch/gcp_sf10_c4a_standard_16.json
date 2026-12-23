@@ -1,5 +1,5 @@
 {
-  "benchmark": "Official TPC-H SF10 (22 Queries, 60M lineitem / 86.6M total rows)",
+  "benchmark": "Derived from TPC-H SF10 (22 Queries, 60M lineitem / 86.6M total rows)",
   "dataset": {
     "generator": "DuckDB official tpch extension dbgen(sf=10)",
     "total_rows": 86586082,

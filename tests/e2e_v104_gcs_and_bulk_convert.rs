@@ -1112,11 +1112,73 @@ fn test_bulk_convert_elephant_skew_4_shards_cutoff_companion_and_gcs_publish() {
 
     let report = bulk_convert(&cfg).expect("bulk_convert must succeed");
 
+    // The breakdown reads each segment's header and footer from the files the writers produced.
+    // Walk every shard before any is reopened and compare its segment files with that shard's
+    // breakdown. A `.ctseg` frame is its 64-byte header, its column directory and its 8-byte
+    // footer; a `.tseg` frame is its 8-byte header, its footer directory and its 20-byte
+    // trailer. So, per shard, the bytes moved out of `table_segments` must total at least 72 per
+    // `.ctseg` file, and the bytes moved out of `column_segments` at least 28 per `.tseg` file.
+    // This fails if the frames of all of a shard's files of one kind are misread as 0; a
+    // single misread file can hide behind the directory bytes of the others. `segment_frames`
+    // alone cannot show either, because it holds the frames of both kinds of segment.
+    {
+        let (mut all_ctseg_files, mut all_tseg_files) = (0u64, 0u64);
+        assert_eq!(report.shards.len(), cfg.num_shards);
+        for sw in &report.shards {
+            let shard_dir = out_dir.join(format!("shard_{}", sw.shard_id));
+            let bd = &sw.storage_breakdown;
+            let (ctseg_files, ctseg_bytes) = count_and_size_files_with_ext(&shard_dir, "ctseg");
+            assert!(
+                bd.table_segments + 72 * ctseg_files <= ctseg_bytes,
+                "shard {}: .ctseg headers and footers must count in segment_frames: \
+                 {ctseg_files} files of {ctseg_bytes} bytes, breakdown {bd:?}",
+                sw.shard_id
+            );
+            let (tseg_files, tseg_bytes) = count_and_size_files_with_ext(&shard_dir, "tseg");
+            assert!(
+                bd.column_segments + 28 * tseg_files <= tseg_bytes,
+                "shard {}: .tseg headers and trailers must count in segment_frames: \
+                 {tseg_files} files of {tseg_bytes} bytes, breakdown {bd:?}",
+                sw.shard_id
+            );
+            all_ctseg_files += ctseg_files;
+            all_tseg_files += tseg_files;
+        }
+        assert!(all_ctseg_files > 0, "expected .ctseg files in the converted shards");
+        assert!(all_tseg_files > 0, "expected .tseg files in the converted shards");
+    }
+
     // 1. Validate structured report counts, skew top-10, compression, and cutoff exclusion
     assert_eq!(report.spans_converted, expected_spans_kept);
     assert_eq!(report.spans_dropped_after_cutoff, expected_spans_dropped);
     assert!(report.raw_bytes > 0);
     assert!(report.compressed_bytes > 0);
+    // The per-component storage breakdown accounts for every byte, per shard and in total.
+    assert_eq!(report.storage_breakdown.total(), report.compressed_bytes);
+    for sw in &report.shards {
+        assert_eq!(
+            sw.storage_breakdown.total(),
+            sw.compressed_bytes,
+            "shard {} breakdown must sum to its compressed_bytes",
+            sw.shard_id
+        );
+    }
+    {
+        let rj = report.to_json();
+        let bd = rj.get("storage_breakdown").expect("report JSON storage_breakdown");
+        assert_eq!(
+            bd.get("total_bytes").and_then(|v| v.as_u64()),
+            Some(report.compressed_bytes)
+        );
+        let per_shard = rj
+            .get("shard_storage_breakdown")
+            .and_then(|v| v.as_array())
+            .expect("report JSON shard_storage_breakdown");
+        assert_eq!(per_shard.len(), report.shards.len());
+        // The cutoff manifest keeps its previous shape.
+        let manifest = report.cutoff_manifest_json();
+        assert!(manifest.get("storage_breakdown").is_none());
+    }
     assert!(report.ratio > 1.0, "expected compression ratio > 1.0, got {}", report.ratio);
     assert!(report.spans_per_sec > 0.0);
     assert_eq!(report.cutoff_ts.as_deref(), Some(cutoff_iso));
@@ -1293,6 +1355,15 @@ fn test_bulk_convert_elephant_skew_4_shards_cutoff_companion_and_gcs_publish() {
         "SEARCH_TEXT hit count mismatch (got {sum_needle_hits}, expected {expected_needle_spans})"
     );
     assert!(total_ctseg_files > 0, "expected V2 Zstd .ctseg files on disk");
+    // `segment_frames` holds the frames of every `.tseg` and `.ctseg` file, so this is only a
+    // lower bound. The walk right after `bulk_convert` returns checks each kind of segment file
+    // against its own component.
+    assert!(
+        report.storage_breakdown.segment_frames >= 72,
+        "expected segment header and footer bytes in segment_frames, got {:?}",
+        report.storage_breakdown
+    );
+    assert!(report.storage_breakdown.table_segments > 0);
 
     // Elephant customer (400 spans across 100 traces) MUST spread across ALL 4 shards!
     assert_eq!(elephant_per_shard.iter().sum::<i64>(), 400);
@@ -1373,6 +1444,27 @@ fn count_files_with_ext(dir: &Path, ext: &str) -> usize {
         }
     }
     count
+}
+
+/// Number and total byte size of the regular files with extension `ext` under `dir`, searched
+/// recursively, the way the bulk-convert storage breakdown walks a shard directory.
+fn count_and_size_files_with_ext(dir: &Path, ext: &str) -> (u64, u64) {
+    let (mut count, mut bytes) = (0u64, 0u64);
+    let rd = fs::read_dir(dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()));
+    for entry in rd {
+        let p = entry.expect("read_dir entry").path();
+        if p.is_dir() {
+            let (n, b) = count_and_size_files_with_ext(&p, ext);
+            count += n;
+            bytes += b;
+        } else if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some(ext) {
+            count += 1;
+            bytes += fs::metadata(&p)
+                .unwrap_or_else(|e| panic!("stat {}: {e}", p.display()))
+                .len();
+        }
+    }
+    (count, bytes)
 }
 
 // ── Test 3: `trajectdb bulk-convert` CLI Binary End-to-End ───────────────────────────────────────

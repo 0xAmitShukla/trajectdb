@@ -725,3 +725,45 @@ fn tra182_replicated_apply_keeps_earlier_empty_match_count() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The two documented regex differences from ClickHouse, pinned for direct statements and for
+/// replicated apply: `.` does not match `\n` (ClickHouse's does), and `\s` uses Unicode
+/// whitespace, so it matches `\v` and U+00A0 (RE2's `\s` is `[\t\n\f\r ]`). A negated class
+/// matches `\n` in both engines. `\d` and `\w` stay ASCII-only, as in RE2. The documented
+/// replacement class `[\t\n\x0C\r ]` compiles and matches U+000C but not `\v`. The query cache is
+/// off so the replicated-apply leg evaluates the statement instead of reusing the direct result.
+#[test]
+fn regex_dot_excludes_newline_and_space_class_is_unicode_whitespace() {
+    let dir = make_temp_dir("documented_differences");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    let sql = "SELECT extract('a\nb', 'a(.)b') AS dot_nl, \
+               extract('a\nb', 'a([^x])b') AS class_nl, \
+               extract('a\u{0B}b', 'a(\\s)b') AS space_vt, \
+               extract('a\u{A0}b', 'a(\\s)b') AS space_nbsp, \
+               extract('a\u{A0}b', 'a(\\S)b') AS not_space_nbsp, \
+               extract('a\tb', 'a(\\s)b') AS space_tab, \
+               extract('x\u{0663}y', 'x(\\d)y') AS arabic_digit, \
+               extract('x\u{E9}y', 'x(\\w)y') AS e_acute, \
+               extract('a\u{0C}b', 'a([\\t\\n\\x0C\\r ])b') AS re2_class_ff, \
+               extract('a\u{0B}b', 'a([\\t\\n\\x0C\\r ])b') AS re2_class_vt";
+    let expected = vec![vec![
+        JsonValue::String(String::new()),
+        JsonValue::String("\n".into()),
+        JsonValue::String("\u{0B}".into()),
+        JsonValue::String("\u{A0}".into()),
+        JsonValue::String(String::new()),
+        JsonValue::String("\t".into()),
+        JsonValue::String(String::new()),
+        JsonValue::String(String::new()),
+        JsonValue::String("\u{0C}".into()),
+        JsonValue::String(String::new()),
+    ]];
+    let direct = db.query(sql).unwrap();
+    assert_eq!(direct.rows, expected, "direct statement");
+    let applied = db.query_as_role_replicated_apply(sql, None).unwrap();
+    assert_eq!(applied.rows, expected, "replicated apply");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

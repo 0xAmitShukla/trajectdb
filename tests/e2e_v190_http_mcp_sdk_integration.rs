@@ -874,14 +874,14 @@ fn test_v190_http_03_cow_branching_slash_names_merge_and_tenant_isolation() {
     assert_eq!(b1.get("name").and_then(|v| v.as_str()), Some("exp/grpo-v4"));
     assert_eq!(
         b1.get("tenant_id").and_then(|v| v.as_str()),
-        Some("tenant_alpha")
+        Some("tenant_id=tenant_alpha")
     );
 
     // Write overlay span into exp/grpo-v4, fork child exp/grpo-v5, create 3-way conflict
     let shared_sp = make_span(TraceId::new_random(), "tenant_alpha", "v1_shared", 0, now + 1000, 10);
     db_ref
         .branches
-        .write_span_to_branch("exp/grpo-v4", "tenant_alpha", shared_sp.clone())
+        .write_span_to_branch("exp/grpo-v4", "tenant_id=tenant_alpha", shared_sp.clone())
         .unwrap();
 
     let (st, _, b2) = http_json(
@@ -897,13 +897,13 @@ fn test_v190_http_03_cow_branching_slash_names_merge_and_tenant_isolation() {
     sp_a.name = "v4_edit".into();
     db_ref
         .branches
-        .write_span_to_branch("exp/grpo-v4", "tenant_alpha", sp_a)
+        .write_span_to_branch("exp/grpo-v4", "tenant_id=tenant_alpha", sp_a)
         .unwrap();
     let mut sp_b = shared_sp;
     sp_b.name = "v5_edit".into();
     db_ref
         .branches
-        .write_span_to_branch("exp/grpo-v5", "tenant_alpha", sp_b)
+        .write_span_to_branch("exp/grpo-v5", "tenant_id=tenant_alpha", sp_b)
         .unwrap();
 
     // GET /api/v1/branches tenant isolation
@@ -1266,6 +1266,30 @@ fn test_v190_http_04_continuous_alerts_live_sse_ssrf_and_rbac() {
     );
     assert_eq!(st, 200, "POST /alerts/drop failed: {d2:?}");
     assert_eq!(d2.get("dropped").and_then(|v| v.as_bool()), Some(true));
+
+    // `dedup_window_secs` must be a non-negative integer; it is stored and returned with the rule.
+    let (st, _, _) = http_json(
+        &srv.addr,
+        "POST",
+        "/api/v1/alerts",
+        Some("key_alpha_admin"),
+        Some(r#"{"name":"windowed_alpha","metric":"latency_ms","condition":"GT","threshold":500.0,"dedup_window_secs":-1}"#),
+    );
+    assert_eq!(st, 400);
+    let (st, _, w) = http_json(
+        &srv.addr,
+        "POST",
+        "/api/v1/alerts",
+        Some("key_alpha_admin"),
+        Some(r#"{"name":"windowed_alpha","metric":"latency_ms","condition":"GT","threshold":500.0,"dedup_window_secs":300}"#),
+    );
+    assert_eq!(st, 201, "create windowed alert failed: {w:?}");
+    assert_eq!(
+        w.get("rule")
+            .and_then(|r| r.get("dedup_window_secs"))
+            .and_then(|v| v.as_i64()),
+        Some(300)
+    );
 
     srv.stop();
     let _ = fs::remove_dir_all(&dir);

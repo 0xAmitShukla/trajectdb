@@ -45,11 +45,201 @@ pub struct BundleStats {
 
 /// Exclusive access to a bundle's *destination*, independent of the inode replaced by rename.
 pub struct LockedBundle {
+    /// Canonical target path used for lock identity, file I/O, and symlink-safe atomic saves.
     target: PathBuf,
+    /// Absolute target path as supplied by the caller, used in user-facing messages.
+    display_target: PathBuf,
+    /// True when `display_target` and `target` resolve to the same directory entry (differing
+    /// only by Windows verbatim/8.3 normalization or a symlinked parent directory).
+    same_entry: bool,
     #[cfg(any(unix, windows))]
     _lock: File,
     #[cfg(not(any(unix, windows)))]
     lock_path: PathBuf,
+}
+
+/// Resolve a `.tdb` bundle target path to its canonical destination, following symlinks even
+/// when the final file (or intermediate directories) does not exist yet. Ensures all symlink
+/// and relative aliases share one lock sidecar and atomic saves never replace a symlink.
+pub(crate) fn canonicalize_bundle_target(target: &Path) -> Result<PathBuf> {
+    const MAX_SYMLINK_DEPTH: usize = 40;
+    let mut cur = std::path::absolute(target)?;
+    for _ in 0..MAX_SYMLINK_DEPTH {
+        match fs::canonicalize(&cur) {
+            Ok(canon) => return Ok(canon),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        let mut probe: &Path = cur.as_path();
+        loop {
+            match fs::canonicalize(probe) {
+                Ok(mut canon) => {
+                    for comp in tail.into_iter().rev() {
+                        canon.push(comp);
+                    }
+                    return Ok(canon);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            match fs::symlink_metadata(probe) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let link_target = fs::read_link(probe)?;
+                    let mut next = if link_target.is_absolute() {
+                        link_target
+                    } else {
+                        probe
+                            .parent()
+                            .unwrap_or_else(|| Path::new(""))
+                            .join(link_target)
+                    };
+                    for comp in tail.into_iter().rev() {
+                        next.push(comp);
+                    }
+                    cur = std::path::absolute(&next)?;
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            let Some(name) = probe.file_name() else {
+                return Ok(cur);
+            };
+            tail.push(name.to_os_string());
+            let Some(parent) = probe.parent() else {
+                return Ok(cur);
+            };
+            if parent.as_os_str().is_empty() || parent == probe {
+                return Ok(cur);
+            }
+            probe = parent;
+        }
+    }
+    Err(DbError::InvalidArgument(format!(
+        "too many levels of symbolic links resolving bundle path '{}'",
+        target.display()
+    )))
+}
+
+/// Strip a Windows verbatim prefix (`\\?\C:\...` or `\\?\UNC\server\share\...`) for
+/// user-facing messages when safe. Leaves non-verbatim paths and other platforms unchanged.
+#[cfg(windows)]
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let Some(s) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    let candidate = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        if has_unsafe_win32_component(rest) {
+            return path.to_path_buf();
+        }
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() < 3
+            || !bytes[0].is_ascii_alphabetic()
+            || bytes[1] != b':'
+            || bytes[2] != b'\\'
+            || has_unsafe_win32_component(&rest[3..])
+        {
+            return path.to_path_buf();
+        }
+        rest.to_string()
+    } else {
+        return path.to_path_buf();
+    };
+    if candidate.encode_utf16().count() >= 260 {
+        return path.to_path_buf();
+    }
+    PathBuf::from(candidate)
+}
+
+#[cfg(windows)]
+fn has_unsafe_win32_component(rest: &str) -> bool {
+    for comp in rest.split('\\') {
+        if comp.is_empty() {
+            continue;
+        }
+        if comp == "." || comp == ".." || comp.ends_with('.') || comp.ends_with(' ') {
+            return true;
+        }
+        let stem = comp.split('.').next().unwrap_or(comp);
+        if stem.len() <= 4 {
+            let upper = stem.to_ascii_uppercase();
+            if matches!(
+                upper.as_str(),
+                "CON"
+                    | "PRN"
+                    | "AUX"
+                    | "NUL"
+                    | "COM1"
+                    | "COM2"
+                    | "COM3"
+                    | "COM4"
+                    | "COM5"
+                    | "COM6"
+                    | "COM7"
+                    | "COM8"
+                    | "COM9"
+                    | "LPT1"
+                    | "LPT2"
+                    | "LPT3"
+                    | "LPT4"
+                    | "LPT5"
+                    | "LPT6"
+                    | "LPT7"
+                    | "LPT8"
+                    | "LPT9"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(not(windows))]
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+fn same_directory_and_name(given: &Path, canonical: &Path) -> bool {
+    let (Some(given_parent), Some(canon_parent)) = (given.parent(), canonical.parent()) else {
+        return false;
+    };
+    let (Some(given_name), Some(canon_name)) = (given.file_name(), canonical.file_name()) else {
+        return false;
+    };
+    let names_match = if cfg!(windows) {
+        match (given_name.to_str(), canon_name.to_str()) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => given_name == canon_name,
+        }
+    } else {
+        given_name == canon_name
+    };
+    if !names_match {
+        return false;
+    }
+    fs::canonicalize(given_parent).is_ok_and(|p| p == canon_parent)
+}
+
+fn format_target_label(display_target: &Path, canonical: &Path, same_entry: bool) -> String {
+    if same_entry {
+        return format!("'{}'", display_target.display());
+    }
+    let resolved = strip_verbatim_prefix(canonical);
+    if resolved != display_target {
+        format!(
+            "'{}' (resolved: '{}')",
+            display_target.display(),
+            resolved.display()
+        )
+    } else {
+        format!("'{}'", display_target.display())
+    }
 }
 
 impl LockedBundle {
@@ -57,7 +247,8 @@ impl LockedBundle {
     /// Never unlink the sidecar or explicitly unlock the shared open file description on Unix:
     /// closing the last descriptor (including on process exit) releases the lock.
     pub fn acquire(target: &Path, inherited: Option<File>) -> Result<Self> {
-        let target = std::path::absolute(target)?;
+        let display_target = std::path::absolute(target)?;
+        let target = canonicalize_bundle_target(target)?;
         let name = target
             .file_name()
             .ok_or_else(|| DbError::InvalidArgument("expected a bundle file name".into()))?;
@@ -74,18 +265,26 @@ impl LockedBundle {
         }
         sidecar.push(".lock");
         let lock_path = target.with_file_name(sidecar);
-        let busy = || {
-            DbError::Storage(format!(
-                ".tdb file '{}' is already locked by another active handle (lock: {})",
-                target.display(),
-                lock_path.display()
-            ))
-        };
         if inherited.is_none()
             && let Some(parent) = target.parent()
         {
             fs::create_dir_all(parent)?;
         }
+        let same_entry = same_directory_and_name(&display_target, &target);
+        let target_label = format_target_label(&display_target, &target, same_entry);
+        let lock_display = if same_entry
+            && let (Some(parent), Some(lock_name)) = (display_target.parent(), lock_path.file_name())
+        {
+            parent.join(lock_name)
+        } else {
+            strip_verbatim_prefix(&lock_path)
+        };
+        let busy = || {
+            DbError::Storage(format!(
+                ".tdb file {target_label} is already locked by another active handle (lock: {})",
+                lock_display.display()
+            ))
+        };
         #[cfg(unix)]
         {
             use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -138,8 +337,7 @@ impl LockedBundle {
                 || actual.ino() != expected.ino()
             {
                 return Err(DbError::Storage(format!(
-                    "wrong lock file for .tdb target '{}'",
-                    target.display()
+                    "wrong lock file for .tdb target {target_label}"
                 )));
             }
             // Existing native releases leave PID diagnostics in this sidecar
@@ -151,7 +349,12 @@ impl LockedBundle {
                     e.into()
                 });
             }
-            Ok(Self { target, _lock: file })
+            Ok(Self {
+                target,
+                display_target,
+                same_entry,
+                _lock: file,
+            })
         }
         #[cfg(not(unix))]
         if inherited.is_some() {
@@ -213,8 +416,7 @@ impl LockedBundle {
             // Same check as the Unix branch: the lock must be a regular file, not a symlink.
             if !file.metadata()?.is_file() {
                 return Err(DbError::Storage(format!(
-                    "wrong lock file for .tdb target '{}'",
-                    target.display()
+                    "wrong lock file for .tdb target {target_label}"
                 )));
             }
 
@@ -243,7 +445,12 @@ impl LockedBundle {
                     DbError::from(err)
                 });
             }
-            Ok(Self { target, _lock: file })
+            Ok(Self {
+                target,
+                display_target,
+                same_entry,
+                _lock: file,
+            })
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -254,12 +461,70 @@ impl LockedBundle {
                     e.into()
                 });
             }
-            Ok(Self { target, lock_path })
+            Ok(Self {
+                target,
+                display_target,
+                same_entry,
+                lock_path,
+            })
         }
     }
 
     pub(crate) fn target(&self) -> &Path {
         &self.target
+    }
+
+    fn display_target_label(&self) -> String {
+        format_target_label(&self.display_target, &self.target, self.same_entry)
+    }
+
+    fn display_target_unquoted(&self) -> String {
+        if self.same_entry {
+            return self.display_target.display().to_string();
+        }
+        let resolved = strip_verbatim_prefix(&self.target);
+        if resolved != self.display_target {
+            format!(
+                "{} (resolved: {})",
+                self.display_target.display(),
+                resolved.display()
+            )
+        } else {
+            self.display_target.display().to_string()
+        }
+    }
+
+    pub fn display_entry(&self, path: &Path) -> PathBuf {
+        if self.same_entry
+            && let (Some(canon_parent), Some(entry_parent), Some(given_parent), Some(name)) = (
+                self.target.parent(),
+                path.parent(),
+                self.display_target.parent(),
+                path.file_name(),
+            )
+            && entry_parent == canon_parent
+        {
+            return given_parent.join(name);
+        }
+        strip_verbatim_prefix(path)
+    }
+
+    /// Return `true` only when `path` names a `work.ready-v1.<16hex>` directory
+    /// directly inside this bundle's canonical parent directory.
+    pub fn is_owned_ready_workspace(&self, path: &Path) -> bool {
+        let (Some(canon_parent), Some(path_parent)) = (self.target.parent(), path.parent()) else {
+            return false;
+        };
+        let same_parent = path_parent == canon_parent
+            || fs::canonicalize(path_parent).is_ok_and(|p| p == canon_parent);
+        if !same_parent {
+            return false;
+        }
+        let ready_prefix = self.workspace_prefix("work.ready-v1");
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix(&ready_prefix))
+            .is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
     }
 
     fn workspace_prefix(&self, state: &str) -> String {
@@ -277,7 +542,7 @@ impl LockedBundle {
 
     /// Publish a workspace only after a complete, verified extraction. The rename
     /// is on the same filesystem. No client can write until the parent is synced.
-    pub(crate) fn prepare_workspace(&self) -> Result<PathBuf> {
+    pub fn prepare_workspace(&self) -> Result<PathBuf> {
         self.recover_orphan()?;
         let staging = self.private_workspace();
         let work = self.target.with_file_name(format!(
@@ -303,7 +568,7 @@ impl LockedBundle {
 
     /// First withdraw the directory from recovery. A crash partway through
     /// recursive deletion must never make a partial tree look like a writer.
-    pub(crate) fn retire_workspace(&self, work: &Path) -> Result<()> {
+    pub fn retire_workspace(&self, work: &Path) -> Result<()> {
         let retired = self.private_workspace();
         fs::rename(work, &retired)?;
         sync_bundle_dir(self.target.parent().expect("absolute bundle path"))?;
@@ -311,7 +576,7 @@ impl LockedBundle {
         Ok(())
     }
 
-    /// Recover a native writer that crashed before its final pack, whichever SDK opens next.
+    /// Recover a writer that crashed before its final pack, whichever SDK opens next.
     fn recover_orphan(&self) -> Result<()> {
         let tdb_path = self.target();
         let parent = tdb_path.parent().expect("absolute bundle path");
@@ -343,12 +608,12 @@ impl LockedBundle {
         if orphans.len() > 1 {
             let listed = orphans
                 .iter()
-                .map(|p| p.display().to_string())
+                .map(|p| self.display_entry(p).display().to_string())
                 .collect::<Vec<_>>()
                 .join(", ");
             return Err(DbError::Storage(format!(
-                "multiple orphan .tdb work directories found for '{}': [{}]; resolve manually before reopening",
-                tdb_path.display(),
+                "multiple orphan .tdb work directories found for {}: [{}]; resolve manually before reopening",
+                self.display_target_label(),
                 listed
             )));
         }
@@ -361,8 +626,10 @@ impl LockedBundle {
                 // unpack or unsaved writes. Keep both copies for inspection.
                 if !orphan_dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| owned(n, &ready_prefix)) {
                     return Err(DbError::Storage(format!(
-                        "unverified .tdb workspace '{}': preserve and inspect it separately before reopening '{}'",
-                        orphan_dir.display(), tdb_path.display()
+                        "unverified .tdb workspace '{}': preserve and inspect it separately before reopening {} (see `trajectdb embedded-recover {} --inspect`)",
+                        self.display_entry(&orphan_dir).display(),
+                        self.display_target_label(),
+                        self.display_target.display()
                     )));
                 }
                 let recovered_db = crate::engine::TrajectDb::open_path(&orphan_dir)?;
@@ -370,7 +637,10 @@ impl LockedBundle {
                 recovered_db.custom_tables().flush_all()?;
                 drop(recovered_db);
                 self.pack(&orphan_dir).map_err(|e| {
-                    DbError::Storage(format!("{e}. Recovery data retained at {}", orphan_dir.display()))
+                    DbError::Storage(format!(
+                        "{e}. Recovery data retained at {}",
+                        self.display_entry(&orphan_dir).display()
+                    ))
                 })?;
                 self.retire_workspace(&orphan_dir)?;
             }
@@ -381,7 +651,9 @@ impl LockedBundle {
     pub fn unpack_if_present(&self, work_dir: &Path) -> Result<()> {
         self.recover_orphan()?;
         if self.target.try_exists()? {
-            unpack_tdb_to_dir(&self.target, work_dir)?;
+            // The session owns `work_dir` (it holds the bundle lock), so this internal path
+            // skips the empty-destination check that guards user-facing unpacks.
+            unpack_into(&self.target, work_dir, false)?;
         }
         Ok(())
     }
@@ -528,8 +800,54 @@ fn pack_locked(src_dir: &Path, bundle: &LockedBundle) -> Result<BundleStats> {
 }
 
 /// Verify cryptographic BLAKE3 integrity and unpack a single-file `.tdb` container into `dst_dir`.
+///
+/// `dst_dir` must not exist yet or must be an empty directory. A directory holding any entry
+/// (a live data directory always holds `.trajectdb.lock`) is refused before a byte is written,
+/// so an unpack can never overwrite acknowledged data.
 pub fn unpack_tdb_to_dir(tdb_path: impl AsRef<Path>, dst_dir: impl AsRef<Path>) -> Result<BundleStats> {
-    unpack_into(tdb_path.as_ref(), dst_dir.as_ref(), false)
+    let dst_dir = dst_dir.as_ref();
+    ensure_unpack_destination_empty(dst_dir)?;
+    unpack_into(tdb_path.as_ref(), dst_dir, false)
+}
+
+/// Refuse an unpack destination that exists and is not an empty directory. Reads only.
+fn ensure_unpack_destination_empty(dst_dir: &Path) -> Result<()> {
+    let meta = match fs::symlink_metadata(dst_dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(DbError::InvalidArgument(format!(
+            "refusing to unpack .tdb into symlink directory '{}'",
+            dst_dir.display()
+        )));
+    }
+    if !meta.is_dir() {
+        return Err(DbError::InvalidArgument(format!(
+            "refusing to unpack .tdb into '{}': it exists and is not a directory",
+            dst_dir.display()
+        )));
+    }
+    if dst_dir
+        .join(crate::storage::backup::DATA_DIR_LOCK_FILE)
+        .symlink_metadata()
+        .is_ok()
+    {
+        return Err(DbError::InvalidArgument(format!(
+            "refusing to unpack .tdb into '{}': it is a TrajectDB data directory ({} present, possibly held by a running server); unpack into a new or empty directory",
+            dst_dir.display(),
+            crate::storage::backup::DATA_DIR_LOCK_FILE
+        )));
+    }
+    if let Some(entry) = fs::read_dir(dst_dir)?.next() {
+        let _ = entry?;
+        return Err(DbError::InvalidArgument(format!(
+            "refusing to unpack .tdb into non-empty directory '{}'; unpack into a new or empty directory",
+            dst_dir.display()
+        )));
+    }
+    Ok(())
 }
 
 fn sync_bundle_dir(path: &Path) -> Result<()> {
@@ -799,6 +1117,663 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
     s
 }
 
+// Operator resolution of workspaces that an open refuses (`trajectdb embedded-recover`).
+//
+// An open never adopts a legacy `.<stem>.tdb.work.<pid>.<seq>` directory: it can hold a
+// partial unpack as well as unsaved writes. `adopt_legacy_workspace` packs such a directory
+// only when every file of the bundle is present in it byte-identical or extended (the bundle
+// copy is a prefix of the workspace copy, as when records were appended), no older client that
+// may still write to it is running, and nothing changes in it while it is checked and copied.
+// Nothing is ever deleted: an adopted or set-aside directory is renamed out of the recovery
+// namespace and kept for the operator.
+
+/// How long `trajectdb embedded-recover --adopt` watches a workspace for writes before and
+/// while it is checked and copied.
+pub const ADOPT_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How one bundle file compares with the same path in a workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileMatch {
+    Identical,
+    /// The workspace copy starts with the bundle copy and continues (appended records).
+    Extended,
+    Changed,
+    Missing,
+}
+
+#[derive(Debug, Default)]
+struct WorkspaceComparison {
+    identical: usize,
+    extended: Vec<String>,
+    changed: Vec<String>,
+    missing: Vec<String>,
+    only_in_workspace: usize,
+}
+
+impl WorkspaceComparison {
+    fn summary(&self) -> String {
+        format!(
+            "{} identical, {} extended, {} changed, {} missing, {} only in the workspace",
+            self.identical,
+            self.extended.len(),
+            self.changed.len(),
+            self.missing.len(),
+            self.only_in_workspace
+        )
+    }
+
+    /// The content check of `--adopt`: every bundle file must be present in the workspace,
+    /// byte-identical or extended. Returns the failed check and the files it names.
+    fn refusal(&self) -> Option<(&'static str, String)> {
+        if !self.missing.is_empty() {
+            return Some(("bundle_file_missing", name_list(&self.missing)));
+        }
+        if !self.changed.is_empty() {
+            return Some(("bundle_file_changed", name_list(&self.changed)));
+        }
+        None
+    }
+}
+
+fn name_list(names: &[String]) -> String {
+    const SHOWN: usize = 10;
+    let mut out = names.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", ");
+    if names.len() > SHOWN {
+        out = format!("{out} and {} more", names.len() - SHOWN);
+    }
+    out
+}
+
+fn refused(check: &str, detail: impl std::fmt::Display) -> DbError {
+    DbError::Storage(format!("embedded-recover refused ({check}): {detail}"))
+}
+
+/// Compare a bundle file with the workspace file at the same path, reading both in chunks.
+fn compare_with_bundle_file(bundle_file: &Path, work_file: Option<&Path>) -> Result<FileMatch> {
+    let Some(work_file) = work_file else {
+        return Ok(FileMatch::Missing);
+    };
+    let work_len = fs::symlink_metadata(work_file)?.len();
+    let bundle_len = fs::metadata(bundle_file)?.len();
+    if work_len < bundle_len {
+        return Ok(FileMatch::Changed);
+    }
+    let mut bundle_reader = File::open(bundle_file)?;
+    let mut work_reader = File::open(work_file)?;
+    let mut bundle_buf = vec![0u8; 64 * 1024];
+    let mut work_buf = vec![0u8; 64 * 1024];
+    let mut remaining = bundle_len;
+    while remaining > 0 {
+        let n = usize::try_from(remaining.min(bundle_buf.len() as u64)).unwrap_or(bundle_buf.len());
+        bundle_reader.read_exact(&mut bundle_buf[..n])?;
+        work_reader.read_exact(&mut work_buf[..n])?;
+        if bundle_buf[..n] != work_buf[..n] {
+            return Ok(FileMatch::Changed);
+        }
+        remaining -= n as u64;
+    }
+    Ok(if work_len == bundle_len {
+        FileMatch::Identical
+    } else {
+        FileMatch::Extended
+    })
+}
+
+/// Compare every file of an unpacked bundle with a workspace. Only the files the copy step
+/// would take count as present (`collect_files_sorted` skips symlinks and transient files).
+fn compare_workspace_with_bundle(bundle_dir: &Path, work: &Path) -> Result<WorkspaceComparison> {
+    let mut bundle_files = Vec::new();
+    collect_files_sorted(bundle_dir, bundle_dir, &mut bundle_files)?;
+    let mut work_files = Vec::new();
+    collect_files_sorted(work, work, &mut work_files)?;
+    let work_paths: std::collections::HashMap<&str, &Path> = work_files
+        .iter()
+        .map(|(rel, path)| (rel.as_str(), path.as_path()))
+        .collect();
+    let mut cmp = WorkspaceComparison::default();
+    for (rel, bundle_file) in &bundle_files {
+        match compare_with_bundle_file(bundle_file, work_paths.get(rel.as_str()).copied())? {
+            FileMatch::Identical => cmp.identical += 1,
+            FileMatch::Extended => cmp.extended.push(rel.clone()),
+            FileMatch::Changed => cmp.changed.push(rel.clone()),
+            FileMatch::Missing => cmp.missing.push(rel.clone()),
+        }
+    }
+    let bundle_names: std::collections::HashSet<&str> =
+        bundle_files.iter().map(|(rel, _)| rel.as_str()).collect();
+    cmp.only_in_workspace = work_files
+        .iter()
+        .filter(|(rel, _)| !bundle_names.contains(rel.as_str()))
+        .count();
+    Ok(cmp)
+}
+
+type WorkspaceFingerprint = Vec<(String, u64, Option<std::time::SystemTime>)>;
+
+/// Path, length and modification time of every file the copy step would take.
+fn workspace_fingerprint(dir: &Path) -> Result<WorkspaceFingerprint> {
+    let mut files = Vec::new();
+    collect_files_sorted(dir, dir, &mut files)?;
+    files
+        .into_iter()
+        .map(|(rel, path)| -> Result<(String, u64, Option<std::time::SystemTime>)> {
+            let meta = fs::symlink_metadata(path)?;
+            Ok((rel, meta.len(), meta.modified().ok()))
+        })
+        .collect()
+}
+
+fn copy_workspace(src: &Path, dst: &Path) -> Result<()> {
+    let mut files = Vec::new();
+    collect_files_sorted(src, src, &mut files)?;
+    fs::create_dir_all(dst)?;
+    for (rel, path) in files {
+        let out = dst.join(sanitize_relative_path(&rel)?);
+        if let Some(parent) = out.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(path, out)?;
+    }
+    Ok(())
+}
+
+/// A private staging directory, removed when dropped.
+struct StagingDir(PathBuf);
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcessState {
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
+    Running,
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
+    NotRunning,
+    /// No process check exists on this platform, or the check itself failed.
+    #[cfg_attr(unix, allow(dead_code))]
+    Unknown,
+}
+
+impl ProcessState {
+    fn label(self) -> &'static str {
+        match self {
+            ProcessState::Running => "running",
+            ProcessState::NotRunning => "not running",
+            ProcessState::Unknown => "state unknown",
+        }
+    }
+}
+
+#[cfg(unix)]
+fn process_state(pid: u64) -> ProcessState {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const EPERM: i32 = 1;
+    let Ok(raw) = i32::try_from(pid) else {
+        return ProcessState::NotRunning;
+    };
+    if raw <= 0 || pid == u64::from(std::process::id()) {
+        return ProcessState::NotRunning;
+    }
+    // Signal 0 sends nothing; it only checks that the process exists.
+    if unsafe { kill(raw, 0) } == 0 {
+        return ProcessState::Running;
+    }
+    // EPERM: the process exists but belongs to another user.
+    if std::io::Error::last_os_error().raw_os_error() == Some(EPERM) {
+        ProcessState::Running
+    } else {
+        ProcessState::NotRunning
+    }
+}
+
+#[cfg(windows)]
+fn process_state(pid: u64) -> ProcessState {
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+
+    unsafe extern "system" {
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> *mut std::ffi::c_void;
+        fn GetExitCodeProcess(h_process: *mut std::ffi::c_void, lp_exit_code: *mut u32) -> i32;
+        fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+    }
+
+    let Ok(raw) = u32::try_from(pid) else {
+        return ProcessState::NotRunning;
+    };
+    if raw == 0 || pid == u64::from(std::process::id()) {
+        return ProcessState::NotRunning;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, raw) };
+    if handle.is_null() {
+        return match std::io::Error::last_os_error().raw_os_error() {
+            // No process has this id.
+            Some(ERROR_INVALID_PARAMETER) => ProcessState::NotRunning,
+            // The process exists but belongs to another user or is protected.
+            Some(ERROR_ACCESS_DENIED) => ProcessState::Running,
+            _ => ProcessState::Unknown,
+        };
+    }
+    let mut exit_code = 0u32;
+    let queried = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+    unsafe {
+        CloseHandle(handle);
+    }
+    if queried == 0 {
+        ProcessState::Unknown
+    } else if exit_code == STILL_ACTIVE {
+        // A process that exited with code 259 also reads as running; that only refuses.
+        ProcessState::Running
+    } else {
+        ProcessState::NotRunning
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn process_state(_pid: u64) -> ProcessState {
+    ProcessState::Unknown
+}
+
+/// The writer process id in a legacy workspace name, `<work_prefix><pid>.<seq>`.
+fn legacy_workspace_pid(name: &str, work_prefix: &str) -> Option<u64> {
+    let (pid, seq) = name.strip_prefix(work_prefix)?.split_once('.')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(pid) || !digits(seq) {
+        return None;
+    }
+    pid.parse().ok()
+}
+
+/// The lock sidecar path `LockedBundle::acquire` uses for `target` (an absolute path).
+fn sidecar_path(target: &Path) -> Option<PathBuf> {
+    let name = target.file_name()?;
+    let mut sidecar = std::ffi::OsString::from(".");
+    if target
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("tdb"))
+    {
+        sidecar.push(target.file_stem().unwrap_or(name));
+        sidecar.push(".tdb");
+    } else {
+        sidecar.push(name);
+    }
+    sidecar.push(".lock");
+    Some(target.with_file_name(sidecar))
+}
+
+/// The `pid=<N>` an older native release recorded in the lock sidecar, if any. Read before the
+/// lock is taken: on Windows the lock covers the bytes this reads.
+fn sidecar_pid(target: &Path) -> Result<Option<(PathBuf, u64)>> {
+    let Some(path) = sidecar_path(target) else {
+        return Ok(None);
+    };
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => {}
+        // A missing sidecar records nothing; acquire refuses any other kind of entry.
+        _ => return Ok(None),
+    }
+    let mut buf = Vec::new();
+    File::open(&path)?.take(4096).read_to_end(&mut buf)?;
+    let text = String::from_utf8_lossy(&buf);
+    let pid = text
+        .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .find_map(|token| token.strip_prefix("pid="))
+        .and_then(|value| value.parse::<u64>().ok());
+    Ok(pid.map(|pid| (path, pid)))
+}
+
+/// The entry in `parent` that is the same directory as `real_dir` (a canonical path), if any.
+/// Only entries whose name starts with `work_prefix` in any letter case are resolved.
+fn workspace_sibling(parent: &Path, work_prefix: &str, real_dir: &Path) -> Result<Option<PathBuf>> {
+    let prefix = work_prefix.to_ascii_lowercase();
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        let candidate = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.to_ascii_lowercase().starts_with(&prefix));
+        if candidate
+            && entry.file_type()?.is_dir()
+            && fs::canonicalize(entry.path()).is_ok_and(|p| p.as_path() == real_dir)
+        {
+            return Ok(Some(entry.path()));
+        }
+    }
+    Ok(None)
+}
+
+/// Check that `dir` is a workspace directory and that no older client it names is running.
+/// Returns the directory to use from here on and whether it is in the bundle's recovery
+/// namespace (`.<stem>.tdb.work.*` beside it, as the directory listing of an open sees it).
+/// Real paths are compared, so `..` components, a symlinked parent or another letter case on a
+/// case-insensitive volume name the same directory and get the same checks.
+fn check_workspace(
+    bundle: &LockedBundle,
+    dir: &Path,
+    sidecar: Option<&(PathBuf, u64)>,
+) -> Result<(PathBuf, bool)> {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(refused("workspace_missing", format!("'{}' does not exist", dir.display())));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if !meta.is_dir() {
+        return Err(refused(
+            "not_a_directory",
+            format!("'{}' is not a directory", dir.display()),
+        ));
+    }
+    let real_dir = fs::canonicalize(dir)?;
+    let parent = bundle.target().parent().expect("absolute bundle path");
+    let real_bundle = fs::canonicalize(parent)?
+        .join(bundle.target().file_name().expect("bundle file name"));
+    if real_bundle.starts_with(&real_dir) {
+        return Err(refused(
+            "not_a_workspace",
+            format!("'{}' contains the bundle {}", dir.display(), bundle.display_target_label()),
+        ));
+    }
+    let work_prefix = bundle.workspace_prefix("work");
+    let (dir, in_namespace) = match workspace_sibling(parent, &work_prefix, &real_dir)? {
+        Some(entry) => {
+            let in_namespace = entry
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&work_prefix));
+            (entry, in_namespace)
+        }
+        None => (real_dir, false),
+    };
+    // A legacy name records its writer wherever the directory now is: a moved directory can
+    // still be written through descriptors the older client holds.
+    let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let named_pid = legacy_workspace_pid(name, &work_prefix).or_else(|| {
+        legacy_workspace_pid(&name.to_ascii_lowercase(), &work_prefix.to_ascii_lowercase())
+    });
+    let mut pids: Vec<(String, u64, Option<&Path>)> = Vec::new();
+    if let Some(pid) = named_pid {
+        pids.push((format!("the workspace name '{name}'"), pid, None));
+    }
+    if let Some((path, pid)) = sidecar {
+        pids.push((
+            format!("the lock sidecar '{}'", bundle.display_entry(path).display()),
+            *pid,
+            Some(path.as_path()),
+        ));
+    }
+    for (source, pid, sidecar_path) in pids {
+        // Earlier native releases leave their pid in the sidecar after close, and the system
+        // may have given that id to an unrelated process since.
+        let stale_hint = sidecar_path
+            .map(|path| {
+                format!(
+                    "; if process {pid} is not a TrajectDB client, the record is stale: with no client open, remove the pid= line from '{}' and retry",
+                    bundle.display_entry(path).display()
+                )
+            })
+            .unwrap_or_default();
+        match process_state(pid) {
+            ProcessState::NotRunning => {}
+            ProcessState::Running => {
+                return Err(refused(
+                    "older_client_running",
+                    format!(
+                        "process {pid} named by {source} is running; stop every older TrajectDB client that may write to '{}', then retry{stale_hint}",
+                        bundle.display_entry(&dir).display()
+                    ),
+                ));
+            }
+            ProcessState::Unknown => {
+                return Err(refused(
+                    "older_client_state_unknown",
+                    format!("cannot check whether process {pid} named by {source} is running{stale_hint}"),
+                ));
+            }
+        }
+    }
+    Ok((dir, in_namespace))
+}
+
+/// Refuse to adopt while another `.<stem>.tdb.work.*` directory sits beside the bundle: the next
+/// open would replay a current-build workspace and pack it over the adopted bundle, or refuse
+/// because several remain. `dir` is the directory `check_workspace` returned.
+fn refuse_other_workspaces(bundle: &LockedBundle, dir: &Path) -> Result<()> {
+    let work_prefix = bundle.workspace_prefix("work");
+    let mut others = Vec::new();
+    for entry in fs::read_dir(bundle.target().parent().expect("absolute bundle path"))? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir()
+            && entry.file_name().to_str().is_some_and(|n| n.starts_with(&work_prefix))
+            && entry.path().as_path() != dir
+        {
+            others.push(bundle.display_entry(&entry.path()).display().to_string());
+        }
+    }
+    if others.is_empty() {
+        return Ok(());
+    }
+    others.sort();
+    Err(refused(
+        "other_workspaces_present",
+        format!(
+            "{} also beside {}; set each one aside with `--discard` (it is renamed, not deleted), then retry adopting '{}'",
+            name_list(&others),
+            bundle.display_target_label(),
+            bundle.display_entry(dir).display()
+        ),
+    ))
+}
+
+/// Report the bundle, its lock sidecar and every `.<stem>.tdb.work.*` workspace beside it, with
+/// how each workspace compares with the bundle. Changes neither the bundle nor any workspace; it
+/// only takes the bundle lock (creating the sidecar if it is missing) and unpacks the bundle
+/// into a private staging directory that it removes.
+pub fn inspect_workspaces(target: &Path) -> Result<String> {
+    let canon_target = canonicalize_bundle_target(target)?;
+    // Read the sidecar first (the lock covers it on Windows), but report a live holder before
+    // any read error.
+    let sidecar = sidecar_pid(&canon_target);
+    let bundle = LockedBundle::acquire(target, None)?;
+    let sidecar = sidecar?;
+    let mut lines = Vec::new();
+    let bundle_copy = StagingDir(bundle.private_workspace());
+    fs::create_dir(&bundle_copy.0)?;
+    if bundle.target().try_exists()? {
+        let stats = unpack_into(bundle.target(), &bundle_copy.0, false)?;
+        lines.push(format!(
+            "bundle: {} ({} files, blake3 {})",
+            bundle.display_target_unquoted(),
+            stats.file_count,
+            stats.blake3_hex
+        ));
+    } else {
+        lines.push(format!("bundle: {} (absent)", bundle.display_target_unquoted()));
+    }
+    match &sidecar {
+        Some((path, pid)) => lines.push(format!(
+            "lock sidecar: {} records process {pid} ({})",
+            bundle.display_entry(path).display(),
+            process_state(*pid).label()
+        )),
+        None => lines.push("lock sidecar: records no process".to_string()),
+    }
+    let work_prefix = bundle.workspace_prefix("work");
+    let mut workspaces = Vec::new();
+    for entry in fs::read_dir(bundle.target().parent().expect("absolute bundle path"))? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir()
+            && entry.file_name().to_str().is_some_and(|n| n.starts_with(&work_prefix))
+        {
+            workspaces.push(entry.path());
+        }
+    }
+    workspaces.sort();
+    if workspaces.is_empty() {
+        lines.push("workspaces: none".to_string());
+    }
+    for dir in workspaces {
+        lines.push(format!("workspace: {}", bundle.display_entry(&dir).display()));
+        let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if let Some(pid) = legacy_workspace_pid(name, &work_prefix) {
+            lines.push(format!("  writer process {pid} ({})", process_state(pid).label()));
+        }
+        let cmp = compare_workspace_with_bundle(&bundle_copy.0, &dir)?;
+        lines.push(format!("  compared with the bundle: {}", cmp.summary()));
+        match cmp.refusal() {
+            Some((check, detail)) => {
+                lines.push(format!("  --adopt would refuse ({check}): {detail}"));
+            }
+            None => lines.push(
+                "  content check for --adopt: passed (the process and write checks run when adopting)"
+                    .to_string(),
+            ),
+        }
+    }
+    Ok(lines.join("\n"))
+}
+
+/// Pack a workspace that an open refuses into the bundle, after verifying it:
+/// - no older client named by the workspace name or the lock sidecar is running;
+/// - no other `.<stem>.tdb.work.*` directory sits beside the bundle;
+/// - every bundle file is present in the workspace, byte-identical or extended;
+/// - nothing in the workspace changes for `settle` and while it is checked and copied;
+/// - a copy of the workspace opens, replays its WAL and flushes.
+///
+/// The workspace itself is never modified. A workspace in the recovery namespace is renamed to
+/// `.<stem>.tdb.recovered-legacy.<id>` after the bundle is replaced; one elsewhere is left in
+/// place. On any refusal the bundle and the workspace are unchanged and the error names the check.
+pub fn adopt_legacy_workspace(
+    target: &Path,
+    dir: &Path,
+    settle: std::time::Duration,
+) -> Result<String> {
+    let canon_target = canonicalize_bundle_target(target)?;
+    let dir = std::path::absolute(dir)?;
+    // Read the sidecar first (the lock covers it on Windows), but report a live holder before
+    // any read error.
+    let sidecar = sidecar_pid(&canon_target);
+    let bundle = LockedBundle::acquire(target, None)?;
+    let sidecar = sidecar?;
+    let (dir, in_namespace) = check_workspace(&bundle, &dir, sidecar.as_ref())?;
+    refuse_other_workspaces(&bundle, &dir)?;
+    let before = workspace_fingerprint(&dir)?;
+    std::thread::sleep(settle);
+
+    let bundle_copy = StagingDir(bundle.private_workspace());
+    fs::create_dir(&bundle_copy.0)?;
+    if bundle.target().try_exists()? {
+        unpack_into(bundle.target(), &bundle_copy.0, false)?;
+    }
+    let cmp = compare_workspace_with_bundle(&bundle_copy.0, &dir)?;
+    if let Some((check, detail)) = cmp.refusal() {
+        return Err(refused(
+            check,
+            format!(
+                "{detail} ({}); '{}' and {} are unchanged",
+                cmp.summary(),
+                bundle.display_entry(&dir).display(),
+                bundle.display_target_label()
+            ),
+        ));
+    }
+
+    let staged = StagingDir(bundle.private_workspace());
+    copy_workspace(&dir, &staged.0)?;
+    if workspace_fingerprint(&dir)? != before {
+        return Err(refused(
+            "workspace_not_quiescent",
+            format!(
+                "files in '{}' changed while it was checked; stop every client that may write to it, then retry",
+                bundle.display_entry(&dir).display()
+            ),
+        ));
+    }
+    // Replay the copy's WAL and flush it, as an open does for a current-build workspace.
+    let replayed = (|| -> Result<()> {
+        let db = crate::engine::TrajectDb::open_path(&staged.0)?;
+        db.flush()?;
+        db.custom_tables().flush_all()?;
+        Ok(())
+    })();
+    if let Err(e) = replayed {
+        return Err(refused(
+            "workspace_does_not_open",
+            format!(
+                "a copy of '{}' failed to open: {e}",
+                bundle.display_entry(&dir).display()
+            ),
+        ));
+    }
+    let stats = bundle.pack(&staged.0)?;
+    let kept = if in_namespace {
+        let kept = dir.with_file_name(format!(
+            "{}{}",
+            bundle.workspace_prefix("recovered-legacy"),
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        fs::rename(&dir, &kept)?;
+        sync_bundle_dir(bundle.target().parent().expect("absolute bundle path"))?;
+        kept
+    } else {
+        dir.clone()
+    };
+    Ok(format!(
+        "Adopted '{}' into {} ({} files, blake3 {}; {}). The workspace is kept at '{}'.",
+        bundle.display_entry(&dir).display(),
+        bundle.display_target_label(),
+        stats.file_count,
+        stats.blake3_hex,
+        cmp.summary(),
+        bundle.display_entry(&kept).display()
+    ))
+}
+
+/// Move a workspace out of the bundle's recovery namespace so the bundle opens without it. The
+/// directory is renamed to `.<stem>.tdb.discarded.<id>` beside the bundle and nothing is
+/// deleted. Refused while an older client it names is running.
+pub fn set_aside_workspace(target: &Path, dir: &Path) -> Result<PathBuf> {
+    let canon_target = canonicalize_bundle_target(target)?;
+    let dir = std::path::absolute(dir)?;
+    // Read the sidecar first (the lock covers it on Windows), but report a live holder before
+    // any read error.
+    let sidecar = sidecar_pid(&canon_target);
+    let bundle = LockedBundle::acquire(target, None)?;
+    let sidecar = sidecar?;
+    let (dir, in_namespace) = check_workspace(&bundle, &dir, sidecar.as_ref())?;
+    if !in_namespace {
+        return Err(refused(
+            "not_in_recovery_namespace",
+            format!(
+                "'{}' is not a '{}*' directory beside {}",
+                bundle.display_entry(&dir).display(),
+                bundle.workspace_prefix("work"),
+                bundle.display_target_label()
+            ),
+        ));
+    }
+    let moved = dir.with_file_name(format!(
+        "{}{}",
+        bundle.workspace_prefix("discarded"),
+        crate::model::ids::SpanId::new_random().to_hex()
+    ));
+    fs::rename(&dir, &moved)?;
+    sync_bundle_dir(bundle.target().parent().expect("absolute bundle path"))?;
+    Ok(bundle.display_entry(&moved))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -834,7 +1809,8 @@ mod tests {
         let mut raw = fs::read(&tdb).unwrap();
         raw[TDB1_HEADER_BYTES] ^= 0xFF;
         fs::write(&tdb, raw).unwrap();
-        assert!(unpack_tdb_to_dir(&tdb, &dst).is_err());
+        let dst_tampered = root.join("dst_tampered");
+        assert!(unpack_tdb_to_dir(&tdb, &dst_tampered).is_err());
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -863,5 +1839,412 @@ mod tests {
         drop(again);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn recover_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("tdb_recover_{tag}_{}", SpanId::new_random().to_hex()));
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// A bundle at `<root>/agent.tdb` packed from a two-file directory, and that directory.
+    fn synthetic_bundle(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = recover_root(tag);
+        let src = root.join("src");
+        fs::create_dir_all(src.join("segments")).unwrap();
+        fs::write(src.join("MANIFEST"), b"seg=seg_00000001.tseg\n").unwrap();
+        fs::write(src.join("segments").join("seg_00000001.tseg"), b"segment payload ".repeat(64)).unwrap();
+        let tdb = root.join("agent.tdb");
+        pack_dir_to_tdb(&src, &tdb).unwrap();
+        (root, src, tdb)
+    }
+
+    fn entries_with_prefix(dir: &Path, prefix: &str) -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(prefix)))
+            .map(|e| e.path())
+            .collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn test_workspace_comparison_classifies_each_bundle_file() {
+        let root = recover_root("compare");
+        let bundle = root.join("bundle");
+        let work = root.join("work");
+        fs::create_dir_all(&bundle).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        type Case<'a> = (&'a str, &'a [u8], Option<&'a [u8]>);
+        let cases: [Case<'_>; 5] = [
+            ("same", &b"abc"[..], Some(&b"abc"[..])),
+            ("grown", &b"abc"[..], Some(&b"abcdef"[..])),
+            ("edited", &b"abc"[..], Some(&b"abd"[..])),
+            ("truncated", &b"abcdef"[..], Some(&b"abc"[..])),
+            ("gone", &b"abc"[..], None),
+        ];
+        for (name, in_bundle, in_work) in cases {
+            fs::write(bundle.join(name), in_bundle).unwrap();
+            if let Some(bytes) = in_work {
+                fs::write(work.join(name), bytes).unwrap();
+            }
+        }
+        fs::write(work.join("new"), b"x").unwrap();
+
+        let cmp = compare_workspace_with_bundle(&bundle, &work).unwrap();
+        assert_eq!(cmp.identical, 1);
+        assert_eq!(cmp.extended, vec!["grown".to_string()]);
+        assert_eq!(cmp.changed, vec!["edited".to_string(), "truncated".to_string()]);
+        assert_eq!(cmp.missing, vec!["gone".to_string()]);
+        assert_eq!(cmp.only_in_workspace, 1);
+        let (check, detail) = cmp.refusal().expect("a missing file is refused");
+        assert_eq!(check, "bundle_file_missing");
+        assert!(detail.contains("gone"), "{detail}");
+
+        fs::write(work.join("gone"), b"abc").unwrap();
+        let cmp = compare_workspace_with_bundle(&bundle, &work).unwrap();
+        let (check, detail) = cmp.refusal().expect("a changed file is refused");
+        assert_eq!(check, "bundle_file_changed");
+        assert!(detail.contains("edited") && detail.contains("truncated"), "{detail}");
+
+        fs::write(work.join("edited"), b"abc").unwrap();
+        fs::write(work.join("truncated"), b"abcdefgh").unwrap();
+        let cmp = compare_workspace_with_bundle(&bundle, &work).unwrap();
+        assert!(cmp.refusal().is_none(), "{}", cmp.summary());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_older_client_process_ids_are_parsed() {
+        let prefix = ".agent.tdb.work.";
+        assert_eq!(legacy_workspace_pid(".agent.tdb.work.123.0", prefix), Some(123));
+        assert_eq!(legacy_workspace_pid(".agent.tdb.work.ready-v1.0123456789abcdef", prefix), None);
+        assert_eq!(legacy_workspace_pid(".agent.tdb.work.12x.0", prefix), None);
+        assert_eq!(legacy_workspace_pid(".agent.tdb.work.123", prefix), None);
+        assert_eq!(legacy_workspace_pid(".other.tdb.work.123.0", prefix), None);
+
+        let root = recover_root("sidecar");
+        let tdb = root.join("agent.tdb");
+        assert!(sidecar_pid(&tdb).unwrap().is_none(), "no sidecar records no process");
+        fs::write(root.join(".agent.tdb.lock"), b"pid=4242\n").unwrap();
+        assert_eq!(sidecar_pid(&tdb).unwrap().map(|(_, pid)| pid), Some(4242));
+        fs::write(root.join(".agent.tdb.lock"), b"").unwrap();
+        assert!(sidecar_pid(&tdb).unwrap().is_none(), "an empty sidecar records no process");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_adopt_refuses_incomplete_or_edited_workspace_and_changes_nothing() {
+        let (root, src, tdb) = synthetic_bundle("refuse");
+        let saved = fs::read(&tdb).unwrap();
+
+        // A partial unpack: the segment never arrived.
+        let partial = root.join(".agent.tdb.work.partial");
+        fs::create_dir(&partial).unwrap();
+        fs::copy(src.join("MANIFEST"), partial.join("MANIFEST")).unwrap();
+        let err = adopt_legacy_workspace(&tdb, &partial, std::time::Duration::ZERO)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("bundle_file_missing"), "{err}");
+        assert!(err.contains("segments/seg_00000001.tseg"), "{err}");
+        assert_eq!(fs::read(&tdb).unwrap(), saved, "the bundle must stay byte-identical");
+        assert!(partial.join("MANIFEST").is_file(), "the workspace must be kept as is");
+        fs::remove_dir_all(&partial).unwrap();
+
+        // A manifest rewritten after the unpack.
+        let edited = root.join(".agent.tdb.work.edited");
+        fs::create_dir_all(edited.join("segments")).unwrap();
+        fs::write(edited.join("MANIFEST"), b"seg=seg_00000002.tseg\n").unwrap();
+        fs::copy(
+            src.join("segments").join("seg_00000001.tseg"),
+            edited.join("segments").join("seg_00000001.tseg"),
+        )
+        .unwrap();
+        let err = adopt_legacy_workspace(&tdb, &edited, std::time::Duration::ZERO)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("bundle_file_changed") && err.contains("MANIFEST"), "{err}");
+        assert_eq!(fs::read(&tdb).unwrap(), saved, "the bundle must stay byte-identical");
+        assert_eq!(fs::read(edited.join("MANIFEST")).unwrap(), b"seg=seg_00000002.tseg\n");
+        assert!(
+            entries_with_prefix(&root, ".agent.tdb.tmp.").is_empty(),
+            "no staging directory may be left behind"
+        );
+
+        // A directory that holds the bundle is never a workspace.
+        let err = adopt_legacy_workspace(&tdb, &root, std::time::Duration::ZERO)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not_a_workspace"), "{err}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_adopt_refuses_workspace_written_while_checked() {
+        let (root, src, tdb) = synthetic_bundle("busy");
+        let saved = fs::read(&tdb).unwrap();
+        let busy = root.join(".agent.tdb.work.busy");
+        copy_workspace(&src, &busy).unwrap();
+        let writer_dir = busy.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            fs::write(writer_dir.join("late-write"), b"x").unwrap();
+        });
+        let err = adopt_legacy_workspace(&tdb, &busy, std::time::Duration::from_millis(1500))
+            .unwrap_err()
+            .to_string();
+        writer.join().unwrap();
+        assert!(err.contains("workspace_not_quiescent"), "{err}");
+        assert_eq!(fs::read(&tdb).unwrap(), saved, "the bundle must stay byte-identical");
+        assert!(busy.join("late-write").is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_discard_moves_workspace_out_of_recovery_namespace_without_deleting() {
+        let (root, _src, tdb) = synthetic_bundle("discard");
+        let saved = fs::read(&tdb).unwrap();
+        let legacy = root.join(".agent.tdb.work.legacy");
+        fs::create_dir(&legacy).unwrap();
+        fs::write(legacy.join("unsaved"), b"rows").unwrap();
+
+        let moved = set_aside_workspace(&tdb, &legacy).unwrap();
+        assert!(!legacy.exists());
+        let name = moved.file_name().unwrap().to_str().unwrap().to_string();
+        assert!(name.starts_with(".agent.tdb.discarded."), "{name}");
+        assert_eq!(fs::read(moved.join("unsaved")).unwrap(), b"rows", "nothing is deleted");
+        assert_eq!(fs::read(&tdb).unwrap(), saved);
+        // Nothing is left for an open to refuse.
+        let bundle = LockedBundle::acquire(&tdb, None).unwrap();
+        bundle.recover_orphan().unwrap();
+        drop(bundle);
+
+        let outside = root.join("elsewhere");
+        fs::create_dir(&outside).unwrap();
+        let err = set_aside_workspace(&tdb, &outside).unwrap_err().to_string();
+        assert!(err.contains("not_in_recovery_namespace"), "{err}");
+        assert!(outside.is_dir());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_adopt_verified_workspace_replaces_bundle_and_keeps_workspace() {
+        let root = recover_root("adopt");
+        let src = root.join("src");
+        drop(crate::engine::TrajectDb::open_path(&src).unwrap());
+        let tdb = root.join("agent.tdb");
+        pack_dir_to_tdb(&src, &tdb).unwrap();
+        let legacy = root.join(".agent.tdb.work.copy");
+        unpack_tdb_to_dir(&tdb, &legacy).unwrap();
+        fs::write(legacy.join("extra-file"), b"only in the workspace").unwrap();
+
+        let report = adopt_legacy_workspace(&tdb, &legacy, std::time::Duration::ZERO).unwrap();
+        assert!(report.starts_with("Adopted"), "{report}");
+        assert!(!legacy.exists(), "the workspace leaves the recovery namespace");
+        let kept = entries_with_prefix(&root, ".agent.tdb.recovered-legacy.");
+        assert_eq!(kept.len(), 1, "the workspace is kept: {kept:?}");
+        assert_eq!(fs::read(kept[0].join("extra-file")).unwrap(), b"only in the workspace");
+        assert!(entries_with_prefix(&root, ".agent.tdb.tmp.").is_empty());
+
+        let check = root.join("check");
+        unpack_tdb_to_dir(&tdb, &check).unwrap();
+        assert_eq!(fs::read(check.join("extra-file")).unwrap(), b"only in the workspace");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_adopt_and_discard_refuse_while_a_named_older_client_runs() {
+        // Process 1 always exists and stands in for a live older writer.
+        assert_eq!(process_state(1), ProcessState::Running);
+        assert_eq!(process_state(u64::from(u32::MAX)), ProcessState::NotRunning);
+
+        let (root, src, tdb) = synthetic_bundle("live");
+        let saved = fs::read(&tdb).unwrap();
+        let live = root.join(".agent.tdb.work.1.0");
+        copy_workspace(&src, &live).unwrap();
+        let results = [
+            adopt_legacy_workspace(&tdb, &live, std::time::Duration::ZERO).map(|_| ()),
+            set_aside_workspace(&tdb, &live).map(|_| ()),
+        ];
+        for result in results {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("older_client_running") && err.contains("process 1 "), "{err}");
+            assert!(!err.contains("record is stale"), "a name is not a sidecar record: {err}");
+        }
+        assert!(live.is_dir());
+        assert_eq!(fs::read(&tdb).unwrap(), saved);
+
+        // A process id an older release recorded in the lock sidecar counts as well. The id may
+        // since belong to an unrelated process, so the error says how to clear a stale record.
+        let quiet = root.join(".agent.tdb.work.quiet");
+        copy_workspace(&src, &quiet).unwrap();
+        fs::write(root.join(".agent.tdb.lock"), b"pid=1\n").unwrap();
+        let err = set_aside_workspace(&tdb, &quiet).unwrap_err().to_string();
+        assert!(err.contains("older_client_running") && err.contains("lock sidecar"), "{err}");
+        assert!(
+            err.contains("the record is stale") && err.contains("remove the pid= line from"),
+            "{err}"
+        );
+        assert!(quiet.is_dir());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A workspace named through `..` or a symlinked parent is the directory an open lists: the
+    /// process in its name is checked, and `--discard` moves it out of the recovery namespace.
+    #[cfg(unix)]
+    #[test]
+    fn test_workspace_spelled_through_dot_dot_or_symlink_gets_the_same_checks() {
+        let (root, src, tdb) = synthetic_bundle("spelling");
+        let saved = fs::read(&tdb).unwrap();
+        fs::create_dir(root.join("sub")).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+
+        // Process 1 always exists and stands in for a live older writer.
+        let live = root.join(".agent.tdb.work.1.0");
+        copy_workspace(&src, &live).unwrap();
+        for spelled in [
+            root.join("sub").join("..").join(".agent.tdb.work.1.0"),
+            link.join(".agent.tdb.work.1.0"),
+        ] {
+            let results = [
+                adopt_legacy_workspace(&tdb, &spelled, std::time::Duration::ZERO).map(|_| ()),
+                set_aside_workspace(&tdb, &spelled).map(|_| ()),
+            ];
+            for result in results {
+                let err = result.unwrap_err().to_string();
+                assert!(
+                    err.contains("older_client_running") && err.contains("process 1 "),
+                    "{}: {err}",
+                    spelled.display()
+                );
+            }
+        }
+        assert!(live.is_dir());
+        assert_eq!(fs::read(&tdb).unwrap(), saved);
+        fs::remove_dir_all(&live).unwrap();
+
+        let aside = root.join(".agent.tdb.work.aside");
+        fs::create_dir(&aside).unwrap();
+        let moved =
+            set_aside_workspace(&tdb, &root.join("sub").join("..").join(".agent.tdb.work.aside"))
+                .unwrap();
+        assert!(!aside.exists(), "the directory leaves the recovery namespace");
+        let name = moved.file_name().unwrap().to_str().unwrap().to_string();
+        assert!(name.starts_with(".agent.tdb.discarded."), "{name}");
+        assert_eq!(fs::read(&tdb).unwrap(), saved);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Adopting a workspace named through `..` renames it out of the recovery namespace, so the
+    /// next open does not refuse it again.
+    #[test]
+    fn test_adopt_through_dot_dot_renames_the_workspace() {
+        let root = recover_root("adopt_dotdot");
+        let src = root.join("src");
+        drop(crate::engine::TrajectDb::open_path(&src).unwrap());
+        let tdb = root.join("agent.tdb");
+        pack_dir_to_tdb(&src, &tdb).unwrap();
+        let legacy = root.join(".agent.tdb.work.copy");
+        unpack_tdb_to_dir(&tdb, &legacy).unwrap();
+        fs::create_dir(root.join("sub")).unwrap();
+
+        let spelled = root.join("sub").join("..").join(".agent.tdb.work.copy");
+        let report = adopt_legacy_workspace(&tdb, &spelled, std::time::Duration::ZERO).unwrap();
+        assert!(report.starts_with("Adopted"), "{report}");
+        assert!(!legacy.exists(), "the workspace leaves the recovery namespace");
+        assert_eq!(entries_with_prefix(&root, ".agent.tdb.recovered-legacy.").len(), 1);
+        // Nothing is left for an open to refuse.
+        let bundle = LockedBundle::acquire(&tdb, None).unwrap();
+        bundle.recover_orphan().unwrap();
+        drop(bundle);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `--adopt` refuses while another workspace sits beside the bundle: the next open would
+    /// replay a current-build workspace and pack it over the adopted bundle.
+    #[test]
+    fn test_adopt_refuses_while_another_workspace_is_present() {
+        let (root, src, tdb) = synthetic_bundle("others");
+        let saved = fs::read(&tdb).unwrap();
+        let legacy = root.join(".agent.tdb.work.copy");
+        copy_workspace(&src, &legacy).unwrap();
+        let ready = root.join(".agent.tdb.work.ready-v1.0123456789abcdef");
+        fs::create_dir(&ready).unwrap();
+        fs::write(ready.join("MANIFEST"), b"seg=seg_00000001.tseg\n").unwrap();
+
+        let err = adopt_legacy_workspace(&tdb, &legacy, std::time::Duration::ZERO)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("other_workspaces_present"), "{err}");
+        assert!(err.contains(".agent.tdb.work.ready-v1.0123456789abcdef"), "{err}");
+        assert_eq!(fs::read(&tdb).unwrap(), saved, "the bundle must stay byte-identical");
+        assert!(legacy.is_dir() && ready.is_dir(), "both workspaces are kept as they are");
+        assert!(entries_with_prefix(&root, ".agent.tdb.tmp.").is_empty());
+        assert!(entries_with_prefix(&root, ".agent.tdb.recovered-legacy.").is_empty());
+
+        // `--discard` has no such condition: it only moves one directory aside.
+        set_aside_workspace(&tdb, &ready).unwrap();
+        assert!(!ready.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_strip_verbatim_prefix_handles_safe_and_unsafe_paths() {
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:\Users\runneradmin\run.tdb")),
+            PathBuf::from(r"C:\Users\runneradmin\run.tdb")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\dir\run.tdb")),
+            PathBuf::from(r"\\server\share\dir\run.tdb")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"C:\Users\RUNNER~1\run.tdb")),
+            PathBuf::from(r"C:\Users\RUNNER~1\run.tdb")
+        );
+        // Reserved DOS names, trailing dots/spaces, and >= 260 UTF-16 code units stay verbatim.
+        let reserved = Path::new(r"\\?\C:\dir\CON.tdb");
+        assert_eq!(strip_verbatim_prefix(reserved), reserved);
+        let trailing = Path::new(r"\\?\C:\dir\bad.\run.tdb");
+        assert_eq!(strip_verbatim_prefix(trailing), trailing);
+        let long = PathBuf::from(format!(r"\\?\C:\{}\run.tdb", "a".repeat(260)));
+        assert_eq!(strip_verbatim_prefix(&long), long);
+    }
+
+    #[test]
+    fn test_display_entry_and_target_label_preserve_given_path() {
+        let given = Path::new("/tmp/short/run.tdb");
+        let canon = Path::new("/tmp/long/run.tdb");
+        assert_eq!(format_target_label(given, canon, true), "'/tmp/short/run.tdb'");
+        assert_eq!(
+            format_target_label(given, canon, false),
+            "'/tmp/short/run.tdb' (resolved: '/tmp/long/run.tdb')"
+        );
+        assert_eq!(format_target_label(given, given, false), "'/tmp/short/run.tdb'");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_windows_process_state_reports_live_and_exited_processes() {
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = u64::from(child.id());
+        assert_eq!(process_state(pid), ProcessState::Running);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // `child` still holds its process handle, so the id cannot be reused yet.
+        assert_eq!(process_state(pid), ProcessState::NotRunning);
+        assert_eq!(process_state(u64::from(std::process::id())), ProcessState::NotRunning);
+        drop(child);
     }
 }

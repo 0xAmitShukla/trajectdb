@@ -330,6 +330,7 @@ fn make_jshred_meta_entry(
         col_name: format!("{JSON_SHRED_META_PREFIX}{parent_col_id}:{}", bloom.to_hex()),
         col_type: CustomColType::UInt8,
         zone_map: None,
+        temporal_zm_mode: TemporalZmMode::Legacy,
         non_null_count: 0,
         offset: 0,
         compressed_len: 0,
@@ -591,7 +592,7 @@ impl ShredSubcolBuf {
                 let mut non_null = 0u32;
                 let mut min_v = f64::INFINITY;
                 let mut max_v = f64::NEG_INFINITY;
-                let mut any_finite = false;
+                let mut all_finite = true;
                 let mut has_nulls = false;
                 let mut last_non_null = 0.0f64;
                 for (i, v) in vals.iter_mut().enumerate() {
@@ -603,17 +604,18 @@ impl ShredSubcolBuf {
                         last_non_null = x;
                         non_null += 1;
                         if x.is_finite() {
-                            any_finite = true;
                             if x < min_v {
                                 min_v = x;
                             }
                             if x > max_v {
                                 max_v = x;
                             }
+                        } else {
+                            all_finite = false;
                         }
                     }
                 }
-                let zm = if any_finite {
+                let zm = if non_null > 0 && all_finite {
                     Some(ZoneMapRange::Float {
                         min: min_v,
                         max: max_v,
@@ -710,6 +712,7 @@ impl ShredSubcolBuf {
             col_name,
             col_type,
             zone_map,
+            temporal_zm_mode: TemporalZmMode::Legacy,
             non_null_count,
             offset: 0,
             compressed_len,
@@ -794,7 +797,7 @@ fn collect_ast_shred_stats(
                         .non_scalar_cnt += 1;
                 }
             }
-            JsonValue::Array(_) => {
+            JsonValue::Array(_) | JsonValue::UInt(_) => {
                 stats
                     .entry(prefix.clone())
                     .or_default()
@@ -1035,6 +1038,7 @@ pub(super) fn encode_shredded_json_col_from_values(
         col_name: col.name.clone(),
         col_type: col.col_type.clone(),
         zone_map: None,
+        temporal_zm_mode: TemporalZmMode::Legacy,
         non_null_count: parent_non_null,
         offset: 0,
         compressed_len: p_comp_len,
@@ -2004,6 +2008,7 @@ impl CustomTableStore {
         col_name: &str,
         lines: &[&[u8]],
     ) -> Result<u64> {
+        let _v2_guard = self.enter_compact_v2_write_guard();
         let row_count = lines.len();
         if row_count == 0 {
             return Err(DbError::InvalidArgument(
@@ -2276,6 +2281,7 @@ impl CustomTableStore {
                 min: min_write_seq,
                 max: max_write_seq,
             }),
+            temporal_zm_mode: TemporalZmMode::Legacy,
             non_null_count: row_count_u32,
             offset: 0,
             compressed_len: seq_comp_len,
@@ -2291,8 +2297,13 @@ impl CustomTableStore {
             }
             let def = col.materialize_default();
             let vals: Vec<&JsonValue> = vec![&def; row_count];
-            let (raw_zm, non_null) = compute_zone_map(&vals, &col.col_type);
+            let (raw_zm, non_null, raw_zm_mode) = compute_zone_map(&vals, &col.col_type);
             let zone_map = sanitize_zone_map_for_encryption(raw_zm, col, has_master_key);
+            let temporal_zm_mode = if zone_map.is_some() {
+                raw_zm_mode
+            } else {
+                TemporalZmMode::Legacy
+            };
             let policy = write_policy_for_col(&schema, col.col_id, kr.as_ref())?;
             let preserve_tiled_aead = !matches!(policy, BlockEncPolicy::Plaintext);
             let raw = encode_json_column_with_profile(&vals, profile, preserve_tiled_aead);
@@ -2311,6 +2322,7 @@ impl CustomTableStore {
                 col_name: col.name.clone(),
                 col_type: col.col_type.clone(),
                 zone_map,
+                temporal_zm_mode,
                 non_null_count: non_null,
                 offset: 0,
                 compressed_len: comp_len,
@@ -2353,6 +2365,7 @@ impl CustomTableStore {
                         col_name: target_col.name.clone(),
                         col_type: target_col.col_type.clone(),
                         zone_map: None,
+                        temporal_zm_mode: TemporalZmMode::Legacy,
                         non_null_count: parent_non_null,
                         offset: 0,
                         compressed_len: comp_len,
@@ -2414,6 +2427,8 @@ impl CustomTableStore {
             entries,
             blocks,
             None,
+            Vec::new(),
+            Vec::new(),
             kr.as_ref(),
         )?;
 
@@ -2433,6 +2448,11 @@ impl CustomTableStore {
         } else {
             state.clean_deduped && state.memtable.is_empty()
         };
+        let new_clean_deduped_l2 = if state.schema.engine.has_final_merge_semantics() {
+            false
+        } else {
+            state.clean_deduped_level2 && state.memtable.is_empty()
+        };
         let new_flushed_through_seq = if state.memtable.is_empty() {
             state.flushed_through_seq.max(end_seq)
         } else {
@@ -2446,9 +2466,16 @@ impl CustomTableStore {
             next_seg_id: state.next_seg_id,
             flushed_through_seq: new_flushed_through_seq,
             clean_deduped: new_clean_deduped,
+            clean_deduped_level2: new_clean_deduped_l2,
             applied_raft_indices: state.applied_raft_indices.clone(),
             applied_raft_steps: state.applied_raft_steps.clone(),
             applied_op_ids: state.applied_op_ids_vec(),
+            update_seq_ranges: state.update_seq_ranges.clone(),
+            update_seq_tracking: true,
+            applied_raft_step_seqs: state.applied_raft_step_seqs.clone(),
+            temporal_zm_modes: collect_temporal_zm_modes(
+                state.segments.iter().chain(std::iter::once(&meta)),
+            ),
         };
         if let Err(err) =
             write_table_manifest(&table_dir, &state.schema.name, &new_manifest, kr.as_ref())
@@ -2460,6 +2487,7 @@ impl CustomTableStore {
         state.segments.sort_by_key(|s| s.seg_id);
         state.flushed_through_seq = new_flushed_through_seq;
         state.clean_deduped = new_clean_deduped;
+        state.clean_deduped_level2 = new_clean_deduped_l2;
         Ok(seg_id)
     }
 

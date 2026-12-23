@@ -10,11 +10,13 @@
 //! # Mathematical Freshness & Soundness Guarantees
 //! 1. **O(1) Zero-Overhead Bypass:** When no MVs are registered (`!catalog.has_mvs()`), returns
 //!    `Ok(None)` in a single relaxed atomic load (~2 ns) with zero impact on raw-table queries.
-//! 2. **Exact Row-Count Coverage Proof:** Only considers unfiltered `spans`-sourced MVs whose
+//! 2. **Sound Full-Table Coverage Proof:** Only considers unfiltered `spans`-sourced MVs whose
 //!    `coverage_valid == true` AND whose exact unconditional `COUNT` sum across all groups
 //!    strictly equals the engine's current live span count (`segments_live + memtable_live`).
-//!    An MV created after prior spans without `POPULATE`, or invalidated by a bulk `DELETE`/TTL
-//!    purge, is automatically skipped.
+//!    `coverage_valid` is initialized `false` when an unpopulated MV is created over existing
+//!    spans and invalidated whenever bulk `DELETE`, TTL retention, cold-store mount, replicated
+//!    WAL apply, or compaction of unreconciled LWW rows means row counts alone cannot prove
+//!    value equality against the base table.
 //! 3. **Retraction Safety:** If an MV has experienced an LWW retraction (`has_retraction == true`),
 //!    non-retractable aggregates (`MIN`, `MAX`, `UNIQ`, `QUANTILE`) are disqualified so stale
 //!    extrema/sketches can never leak.
@@ -108,7 +110,7 @@ fn canonical_expr_key(expr: &Expr) -> Option<CanonKey> {
                 Some(CanonKey::Col(canonical_col_name(c)))
             }
         }
-        Expr::JsonExtract { column, path } => {
+        Expr::JsonExtract { column, path, .. } => {
             let cl = column.trim().to_ascii_lowercase();
             if matches!(
                 cl.as_str(),
@@ -290,6 +292,7 @@ fn literal_to_json(lit: &Literal) -> JsonValue {
         Literal::Null => JsonValue::Null,
         Literal::Bool(b) => JsonValue::Bool(*b),
         Literal::Int(i) => JsonValue::Int(*i),
+        Literal::UInt(u) => JsonValue::from_u64(*u),
         Literal::Float(f) => JsonValue::Float(*f),
         Literal::Str(s) => JsonValue::String(s.clone()),
     }

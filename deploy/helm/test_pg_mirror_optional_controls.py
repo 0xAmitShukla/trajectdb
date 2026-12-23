@@ -166,5 +166,93 @@ class TestPgMirrorOptionalControlsRender(unittest.TestCase):
                     self.assertIn(f"pgMirror.{name} must be a non-negative integer", stderr)
 
 
+class TestPgMirrorSpillVolumeStatic(unittest.TestCase):
+    """The checkpoint and spill volume has a size limit by default."""
+
+    def test_values_set_spill_size_limit_below_ceiling(self):
+        values = VALUES_FILE.read_text(encoding="utf-8")
+        limit = re.search(r"(?m)^    sizeLimitMb: (\d+)$", values)
+        ceiling = re.search(r"(?m)^  maxTxSpillMb: (\d+)$", values)
+        self.assertIsNotNone(limit, "pgMirror.spill.sizeLimitMb missing from values.yaml")
+        self.assertIsNotNone(ceiling, "pgMirror.maxTxSpillMb missing from values.yaml")
+        self.assertLess(int(ceiling.group(1)), int(limit.group(1)))
+        # The ephemeral-storage request follows sizeLimitMb in the template instead of being a
+        # fixed value that drifts from the limit or survives a switch to a claim.
+        self.assertNotRegex(values, r"(?m)^      ephemeral-storage: ")
+        template = (CHART_DIR / "templates" / "pg-mirror-deployment.yaml").read_text(encoding="utf-8")
+        self.assertIn('set $mirrorRequests "ephemeral-storage" (printf "%dMi" $spillLimitMb)', template)
+        self.assertIn("toYaml $mirrorResources", template)
+
+
+@unittest.skipUnless(shutil.which("helm"), "helm CLI not installed")
+class TestPgMirrorSpillVolumeRender(unittest.TestCase):
+    """A full spill volume is bounded by the kubelet, not met as ENOSPC by the worker."""
+
+    def _run(self, *extra_args):
+        cmd = ["helm", "template", "trajectdb", str(CHART_DIR), *BASE, *extra_args]
+        return subprocess.run(cmd, capture_output=True, text=True, cwd=str(REPO_ROOT))
+
+    @staticmethod
+    def _doc(rendered, kind, name):
+        for doc in re.split(r"(?m)^---$", rendered):
+            if re.search(rf"(?m)^kind: {kind}$", doc) and re.search(rf"(?m)^  name: {name}$", doc):
+                return doc
+        return None
+
+    def test_default_render_limits_the_spill_emptydir(self):
+        res = self._run()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        mirror = self._doc(res.stdout, "Deployment", "trajectdb-pg-mirror")
+        self.assertIsNotNone(mirror)
+        self.assertRegex(mirror, r'(?m)^        - name: runtime\n          emptyDir:\n            sizeLimit: "8192Mi"$')
+        self.assertIn("ephemeral-storage", mirror)
+        self.assertRegex(mirror, r"(?m)^ +ephemeral-storage: 8192Mi$")
+        self.assertIsNone(self._doc(res.stdout, "PersistentVolumeClaim", "trajectdb-pg-mirror-spill"))
+
+    def test_user_resources_keep_the_spill_request_unless_they_set_it(self):
+        res = self._run("--set", "pgMirror.resources.requests.cpu=1",
+                        "--set", "pgMirror.resources.limits.memory=4Gi")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        mirror = self._doc(res.stdout, "Deployment", "trajectdb-pg-mirror")
+        self.assertRegex(mirror, r"(?m)^ +ephemeral-storage: 8192Mi$")
+        res = self._run("--set", "pgMirror.resources.requests.ephemeral-storage=20Gi")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        mirror = self._doc(res.stdout, "Deployment", "trajectdb-pg-mirror")
+        self.assertRegex(mirror, r"(?m)^ +ephemeral-storage: 20Gi$")
+        self.assertNotIn("8192Mi\n", mirror.split("volumes:", 1)[0])
+
+    def test_spill_ceiling_not_below_size_limit_fails_render(self):
+        for ceiling, limit in ((8192, 8192), (9000, 8192), (2048, 1024)):
+            with self.subTest(ceiling=ceiling, limit=limit):
+                res = self._run("--set", f"pgMirror.maxTxSpillMb={ceiling}",
+                                "--set", f"pgMirror.spill.sizeLimitMb={limit}")
+                self.assertNotEqual(res.returncode, 0, res.stdout)
+                self.assertIn("must be smaller than pgMirror.spill.sizeLimitMb", res.stderr)
+
+    def test_raised_size_limit_renders(self):
+        res = self._run("--set", "pgMirror.maxTxSpillMb=9000",
+                        "--set", "pgMirror.spill.sizeLimitMb=12000")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        mirror = self._doc(res.stdout, "Deployment", "trajectdb-pg-mirror")
+        self.assertIn('sizeLimit: "12000Mi"', mirror)
+        self.assertRegex(mirror, r"(?m)^ +ephemeral-storage: 12000Mi$")
+
+    def test_persistence_uses_a_claim(self):
+        res = self._run("--set", "pgMirror.spill.persistence.enabled=true",
+                        "--set", "pgMirror.spill.persistence.size=40Gi",
+                        "--set", "pgMirror.maxTxSpillMb=16384")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        claim = self._doc(res.stdout, "PersistentVolumeClaim", "trajectdb-pg-mirror-spill")
+        self.assertIsNotNone(claim, res.stdout)
+        self.assertIn('storage: "40Gi"', claim)
+        mirror = self._doc(res.stdout, "Deployment", "trajectdb-pg-mirror")
+        self.assertIn("claimName: trajectdb-pg-mirror-spill", mirror)
+        # The last "- name: runtime" is the volume; the first one is the volume mount.
+        runtime_volume = mirror.rsplit("- name: runtime", 1)[1].split("- name: tmp", 1)[0]
+        self.assertIn("persistentVolumeClaim:", runtime_volume)
+        self.assertNotIn("sizeLimit:", runtime_volume)
+        self.assertNotIn("ephemeral-storage", mirror, "a claim reserves no node disk")
+
+
 if __name__ == "__main__":
     unittest.main()

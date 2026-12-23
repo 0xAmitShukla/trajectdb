@@ -151,7 +151,7 @@ fn tra15_keyed_snapshot_preserves_deletion_and_version() {
     nodes[lag_idx].stop();
     drop(dbs.remove(lag_idx));
     let deleted = router
-        .propose_delete_by_filter_quorum(0, None, Some("a".into()), Duration::from_secs(5))
+        .propose_delete_by_filter_quorum(0, None, Some("a".into()), None, Duration::from_secs(5))
         .expect("replicated user delete");
     wait_until(
         Duration::from_secs(5),

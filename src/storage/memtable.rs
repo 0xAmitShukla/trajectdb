@@ -24,8 +24,8 @@ use crate::codec::json::JsonValue;
 use crate::engine::{span_is_deleted, span_lww_version, ATTR_CDC_JSON_PREFIX, ATTR_CDC_STR_PREFIX};
 use crate::model::ids::{SpanId, TraceId};
 use crate::model::span::{
-    lww_winner_replaces, Span, SpanLwwKey, ATTR_RAW_PARENT_SPAN_ID, ATTR_RAW_SPAN_ID,
-    ATTR_RAW_TRACE_ID,
+    lww_winner_replaces, Span, SpanLwwKey, SpanLwwMerger, ATTR_RAW_PARENT_SPAN_ID,
+    ATTR_RAW_SPAN_ID, ATTR_RAW_TRACE_ID,
 };
 
 /// Default number of lock-striped partitions (power of two).
@@ -434,6 +434,28 @@ impl StripedSpanMemTable {
         rows >= max_rows || self.active_bytes() >= max_bytes
     }
 
+    /// O(1) check whether `(trace_id, span_id)` is already present in active or flushing memtable.
+    pub fn contains_span_id(&self, trace_id: &TraceId, span_id: &SpanId) -> bool {
+        if self.inner.flushing_rows.load(Ordering::Acquire) > 0 {
+            let fg = match self.inner.flushing.read() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if fg.id_set.contains(&(*trace_id, *span_id)) {
+                return true;
+            }
+        }
+        if self.inner.total_rows.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let stripe_idx = self.stripe_for_trace(trace_id);
+        let sg = match self.inner.stripes[stripe_idx].lock.read() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        sg.id_set.contains(&(*trace_id, *span_id))
+    }
+
     /// O(1) lock-free check whether any active or flushing span carries LWW version/delete attrs.
     #[inline]
     pub fn has_lww_attrs(&self) -> bool {
@@ -571,9 +593,9 @@ impl StripedSpanMemTable {
         min_lsn: u64,
         max_lsn: u64,
         epoch: Option<&AtomicU64>,
-    ) {
+    ) -> bool {
         if batch.is_empty() {
-            return;
+            return false;
         }
         struct InFlightGuard<'a> {
             in_flight: &'a AtomicUsize,
@@ -596,6 +618,7 @@ impl StripedSpanMemTable {
             epoch,
         };
 
+        let mut duplicate_seen = false;
         // Pipelined ascending stripe acquisition: holds at most one stripe write lock at a time
         // in strictly ascending stripe order, keeping every trace atomic inside its stripe while
         // allowing 16+ writers to pipeline across all stripes concurrently with zero deadlocks.
@@ -609,12 +632,18 @@ impl StripedSpanMemTable {
             };
             sg.spans.reserve(n_rows);
             sg.id_set.reserve(n_rows);
+            let mut bucket_dup = false;
             for sp in bucket.spans {
-                sg.id_set.insert((sp.trace_id, sp.span_id));
+                if !sg.id_set.insert((sp.trace_id, sp.span_id)) {
+                    bucket_dup = true;
+                }
                 sg.spans.push(sp);
             }
+            if bucket_dup {
+                duplicate_seen = true;
+            }
             sg.approx_bytes = sg.approx_bytes.saturating_add(b_bytes);
-            if bucket.has_lww_attrs {
+            if bucket.has_lww_attrs || bucket_dup {
                 sg.has_lww_attrs = true;
                 self.inner.has_lww_attrs.store(true, Ordering::Release);
             }
@@ -649,6 +678,7 @@ impl StripedSpanMemTable {
             self.inner.total_bytes.fetch_add(b_bytes, Ordering::Release);
             drop(sg);
         }
+        duplicate_seen
     }
 
     /// Convenience method: pre-partition `spans` by `trace_id` stripe and insert in ascending
@@ -666,9 +696,9 @@ impl StripedSpanMemTable {
         max_lsn: u64,
         approx_bytes: usize,
         epoch: &AtomicU64,
-    ) {
+    ) -> bool {
         let prepared = self.prepare_batch(spans, None, approx_bytes);
-        self.insert_prepared_batch_with_epoch(prepared, min_lsn, max_lsn, Some(epoch));
+        self.insert_prepared_batch_with_epoch(prepared, min_lsn, max_lsn, Some(epoch))
     }
 
     /// Insert a single span directly into its trace's stripe (used for WAL replay / replication).
@@ -689,10 +719,10 @@ impl StripedSpanMemTable {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        sg.id_set.insert((arc_sp.trace_id, arc_sp.span_id));
+        let is_dup = !sg.id_set.insert((arc_sp.trace_id, arc_sp.span_id));
         sg.spans.push(arc_sp);
         sg.approx_bytes = sg.approx_bytes.saturating_add(approx_bytes);
-        if has_lww {
+        if has_lww || is_dup {
             sg.has_lww_attrs = true;
             self.inner.has_lww_attrs.store(true, Ordering::Release);
         }
@@ -1130,8 +1160,7 @@ impl StripedSpanMemTable {
         if !has_lww {
             return all;
         }
-        let mut winners: HashMap<SpanLwwKey, (u64, bool, usize, Arc<Span>)> =
-            HashMap::with_capacity(all.len());
+        let mut winners: HashMap<SpanLwwKey, SpanLwwMerger> = HashMap::with_capacity(all.len());
         let mut zero_id_spans: Vec<Arc<Span>> = Vec::new();
         for (rank, sp) in all.into_iter().enumerate() {
             let ver = span_lww_version(&sp);
@@ -1143,21 +1172,25 @@ impl StripedSpanMemTable {
                 continue;
             }
             let key = sp.lww_key();
-            match winners.get(&key) {
-                Some(&(ex_ver, ex_del, ex_rank, _)) => {
-                    if lww_winner_replaces(ex_ver, ex_del, ex_rank, ver, del, rank) {
-                        winners.insert(key, (ver, del, rank, sp));
-                    }
+            match winners.get_mut(&key) {
+                Some(merger) => {
+                    merger.push(ver, del, rank as u128, (*sp).clone());
                 }
                 None => {
-                    winners.insert(key, (ver, del, rank, sp));
+                    winners.insert(key, SpanLwwMerger::new(ver, del, rank as u128, (*sp).clone()));
                 }
             }
         }
-        let mut live: Vec<(usize, Arc<Span>)> = winners
+        let mut live: Vec<(u128, Arc<Span>)> = winners
             .into_values()
-            .filter(|(_, del, _, _)| !*del)
-            .map(|(_, _, rank, sp)| (rank, sp))
+            .filter_map(|merger| {
+                let (_, del, rank, sp) = merger.finalize();
+                if del {
+                    None
+                } else {
+                    Some((rank, Arc::new(sp)))
+                }
+            })
             .collect();
         live.sort_unstable_by_key(|(rank, _)| *rank);
         let mut out: Vec<Arc<Span>> = live.into_iter().map(|(_, sp)| sp).collect();
@@ -1415,6 +1448,123 @@ impl StripedSpanMemTable {
         removed
     }
 
+    /// Prune superseded LWW copies from active stripes touched by `trace_ids`, keeping at most the
+    /// single latest winning span (by [`lww_winner_replaces`]) per matched key whose version is at
+    /// least `min_ver`. Runs in two linear passes per touched stripe while holding only that
+    /// stripe's write lock, so equal-`_version` later writes supersede earlier copies atomically
+    /// in insertion order.
+    pub fn prune_lww_superseded_for_traces<F>(
+        &self,
+        trace_ids: &HashSet<TraceId>,
+        key_and_min_ver: F,
+    ) -> usize
+    where
+        F: Fn(&Span) -> Option<(SpanLwwKey, u64)>,
+    {
+        if trace_ids.is_empty() || self.active_is_empty() {
+            return 0;
+        }
+        let n_stripes = self.inner.stripes.len();
+        let mut touched = vec![false; n_stripes];
+        for tid in trace_ids {
+            touched[self.stripe_for_trace(tid)] = true;
+        }
+        let mut removed = 0usize;
+        let mut need_flag_recompute = false;
+
+        for (sidx, &hit) in touched.iter().enumerate() {
+            if !hit {
+                continue;
+            }
+            let mut sg = match self.inner.stripes[sidx].lock.write() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let before = sg.spans.len();
+            if before == 0 {
+                continue;
+            }
+            let mut winners: HashMap<SpanLwwKey, (u64, bool, usize)> = HashMap::new();
+            let mut matched: Vec<Option<(SpanLwwKey, u64)>> = Vec::with_capacity(before);
+            for (idx, sp) in sg.spans.iter().enumerate() {
+                let m = key_and_min_ver(sp);
+                if let Some((ref key, _)) = m {
+                    let ver = span_lww_version(sp);
+                    let del = span_is_deleted(sp);
+                    match winners.get(key) {
+                        Some(&(ex_ver, ex_del, ex_idx)) => {
+                            if lww_winner_replaces(ex_ver, ex_del, ex_idx, ver, del, idx) {
+                                winners.insert(key.clone(), (ver, del, idx));
+                            }
+                        }
+                        None => {
+                            winners.insert(key.clone(), (ver, del, idx));
+                        }
+                    }
+                }
+                matched.push(m);
+            }
+            if winners.is_empty() {
+                continue;
+            }
+            let had_meta = sg.has_lww_attrs || sg.has_raw_id_attrs || !sg.cdc_attr_keys.is_empty();
+            let bytes_before = sg.approx_bytes;
+            let mut idx = 0usize;
+            sg.spans.retain(|sp| {
+                let cur = idx;
+                idx += 1;
+                match &matched[cur] {
+                    None => true,
+                    Some((key, min_ver)) => {
+                        span_lww_version(sp) >= *min_ver
+                            && winners
+                                .get(key)
+                                .is_some_and(|&(_, _, win_idx)| win_idx == cur)
+                    }
+                }
+            });
+            let after = sg.spans.len();
+            if after < before {
+                let delta = before - after;
+                removed += delta;
+                sg.approx_bytes = (bytes_before.saturating_mul(after)) / before;
+                sg.rebuild_metadata();
+                if had_meta {
+                    need_flag_recompute = true;
+                }
+                self.inner.total_rows.fetch_sub(delta, Ordering::Release);
+                self.inner
+                    .total_bytes
+                    .fetch_sub(bytes_before.saturating_sub(sg.approx_bytes), Ordering::Release);
+            }
+        }
+
+        if need_flag_recompute {
+            let mut global_lww = false;
+            let mut global_raw = false;
+            let mut global_cdc = 0usize;
+            for stripe in self.inner.stripes.iter() {
+                let sg = match stripe.lock.read() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                global_lww |= sg.has_lww_attrs;
+                global_raw |= sg.has_raw_id_attrs;
+                global_cdc = global_cdc.saturating_add(sg.cdc_attr_keys.len());
+            }
+            self.inner
+                .has_lww_attrs
+                .store(global_lww, Ordering::Release);
+            self.inner
+                .has_raw_id_attrs
+                .store(global_raw, Ordering::Release);
+            self.inner
+                .cdc_attr_count
+                .store(global_cdc, Ordering::Release);
+        }
+        removed
+    }
+
     /// Check whether active stripes contain enough distinct projects (>= 32) and attribute keys
     /// (>= 2,048) across >= 1,024 rows to warrant multi-tenant affinity partitioning on flush.
     pub fn needs_affinity_split(&self) -> bool {
@@ -1610,6 +1760,33 @@ mod tests {
             .collect();
         assert_eq!(by_model.get("span_7_1").map(String::as_str), Some("v2-a"));
         assert_eq!(by_model.get("span_8_1").map(String::as_str), Some("v2-c"));
+    }
+
+    #[test]
+    fn test_prune_lww_superseded_equal_version_keeps_later_write() {
+        let mt = StripedSpanMemTable::new();
+        let first = make_lww_span(7, 1, 7, false, "first_v7");
+        let other = make_lww_span(7, 2, 7, false, "other_v7");
+        let second = make_lww_span(7, 1, 7, false, "second_v7");
+        let target_key = first.lww_key();
+        let target_tid = first.trace_id;
+        mt.insert_batch(vec![first, other, second], 1, 3, 768);
+        assert_eq!(mt.active_len(), 3);
+
+        let tids: HashSet<TraceId> = [target_tid].into_iter().collect();
+        let pruned = mt.prune_lww_superseded_for_traces(&tids, |sp| {
+            let k = sp.lww_key();
+            (k == target_key).then_some((k, 7))
+        });
+        assert_eq!(pruned, 1, "only the earlier equal-version copy must be pruned");
+        let active = mt.snapshot_active();
+        assert_eq!(active.len(), 2);
+        let by_name: HashMap<String, String> = active
+            .iter()
+            .map(|s| (s.name.clone(), s.model.clone()))
+            .collect();
+        assert_eq!(by_name.get("span_7_1").map(String::as_str), Some("second_v7"));
+        assert_eq!(by_name.get("span_7_2").map(String::as_str), Some("other_v7"));
     }
 
     #[test]

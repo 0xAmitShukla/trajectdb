@@ -20,22 +20,59 @@ pub const ATTR_RAW_TRACE_ID: &str = "__trajectdb_raw_trace_id";
 /// Omitted completely (zero overhead) for canonical 16-lowercase-hex OpenTelemetry parent span IDs.
 pub const ATTR_RAW_PARENT_SPAN_ID: &str = "__trajectdb_raw_parent_span_id";
 /// Server-stamped internal attribute key recording the writer's enforced RLS tenant scope
-/// (canonical `col=val[;col2=val2]` sorted by column name, `TRA-13`). Clients can NEVER set or
+/// (canonical `col=val[;col2=val2]` sorted by column name). Clients can NEVER set or
 /// spoof this key; it is stripped/rejected on every ingest entrypoint and hidden from public JSON.
 pub const ATTR_RLS_TENANT_SCOPE: &str = "__trajectdb_rls_scope";
+/// Server-stamped internal attribute key recording the monotonic table clear epoch active when
+/// this span was committed. Omitted when no extension column has been cleared (epoch 0).
+pub const ATTR_WRITE_EPOCH: &str = "__trajectdb_write_epoch";
+/// Server-stamped internal attribute key recording the canonical per-field presence bitmask and
+/// explicitly cleared attribute key set for partial span updates. Stripped/rejected on public
+/// client ingest, hidden from public JSON, and preserved verbatim across internal replication hops.
+pub const ATTR_PARTIAL_MASK: &str = "__trajectdb_partial_mask";
+/// Internal attribute key stamped on WAN-received extended-tenant spans so receiver-initiated
+/// erasures preserve the original WAN tenant and column even when the receiving region has a
+/// different or unset OIDC `tenant_rls_column`. Clients can NEVER set or override this key; it is
+/// stripped/rejected on client JSON/OTLP/ClickHouse ingest and coordinator span writes,
+/// preserved across trusted internal replication/rebalance/shard export-import hops, and hidden
+/// from public JSON.
+pub const ATTR_WAN_TENANT_PROVENANCE: &str = "__trajectdb_wan_tenant";
 
-/// Returns `true` when `key` is an internal TrajectDB system attribute key (lossless raw IDs or
-/// server-stamped RLS tenant scope) that must be stripped/rejected on client ingest and hidden
-/// from public JSON `attributes` output.
+/// Returns `true` when `key` is an internal TrajectDB system attribute key (lossless raw IDs,
+/// server-stamped RLS tenant scope, partial span presence/clear mask, or WAN tenant provenance
+/// at direct/level-2+ execution) that must be stripped/rejected on client ingest and hidden from
+/// public JSON `attributes` output.
+/// During level-1 replicated apply (`legacy_wan_tenant_provenance_active()`, forwarded onto scoped
+/// worker threads and group-commit fallback commits), `ATTR_WAN_TENANT_PROVENANCE` is left
+/// unreserved for mixed-version apply parity with `v1.12.0`.
 #[inline]
 pub fn is_internal_raw_id_attr(key: &str) -> bool {
-    matches!(
-        key,
+    match key {
         ATTR_RAW_SPAN_ID
-            | ATTR_RAW_TRACE_ID
-            | ATTR_RAW_PARENT_SPAN_ID
-            | ATTR_RLS_TENANT_SCOPE
-    )
+        | ATTR_RAW_TRACE_ID
+        | ATTR_RAW_PARENT_SPAN_ID
+        | ATTR_RLS_TENANT_SCOPE
+        | ATTR_PARTIAL_MASK => true,
+        ATTR_WAN_TENANT_PROVENANCE => {
+            !crate::cluster::apply_level::legacy_wan_tenant_provenance_active()
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` when `key` is an internal `spans` attribute that must be hidden from public
+/// span output and stripped from client span inputs (all [`is_internal_raw_id_attr`] keys, plus
+/// [`ATTR_WRITE_EPOCH`] whenever apply level 2+ write-epoch semantics are active).
+///
+/// Kept separate from [`is_internal_raw_id_attr`] so custom tables with a user column named
+/// `__trajectdb_write_epoch`, background `.tidx` FST indexers, PII redaction, and fulltext
+/// indexers while `span_clear_epoch == 0` (level 1) keep exact `v1.12.0` behavior without
+/// depending on apply-thread state.
+#[inline]
+pub fn is_hidden_span_attr(key: &str) -> bool {
+    is_internal_raw_id_attr(key)
+        || (key == ATTR_WRITE_EPOCH
+            && !crate::cluster::apply_level::legacy_spans_clear_epoch_active())
 }
 
 static ENTROPY_COUNTER: AtomicU64 = AtomicU64::new(1);

@@ -47,8 +47,16 @@ with (ThreadPoolExecutor(2) as pool, connect(int(pg_addr.split(":")[1])) as pg,
 
     blocked = pool.submit(pg.execute, HEAVY)
     waiting(1)
-    blocked_flight = pool.submit(client.get_flight_info, desc, options)
-    waiting(2)
+    # Flight runs on the bounded gRPC worker pool. With a heavy query already waiting at heavy
+    # cap 1, it is refused at once instead of waiting.
+    try:
+        client.get_flight_info(desc, options)
+    except Exception as exc:
+        print("Flight at the waiter cap returned", str(exc), flush=True)
+        assert "resource exhausted" in str(exc).lower().replace("_", " ") and "too many simultaneous queries" in str(exc)
+    else:
+        raise AssertionError("Flight query at the waiter cap succeeded")
+    waiting(1)
     try:
         blocked.result(timeout=60)
     except psycopg.Error as exc:
@@ -56,15 +64,11 @@ with (ThreadPoolExecutor(2) as pool, connect(int(pg_addr.split(":")[1])) as pg,
         print("PGwire timeout returned", exc.sqlstate, flush=True)
     else:
         raise AssertionError("blocked PGwire query succeeded")
-    try:
-        blocked_flight.result(timeout=10)
-    except Exception as exc:
-        print("Flight timeout returned", str(exc), flush=True)
-        assert "resource exhausted" in str(exc).lower().replace("_", " ") and "too many simultaneous queries" in str(exc)
-    else:
-        raise AssertionError("blocked Flight query succeeded")
     assert metrics(node)["heavy_rejected_total"] == 2
-    resumed = pool.submit(pg.execute, HEAVY)
+    # The Flight query queues first. The PGwire query has its own session thread, so it queues
+    # past the heavy waiter limit behind it.
     resumed_flight = pool.submit(client.get_flight_info, desc, options)
+    waiting(1)
+    resumed = pool.submit(pg.execute, HEAVY)
     assert resumed.result(timeout=10).fetchone() == (100,)
     assert resumed_flight.result(timeout=10).total_records == 1

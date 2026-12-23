@@ -74,8 +74,12 @@ char *trajectdb_build_ivf_json(TrajectDbHandle *handle, const char *req_json);
 
 /**
  * Search the attached `.tivf` (or HNSW fallback) vector index in-process with optional ACORN tenant pre-filter.
- * `req_json`: `{"vector":[...],"k":10,"nprobe":0,"tenant_id":"optional_tenant"}`
- * Returns JSON: `{"hits":[...],"stats":{...}}`. Caller must free with `trajectdb_free_string`.
+ * `req_json`: `{"vector":[...],"k":10,"nprobe":0,"tenant_id":"optional_tenant","require_index":"ivf"}`
+ * (`require_index` is optional; with `"ivf"`, the call returns NULL with an error instead of an HNSW answer).
+ * Returns JSON: `{"hits":[...],"stats":{...},"index":"ivf"|"hnsw","index_used":"ivf"|"hnsw","degraded_reason":null|"..."}`,
+ * where `index` (repeated as `index_used`) is `ivf` for the `.tivf` index or `hnsw` when none is attached
+ * and the in-memory HNSW index answered.
+ * Caller must free with `trajectdb_free_string`.
  */
 char *trajectdb_vector_search_json(TrajectDbHandle *handle, const char *req_json);
 

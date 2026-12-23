@@ -52,6 +52,11 @@ data:
   TRAJECTDB_GC_GRACE_SECS: {{ .Values.engine.gcGraceSecs | quote }}
   TRAJECTDB_KEEP_MANIFESTS: {{ .Values.engine.keepManifests | quote }}
   TRAJECTDB_SHARDS: {{ include "trajectdb.shardEndpoints" . | quote }}
+  {{- if and .Values.allowInsecureBind (not .Values.tls.enabled) (not .Values.auth.enabled) }}
+  {{- /* Without API keys every server rejects non-loopback Host headers unless they are allowlisted,
+         so the coordinator's forwarded writes to the shards would get HTTP 403 (local-dev only). */}}
+  TRAJECTDB_ALLOWED_HOSTS: {{ include "trajectdb.inClusterHosts" . | quote }}
+  {{- end }}
   {{- if .Values.raft.enabled }}
   TRAJECTDB_RAFT_SNI: {{ printf "%s-raft.%s.svc.cluster.local" (include "trajectdb.fullname" .) .Release.Namespace | quote }}
   TRAJECTDB_RAFT_PEERS: {{ include "trajectdb.raftPeers" . | quote }}

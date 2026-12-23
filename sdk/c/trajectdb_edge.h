@@ -132,6 +132,48 @@ TrajectEdgeHandle *traject_edge_from_snapshot_with_key_bytes(
 );
 
 /**
+ * Choose the `.tedge` format level of snapshots `handle` writes: `1` (the default, the layout
+ * earlier releases read) or `2` (snapshots sealed by a passphrase key also carry a KDF block with
+ * the KDF id, round count and salt; releases before level 2 refuse these files). Lowering the
+ * level to `1` is refused while the active key came from a level-2 passphrase.
+ * Returns `0` on success, `-1` on error. Available on native (non-WASM) targets.
+ */
+int32_t traject_edge_set_format_level(TrajectEdgeHandle *handle, uint32_t level);
+
+/**
+ * Return the `.tedge` format level `handle` writes (`1` or `2`), or `-1` on error.
+ * Available on native (non-WASM) targets.
+ */
+int32_t traject_edge_format_level(TrajectEdgeHandle *handle);
+
+/**
+ * At format level 2, derive a 256-bit key with PBKDF2-HMAC-SHA256 (600,000 iterations) from the
+ * passphrase and a 16-byte salt taken from the platform CSPRNG, and activate it. The salt is
+ * written to the KDF block of every snapshot this key seals, so the passphrase alone opens them.
+ * Refused at format level 1. Returns `0` on success, `-1` on error.
+ * Available on native (non-WASM) targets.
+ */
+int32_t traject_edge_set_encryption_passphrase_generated_salt(
+    TrajectEdgeHandle *handle,
+    const char *pass_ptr,
+    size_t pass_len
+);
+
+/**
+ * Open an encrypted `.tedge` snapshot written at format level 2 using only the passphrase: the
+ * salt and round count come from its KDF block, which is bounds-checked before any key
+ * derivation. A snapshot without a KDF block is refused; derive its key from your salt and open
+ * it with a raw key instead. Returns NULL on failure (inspect the last error).
+ * Available on native (non-WASM) targets.
+ */
+TrajectEdgeHandle *traject_edge_from_snapshot_with_passphrase(
+    const uint8_t *bytes_ptr,
+    size_t bytes_len,
+    const char *pass_ptr,
+    size_t pass_len
+);
+
+/**
  * Open (or create) a crash-safe persistent `.tedge` + `.tedge.wal` database at `path`.
  * Pass `key_hex_ptr = NULL, key_hex_len = 0` for plaintext persistence, or an exact 64-character
  * hex 256-bit key for XChaCha20-Poly1305 encrypted (`TEDE` v1 + `TEWE` v1) persistence.

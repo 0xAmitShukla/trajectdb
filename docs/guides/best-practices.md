@@ -1,4 +1,4 @@
-# Production Best Practices
+# Usage guidelines
 
 Actionable engineering guidance for **frontier AI labs** and **multi-tenant SaaS platforms** running `100,000+` customer agents on TrajectDB.
 
@@ -12,7 +12,7 @@ TrajectDB promotes up to **`2,048` hot scalar attribute paths per `.tseg` segmen
 
 - **Use canonical tenant keys at the top level:** Populate `project_id`, `org_id`, `workspace_id`, and `environment` consistently so tenant-partitioned compaction co-locates each customer's spans inside dense `.tseg` segments and populates `project_bloom` and `attr_val_bloom` for segment pruning. Include the tenant scope when comparing records.
 - **Keep keys semantic and dot-namespaced:** Prefer flat, stable paths such as `customer.tier`, `llm.temperature`, `billing.plan`, `repo.name`, `robot.gripper_pos`. Consistent scalar types per key unlock ALP/Chimp128 float compression and typed SIMD range predicates. Document units.
-- **Keep payload blobs out of `attributes`:** Put large conversation histories in `input_messages` (interned automatically by the BLAKE3 Merkle-DAG!), raw model text in `output_text`, and images/audio in `POST /api/v1/media` (referenced by `blob_hash`).
+- **Keep payload blobs out of `attributes`:** Put large conversation histories in `input_messages` (interned automatically by the BLAKE3 Merkle-DAG), raw model text in `output_text`, and images/audio in `POST /api/v1/media` (referenced by `blob_hash`).
 
 ### Avoid
 
@@ -40,7 +40,7 @@ The [attribute index](https://github.com/future-agi/trajectdb/blob/main/src/stor
 2. **Attach RLS policies on tenant keys (`project_id`, `org_id`, `workspace_id`, `environment`):**
    - `project_id` / `org_id` / `workspace_id` RLS predicates prune segments in `O(1)` via `project_bloom`.
    - `environment` RLS predicates prune via `attr_val_bloom` (`may_match_attr_value`).
-   - RLS predicates are enforced uniformly on SQL queries, columnar `traces`/`users`/`conversations` rollups, entity clustering (`CLUSTER ...`), `/api/v1/autocomplete`, and `GET /api/v1/annotations` (with anti-starvation pushdown verified up to 50,050+ spans!).
+   - RLS predicates are enforced uniformly on SQL queries, columnar `traces`/`users`/`conversations` rollups, entity clustering (`CLUSTER ...`), `/api/v1/autocomplete`, and `GET /api/v1/annotations` (with anti-starvation pushdown verified up to 50,050+ spans).
 3. **Zero Cross-Tenant Score & Annotation Leakage:**
    - `POST /api/v1/annotations` enforces `authorize_annotation_write`: non-admin roles receive HTTP `403` if the target `trace_id` belongs to another tenant, spans mixed tenants, or does not exist in the caller's RLS scope.
    - Eval scores in mixed-tenant segments are strictly filtered against tenant-authorized traces.
@@ -76,16 +76,16 @@ Keep highly selective predicates on explicit columns. Measure pruning and latenc
 ### `CONTAINS(output_text, ...)` vs. `SEARCH_TEXT(...)`
 
 - **Prefer `CONTAINS(output_text, 'needle')`** (or `ILIKE` on a specific column) whenever you know which text field holds the needle: it prunes segments in `O(1)` using `.tidx` FST + `payload_trigram_bloom`.
-- **Use `SEARCH_TEXT('needle')`** when you genuinely need an unparsed full-row search across all text fields, tool args/results, and Merkle-hydrated `input_messages`. `SEARCH_TEXT` pushes down into the `.tidx` (`TIX2`) FST inverted index, evaluates cheap non-payload `AND` predicates **before** Merkle hydration, and immediately releases memory (`qctx.release_memory`) for dropped/non-matching spans so even unfiltered full-corpus `SEARCH_TEXT` stays cleanly within `max_query_memory_bytes` — though adding a tenant, time window, `trace_id`, or `LIMIT` still minimizes total scan latency!
+- **Use `SEARCH_TEXT('needle')`** when you genuinely need an unparsed full-row search across all text fields, tool args/results, and Merkle-hydrated `input_messages`. `SEARCH_TEXT` pushes down into the `.tidx` (`TIX2`) FST inverted index, evaluates cheap non-payload `AND` predicates **before** Merkle hydration, and immediately releases memory (`qctx.release_memory`) for dropped/non-matching spans so even unfiltered full-corpus `SEARCH_TEXT` stays cleanly within `max_query_memory_bytes` — though adding a tenant, time window, `trace_id`, or `LIMIT` still minimizes total scan latency.
 
 ### Columnar Rollups (`traces`, `users`, `conversations`)
 
-- Querying `traces`, `users`, or `conversations` (`sessions`) executes a lock-free columnar entity rollup directly over projected `.tseg` columns — **completely skipping `EvalLsmStore` when your query does not reference `avg_score`, `pass_rate`, or `scores.<name>`**!
+- Querying `traces`, `users`, or `conversations` (`sessions`) executes a lock-free columnar entity rollup directly over projected `.tseg` columns — **completely skipping `EvalLsmStore` when your query does not reference `avg_score`, `pass_rate`, or `scores.<name>`**.
 - Only project `scores.<name>` / `avg_score` when needed for eval dashboards.
 
 ### `WIDTH_BUCKET` Acceleration & Pagination
 
-- **Both core columns (`duration_ms`, `cost_usd`, `input_tokens`, `step_index`) AND shredded numeric attributes (`WIDTH_BUCKET(attributes->'j0', -3.0, 3.0, 20)`)** hit the vectorized L1 flat-array fast path (`VecGroupKeySpec::WidthBucket` / `WidthBucketAttr`), including negative constant bounds!
+- **Both core columns (`duration_ms`, `cost_usd`, `input_tokens`, `step_index`) AND shredded numeric attributes (`WIDTH_BUCKET(attributes->'j0', -3.0, 3.0, 20)`)** hit the vectorized L1 flat-array fast path (`VecGroupKeySpec::WidthBucket` / `WidthBucketAttr`), including negative constant bounds.
 - **Prefer keyset pagination** (`WHERE start_ns < <last_start_ns> ORDER BY start_ns DESC LIMIT 50`) over deep `OFFSET 10000` for UI infinite scroll and bulk exports (`O(1)` segment skip vs `O(offset + limit)` Top-K heap). Add a deterministic tie-breaker such as `span_id` and `trace_id`: a timestamp alone can skip rows sharing the last timestamp of a page.
 - Always inspect slow queries with `EXPLAIN ANALYZE <SQL>` to verify `segments_pruned`, `fast_path`, and memory usage. Compare cached and uncached latency, rows read, memory use and segments pruned on staging with representative values.
 
@@ -93,7 +93,7 @@ Keep highly selective predicates on explicit columns. Measure pruning and latenc
 
 ## 4. Evaluations, Human Annotations & Clustering Workflows
 
-1. **Log Automated Evals via `POST /api/v1/scores`:** Late-arriving LLM-as-a-Judge, rule, unit-test, and RLVR scores write directly into TrajectDB's mutable LWW `EvalLsmStore` (`.tsst`) — **zero ClickHouse `ReplacingMergeTree FINAL` stalls** and zero immutable `.tseg` rewrites!
+1. **Log Automated Evals via `POST /api/v1/scores`:** Late-arriving LLM-as-a-Judge, rule, unit-test, and RLVR scores write directly into TrajectDB's mutable LWW `EvalLsmStore` (`.tsst`) — **zero ClickHouse `ReplacingMergeTree FINAL` stalls** and zero immutable `.tseg` rewrites.
 2. **Collect Human Labels via `POST /api/v1/annotations` & `GET /api/v1/annotations`:**
    <!-- illustrative -->
    ```bash
@@ -114,12 +114,12 @@ Keep highly selective predicates on explicit columns. Measure pruning and latenc
 
 ---
 
-## 5. Memory, Disk, Compaction & S3 Cost Optimization (`TB → PB → ZB`)
+## 5. Memory, Disk, Compaction & S3 Cost Optimization
 
 | Layer | Production Knob | Best Practice |
 | :--- | :--- | :--- |
 | **Ingest Batching** | `POST /api/v1/spans/batch` | Batch **500–5,000 spans per HTTP request** (up to `10,000` max) using persistent HTTP/1.1 Keep-Alive pools to maximize Leader-Follower WAL Group Commit coalescing. |
-| **WAL & PITR Retention** | `data_dir/wal_archive/` | Monitor `wal_archive/` size alongside `.tseg` segments and archive/backup snapshots regularly. Archived WAL pruning is set by `TRAJECTDB_WAL_ARCHIVE_MAX_BYTES` and `TRAJECTDB_WAL_ARCHIVE_MAX_SEGMENTS` (default 512 MiB or 4,096 segments), not by segment retention policies. Measure retained backup and WAL bytes separately from active data. |
+| **WAL & PITR Retention** | `data_dir/wal_archive/` | Monitor `wal_archive/` size alongside `.tseg` segments and archive/backup snapshots regularly. Archived WAL pruning is set by `TRAJECTDB_WAL_ARCHIVE_MAX_BYTES` and `TRAJECTDB_WAL_ARCHIVE_MAX_SEGMENTS` (default 512 MiB or 4,096 segments), not by segment retention policies. Measure retained backup and WAL bytes separately from active data. After the archive first prunes, `RESTORE PITR` without `BASE` reaches back only to the most recent flush that could prune it. For older targets, keep `BACKUP TO` copies and ship `wal_archive/` segments off the machine ([PITR from a retained backup](../operations/backup-restore-pitr.md#pitr-from-a-retained-backup)). PITR does not replay changes to custom MergeTree tables. |
 | **Per-Query Memory Guard** | `--max-query-memory-mb` / `--max-query-ms` | Set explicit ceilings (`1024 MiB`, `30000 ms` in Helm `values.yaml`) so a single hostile ad-hoc regex or unbounded scan returns a clean error instead of OOM-killing a shared shard. Size them against observed concurrency and query sizes. |
 | **Block Cache vs. RAM** | `--block-cache-mb` | Size `LruBlockCache` to `25%–40%` of container memory (e.g., `4096 MiB` on a `16 GiB` shard pod), leaving headroom for the 256 MiB CLOCK-LRU column pool, OS page cache, ingestion, compaction and active query workspaces. |
 | **Stateless S3 Compaction** | `trajectdb compactor` + `trajectdb gc` | Run dedicated stateless compactor replicas (`--interval-secs 30`) with `--gc-grace-secs 3600 --keep-manifests 32` so shards never stall ingest on compaction while S3 manifests stay compact and reader-safe. Check disk space during replacement compaction. |

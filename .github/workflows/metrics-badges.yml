@@ -3,6 +3,12 @@ name: Update Live Metrics Badges
 # Queries GitHub Releases, GitHub Packages (GHCR / NPM), repository metadata,
 # and optional Docker Hub pull counts to keep Future AGI r16-styled SVG badges
 # in `docs/assets/metrics/` accurate for private and internal repositories.
+#
+# The badge branch is pushed, and its pull request opened, with a GitHub App installation token.
+# Pushes and pull requests made with GITHUB_TOKEN start no workflows, so a badge pull request made
+# that way would never get the CI checks that main requires. The App comes from the repository
+# variable METRICS_BADGES_APP_ID and the secret METRICS_BADGES_APP_PRIVATE_KEY; without them the
+# job fails before doing anything. GITHUB_TOKEN is used only to read the telemetry.
 
 on:
   schedule:
@@ -12,9 +18,8 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
   packages: read
-  pull-requests: write
 
 concurrency:
   group: metrics-badges
@@ -25,7 +30,26 @@ jobs:
     name: Refresh Future AGI r16 Metrics Badges
     runs-on: ubuntu-latest
     steps:
+      - name: Require the badge publishing GitHub App
+        env:
+          APP_ID: ${{ vars.METRICS_BADGES_APP_ID }}
+          APP_KEY_SET: ${{ secrets.METRICS_BADGES_APP_PRIVATE_KEY != '' }}
+        run: |
+          if [ -z "$APP_ID" ] || [ "$APP_KEY_SET" != "true" ]; then
+            echo "::error::Set the METRICS_BADGES_APP_ID variable and the METRICS_BADGES_APP_PRIVATE_KEY secret. A badge pull request pushed with GITHUB_TOKEN starts no workflows and can never get the checks main requires."
+            exit 1
+          fi
+      # Minted before checkout: actions/checkout persists the credential it was given, and the
+      # later `git push` uses that credential, so the push must come from the App as well.
+      - name: Mint the badge publishing token
+        id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.METRICS_BADGES_APP_ID }}
+          private-key: ${{ secrets.METRICS_BADGES_APP_PRIVATE_KEY }}
       - uses: actions/checkout@v7
+        with:
+          token: ${{ steps.app-token.outputs.token }}
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -42,7 +66,6 @@ jobs:
           import json
           import os
           import pathlib
-          import re
           import urllib.error
           import urllib.request
 
@@ -130,16 +153,7 @@ jobs:
               if isinstance(dh_info, dict) and "pull_count" in dh_info:
                   dh_pulls = int(dh_info["pull_count"])
 
-          # 4. Count active Rust test functions from source & integration suites (excluding #[ignore])
-          test_attr_re = re.compile(r"^\s*#\[(?:tokio::)?test\b(?![\s\S]{0,120}#\[ignore\b)", re.MULTILINE)
-          test_count = 0
-          for root_dir in ("src", "tests"):
-              p = pathlib.Path(root_dir)
-              if p.is_dir():
-                  for rs in p.rglob("*.rs"):
-                      test_count += len(test_attr_re.findall(rs.read_text(encoding="utf-8", errors="ignore")))
-
-          # 5. Format badge strings (Future AGI r16 typography & middle-dot separators)
+          # 4. Format badge strings (Future AGI r16 typography & middle-dot separators)
           dl_val = f"{fmt_num(total_release_downloads)} ({release_count} rels)" if release_count > 0 else "live via CI"
           if dh_pulls is not None:
               docker_val = f"{fmt_num(dh_pulls)} pulls · {ghcr_versions} tags"
@@ -154,7 +168,6 @@ jobs:
           if npm_versions > 0:
               pkg_parts.append(f"npm:{npm_versions}")
           pkg_val = " · ".join(pkg_parts) if pkg_parts else "py · npm · go"
-          tests_val = f"{test_count:,} test fns" if test_count > 0 else "unknown"
 
           def make_svg(label: str, value: str, accent: str) -> str:
               lw = max(56, int(len(label) * 7.2 + 19))
@@ -188,27 +201,37 @@ jobs:
               ("downloads.svg", "downloads", dl_val, "#8FB0FF"),
               ("docker-pulls.svg", "ghcr / docker", docker_val, "#8FB0FF"),
               ("packages.svg", "private sdks", pkg_val, "#4F7BFF"),
-              ("tests.svg", "rust tests", tests_val, "#34D399"),
           ]
           for fname, lbl, val, col in badges:
               (out_dir / fname).write_text(make_svg(lbl, val, col), encoding="utf-8")
               print(f"[ok] {fname}: {lbl} = {val}")
           PY
 
+      - name: Render tests.svg with the shared writer (scripts/metric_badges.py)
+        # scripts/check_docs_site.py requires tests.svg to equal metric_badges.render_test_badge(),
+        # so this workflow writes tests.svg only through that module, never with its own code.
+        run: python3 scripts/metric_badges.py
+
       - name: Push badge branch & open/update PR (if changed)
+        # The push and the pull request both come from the App token, so the pull request's CI
+        # runs on every update; the commit message therefore must not skip CI.
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           if git diff --quiet docs/assets/metrics/; then
             echo "No badge changes detected."
             exit 0
+          fi
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::No GitHub App token; refusing to publish the badges with GITHUB_TOKEN."
+            exit 1
           fi
           BRANCH="chore/refresh-metrics-badges"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "$BRANCH"
           git add docs/assets/metrics/*.svg
-          git commit -m "chore(metrics): refresh live Future AGI r16 telemetry badges [skip ci]"
+          git commit -m "chore(metrics): refresh live Future AGI r16 telemetry badges"
           git push --force origin "$BRANCH"
           EXISTING_PR=$(gh pr list --base main --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
           if [ -z "$EXISTING_PR" ]; then

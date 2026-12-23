@@ -203,6 +203,133 @@ fn pii_redaction_keeps_luhn_valid_numeric_user_ids_erasable() -> trajectdb::Resu
     Ok(())
 }
 
+/// TRA-402: with span PII redaction on, an identifier value that contains whitespace is free
+/// text and gets card detection, in the attribute and in every column filled from it, while a
+/// single-token numeric ID stays as received.
+#[test]
+fn pii_redaction_card_redacts_free_text_identifier_values() -> trajectdb::Result<()> {
+    use trajectdb::engine::DbConfig;
+
+    const ROOM: &str = "dispute 4111 1111 1111 1111";
+    const GROUPED_SPACE: &str = "4111 1111 1111 1111";
+    const GROUPED_DASH: &str = "4111-1111-1111-1111";
+    const GROUPED_AMEX: &str = "3782-822463-10005";
+    // Luhn-valid single token and date-prefixed ID, both preserved in identifier fields.
+    const NUMERIC_SESSION: &str = "1765555200000000002";
+    const DATE_PREFIXED_ROOM: &str = "2026-12-22-1234568";
+    for flush in [false, true] {
+        let ctx = format!("flush={flush}");
+        let dir = std::env::temp_dir()
+            .join(format!("otlp_free_text_ids_{}", SpanId::new_random().to_hex()));
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_pii_redaction = true;
+        let db = TrajectDb::open(cfg)?;
+        let trace_room = TraceId::new_random();
+        let body = format!(
+            r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{
+                "traceId":"{}","spanId":"{}","name":"chat",
+                "startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000",
+                "attributes":[
+                    {{"key":"livekit.room.name","value":{{"stringValue":"{ROOM}"}}}},
+                    {{"key":"session.id","value":{{"stringValue":"{GROUPED_SPACE}"}}}},
+                    {{"key":"service.name","value":{{"stringValue":"{GROUPED_DASH}"}}}},
+                    {{"key":"device.serial","value":{{"stringValue":"{GROUPED_AMEX}"}}}}
+                ]
+            }}]}}]}}]}}"#,
+            trace_room.to_hex(),
+            SpanId::new_random().to_hex()
+        );
+        assert_eq!(db.ingest_otlp_json(&body)?, 1);
+        let trace_dash = TraceId::new_random();
+        let body_dash = format!(
+            r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{
+                "traceId":"{}","spanId":"{}","name":"chat",
+                "startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000",
+                "attributes":[
+                    {{"key":"session.id","value":{{"stringValue":"{GROUPED_DASH}"}}}},
+                    {{"key":"livekit.room.name","value":{{"stringValue":"{DATE_PREFIXED_ROOM}"}}}}
+                ]
+            }}]}}]}}]}}"#,
+            trace_dash.to_hex(),
+            SpanId::new_random().to_hex()
+        );
+        assert_eq!(db.ingest_otlp_json(&body_dash)?, 1);
+        let trace_numeric =
+            ingest_numeric_id(&db, "stringValue", NUMERIC_SESSION, &["session.id"])?;
+        if flush {
+            db.flush()?;
+        }
+
+        let spans = db.get_trace_spans(&trace_room)?;
+        assert_eq!(spans.len(), 1, "{ctx}");
+        let span = &spans[0];
+        // conversation_id is promoted from livekit.room.name ahead of session.id.
+        assert_eq!(span.conversation_id, "dispute [REDACTED_CARD]", "{ctx}");
+        assert_eq!(span.session_id, "[REDACTED_CARD]", "{ctx}");
+        assert_eq!(span.agent_name, "[REDACTED_CARD]", "{ctx}");
+        assert_eq!(span.embodiment_id, "[REDACTED_CARD]", "{ctx}");
+        assert_eq!(
+            span.attributes.get("livekit.room.name").and_then(JsonValue::as_str),
+            Some("dispute [REDACTED_CARD]"),
+            "{ctx}"
+        );
+        assert_eq!(
+            span.attributes.get("session.id").and_then(JsonValue::as_str),
+            Some("[REDACTED_CARD]"),
+            "{ctx}"
+        );
+        assert_eq!(
+            span.attributes.get("service.name").and_then(JsonValue::as_str),
+            Some("[REDACTED_CARD]"),
+            "{ctx}"
+        );
+        assert_eq!(
+            span.attributes.get("device.serial").and_then(JsonValue::as_str),
+            Some("[REDACTED_CARD]"),
+            "{ctx}"
+        );
+
+        let spans_dash = db.get_trace_spans(&trace_dash)?;
+        assert_eq!(spans_dash.len(), 1, "{ctx}");
+        let span_dash = &spans_dash[0];
+        assert_eq!(span_dash.session_id, "[REDACTED_CARD]", "{ctx}");
+        assert_eq!(
+            span_dash.attributes.get("session.id").and_then(JsonValue::as_str),
+            Some("[REDACTED_CARD]"),
+            "{ctx}"
+        );
+        assert_eq!(span_dash.conversation_id, DATE_PREFIXED_ROOM, "{ctx}");
+        assert_eq!(
+            span_dash
+                .attributes
+                .get("livekit.room.name")
+                .and_then(JsonValue::as_str),
+            Some(DATE_PREFIXED_ROOM),
+            "{ctx}"
+        );
+
+        let spans = db.get_trace_spans(&trace_numeric)?;
+        assert_eq!(spans.len(), 1, "{ctx}");
+        let span = &spans[0];
+        // Positive control: redaction is on and these digits are card-shaped.
+        assert_eq!(
+            span.attributes.get("note").and_then(JsonValue::as_str),
+            Some("card [REDACTED_CARD]"),
+            "{ctx}"
+        );
+        assert_eq!(span.session_id, NUMERIC_SESSION, "{ctx}");
+        assert_eq!(span.conversation_id, NUMERIC_SESSION, "{ctx}");
+        assert_eq!(
+            span.attributes.get("session.id").and_then(JsonValue::as_str),
+            Some(NUMERIC_SESSION),
+            "{ctx}"
+        );
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
+    }
+    Ok(())
+}
+
 #[test]
 fn stateless_span_ingest_erases_integer_ids_and_local_memory() -> trajectdb::Result<()> {
     use std::sync::Arc;
@@ -383,6 +510,103 @@ fn test_otlp_json_and_binary_protobuf_over_http() {
     assert_eq!(s2[0].input_tokens, 2000);
     assert_eq!(s2[0].cache_read_tokens, 1500);
     assert!(s2[0].cost_usd > 0.0);
+
+    handle.stop();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Span times are unsigned Unix nanoseconds, like OTLP `start_time_unix_nano` (`fixed64`), so a
+/// span cannot start before 1970. Native span ingest rejects a negative or pre-1970 time with
+/// 400 and stores no span from that request, even when other spans in the batch are valid. A
+/// start of 1 ns is kept as 1. An OTLP span whose start time is 0 is treated as unset and gets
+/// the ingest time.
+#[test]
+fn native_span_times_before_1970_are_rejected_and_otlp_zero_start_means_unset() {
+    let dir = std::env::temp_dir().join(format!(
+        "trajectdb_span_epoch_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let db = TrajectDb::open_path(&dir).unwrap();
+    let handle = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();
+    let span_count = || -> i64 {
+        db.query("SELECT count(*) FROM spans")
+            .unwrap()
+            .rows
+            .first()
+            .and_then(|row| row[0].as_i64())
+            .unwrap_or(0)
+    };
+    let status_line = |resp: &str| resp.lines().next().unwrap_or("").to_string();
+    let native = |name: &str, times: &str| {
+        format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"{name}",{times}}}"#,
+            TraceId::new_random().to_hex(),
+            SpanId::new_random().to_hex()
+        )
+    };
+
+    let valid = native(
+        "valid",
+        r#""start_ns":1700000000000000000,"end_ns":1700000000001000000"#,
+    );
+    let rejected = [
+        native("neg_start", r#""start_ns":-1,"end_ns":1700000000001000000"#),
+        native("neg_start_5e15", r#""start_ns":-5000000000000000,"end_ns":1"#),
+        native("neg_end", r#""start_ns":1700000000000000000,"end_ns":-1"#),
+        native("iso_1969", r#""start_time":"1969-12-31T23:59:59Z""#),
+        native("neg_otlp_name", r#""start_time_unix_nano":-1"#),
+    ];
+    for bad in &rejected {
+        for body in [bad.clone(), format!("[{valid},{bad}]")] {
+            let resp = http_post(&handle.addr, "/api/v1/spans", "application/json", body.as_bytes());
+            assert!(status_line(&resp).contains(" 400 "), "{body}: {resp}");
+            assert_eq!(span_count(), 0, "{body}: a rejected request must store nothing");
+        }
+    }
+
+    let near_epoch = native("near_epoch", r#""start_ns":1,"end_ns":2"#);
+    let resp = http_post(
+        &handle.addr,
+        "/api/v1/spans",
+        "application/json",
+        near_epoch.as_bytes(),
+    );
+    assert!(status_line(&resp).contains(" 201 "), "{resp}");
+    let r = db
+        .query("SELECT start_ns, end_ns FROM spans WHERE name = 'near_epoch'")
+        .unwrap();
+    assert_eq!(r.rows.len(), 1);
+    assert_eq!(r.rows[0][0].as_i64(), Some(1));
+    assert_eq!(r.rows[0][1].as_i64(), Some(2));
+
+    let now_ns = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as i64
+    };
+    let before = now_ns();
+    let otlp_zero = format!(
+        r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{
+            "traceId":"{}","spanId":"{}","name":"otlp_zero_start",
+            "startTimeUnixNano":"0","endTimeUnixNano":"0"
+        }}]}}]}}]}}"#,
+        TraceId::new_random().to_hex(),
+        SpanId::new_random().to_hex()
+    );
+    let resp = http_post(&handle.addr, "/v1/traces", "application/json", otlp_zero.as_bytes());
+    assert!(resp.contains("200 OK"), "{resp}");
+    let after = now_ns();
+    let r = db
+        .query("SELECT start_ns, end_ns FROM spans WHERE name = 'otlp_zero_start'")
+        .unwrap();
+    assert_eq!(r.rows.len(), 1, "{:?}", r.rows);
+    let start = r.rows[0][0].as_i64().unwrap();
+    assert!(
+        (before..=after).contains(&start),
+        "a zero OTLP start must become the ingest time: {start} not in {before}..={after}"
+    );
+    assert_eq!(r.rows[0][1].as_i64(), Some(start), "end_ns is clamped to start_ns");
 
     handle.stop();
     let _ = fs::remove_dir_all(&dir);
@@ -582,6 +806,183 @@ fn genai_parts_survive_http_ingest_dag_hydration_and_sql() {
     assert_ne!(a.context_dag_head, b.context_dag_head);
     db.flush().expect("flush messages");
     assert_sql("tools", r#"{"temp":22}"#);
+    handle.stop();
+    drop(db);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn effective_text_reads_parts_only_when_content_is_explicitly_empty() {
+    use trajectdb::ChatMessage;
+
+    let read = |raw: &str| {
+        let msg = ChatMessage::from_json(&json::parse(raw).expect("message")).expect("project message");
+        (msg.content.clone(), msg.effective_text().into_owned())
+    };
+    // Explicit non-empty content wins over parts, as at ingest.
+    assert_eq!(
+        read(r#"{"role":"user","content":"explicit","parts":[{"type":"text","content":"ignored"}]}"#),
+        ("explicit".to_string(), "explicit".to_string())
+    );
+    // Absent content was projected at ingest; reads return the same text.
+    assert_eq!(
+        read(r#"{"role":"user","parts":[{"type":"text","content":"a"},{"type":"text","content":"b"}]}"#),
+        ("ab".to_string(), "ab".to_string())
+    );
+    // Explicit empty content is stored as sent and read as the parts' text.
+    assert_eq!(
+        read(r#"{"role":"user","content":"","parts":[{"type":"text","content":"a"},{"type":"uri","uri":"x"},{"type":"text","content":"b"}]}"#),
+        (String::new(), "ab".to_string())
+    );
+    assert_eq!(
+        read(r#"{"role":"tool","content":"","parts":[{"type":"tool_call_response","id":"c1","response":{"temp":22}}]}"#),
+        (String::new(), r#"{"temp":22}"#.to_string())
+    );
+    // Parts without text, and messages without parts, stay empty.
+    assert_eq!(
+        read(r#"{"role":"user","content":"","parts":[{"type":"uri","uri":"file:///a"}]}"#),
+        (String::new(), String::new())
+    );
+    assert_eq!(read(r#"{"role":"user","content":""}"#), (String::new(), String::new()));
+
+    let span = Span::from_json(
+        &json::parse(
+            r#"{"name":"hybrid","input_messages":[
+                {"role":"system","content":"sys"},
+                {"role":"user","content":"","parts":[{"type":"text","content":"hidden"}]},
+                {"role":"user","content":"","parts":[{"type":"uri","uri":"file:///a"}]}
+            ]}"#,
+        )
+        .expect("span"),
+    )
+    .expect("parse span");
+    assert_eq!(span.input_text(), "sys\nhidden");
+    let out = span.to_read_json();
+    let messages = out.get("input_messages").and_then(JsonValue::as_array).expect("messages");
+    let contents: Vec<_> = messages.iter().map(|m| m.get("content").and_then(JsonValue::as_str)).collect();
+    assert_eq!(contents, vec![Some("sys"), Some("hidden"), Some("")]);
+    // The replicated and hashed serialization keeps the stored empty content.
+    let stored = span.to_json();
+    let stored = stored.get("input_messages").and_then(JsonValue::as_array).expect("messages");
+    assert_eq!(stored[1].get("content").and_then(JsonValue::as_str), Some(""));
+    assert_eq!(stored[1].get("parts"), messages[1].get("parts"));
+}
+
+#[test]
+fn legacy_message_encoding_drops_only_parts() {
+    use trajectdb::ChatMessage;
+
+    // A message without parts encodes exactly as before.
+    let flat = ChatMessage::new("user", "Explain photosynthesis");
+    assert_eq!(flat.to_legacy_json(), flat.to_json());
+    assert_eq!(
+        flat.to_legacy_json().to_canonical_string(),
+        r#"{"content":"Explain photosynthesis","role":"user"}"#
+    );
+    // A multipart message keeps the flat fields that ingest projected from its parts.
+    let source = json::parse(
+        r#"{"role":"assistant","parts":[{"type":"text","content":"Checking. "},{"type":"tool_call","id":"c1","name":"get_weather","arguments":{"city":"Paris"}}]}"#,
+    )
+    .expect("message");
+    let msg = ChatMessage::from_json(&source).expect("project message");
+    let legacy = msg.to_legacy_json();
+    assert_eq!(legacy.get("parts"), None);
+    assert_eq!(
+        legacy.to_canonical_string(),
+        r#"{"content":"Checking. ","role":"assistant","tool_calls":[{"arguments":"{\"city\":\"Paris\"}","id":"c1","name":"get_weather"}]}"#
+    );
+    let reread = ChatMessage::from_json(&legacy).expect("legacy message");
+    assert_eq!(reread.parts, None);
+    assert_eq!(reread.content, msg.content);
+    assert_eq!(reread.tool_calls, msg.tool_calls);
+    assert_eq!(reread.canonical_bytes(), legacy.to_canonical_string().into_bytes());
+}
+
+#[test]
+fn explicit_empty_content_with_parts_keeps_its_head_and_reads_part_text_over_http() {
+    use trajectdb::crypto::blake3::Blake3Hasher;
+    use trajectdb::Hash256;
+
+    let dir = std::env::temp_dir().join(format!("otlp_empty_content_{}", SpanId::new_random().to_hex()));
+    let db = TrajectDb::open_path(&dir).expect("open database");
+    let handle = spawn_server(db.clone(), "127.0.0.1:0", 4).expect("start HTTP server");
+    let send = |name: &str, prompt: &str| {
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let body = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"{name}","input_messages":[{{"role":"user","content":"","parts":[{{"type":"text","content":"{prompt}"}}]}}]}}"#,
+            tid.to_hex(),
+            sid.to_hex()
+        );
+        let response = http_post(&handle.addr, "/api/v1/spans", "application/json", body.as_bytes());
+        assert!(response.contains("200 ") || response.contains("201 "), "{response}");
+        (tid, sid)
+    };
+    let (tid_a, sid_a) = send("hybrid_a", "Explain photosynthesis");
+    let (tid_b, _) = send("hybrid_b", "Explain gravity");
+    let canonical: &[u8] =
+        br#"{"content":"","parts":[{"content":"Explain photosynthesis","type":"text"}],"role":"user"}"#;
+    let mut chunk = Blake3Hasher::new();
+    chunk.update(&[0]);
+    chunk.update(canonical);
+    let mut node = Blake3Hasher::new();
+    node.update(&[1]);
+    node.update(&Hash256::ZERO.0);
+    node.update(&chunk.finalize());
+    let pinned_head = Some(Hash256(node.finalize()));
+    for flushed in [false, true] {
+        if flushed {
+            db.flush().expect("flush messages");
+        }
+        // Stored and hashed bytes keep the empty content, so the head is unchanged.
+        let span = db.get_trace_spans_hydrated(&tid_a).expect("hydrate trace").remove(0);
+        let msg = &span.input_messages[0];
+        assert_eq!(msg.content, "", "flushed={flushed}");
+        assert_eq!(msg.canonical_bytes(), canonical.to_vec(), "flushed={flushed}");
+        assert_eq!(span.context_dag_head, pinned_head, "flushed={flushed}");
+        let other = db.get_trace_spans_hydrated(&tid_b).expect("hydrate trace").remove(0);
+        assert!(other.context_dag_head.is_some());
+        assert_ne!(span.context_dag_head, other.context_dag_head, "flushed={flushed}");
+        // Reads show the part text.
+        let result = db
+            .query("SELECT input_text FROM spans WHERE name = 'hybrid_a'")
+            .expect("select input text");
+        assert_eq!(
+            result.rows,
+            vec![vec![JsonValue::String("Explain photosynthesis".into())]],
+            "flushed={flushed}"
+        );
+        // Filters on input_text agree with the projection.
+        for filter in [
+            "input_text LIKE '%photosynthesis%'",
+            "positionCaseInsensitive(input_text, 'PHOTOSYNTHESIS') > 0",
+        ] {
+            let filtered = db
+                .query(&format!("SELECT name FROM spans WHERE {filter}"))
+                .expect("filter input text");
+            assert_eq!(
+                filtered.rows,
+                vec![vec![JsonValue::String("hybrid_a".into())]],
+                "flushed={flushed} filter={filter}"
+            );
+        }
+        let trace = get_trace_json(&handle.addr, &tid_a.to_hex());
+        let out = trace
+            .get("spans")
+            .and_then(JsonValue::as_array)
+            .expect("spans")
+            .iter()
+            .find(|s| s.get("span_id").and_then(JsonValue::as_str) == Some(sid_a.to_hex().as_str()))
+            .expect("requested span");
+        let messages = out.get("input_messages").and_then(JsonValue::as_array).expect("messages");
+        assert_eq!(
+            messages[0].get("content").and_then(JsonValue::as_str),
+            Some("Explain photosynthesis"),
+            "flushed={flushed}"
+        );
+        let parts = json::parse(r#"[{"type":"text","content":"Explain photosynthesis"}]"#).expect("parts");
+        assert_eq!(messages[0].get("parts"), Some(&parts), "flushed={flushed}");
+    }
     handle.stop();
     drop(db);
     let _ = fs::remove_dir_all(dir);

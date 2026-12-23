@@ -797,9 +797,12 @@ fn validate_raw_uri_chars(s: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
+/// The local path of a `file://` URI, given the text after `file://`: an empty or `localhost`
+/// authority is dropped, and on Windows `/C:/data` becomes the drive path `C:/data` (RFC 8089),
+/// so `file:///C:/...` locations resolve there as they do elsewhere.
 fn strip_file_uri_authority<'a>(rest: &'a str, orig_uri: &str) -> Result<&'a str> {
     if rest.starts_with('/') {
-        return Ok(rest);
+        return Ok(crate::storage::iceberg::file_uri_local_path(rest));
     }
     // RT4-P1-7: Check ASCII byte prefix before slicing so multi-byte UTF-8 never panics!
     if rest
@@ -807,7 +810,7 @@ fn strip_file_uri_authority<'a>(rest: &'a str, orig_uri: &str) -> Result<&'a str
         .get(..10)
         .is_some_and(|b| b[..9].eq_ignore_ascii_case(b"localhost") && b[9] == b'/')
     {
-        return Ok(&rest[9..]);
+        return Ok(crate::storage::iceberg::file_uri_local_path(&rest[9..]));
     }
     Err(DbError::InvalidArgument(format!(
         "file:// URI must have an empty or localhost authority: '{orig_uri}'"
@@ -3329,6 +3332,101 @@ fn numeric_leaf(leaf: &ExternalPredicate) -> Result<Option<ExternalPredicate>> {
     Ok(Some(typed))
 }
 
+/// Whether a returned row passes every `(column, value)` pair of a scan's row policy (see
+/// [`ExternalScanOptions::row_policy`]). `cell(i)` returns the row's value for `columns[i]`.
+/// This applies the same rule as the SQL row policy filter on the returned rows: the last
+/// returned column of that exact name, or else the key in the returned `attributes` object
+/// (exact name, then ASCII case), must hold a value that `rls_value_matches`.
+fn row_passes_policy(
+    row_policy: &[(String, String)],
+    columns: &[String],
+    cell: &mut dyn FnMut(usize) -> Result<JsonValue>,
+) -> Result<bool> {
+    for (column, value) in row_policy {
+        let found = if let Some(i) = columns.iter().rposition(|c| c == column) {
+            Some(cell(i)?)
+        } else if let Some(i) = columns.iter().rposition(|c| c == "attributes") {
+            match cell(i)? {
+                JsonValue::Object(map) => map.get(column).cloned().or_else(|| {
+                    map.iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(column))
+                        .map(|(_, v)| v.clone())
+                }),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if !found.is_some_and(|v| crate::query::executor::rls_value_matches(&v, value)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Convert every bound in `pred` that a batch kernel would convert for this file's column types
+/// (numeric Arrow columns and `Decimal128`), and return the first conversion error. Lets a scan
+/// reject an invalid bound once per file instead of only when a batch is read.
+fn validate_numeric_bounds(
+    pred: &ExternalPredicate,
+    arrow_schema: &Schema,
+    logical_names: &[Option<String>],
+) -> Result<()> {
+    use self::ExternalPredicate as P;
+
+    let leaf = match pred {
+        P::And(list) | P::Or(list) => {
+            return list
+                .iter()
+                .try_for_each(|p| validate_numeric_bounds(p, arrow_schema, logical_names));
+        }
+        P::Not(inner) => return validate_numeric_bounds(inner, arrow_schema, logical_names),
+        P::IsNull(_) | P::IsNotNull(_) => return Ok(()),
+        leaf => leaf,
+    };
+    let (col, bounds): (&str, Vec<&JsonValue>) = match leaf {
+        P::Eq(c, v) | P::Ne(c, v) | P::Gt(c, v) | P::Ge(c, v) | P::Lt(c, v) | P::Le(c, v) => {
+            (c.as_str(), vec![v])
+        }
+        P::Between(c, lo, hi) => (c.as_str(), vec![lo, hi]),
+        P::In(c, list) => (c.as_str(), list.iter().collect()),
+        _ => return Ok(()),
+    };
+    // Resolve the column as the row-group lookup does: exact name first, then ASCII case.
+    let Some(idx) = logical_names
+        .iter()
+        .position(|n| n.as_deref() == Some(col))
+        .or_else(|| {
+            logical_names
+                .iter()
+                .position(|n| n.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(col)))
+        })
+    else {
+        return Ok(());
+    };
+    match arrow_schema.field(idx).data_type() {
+        DataType::Decimal128(_, scale) => {
+            for bound in bounds {
+                DecimalBound::parse(bound, *scale)?;
+            }
+        }
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64
+        | DataType::Float32
+        | DataType::Float64 => {
+            numeric_leaf(leaf)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Truncate a decimal bound to the array's scale, retaining the ordering at
 /// the truncation point. Never round a Decimal128 through an f64 or round a
 /// fractional bound to a value that would spuriously match an equality.
@@ -3842,11 +3940,23 @@ pub struct ExternalScanOptions {
     pub projection: Option<Vec<String>>,
     pub predicate: Option<ExternalPredicate>,
     pub limit: Option<usize>,
+    /// Row-level security filters as `(column, value)` pairs, applied with the same rule as the
+    /// SQL row policy filter on the returned rows: a row passes a pair when its returned column of
+    /// that exact name, or else the key of that name in its returned `attributes` object, holds
+    /// a non-NULL value whose text equals `value`; a value of `NULL` in any case passes no row.
+    /// A row that fails any pair is dropped before `predicate` is evaluated on it, so errors of
+    /// the predicate never come from such a row.
+    pub row_policy: Vec<(String, String)>,
 }
 
 impl ExternalScanOptions {
     pub fn full() -> Self {
         Self::default()
+    }
+
+    pub fn with_row_policy(mut self, row_policy: Vec<(String, String)>) -> Self {
+        self.row_policy = row_policy;
+        self
     }
 
     pub fn with_projection<I, S>(mut self, cols: I) -> Self
@@ -4363,6 +4473,7 @@ impl ExternalParquetScanner {
             projection: projection.map(<[String]>::to_vec),
             predicate: predicate.cloned(),
             limit: None,
+            row_policy: Vec::new(),
         };
         self.scan(location, &opts)
     }
@@ -4713,6 +4824,17 @@ fn scan_parquet_chunk_reader<R: ChunkReader + 'static>(
         })
         .collect();
 
+    // Check every bound the predicate compares with a numeric column of this file once, before
+    // any row group is pruned or read, so an invalid bound (SQLSTATE 22P02) fails whether or not
+    // any row is read or visible to the caller. Replicated apply keeps the earlier behaviour, in
+    // which only a batch that is read checks its bounds.
+    if let Some(ref pred) = options.predicate
+        && !(crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some())
+    {
+        validate_numeric_bounds(pred, &arrow_schema, &logical_names)?;
+    }
+
     // Precompute exact 0-based file row offsets of every row group for Position Delete accuracy.
     let mut rg_start_positions = Vec::with_capacity(num_rgs);
     let mut rg_row_counts = Vec::with_capacity(num_rgs);
@@ -4869,6 +4991,16 @@ fn scan_parquet_chunk_reader<R: ChunkReader + 'static>(
                 .cloned()
                 .unwrap_or(JsonValue::Null);
             const_row.push(val);
+        }
+        // Every row of this file returns the same constants, so the row policy is checked once.
+        if !options.row_policy.is_empty()
+            && !row_passes_policy(
+                &options.row_policy,
+                output_columns.as_slice(),
+                &mut |i: usize| -> Result<JsonValue> { Ok(const_row[i].clone()) },
+            )?
+        {
+            return Ok(());
         }
         for &rg_idx in &surviving_rgs {
             let start = rg_start_positions[rg_idx];
@@ -5052,18 +5184,79 @@ fn scan_parquet_chunk_reader<R: ChunkReader + 'static>(
         }
         stats.rows_scanned += num_rows;
 
+        // Mark the rows that pass the row policy before the predicate runs. The policy cells are
+        // dropped after the check, and a returned row's cells are charged when the row is built
+        // below, so the check uses its own budget for each batch (the batch's Arrow memory is
+        // already charged above). Charging the scan budget here would charge every hidden row
+        // and charge each returned row's policy cell twice, so a scan with a row policy could
+        // exceed `max_cell_bytes` where the same scan without one completes.
+        let policy_mask: Option<Vec<bool>> = if options.row_policy.is_empty() {
+            None
+        } else {
+            let mut policy_cell_bytes = 0usize;
+            let mut visible = Vec::with_capacity(num_rows);
+            for r in 0..num_rows {
+                let mut cell = |i: usize| -> Result<JsonValue> {
+                    match &out_plans[i] {
+                        OutColPlan::BatchCol(bci) => arrow_cell_to_json(
+                            batch.column(*bci).as_ref(),
+                            r,
+                            &mut policy_cell_bytes,
+                            policy.max_cell_bytes,
+                        ),
+                        OutColPlan::Constant(v) => Ok(v.clone()),
+                    }
+                };
+                visible.push(row_passes_policy(
+                    &options.row_policy,
+                    output_columns.as_slice(),
+                    &mut cell,
+                )?);
+            }
+            Some(visible)
+        };
+
         let pred_mask: Option<Vec<bool>> = if need_row_predicate
             && let Some(ref pred) = options.predicate
         {
-            Some(eval_predicate_on_record_batch(
-                pred,
-                &batch,
-                &batch_col_lookup,
-                partitions,
-                allow_hive_coercion,
-                cell_bytes_acc,
-                policy.max_cell_bytes,
-            )?)
+            match policy_mask {
+                None => Some(eval_predicate_on_record_batch(
+                    pred,
+                    &batch,
+                    &batch_col_lookup,
+                    partitions,
+                    allow_hive_coercion,
+                    cell_bytes_acc,
+                    policy.max_cell_bytes,
+                )?),
+                Some(ref visible) => {
+                    // Evaluate the predicate only on runs of rows that passed the row policy,
+                    // so none of its errors comes from a row the caller cannot see.
+                    let mut mask = vec![false; num_rows];
+                    let mut r = 0;
+                    while r < num_rows {
+                        if !visible[r] {
+                            r += 1;
+                            continue;
+                        }
+                        let run_start = r;
+                        while r < num_rows && visible[r] {
+                            r += 1;
+                        }
+                        let run_mask = eval_predicate_on_record_batch(
+                            pred,
+                            &batch.slice(run_start, r - run_start),
+                            &batch_col_lookup,
+                            partitions,
+                            allow_hive_coercion,
+                            cell_bytes_acc,
+                            policy.max_cell_bytes,
+                        )?;
+                        mask[run_start..r].copy_from_slice(&run_mask);
+                    }
+                    Some(mask)
+                }
+            }
         } else {
             None
         };
@@ -5090,6 +5283,12 @@ fn scan_parquet_chunk_reader<R: ChunkReader + 'static>(
                 && pos_sets.iter().any(|s| s.contains(&file_pos))
             {
                 stats.rows_deleted += 1;
+                continue;
+            }
+
+            if let Some(ref visible) = policy_mask
+                && !visible[r]
+            {
                 continue;
             }
 
@@ -7686,6 +7885,7 @@ impl FederatedLakeExecutor {
             projection: scan_proj,
             predicate: effective_predicate,
             limit: None,
+            row_policy: Vec::new(),
         };
 
         let ext_res = match &spec.source {
@@ -7921,6 +8121,143 @@ mod tests {
         assert_eq!(evaluate(negative), [Some(false), Some(true), Some(true), None]);
         let list = ExternalPredicate::in_list("n", vec![JsonValue::Float(-1.25), JsonValue::Null]);
         assert_eq!(evaluate(list), [Some(true), None, None, None]);
+    }
+
+    /// Bounds compared with numeric or Decimal columns are checked once per file, so an invalid
+    /// bound fails even when no row is read. Text and absent columns keep their per-row rules.
+    #[test]
+    fn numeric_bounds_are_checked_per_file_without_reading_rows() {
+        let schema = Schema::new(vec![
+            arrow_schema::Field::new("amount", DataType::Decimal128(10, 2), true),
+            arrow_schema::Field::new("n", DataType::Int64, true),
+            arrow_schema::Field::new("label", DataType::Utf8, true),
+        ]);
+        let names: Vec<Option<String>> = ["amount", "n", "label"]
+            .iter()
+            .map(|n| Some((*n).to_string()))
+            .collect();
+        let check = |pred: ExternalPredicate| validate_numeric_bounds(&pred, &schema, &names);
+        let text = |s: &str| JsonValue::String(s.into());
+
+        assert!(check(ExternalPredicate::ge("amount", text("5.00"))).is_ok());
+        assert!(check(ExternalPredicate::ge("AMOUNT", text("5"))).is_ok());
+        let err = check(ExternalPredicate::ge("amount", text("abc"))).expect_err("invalid bound");
+        assert!(err.to_string().contains("22P02"), "{err}");
+        assert!(check(ExternalPredicate::between("amount", text("1"), text("x"))).is_err());
+        let nested = ExternalPredicate::and(vec![
+            ExternalPredicate::eq("label", text("x")),
+            ExternalPredicate::Not(Box::new(ExternalPredicate::in_list(
+                "n",
+                vec![text("1"), text("bad")],
+            ))),
+        ]);
+        assert!(check(nested).is_err());
+        assert!(check(ExternalPredicate::gt("label", JsonValue::Int(5))).is_ok());
+        assert!(check(ExternalPredicate::gt("missing", text("abc"))).is_ok());
+        assert!(check(ExternalPredicate::IsNull("amount".into())).is_ok());
+    }
+
+    /// A scan's row policy applies the rule of the SQL row policy filter to the returned row.
+    #[test]
+    fn row_policy_follows_the_sql_row_filter_rule() {
+        let columns = vec!["tenant_id".to_string(), "attributes".to_string()];
+        let text = |s: &str| JsonValue::String(s.into());
+        let attrs = |pairs: &[(&str, &str)]| {
+            JsonValue::Object(
+                pairs
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), JsonValue::String((*v).to_string())))
+                    .collect(),
+            )
+        };
+        let passes = |row: Vec<JsonValue>, pairs: &[(&str, &str)]| {
+            let row_policy: Vec<(String, String)> = pairs
+                .iter()
+                .map(|(c, v)| ((*c).to_string(), (*v).to_string()))
+                .collect();
+            row_passes_policy(&row_policy, &columns, &mut |i: usize| -> Result<JsonValue> {
+                Ok(row[i].clone())
+            })
+            .expect("row policy")
+        };
+
+        assert!(passes(vec![text("acme"), JsonValue::Null], &[("tenant_id", "acme")]));
+        assert!(!passes(vec![text("beta"), JsonValue::Null], &[("tenant_id", "acme")]));
+        // A NULL value never passes, and a policy value of NULL passes no row.
+        assert!(!passes(vec![JsonValue::Null, JsonValue::Null], &[("tenant_id", "NULL")]));
+        assert!(!passes(vec![text("null"), JsonValue::Null], &[("tenant_id", "null")]));
+        // A column the row lacks is looked up in `attributes`: exact key, then ASCII case.
+        assert!(passes(vec![text("acme"), attrs(&[("Project", "p1")])], &[("project", "p1")]));
+        assert!(!passes(vec![text("acme"), attrs(&[])], &[("project", "p1")]));
+        // A returned column must match the policy column name exactly, as in the SQL filter.
+        assert!(!passes(vec![text("acme"), JsonValue::Null], &[("TENANT_ID", "acme")]));
+        // Every pair must pass.
+        assert!(!passes(
+            vec![text("acme"), attrs(&[("project", "p2")])],
+            &[("tenant_id", "acme"), ("project", "p1")]
+        ));
+    }
+
+    /// The row policy check does not charge the scan's cell budget: only the returned rows are
+    /// charged, so a policy that passes every row needs no more `max_cell_bytes` than the same
+    /// scan without a policy, and a policy that hides every row returns nothing.
+    #[test]
+    fn row_policy_check_does_not_charge_the_scan_cell_budget() {
+        let root = std::env::temp_dir().join(format!(
+            "external-lake-policy-budget-{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("rows.parquet");
+        // A wide policy column, so charging it once more per row changes the budget needed.
+        let tenant = "acme-".repeat(64);
+        let rows: Vec<Vec<JsonValue>> = (0..64)
+            .map(|i| {
+                vec![
+                    JsonValue::String(tenant.clone()),
+                    JsonValue::String(format!("label-{i}")),
+                ]
+            })
+            .collect();
+        crate::codec::arrow_parquet::write_zstd_parquet_file(
+            &path,
+            &["tenant_id".to_string(), "label".to_string()],
+            &rows,
+        )
+        .unwrap();
+        // RFC 8089 form, so the location also parses on Windows (`file:///C:/...`).
+        let location = crate::storage::iceberg::local_file_uri(&path);
+        let scan = |max_cell_bytes: usize, row_policy: &[(&str, &str)]| {
+            let mut policy = ExternalAccessPolicy::with_local_root(&root);
+            policy.max_cell_bytes = max_cell_bytes;
+            let row_policy = row_policy
+                .iter()
+                .map(|(c, v)| ((*c).to_string(), (*v).to_string()))
+                .collect();
+            ExternalParquetScanner::new(policy)
+                .scan(&location, &ExternalScanOptions::full().with_row_policy(row_policy))
+        };
+
+        // The smallest budget at which the scan without a policy completes.
+        let (mut lo, mut hi) = (0usize, 64usize << 20);
+        if let Err(e) = scan(hi, &[]) {
+            panic!("the scan must fit {hi} bytes: {e}");
+        }
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if scan(mid, &[]).is_ok() {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        let visible = scan(hi, &[("tenant_id", tenant.as_str())]).unwrap_or_else(|e| {
+            panic!("a policy that passes every row must fit the same {hi}-byte budget: {e}")
+        });
+        assert_eq!(visible.rows.len(), 64);
+        let hidden = scan(hi, &[("tenant_id", "beta")]).expect("a policy that hides every row");
+        assert!(hidden.rows.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

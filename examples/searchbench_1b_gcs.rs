@@ -1697,6 +1697,26 @@ fn round4(v: f64) -> f64 {
     (v * 10_000.0).round() / 10_000.0
 }
 
+/// Pairs each round's cold metadata mount with the first try that ran on that mount.
+///
+/// `mount_ms_vals[i]` and `rounds_timings_ms[i]` are recorded in the same round, so they pair
+/// by index. A round whose first try did not complete (the query failed) is left out. Returns
+/// the `(mount_ms, try0_ms)` pairs in round order and the true cold time: the median over
+/// rounds of `mount_ms + try0_ms`. Summing a median mount time and a median first-try time
+/// instead would mix values from different rounds.
+fn paired_mount_try0(
+    mount_ms_vals: &[f64],
+    rounds_timings_ms: &[Vec<f64>],
+) -> (Vec<(f64, f64)>, Option<f64>) {
+    let pairs: Vec<(f64, f64)> = mount_ms_vals
+        .iter()
+        .zip(rounds_timings_ms)
+        .filter_map(|(&mount, tries)| tries.first().map(|&try0| (mount, try0)))
+        .collect();
+    let sums: Vec<f64> = pairs.iter().map(|&(mount, try0)| mount + try0).collect();
+    (pairs, median_f64(&sums))
+}
+
 fn format_bytes_human(b: u64) -> String {
     if b >= 1024 * 1024 {
         format!("{:.2}MiB", b as f64 / (1024.0 * 1024.0))
@@ -1739,6 +1759,91 @@ struct QueryRunAccum {
     top5_rows: Option<Vec<Vec<JsonValue>>>,
 }
 
+/// `arg` with each object-store bucket (`gs://<bucket>`, `s3://<bucket>`) and home directory
+/// (`/home/<user>`, `/Users/<user>`) hidden, so the recorded argv names neither.
+fn redact_arg(arg: &str) -> String {
+    let mut out = arg.to_string();
+    for (prefix, replacement) in [
+        ("gs://", "gs://<bucket>"),
+        ("s3://", "s3://<bucket>"),
+        ("/home/", "~"),
+        ("/Users/", "~"),
+    ] {
+        let mut from = 0;
+        while let Some(found) = out[from..].find(prefix) {
+            let start = from + found;
+            let name_start = start + prefix.len();
+            let name_end = out[name_start..]
+                .find(|c: char| c == '/' || c == ',' || c.is_whitespace())
+                .map_or(out.len(), |i| name_start + i);
+            out.replace_range(start..name_end, replacement);
+            from = start + replacement.len();
+        }
+    }
+    out
+}
+
+/// Lower-case hex SHA-256 of the file at `path`, or None when it cannot be read.
+fn file_sha256_hex(path: &Path) -> Option<String> {
+    use std::fmt::Write as _;
+    let digest = trajectdb::crypto::blake3::sha256(&fs::read(path).ok()?);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    Some(hex)
+}
+
+/// The `invocation` block of the report: this process's argv (buckets and home directories
+/// hidden), the file name and sha256 of the running binary, the commit and Cargo profile it was
+/// built with (both set by `build.rs`) and whether debug assertions were on, so a run can be tied
+/// to the exact build that produced it. It is not the `provenance` block of
+/// `benchmarks/schema/bench_result_v2.json`: host facts, the cold protocol, result-cache counters
+/// and dataset hashes are not recorded here. Other report fields (`object_store_uri`,
+/// `storage_backend`, `prefix`) still name the bucket.
+/// A fact this process cannot read is null, never a placeholder. The binary is hashed once per
+/// process, the first time this is called (`main` does so before any timed work).
+fn invocation_json() -> JsonValue {
+    static INVOCATION: std::sync::OnceLock<JsonValue> = std::sync::OnceLock::new();
+    INVOCATION.get_or_init(build_invocation_json).clone()
+}
+
+fn build_invocation_json() -> JsonValue {
+    let argv: Vec<JsonValue> = std::env::args()
+        .map(|a| JsonValue::String(redact_arg(&a)))
+        .collect();
+    let exe = std::env::current_exe().ok();
+    let opt_string = |v: Option<String>| v.map_or(JsonValue::Null, JsonValue::String);
+    let git_sha = match trajectdb::engine::BUILD_GIT_SHA {
+        "unknown" | "" => None,
+        sha => Some(sha.to_string()),
+    };
+    let mut o: BTreeMap<String, JsonValue> = BTreeMap::new();
+    o.insert("argv".into(), JsonValue::Array(argv));
+    o.insert(
+        "binary_name".into(),
+        opt_string(
+            exe.as_deref()
+                .and_then(Path::file_name)
+                .map(|n| n.to_string_lossy().into_owned()),
+        ),
+    );
+    o.insert(
+        "binary_sha256".into(),
+        opt_string(exe.as_deref().and_then(file_sha256_hex)),
+    );
+    o.insert("git_sha".into(), opt_string(git_sha));
+    o.insert(
+        "build_profile".into(),
+        opt_string(option_env!("TRAJECTDB_BUILD_PROFILE").map(str::to_string)),
+    );
+    o.insert(
+        "debug_assertions".into(),
+        JsonValue::Bool(cfg!(debug_assertions)),
+    );
+    JsonValue::Object(o)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_bench_report(
     out_path: &Path,
@@ -1755,10 +1860,10 @@ fn write_bench_report(
 ) -> Result<()> {
     let mut summary: BTreeMap<String, i64> = BTreeMap::new();
     let mut cold_vals_all: Vec<f64> = Vec::new();
-    let mut cold_incl_mount_vals_all: Vec<f64> = Vec::new();
+    let mut true_cold_vals_all: Vec<f64> = Vec::new();
     let mut hot_vals_all: Vec<f64> = Vec::new();
     let mut cold_vals_57: Vec<f64> = Vec::new();
-    let mut cold_incl_mount_vals_57: Vec<f64> = Vec::new();
+    let mut true_cold_vals_57: Vec<f64> = Vec::new();
     let mut hot_vals_57: Vec<f64> = Vec::new();
     let mut cold_io_all = IoSnapshot::default();
     let mut cold_io_57 = IoSnapshot::default();
@@ -1806,13 +1911,21 @@ fn write_bench_report(
         };
         let shared57 = is_shared_57(&rec.spec.id);
         let mount_med_ms = median_f64(&rec.mount_ms_vals);
-        let cold_incl_mount_ms = if cold_mount_per_query {
-            match (cold_ms, mount_med_ms) {
-                (Some(c), Some(m)) => Some(round2(c + m)),
-                _ => None,
-            }
+        // With one mount per query, each round's mount is paired with the first try that ran
+        // on it. Without it, one mount serves a whole round, so no per-query pair exists.
+        let (mount_try0_pairs, true_cold_ms) = if cold_mount_per_query {
+            // Pair the values as `rounds[]` stores them (rounded to 0.01 ms), so the stored
+            // true cold time is the median of the stored per-round sums.
+            let mounts: Vec<f64> = rec.mount_ms_vals.iter().map(|&m| round2(m)).collect();
+            let tries: Vec<Vec<f64>> = rec
+                .rounds_timings_ms
+                .iter()
+                .map(|r| r.iter().map(|&t| round2(t)).collect())
+                .collect();
+            let (pairs, med) = paired_mount_try0(&mounts, &tries);
+            (pairs, med.map(round2))
         } else {
-            None
+            (Vec::new(), None)
         };
         if let Some(c) = cold_ms {
             cold_vals_all.push(c);
@@ -1820,10 +1933,10 @@ fn write_bench_report(
                 cold_vals_57.push(c);
             }
         }
-        if let Some(cm) = cold_incl_mount_ms {
-            cold_incl_mount_vals_all.push(cm);
+        if let Some(tc) = true_cold_ms {
+            true_cold_vals_all.push(tc);
             if shared57 {
-                cold_incl_mount_vals_57.push(cm);
+                true_cold_vals_57.push(tc);
             }
         }
         if let Some(h) = hot_ms {
@@ -1908,8 +2021,27 @@ fn write_bench_report(
                 .map(round2)
                 .map_or(JsonValue::Null, JsonValue::Float),
         );
-        if let Some(cm) = cold_incl_mount_ms {
-            qm.insert("cold_incl_mount_ms".into(), JsonValue::Float(cm));
+        if cold_mount_per_query {
+            // One entry per round that completed its first try: that round's mount time and
+            // the first try that ran on that mount, so the true cold time can be recomputed.
+            qm.insert(
+                "rounds".into(),
+                JsonValue::Array(
+                    mount_try0_pairs
+                        .iter()
+                        .map(|&(mount, try0)| {
+                            let mut rm = BTreeMap::new();
+                            rm.insert("mount_ms".to_string(), JsonValue::Float(round2(mount)));
+                            rm.insert("try0_ms".to_string(), JsonValue::Float(round2(try0)));
+                            JsonValue::Object(rm)
+                        })
+                        .collect(),
+                ),
+            );
+            qm.insert(
+                "true_cold_ms".into(),
+                true_cold_ms.map_or(JsonValue::Null, JsonValue::Float),
+            );
         }
         qm.insert(
             "rounds_timings_ms".into(),
@@ -1927,6 +2059,7 @@ fn write_bench_report(
 
     let mut report: BTreeMap<String, JsonValue> = BTreeMap::new();
     report.insert("completed".into(), JsonValue::Bool(completed));
+    report.insert("invocation".into(), invocation_json());
     report.insert(
         "storage_backend".into(),
         JsonValue::String(backend_label.to_string()),
@@ -1982,15 +2115,16 @@ fn write_bench_report(
             .map_or(JsonValue::Null, JsonValue::Float),
     );
     if cold_mount_per_query {
+        // Geomeans of the per-query true cold times (mount paired with its own first try).
         gm.insert(
-            "shared_57_cold_incl_mount".into(),
-            geomean_f64(&cold_incl_mount_vals_57)
+            "shared_57_true_cold".into(),
+            geomean_f64(&true_cold_vals_57)
                 .map(round2)
                 .map_or(JsonValue::Null, JsonValue::Float),
         );
         gm.insert(
-            "all_cold_incl_mount".into(),
-            geomean_f64(&cold_incl_mount_vals_all)
+            "all_true_cold".into(),
+            geomean_f64(&true_cold_vals_all)
                 .map(round2)
                 .map_or(JsonValue::Null, JsonValue::Float),
         );
@@ -2389,10 +2523,10 @@ fn cmd_bench_gcs(args: &[String]) -> Result<()> {
     let mut mismatch = 0usize;
     let mut errors = 0usize;
     let mut cold_57 = Vec::new();
-    let mut cold_incl_mount_57 = Vec::new();
+    let mut true_cold_57 = Vec::new();
     let mut hot_57 = Vec::new();
     let mut cold_all = Vec::new();
-    let mut cold_incl_mount_all = Vec::new();
+    let mut true_cold_all = Vec::new();
     let mut hot_all = Vec::new();
     let mut tot_gets = 0u64;
     let mut tot_bytes = 0u64;
@@ -2429,13 +2563,13 @@ fn cmd_bench_gcs(args: &[String]) -> Result<()> {
             if is_shared_57(&acc.spec.id) {
                 cold_57.push(c);
             }
-            if cold_mount_per_query
-                && let Some(m) = median_f64(&acc.mount_ms_vals)
-            {
-                cold_incl_mount_all.push(c + m);
-                if is_shared_57(&acc.spec.id) {
-                    cold_incl_mount_57.push(c + m);
-                }
+        }
+        if cold_mount_per_query
+            && let (_, Some(tc)) = paired_mount_try0(&acc.mount_ms_vals, &acc.rounds_timings_ms)
+        {
+            true_cold_all.push(tc);
+            if is_shared_57(&acc.spec.id) {
+                true_cold_57.push(tc);
             }
         }
         if meds.len() >= 2 {
@@ -2462,8 +2596,8 @@ fn cmd_bench_gcs(args: &[String]) -> Result<()> {
         geomean_f64(&hot_57).unwrap_or(0.0),
         if cold_mount_per_query {
             format!(
-                " | cold+mount={:.2} ms",
-                geomean_f64(&cold_incl_mount_57).unwrap_or(0.0)
+                " | true cold (mount + first try, paired per round)={:.2} ms",
+                geomean_f64(&true_cold_57).unwrap_or(0.0)
             )
         } else {
             String::new()
@@ -2476,8 +2610,8 @@ fn cmd_bench_gcs(args: &[String]) -> Result<()> {
         geomean_f64(&hot_all).unwrap_or(0.0),
         if cold_mount_per_query {
             format!(
-                " | cold+mount={:.2} ms",
-                geomean_f64(&cold_incl_mount_all).unwrap_or(0.0)
+                " | true cold (mount + first try, paired per round)={:.2} ms",
+                geomean_f64(&true_cold_all).unwrap_or(0.0)
             )
         } else {
             String::new()
@@ -2516,7 +2650,11 @@ fn main() {
     let res = match args[0].as_str() {
         "build-seg" => cmd_build_seg(&args[1..]),
         "publish-manifest" => cmd_publish_manifest(&args[1..]),
-        "bench-gcs" => cmd_bench_gcs(&args[1..]),
+        "bench-gcs" => {
+            // Hash the binary for the report's `invocation` block before any timed work.
+            let _ = invocation_json();
+            cmd_bench_gcs(&args[1..])
+        }
         other => {
             eprintln!("Unknown subcommand '{other}'");
             print_usage();
@@ -2770,5 +2908,234 @@ mod tests {
             let st = verify_against_oracle(task, &arbitrary, Some(ent)).0;
             assert_ne!(st, "EXACT_MATCH", "{qid}: arbitrary rows must not be EXACT_MATCH");
         }
+    }
+
+    #[test]
+    fn paired_mount_try0_takes_median_over_per_round_sums() {
+        // Round order: (mount, first try) = (100, 50), (300, 10), (200, 400).
+        let mounts = [100.0, 300.0, 200.0];
+        let rounds = vec![
+            vec![50.0, 5.0, 5.0],
+            vec![10.0, 5.0, 5.0],
+            vec![400.0, 5.0, 5.0],
+        ];
+        let (pairs, true_cold) = paired_mount_try0(&mounts, &rounds);
+        assert_eq!(pairs, vec![(100.0, 50.0), (300.0, 10.0), (200.0, 400.0)]);
+        // Per-round sums 150, 310 and 600: the median is 310.
+        assert_eq!(true_cold, Some(310.0));
+        // Median mount (200) plus median first try (50) is 250, which no round measured.
+        let unpaired = median_f64(&mounts).unwrap() + median_f64(&[50.0, 10.0, 400.0]).unwrap();
+        assert_eq!(unpaired, 250.0);
+        assert_ne!(true_cold, Some(unpaired));
+    }
+
+    #[test]
+    fn paired_mount_try0_skips_rounds_without_a_first_try() {
+        let mounts = [100.0, 300.0, 200.0];
+        let rounds = vec![vec![50.0], Vec::new(), vec![70.0, 6.0]];
+        let (pairs, true_cold) = paired_mount_try0(&mounts, &rounds);
+        // The failed round's mount (300) is not paired with any other round's try.
+        assert_eq!(pairs, vec![(100.0, 50.0), (200.0, 70.0)]);
+        // Sums 150 and 270: the median of an even count is their mean.
+        assert_eq!(true_cold, Some(210.0));
+        assert_eq!(paired_mount_try0(&[], &[]), (Vec::new(), None));
+    }
+
+    #[test]
+    fn bench_report_records_per_round_mount_pairs_and_true_cold() {
+        let scratch = TempDirGuard::new(None, "report_pairs").expect("scratch dir");
+        let out = scratch.path().join("report.json");
+        let rec = QueryRunAccum {
+            spec: QuerySpec {
+                id: "Q01".into(),
+                task: "count".into(),
+                filter: "term".into(),
+                sql: "SELECT count() FROM otel_logs".into(),
+            },
+            rounds_timings_ms: vec![
+                vec![50.0, 5.0, 5.0],
+                vec![10.0, 5.0, 5.0],
+                vec![400.0, 5.0, 5.0],
+            ],
+            cold_io: IoSnapshot::default(),
+            hot_io: None,
+            mount_io: IoSnapshot::default(),
+            mount_ms_vals: vec![100.0, 300.0, 200.0],
+            status: "NO_ORACLE".into(),
+            detail: String::new(),
+            error: String::new(),
+            returned_rows: 1,
+            sample_row: None,
+            group_rows: None,
+            top5_rows: None,
+        };
+        write_bench_report(
+            &out,
+            "local",
+            "file:///bench",
+            "p",
+            3,
+            3,
+            true,
+            1,
+            1,
+            std::slice::from_ref(&rec),
+            true,
+        )
+        .expect("write report");
+        let root = json::parse(&fs::read_to_string(&out).expect("read report")).expect("parse");
+        let q = root.get("results").and_then(|r| r.get("Q01")).expect("Q01");
+        let rounds = q.get("rounds").and_then(JsonValue::as_array).expect("rounds");
+        let got: Vec<(f64, f64)> = rounds
+            .iter()
+            .map(|r| {
+                (
+                    r.get("mount_ms").and_then(JsonValue::as_f64).unwrap(),
+                    r.get("try0_ms").and_then(JsonValue::as_f64).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(got, vec![(100.0, 50.0), (300.0, 10.0), (200.0, 400.0)]);
+        assert_eq!(q.get("true_cold_ms").and_then(JsonValue::as_f64), Some(310.0));
+        assert!(q.get("cold_incl_mount_ms").is_none());
+        let gm = root.get("geomean_ms").expect("geomean_ms");
+        // Q01 is one of the 57 shared queries, so both geomeans are its own true cold time.
+        assert_eq!(gm.get("shared_57_true_cold").and_then(JsonValue::as_f64), Some(310.0));
+        assert_eq!(gm.get("all_true_cold").and_then(JsonValue::as_f64), Some(310.0));
+        assert!(gm.get("shared_57_cold_incl_mount").is_none());
+
+        // With one mount per round instead of per query, no per-query pair is reported.
+        write_bench_report(
+            &out,
+            "local",
+            "file:///bench",
+            "p",
+            3,
+            3,
+            false,
+            1,
+            1,
+            std::slice::from_ref(&rec),
+            true,
+        )
+        .expect("write report");
+        let root = json::parse(&fs::read_to_string(&out).expect("read report")).expect("parse");
+        let q = root.get("results").and_then(|r| r.get("Q01")).expect("Q01");
+        assert!(q.get("rounds").is_none());
+        assert!(q.get("true_cold_ms").is_none());
+        assert!(root.get("geomean_ms").and_then(|g| g.get("all_true_cold")).is_none());
+    }
+
+    #[test]
+    fn bench_report_true_cold_is_the_median_of_the_stored_round_sums() {
+        // Two rounds whose unrounded sums (150.008, 260.008) have the median 205.008, which
+        // rounds to 205.01. The stored pairs are (100.0, 50.0) and (200.0, 60.0), whose sums
+        // have the median 205.0; the stored true cold time must be recomputable from them.
+        let scratch = TempDirGuard::new(None, "report_rounding").expect("scratch dir");
+        let out = scratch.path().join("report.json");
+        let rec = QueryRunAccum {
+            spec: QuerySpec {
+                id: "Q01".into(),
+                task: "count".into(),
+                filter: "term".into(),
+                sql: "SELECT count() FROM otel_logs".into(),
+            },
+            rounds_timings_ms: vec![vec![50.004, 5.0, 5.0], vec![60.004, 5.0, 5.0]],
+            cold_io: IoSnapshot::default(),
+            hot_io: None,
+            mount_io: IoSnapshot::default(),
+            mount_ms_vals: vec![100.004, 200.004],
+            status: "NO_ORACLE".into(),
+            detail: String::new(),
+            error: String::new(),
+            returned_rows: 1,
+            sample_row: None,
+            group_rows: None,
+            top5_rows: None,
+        };
+        write_bench_report(
+            &out,
+            "local",
+            "file:///bench",
+            "p",
+            2,
+            3,
+            true,
+            1,
+            1,
+            std::slice::from_ref(&rec),
+            true,
+        )
+        .expect("write report");
+        let root = json::parse(&fs::read_to_string(&out).expect("read report")).expect("parse");
+        let q = root.get("results").and_then(|r| r.get("Q01")).expect("Q01");
+        let sums: Vec<f64> = q
+            .get("rounds")
+            .and_then(JsonValue::as_array)
+            .expect("rounds")
+            .iter()
+            .map(|r| {
+                r.get("mount_ms").and_then(JsonValue::as_f64).unwrap()
+                    + r.get("try0_ms").and_then(JsonValue::as_f64).unwrap()
+            })
+            .collect();
+        assert_eq!(sums, vec![150.0, 260.0]);
+        let stored = q.get("true_cold_ms").and_then(JsonValue::as_f64);
+        assert_eq!(stored, median_f64(&sums).map(round2));
+        assert_eq!(stored, Some(205.0));
+    }
+
+    /// The report's `invocation` block names the build that produced the run (binary sha256
+    /// and commit) and its argv, with bucket names and home directories hidden.
+    #[test]
+    fn bench_report_records_invocation_without_buckets_or_homes() {
+        assert_eq!(
+            redact_arg("--object-store=gs://acme-logs/searchbench/v3,s3://b2/x"),
+            "--object-store=gs://<bucket>/searchbench/v3,s3://<bucket>/x"
+        );
+        assert_eq!(redact_arg("gs://acme-logs"), "gs://<bucket>");
+        assert_eq!(redact_arg("/Users/alice/data /home/bob"), "~/data ~");
+
+        let scratch = TempDirGuard::new(None, "report_invocation").expect("scratch dir");
+        let out = scratch.path().join("report.json");
+        write_bench_report(
+            &out,
+            "local",
+            "file:///bench",
+            "p",
+            1,
+            1,
+            false,
+            0,
+            0,
+            &[],
+            true,
+        )
+        .expect("write report");
+        let root = json::parse(&fs::read_to_string(&out).expect("read report")).expect("parse");
+        let inv = root.get("invocation").expect("invocation");
+        assert!(
+            inv.get("argv")
+                .and_then(JsonValue::as_array)
+                .is_some_and(|a| !a.is_empty())
+        );
+        let sha = inv
+            .get("binary_sha256")
+            .and_then(JsonValue::as_str)
+            .expect("binary_sha256");
+        assert_eq!(sha.len(), 64);
+        let exe = std::env::current_exe().expect("current_exe");
+        assert_eq!(file_sha256_hex(&exe).as_deref(), Some(sha));
+        match inv.get("git_sha") {
+            Some(JsonValue::Null) => {}
+            Some(JsonValue::String(s)) => assert_eq!(s.len(), 40, "{s}"),
+            _ => panic!("invocation.git_sha must be a string or null"),
+        }
+        // build.rs records the Cargo profile, so a cargo-built binary always names it.
+        let profile = inv
+            .get("build_profile")
+            .and_then(JsonValue::as_str)
+            .expect("build_profile");
+        assert!(profile.contains("opt-level"), "{profile}");
     }
 }

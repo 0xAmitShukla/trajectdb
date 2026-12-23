@@ -77,7 +77,7 @@ For high-throughput ingestion from ClickHouse clients, log shippers, and collect
 <!-- illustrative -->
 ```text
 curl -X POST "http://127.0.0.1:4318/?query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow" \
-  -H "Authorization: Bearer tdb_acme_rw_secret" \
+  -H "Authorization: Bearer <writer-key>" \
   -H "Idempotency-Key: batch-2026-01-15-0001" \
   --data-binary $'{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","project_id":"acme_prod","kind":"LLM","model":"claude-sonnet-4","input_tokens":840,"output_tokens":210,"cost_usd":0.00567,"duration_ms":1120.5,"status":"OK"}\n{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"11a067aa0ba902c8","parent_span_id":"00f067aa0ba902b7","project_id":"acme_prod","kind":"TOOL","tool_name":"sql_query","duration_ms":42.1,"status":"OK"}'
 ```
@@ -120,9 +120,9 @@ When `--clickhouse-tcp-port 9000` is enabled, standard ClickHouse drivers (`clic
 ```text
 from clickhouse_driver import Client
 
-client = Client(host="127.0.0.1", port=9000, user="acme_writer", password="tdb_acme_rw_secret")
+client = Client(host="127.0.0.1", port=9000, user="acme_writer", password="<writer-key>")
 
-# Binary columnar INSERT into built-in `spans` (including online extension columns!)
+# Binary columnar INSERT into built-in `spans` (including online extension columns)
 client.execute(
     "INSERT INTO spans (trace_id, span_id, project_id, model, duration_ms, cost_usd, prompt_version) VALUES",
     [
@@ -223,6 +223,23 @@ WHERE run_id = '550e8400-e29b-41d4-a716-446655440000';
 !!! warning "RLS Write Protection"
     If an `UPDATE` modifies a tenant-scoped column (e.g., `project_id`) to a value outside the caller's Row-Level Security policy, the entire statement is rejected with `PermissionDenied` before any rows are mutated.
 
+### Repairing Legacy Duplicate Primary Keys (Relational Tables)
+
+Relational tables created before primary-key type normalization may contain duplicate rows whose primary keys normalize to the same value (for example, `1`, `1.0`, and `'1'` in an `INT PRIMARY KEY` column). Non-key `UPDATE` statements on those tables continue to succeed, while `UPDATE` statements that change another row's primary key to an occupied key are rejected.
+
+To deduplicate an existing table and keep the earliest row (`MIN(_rowid)`) per normalized primary key, run:
+
+<!-- illustrative -->
+```text
+DELETE FROM t
+WHERE _rowid NOT IN (
+    SELECT MIN(_rowid) FROM t GROUP BY CAST(id AS INT)
+);
+UPDATE t SET id = CAST(id AS INT);
+```
+
+Replace `t`, `id`, and `INT` with the target table name, primary-key column, and declared primary-key type.
+
 ---
 
 ## `DELETE FROM` & `ALTER TABLE ... DELETE WHERE`
@@ -249,7 +266,7 @@ DELETE WHERE <bool_expr>;
 | :--- | :--- | :--- |
 | **`spans`** | Writes compact Roaring+Run `.tdv` deletion vector sidecars without rewriting local `.tseg` files; fully deleted unpinned segments are dropped immediately. Stateless S3 replaces segments through individual manifest commits. Finding rows holds the engine write lock and scans segments (see Cost and blocking below). | Local rows are reclaimed on `COMPACT`, `OPTIMIZE TABLE spans`, `VACUUM`, S3 publish, or cold tiering. Retired stateless objects follow the orphan GC grace period. |
 | **Custom `.ctseg` tables** | Crash-safe WAL-durable mutation across memtable and `.ctseg` segments *(note: full-table `UPDATE`/`DELETE` currently materializes active rows in memory)*. | Physical bytes reclaimed on `OPTIMIZE TABLE <table> [FINAL]`. |
-| **GDPR / Compliance helpers** | `DELETE USER '<user_id>';` and `PURGE TRACE '<trace_id>';` | Marks spans via `.tdv` and tombstones linked Eval LSM records, including future-dated versions. Compaction reclaims superseded local entries. It also queues the erased Merkle payload hashes; `VACUUM` repacks local Merkle packs and reports the outcome in `merkle_reclaim` (see [maintenance](statements-maintenance.md)). |
+| **GDPR / Compliance helpers** | `DELETE USER '<user_id>';` and `PURGE TRACE '<trace_id>';` | Marks spans via `.tdv` and tombstones linked Eval LSM records, including future-dated versions. Compaction reclaims superseded local entries. It also queues the erased Merkle payload hashes; `VACUUM` repacks local Merkle packs and reports the outcome in `merkle_reclaim` (see [maintenance](statements-maintenance.md)). These statements do not erase standalone uploads: blobs uploaded to `POST /api/v1/blobs`, images uploaded to `POST /api/v1/media/image` with no `user_id` or `trace_id` by a caller not scoped to one user, edge-sync chunks not attributed to a user, and images and chunks uploaded before owner tracking was added. Authorized callers, including admins, can still fetch them by hash after `VACUUM`. `PURGE TRACE` does not remove edge-sync chunks; `DELETE USER` erases only the chunks attributed to that user. |
 
 `lsm_records_purged` counts matching live memories, media assets, computer actions, voice sessions, voice turns and media tracks removed by the statement. A track and its chunks count once. `PURGE TRACE` also removes and counts scores for the trace. Repeating the same purge without intervening writes returns zero for this count.
 
@@ -284,6 +301,8 @@ For spans with an empty `user_id`, the command now checks retained integer user 
 **Traceloop associations.** New OTLP spans can take `user_id` from `traceloop.association.properties.user_id` when standard aliases supply no ID. Existing spans keep their stored columns. If only this association identified the user, earlier `DELETE USER` runs missed those spans. The integer recovery rule above covers standard aliases only. Review the retained association attributes and arrange a separate purge for affected historical rows. See [OTLP mapping](../OTLP_COMPATIBILITY.md#attribute-mapping-table).
 
 **Release note — numeric user IDs under span PII redaction:** With `--pii-redact`, earlier builds applied card-number detection to `user_id`, so a numeric user ID of 13 to 19 digits that passes the Luhn check was stored as `[REDACTED_CARD]`. `user_id` and its OTLP aliases now keep such IDs (see [span PII redaction](../operations/production-deployment.md#span-redaction)). Spans stored earlier keep `[REDACTED_CARD]`. `DELETE USER '<id>'` does not match them, and `DELETE USER '[REDACTED_CARD]'` matches the collapsed spans of every affected user. The integer recovery rule above does not reach them, because their `user_id` is not empty. Redaction leaves OTLP integer attributes unchanged, so an ID sent as an integer is still in its attribute. Review those attributes and arrange a separate purge for affected historical rows. During a rolling upgrade, a node that still runs an earlier build keeps collapsing these IDs; see the [compatibility matrix](../operations/production-deployment.md#compatibility-matrix).
+
+**Email user IDs under span PII redaction.** With `--pii-redact`, a `user_id` that is an email address is stored as `[REDACTED_EMAIL]`, the same value for every such user. `DELETE USER '<address>'` then matches none of that user's spans, and a row-level security policy that compares `user_id` with an address matches none of their rows. Check the `DELETE USER` result instead of assuming the erasure succeeded. When redaction is on, send an opaque user ID that is not an email address. See [span PII redaction](../operations/production-deployment.md#span-redaction).
 
 **Release note — tenant scope:** OTLP integer aliases such as `project.id`, `fi.project.id`, `org.id` and `workspace.id` now populate missing canonical keys as decimal strings. This can change the tenant part of the Last-Writer-Wins key. A new upsert may therefore coexist with a pre-upgrade span with the same trace and span IDs. For writers subject to row-level security, a promoted value that conflicts with the enforced tenant is rejected rather than filled in from the policy.
 
@@ -368,7 +387,7 @@ Export queryable tables or import legacy session relational tables in `CSV`, `JS
 -- Export any table (including .ctseg custom tables) to CSV/JSONL/TSV
 COPY customer_eval_runs TO '/mnt/exports/eval_runs.csv' (FORMAT CSV);
 
--- Import into a legacy session relational table (NOT a .ctseg custom table)
+-- Import into a relational or custom `.ctseg` table
 COPY eval_rubrics FROM '/mnt/imports/eval_rubrics.jsonl' FORMAT JSONL;
 ```
 
@@ -403,7 +422,7 @@ ROLLBACK TO SAVEPOINT sp1;
 COMMIT;
 ```
 
-Use a stateful session. Stateless HTTP rejects transaction commands with `SQLSTATE 0A000`. Writes to custom tables, dictionaries and built-ins are outside relational transactions. This local CLI example uses a fresh embedded directory for a transaction and a savepoint.
+Use a stateful session. Stateless HTTP rejects transaction commands with `SQLSTATE 0A000`. SQL `INSERT INTO` built-in `spans` and `scores` tables (and their aliases) is staged inside explicit transactions (`COMMIT` persists once, `ROLLBACK` and `ROLLBACK TO SAVEPOINT` discard staged rows, gated at apply level 2 on Multi-Raft); writes to custom `.ctseg` tables, dictionaries, and non-insert mutations on built-ins (`DELETE`, `UPDATE`, `ALTER`) remain outside relational transactions and fail closed with `SQLSTATE 0A000`. This local CLI example uses a fresh embedded directory for a transaction and a savepoint.
 
 <!-- test -->
 ```bash
@@ -434,7 +453,7 @@ A replayed write can create duplicates after cache expiry or process restart. Ch
 
 ## Not supported
 
-`INSERT ... SELECT` and `COPY FROM` into custom tables are unavailable. Use the JSONEachRow backfill above.
+`INSERT ... SELECT` is unavailable. Use `COPY TO`/`COPY FROM` or the `JSONEachRow` backfill above.
 
 ## See Also
 

@@ -14,7 +14,50 @@ use crate::error::{DbError, Result};
 /// index pruning always agree.
 #[inline]
 pub fn format_f64_shortest(f: f64) -> String {
+    #[cfg(feature = "full")]
+    {
+        if !f.is_finite() {
+            if crate::cluster::apply_level::non_finite_float_semantics_enabled() {
+                if f.is_nan() {
+                    return "nan".to_string();
+                } else if f.is_sign_negative() {
+                    return "-inf".to_string();
+                } else {
+                    return "inf".to_string();
+                }
+            }
+            return f.to_string();
+        }
+    }
     f.to_string()
+}
+
+/// Internal sentinel object key used by [`JsonValue::to_internal_string`] and [`parse_internal`]
+/// to round-trip IEEE-754 non-finite `f64` bit patterns (`+inf`, `-inf`, quiet/signaling `NaN`
+/// with exact payloads) losslessly inside valid RFC-8259 JSON frames (WAL, `.ctseg`, `.tseg`).
+/// Any user object key starting with [`INTERNAL_KEY_PREFIX`] is prefix-escaped with
+/// [`INTERNAL_KEY_ESCAPE_PREFIX`] on encode and unescaped on decode so user JSON objects can
+/// never forge or collide with the internal float tag.
+#[cfg(feature = "full")]
+const INTERNAL_F64_BITS_KEY: &str = "\0__tdb_f64_bits";
+#[cfg(feature = "full")]
+const INTERNAL_KEY_PREFIX: &str = "\0__tdb_";
+#[cfg(feature = "full")]
+const INTERNAL_KEY_ESCAPE_PREFIX: &str = "\0__tdb_esc_";
+/// Per-record format marker prefixed by [`JsonValue::to_tagged_internal_string`] ONLY when a
+/// stored JSON payload uses internal non-finite float / key-escape encoding. Because RFC-8259
+/// JSON can never start with a NUL byte (`0x00`), [`parse_tagged_internal`] can distinguish
+/// newly encoded records from every pre-upgrade canonical record without ever reinterpreting
+/// literal `\0__tdb_f64_bits` or `\0__tdb_esc_*` keys stored before the upgrade.
+#[cfg(feature = "full")]
+pub const INTERNAL_STORAGE_PREFIX: &str = "\0__tdb_v1:";
+
+#[cfg(feature = "full")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NonFiniteWriteMode {
+    JsonNull,
+    InternalBits,
+    Text,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -22,6 +65,10 @@ pub enum JsonValue {
     Null,
     Bool(bool),
     Int(i64),
+    /// Unsigned 64-bit integer strictly greater than `i64::MAX as u64`.
+    /// Use [`JsonValue::from_u64`] to preserve canonical representation across `0..=i64::MAX`.
+    #[cfg(feature = "full")]
+    UInt(u64),
     Float(f64),
     String(String),
     Array(Vec<JsonValue>),
@@ -39,6 +86,18 @@ pub(crate) fn path_may_index_array(path: &str) -> bool {
 }
 
 impl JsonValue {
+    /// Construct a canonical numeric JSON value from `u64`: values `<= i64::MAX` use
+    /// [`JsonValue::Int`] and values `> i64::MAX` use [`JsonValue::UInt`].
+    #[cfg(feature = "full")]
+    #[inline]
+    pub fn from_u64(u: u64) -> Self {
+        if u <= i64::MAX as u64 {
+            JsonValue::Int(u as i64)
+        } else {
+            JsonValue::UInt(u)
+        }
+    }
+
     pub fn as_str(&self) -> Option<&str> {
         match self {
             JsonValue::String(s) => Some(s.as_str()),
@@ -56,6 +115,8 @@ impl JsonValue {
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             JsonValue::Int(i) => Some(*i),
+            #[cfg(feature = "full")]
+            JsonValue::UInt(u) => i64::try_from(*u).ok(),
             JsonValue::Float(f) if f.fract() == 0.0 && *f >= i64::MIN as f64 && *f <= i64::MAX as f64 => {
                 Some(*f as i64)
             }
@@ -67,6 +128,8 @@ impl JsonValue {
     pub fn as_u64(&self) -> Option<u64> {
         match self {
             JsonValue::Int(i) if *i >= 0 => Some(*i as u64),
+            #[cfg(feature = "full")]
+            JsonValue::UInt(u) => Some(*u),
             JsonValue::Float(f) if f.is_finite() && *f >= 0.0 && f.fract() == 0.0 && *f <= u64::MAX as f64 => {
                 Some(*f as u64)
             }
@@ -79,6 +142,8 @@ impl JsonValue {
         match self {
             JsonValue::Float(f) => Some(*f),
             JsonValue::Int(i) => Some(*i as f64),
+            #[cfg(feature = "full")]
+            JsonValue::UInt(u) => Some(*u as f64),
             JsonValue::String(s) => s.parse::<f64>().ok(),
             _ => None,
         }
@@ -170,6 +235,8 @@ impl JsonValue {
                 JsonValue::Null => {}
                 JsonValue::Bool(b) => out.push((prefix.to_string(), b.to_string())),
                 JsonValue::Int(i) => out.push((prefix.to_string(), i.to_string())),
+                #[cfg(feature = "full")]
+                JsonValue::UInt(u) => out.push((prefix.to_string(), u.to_string())),
                 JsonValue::Float(f) => out.push((prefix.to_string(), format!("{f}"))),
                 JsonValue::String(s) => {
                     let clipped = if s.len() > MAX_FLATTEN_VAL_LEN {
@@ -221,6 +288,91 @@ impl JsonValue {
         out
     }
 
+    /// Deterministic compact internal JSON string that preserves exact IEEE-754 64-bit
+    /// representations of non-finite floats (`+inf`, `-inf`, `NaN` with payloads) via a
+    /// valid RFC-8259 tagged object, decoded back by [`parse_internal`].
+    /// For finite values containing no `\0__tdb_`-prefixed keys, output is byte-for-byte
+    /// identical to [`Self::to_canonical_string`].
+    #[cfg(feature = "full")]
+    pub fn to_internal_string(&self) -> String {
+        let mut out = String::new();
+        self.write_compact_internal(&mut out);
+        out
+    }
+
+    /// Self-delimited internal storage string paired with [`parse_tagged_internal`].
+    /// When [`Self::needs_internal_encoding`] is `true` (the value contains a non-finite float
+    /// or a `\0__tdb_`-prefixed object key), emits [`INTERNAL_STORAGE_PREFIX`] followed by
+    /// [`Self::to_internal_string`]. Otherwise emits plain canonical RFC-8259 JSON
+    /// ([`Self::to_canonical_string`]) with zero prefix, preserving byte-for-byte compatibility
+    /// with pre-upgrade records.
+    #[cfg(feature = "full")]
+    pub fn to_tagged_internal_string(&self) -> String {
+        if self.needs_internal_encoding() {
+            let mut out = String::from(INTERNAL_STORAGE_PREFIX);
+            self.write_compact_internal(&mut out);
+            out
+        } else {
+            self.to_canonical_string()
+        }
+    }
+
+    /// Deterministic compact text formatting for non-JSON text formats (e.g. ClickHouse
+    /// `TabSeparated`) where non-finite floats inside arrays/maps render as `inf`/`-inf`/`nan`
+    /// instead of JSON `null`. Identical to [`Self::to_canonical_string`] for all finite values.
+    #[cfg(feature = "full")]
+    pub fn to_tsv_string(&self) -> String {
+        let mut out = String::new();
+        self.write_compact_with_mode(&mut out, NonFiniteWriteMode::Text);
+        out
+    }
+
+    /// Returns `true` if `self` contains any non-finite `JsonValue::Float` recursively.
+    #[cfg(feature = "full")]
+    pub fn contains_non_finite_float(&self) -> bool {
+        match self {
+            JsonValue::Float(f) => !f.is_finite(),
+            JsonValue::Array(arr) => arr.iter().any(JsonValue::contains_non_finite_float),
+            JsonValue::Object(map) => map.values().any(JsonValue::contains_non_finite_float),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if [`Self::to_internal_string`] differs from [`Self::to_canonical_string`]
+    /// (i.e. `self` contains a non-finite `JsonValue::Float` or an object key starting with the
+    /// reserved internal tag prefix `"\0__tdb_"`).
+    #[cfg(feature = "full")]
+    pub fn needs_internal_encoding(&self) -> bool {
+        match self {
+            JsonValue::Float(f) => !f.is_finite(),
+            JsonValue::Array(arr) => arr.iter().any(JsonValue::needs_internal_encoding),
+            JsonValue::Object(map) => map
+                .iter()
+                .any(|(k, v)| k.starts_with(INTERNAL_KEY_PREFIX) || v.needs_internal_encoding()),
+            _ => false,
+        }
+    }
+
+    /// Recursively replace every non-finite IEEE-754 float (`NaN`, `+inf`, `-inf`) with
+    /// `JsonValue::Null`, matching canonical RFC-8259 JSON serialization.
+    #[cfg(feature = "full")]
+    pub fn canonicalize_non_finite_in_place(&mut self) {
+        match self {
+            JsonValue::Float(f) if !f.is_finite() => *self = JsonValue::Null,
+            JsonValue::Array(arr) => {
+                for v in arr {
+                    v.canonicalize_non_finite_in_place();
+                }
+            }
+            JsonValue::Object(map) => {
+                for v in map.values_mut() {
+                    v.canonicalize_non_finite_in_place();
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Pretty-printed JSON string.
     pub fn to_pretty_string(&self) -> String {
         let mut out = String::new();
@@ -228,11 +380,17 @@ impl JsonValue {
         out
     }
 
+    #[cfg(feature = "full")]
+    pub(crate) fn write_compact(&self, out: &mut String) {
+        self.write_compact_with_mode(out, NonFiniteWriteMode::JsonNull);
+    }
+
+    #[cfg(not(feature = "full"))]
     pub(crate) fn write_compact(&self, out: &mut String) {
         match self {
             JsonValue::Null => out.push_str("null"),
             JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            JsonValue::Int(i) => out.push_str(&i.to_string()),
+            JsonValue::Int(i) => push_i64(out, *i),
             JsonValue::Float(f) => {
                 if f.is_finite() {
                     let s = f.to_string();
@@ -264,6 +422,85 @@ impl JsonValue {
                     write_escaped_str(k, out);
                     out.push(':');
                     v.write_compact(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+
+    #[cfg(feature = "full")]
+    pub(crate) fn write_compact_internal(&self, out: &mut String) {
+        self.write_compact_with_mode(out, NonFiniteWriteMode::InternalBits);
+    }
+
+    #[cfg(feature = "full")]
+    fn write_compact_with_mode(&self, out: &mut String, mode: NonFiniteWriteMode) {
+        match self {
+            JsonValue::Null => out.push_str("null"),
+            JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            JsonValue::Int(i) => push_i64(out, *i),
+            JsonValue::UInt(u) => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "{u}");
+            }
+            JsonValue::Float(f) => {
+                if f.is_finite() {
+                    let s = f.to_string();
+                    out.push_str(&s);
+                    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+                        out.push_str(".0");
+                    }
+                } else {
+                    match mode {
+                        NonFiniteWriteMode::JsonNull => out.push_str("null"),
+                        NonFiniteWriteMode::InternalBits => {
+                            use std::fmt::Write as _;
+                            out.push_str("{\"\\u0000__tdb_f64_bits\":\"");
+                            let _ = write!(out, "{:016x}", f.to_bits());
+                            out.push_str("\"}");
+                        }
+                        NonFiniteWriteMode::Text => {
+                            if f.is_nan() {
+                                out.push_str("nan");
+                            } else if f.is_sign_negative() {
+                                out.push_str("-inf");
+                            } else {
+                                out.push_str("inf");
+                            }
+                        }
+                    }
+                }
+            }
+            JsonValue::String(s) => write_escaped_str(s, out),
+            JsonValue::Array(arr) => {
+                out.push('[');
+                for (i, item) in arr.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    item.write_compact_with_mode(out, mode);
+                }
+                out.push(']');
+            }
+            JsonValue::Object(map) => {
+                out.push('{');
+                for (i, (k, v)) in map.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    if mode == NonFiniteWriteMode::InternalBits
+                        && let Some(rest) = k.strip_prefix(INTERNAL_KEY_PREFIX)
+                    {
+                        let mut escaped_key =
+                            String::with_capacity(INTERNAL_KEY_ESCAPE_PREFIX.len() + rest.len());
+                        escaped_key.push_str(INTERNAL_KEY_ESCAPE_PREFIX);
+                        escaped_key.push_str(rest);
+                        write_escaped_str(&escaped_key, out);
+                    } else {
+                        write_escaped_str(k, out);
+                    }
+                    out.push(':');
+                    v.write_compact_with_mode(out, mode);
                 }
                 out.push('}');
             }
@@ -313,12 +550,123 @@ impl JsonValue {
     }
 }
 
+/// Record any non-finite `JsonValue::Float` values inside `val` as
+/// `[path, "NaN" | "Infinity" | "-Infinity"]` entries so JSON serialization can persist
+/// IEEE float specials losslessly without colliding with string values.
+#[cfg(feature = "full")]
+pub(crate) fn collect_non_finite_floats(val: &JsonValue) -> Vec<JsonValue> {
+    fn walk(v: &JsonValue, path: &mut Vec<JsonValue>, out: &mut Vec<JsonValue>) {
+        match v {
+            JsonValue::Float(f) if !f.is_finite() => {
+                let tag: String = if f.is_nan() {
+                    if f.to_bits() == f64::NAN.to_bits() {
+                        "NaN".into()
+                    } else {
+                        format!("NaN:{:016x}", f.to_bits())
+                    }
+                } else if *f == f64::INFINITY {
+                    "Infinity".into()
+                } else {
+                    "-Infinity".into()
+                };
+                out.push(JsonValue::Array(vec![
+                    JsonValue::Array(path.clone()),
+                    JsonValue::String(tag),
+                ]));
+            }
+            JsonValue::Array(arr) => {
+                for (i, item) in arr.iter().enumerate() {
+                    path.push(JsonValue::Int(i as i64));
+                    walk(item, path, out);
+                    path.pop();
+                }
+            }
+            JsonValue::Object(map) => {
+                for (k, item) in map {
+                    path.push(JsonValue::String(k.clone()));
+                    walk(item, path, out);
+                    path.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut path = Vec::new();
+    let mut out = Vec::new();
+    walk(val, &mut path, &mut out);
+    out
+}
+
+/// Restore non-finite `JsonValue::Float` entries captured by [`collect_non_finite_floats`].
+#[cfg(feature = "full")]
+pub(crate) fn restore_non_finite_floats(root: &mut JsonValue, entries: &[JsonValue]) {
+    'entries: for entry in entries {
+        let Some(pair) = entry.as_array() else {
+            continue;
+        };
+        if pair.len() != 2 {
+            continue;
+        }
+        let Some(path) = pair[0].as_array() else {
+            continue;
+        };
+        let Some(tag) = pair[1].as_str() else {
+            continue;
+        };
+        let f = match tag {
+            "NaN" => f64::NAN,
+            "Infinity" => f64::INFINITY,
+            "-Infinity" => f64::NEG_INFINITY,
+            other => {
+                if let Some(hex) = other.strip_prefix("NaN:")
+                    && hex.len() == 16
+                    && let Ok(bits) = u64::from_str_radix(hex, 16)
+                {
+                    let parsed = f64::from_bits(bits);
+                    if parsed.is_nan() {
+                        parsed
+                    } else {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            }
+        };
+        let mut cur = &mut *root;
+        for step in path {
+            match (cur, step) {
+                (JsonValue::Object(map), JsonValue::String(k)) => {
+                    if let Some(next) = map.get_mut(k) {
+                        cur = next;
+                    } else {
+                        continue 'entries;
+                    }
+                }
+                (JsonValue::Array(arr), JsonValue::Int(idx)) if *idx >= 0 => {
+                    if let Some(next) = arr.get_mut(*idx as usize) {
+                        cur = next;
+                    } else {
+                        continue 'entries;
+                    }
+                }
+                _ => {
+                    continue 'entries;
+                }
+            }
+        }
+        if !matches!(cur, JsonValue::Float(existing) if !existing.is_finite()) {
+            *cur = JsonValue::Float(f);
+        }
+    }
+}
+
 /// Estimate payload size for batch limits without serializing nested values.
 #[cfg(feature = "full")]
 pub(crate) fn estimate_json_value_bytes(v: &JsonValue) -> usize {
     match v {
         JsonValue::Null | JsonValue::Bool(_) => 4,
-        JsonValue::Int(_) | JsonValue::Float(_) => 10,
+        JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_) => 10,
         JsonValue::String(s) => s.len().saturating_add(6),
         JsonValue::Array(arr) => arr
             .iter()
@@ -361,7 +709,28 @@ pub fn write_escaped_str(s: &str, out: &mut String) {
     out.push('"');
 }
 
-#[cfg(target_arch = "wasm32")]
+#[inline(never)]
+fn push_i64(out: &mut String, n: i64) {
+    if n < 0 {
+        out.push('-');
+    }
+    let mut v = n.unsigned_abs();
+    if v == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut i = 20usize;
+    while v > 0 {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    for &b in &buf[i..] {
+        out.push(b as char);
+    }
+}
+
 #[inline(never)]
 fn json_err(msg: &'static str) -> DbError {
     DbError::Json(msg.into())
@@ -369,11 +738,85 @@ fn json_err(msg: &'static str) -> DbError {
 
 /// Parse a JSON string into `JsonValue`.
 pub fn parse(input: &str) -> Result<JsonValue> {
+    #[cfg(feature = "full")]
+    {
+        parse_with_mode(input, false, None, false)
+    }
+    #[cfg(not(feature = "full"))]
+    {
+        parse_with_mode(input)
+    }
+}
+
+/// Parse a JSON string into `JsonValue`, preserving bare unsigned 64-bit integers above
+/// `i64::MAX` (up to `u64::MAX`) as exact decimal `JsonValue::String` values instead of rounding
+/// them through lossy IEEE-754 `f64`.
+#[cfg(feature = "full")]
+pub fn parse_preserving_large_u64(input: &str) -> Result<JsonValue> {
+    parse_with_mode(input, true, None, false)
+}
+
+/// Parse a top-level JSON object string into `JsonValue`, preserving bare unsigned 64-bit
+/// integers in `(i64::MAX, u64::MAX]` as exact decimal `JsonValue::String` values ONLY for
+/// top-level fields whose lowercased key is present in `u64_columns` (leaving sibling `Json`,
+/// `Dynamic`, `Variant`, and other columns parsed with standard JSON number semantics).
+#[cfg(feature = "full")]
+pub fn parse_preserving_large_u64_for_columns(
+    input: &str,
+    u64_columns: &std::collections::HashSet<String>,
+) -> Result<JsonValue> {
+    let cols = if u64_columns.is_empty() {
+        None
+    } else {
+        Some(u64_columns)
+    };
+    parse_with_mode(input, false, cols, false)
+}
+
+/// Parse an internal JSON string produced by [`JsonValue::to_internal_string`], decoding
+/// exact IEEE-754 non-finite float bit tags (`\u0000__tdb_f64_bits`) and unescaping
+/// `\u0000__tdb_esc_*` keys.
+///
+/// Callers MUST gate calls on an explicit format marker or replicated feature/apply-level gate
+/// so pre-upgrade canonical JSON records containing literal `\0__tdb_f64_bits` or
+/// `\0__tdb_esc_*` keys are never reinterpreted. For self-delimited storage payloads, use
+/// [`parse_tagged_internal`] paired with [`JsonValue::to_tagged_internal_string`].
+#[cfg(feature = "full")]
+pub fn parse_internal(input: &str) -> Result<JsonValue> {
+    parse_with_mode(input, false, None, true)
+}
+
+/// Parse a storage JSON string produced by [`JsonValue::to_tagged_internal_string`] or a
+/// pre-upgrade canonical JSON record. Sentinel float decoding and key unescaping run ONLY when
+/// `input` starts with the explicit per-record [`INTERNAL_STORAGE_PREFIX`] marker; any record
+/// without that marker (including every pre-upgrade record on disk) is parsed strictly as plain
+/// canonical RFC-8259 JSON via [`parse`].
+#[cfg(feature = "full")]
+pub fn parse_tagged_internal(input: &str) -> Result<JsonValue> {
+    if let Some(rest) = input.strip_prefix(INTERNAL_STORAGE_PREFIX) {
+        parse_with_mode(rest, false, None, true)
+    } else {
+        parse_with_mode(input, false, None, false)
+    }
+}
+
+fn parse_with_mode(
+    input: &str,
+    #[cfg(feature = "full")] preserve_large_u64: bool,
+    #[cfg(feature = "full")] preserve_u64_columns: Option<&std::collections::HashSet<String>>,
+    #[cfg(feature = "full")] decode_internal_floats: bool,
+) -> Result<JsonValue> {
     let mut parser = Parser {
         src: input,
         bytes: input.as_bytes(),
         pos: 0,
         depth: 0,
+        #[cfg(feature = "full")]
+        preserve_large_u64,
+        #[cfg(feature = "full")]
+        preserve_u64_columns,
+        #[cfg(feature = "full")]
+        decode_internal_floats,
     };
     parser.skip_ws();
     let val = parser.parse_value()?;
@@ -395,6 +838,12 @@ struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
     depth: usize,
+    #[cfg(feature = "full")]
+    preserve_large_u64: bool,
+    #[cfg(feature = "full")]
+    preserve_u64_columns: Option<&'a std::collections::HashSet<String>>,
+    #[cfg(feature = "full")]
+    decode_internal_floats: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -413,12 +862,12 @@ impl<'a> Parser<'a> {
 
     fn parse_value(&mut self) -> Result<JsonValue> {
         if self.depth > 128 {
-            return Err(DbError::Json("maximum nesting depth exceeded".into()));
+            return Err(json_err("maximum nesting depth exceeded"));
         }
         self.skip_ws();
         let b = self
             .peek()
-            .ok_or_else(|| DbError::Json("unexpected EOF".into()))?;
+            .ok_or_else(|| json_err("unexpected EOF"))?;
         match b {
             b'n' => self.parse_null(),
             b't' | b'f' => self.parse_bool(),
@@ -479,7 +928,7 @@ impl<'a> Parser<'a> {
 
     fn parse_string(&mut self) -> Result<String> {
         if self.peek() != Some(b'"') {
-            return Err(DbError::Json("expected '\"'".into()));
+            return Err(json_err("expected '\"'"));
         }
         self.pos += 1;
         let first_start = self.pos;
@@ -494,7 +943,7 @@ impl<'a> Parser<'a> {
             self.pos += 1;
         }
         if self.pos >= len {
-            return Err(DbError::Json("unterminated string".into()));
+            return Err(json_err("unterminated string"));
         }
         if bytes[self.pos] == b'"' {
             let s = self.src[first_start..self.pos].to_string();
@@ -509,7 +958,7 @@ impl<'a> Parser<'a> {
         }
         loop {
             if self.pos >= len {
-                return Err(DbError::Json("unterminated string".into()));
+                return Err(json_err("unterminated string"));
             }
             let b = bytes[self.pos];
             if b == b'"' {
@@ -525,7 +974,7 @@ impl<'a> Parser<'a> {
             // Escape sequence (`b == b'\\'`)
             self.pos += 1;
             if self.pos >= len {
-                return Err(DbError::Json("unterminated escape".into()));
+                return Err(json_err("unterminated escape"));
             }
             let esc = bytes[self.pos];
             self.pos += 1;
@@ -540,8 +989,7 @@ impl<'a> Parser<'a> {
                 b't' => out.push('\t'),
                 b'u' => {
                     let cp = self.parse_hex4()?;
-                    if (0xD800..=0xDBFF).contains(&cp) {
-                        // High surrogate
+                    let ch = if (0xD800..=0xDBFF).contains(&cp) {
                         if self.pos + 6 <= len
                             && bytes[self.pos] == b'\\'
                             && bytes[self.pos + 1] == b'u'
@@ -549,30 +997,20 @@ impl<'a> Parser<'a> {
                             self.pos += 2;
                             let low = self.parse_hex4()?;
                             if (0xDC00..=0xDFFF).contains(&low) {
-                                let combined =
-                                    0x10000 + (((cp as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
-                                let ch = char::from_u32(combined)
-                                    .ok_or_else(|| DbError::Json("invalid surrogate pair".into()))?;
-                                out.push(ch);
-                                // Resume scanning unescaped run
-                                let seg_start = self.pos;
-                                while self.pos < len {
-                                    let b2 = bytes[self.pos];
-                                    if b2 == b'"' || b2 == b'\\' || b2 < 0x20 {
-                                        break;
-                                    }
-                                    self.pos += 1;
-                                }
-                                if self.pos > seg_start {
-                                    out.push_str(&self.src[seg_start..self.pos]);
-                                }
-                                continue;
+                                let combined = 0x10000
+                                    + (((cp as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                                char::from_u32(combined)
+                                    .ok_or_else(|| json_err("invalid surrogate pair"))?
+                            } else {
+                                return Err(json_err("unpaired UTF-16 high surrogate"));
                             }
+                        } else {
+                            return Err(json_err("unpaired UTF-16 high surrogate"));
                         }
-                        return Err(DbError::Json("unpaired UTF-16 high surrogate".into()));
-                    }
-                    let ch = char::from_u32(cp as u32)
-                        .ok_or_else(|| DbError::Json("invalid unicode scalar".into()))?;
+                    } else {
+                        char::from_u32(cp as u32)
+                            .ok_or_else(|| json_err("invalid unicode scalar"))?
+                    };
                     out.push(ch);
                 }
                 _ => {
@@ -598,12 +1036,12 @@ impl<'a> Parser<'a> {
 
     fn parse_hex4(&mut self) -> Result<u16> {
         if self.pos + 4 > self.bytes.len() {
-            return Err(DbError::Json("truncated \\uXXXX escape".into()));
+            return Err(json_err("truncated \\uXXXX escape"));
         }
         let s = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-            .map_err(|_| DbError::Json("invalid hex in \\uXXXX".into()))?;
+            .map_err(|_| json_err("invalid hex in \\uXXXX"))?;
         self.pos += 4;
-        u16::from_str_radix(s, 16).map_err(|_| DbError::Json("invalid hex in \\uXXXX".into()))
+        u16::from_str_radix(s, 16).map_err(|_| json_err("invalid hex in \\uXXXX"))
     }
 
     fn parse_number(&mut self) -> Result<JsonValue> {
@@ -626,11 +1064,26 @@ impl<'a> Parser<'a> {
             }
         }
         let s = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| DbError::Json("invalid number".into()))?;
-        if !is_float
-            && let Ok(i) = s.parse::<i64>() {
+            .map_err(|_| json_err("invalid number"))?;
+        if !is_float {
+            if let Ok(i) = s.parse::<i64>() {
                 return Ok(JsonValue::Int(i));
             }
+            #[cfg(feature = "full")]
+            {
+                if self.preserve_large_u64
+                    && !s.starts_with('-')
+                    && s.parse::<u64>().is_ok()
+                {
+                    return Ok(JsonValue::String(s.to_string()));
+                }
+                if !crate::cluster::apply_level::legacy_uint64_literals_and_json_active()
+                    && let Ok(u) = s.parse::<u64>()
+                {
+                    return Ok(JsonValue::from_u64(u));
+                }
+            }
+        }
         let f = s.parse::<f64>().map_err(|_| {
             #[cfg(target_arch = "wasm32")]
             {
@@ -701,6 +1154,19 @@ impl<'a> Parser<'a> {
                 return Err(DbError::Json(format!("expected ':' at {}", self.pos)));
             }
             self.pos += 1;
+            #[cfg(feature = "full")]
+            let val = {
+                let prev_preserve = self.preserve_large_u64;
+                if self.depth == 1
+                    && let Some(cols) = self.preserve_u64_columns
+                {
+                    self.preserve_large_u64 = cols.contains(&key.to_ascii_lowercase());
+                }
+                let val_res = self.parse_value();
+                self.preserve_large_u64 = prev_preserve;
+                val_res?
+            };
+            #[cfg(not(feature = "full"))]
             let val = self.parse_value()?;
             map.insert(key, val);
             self.skip_ws();
@@ -709,6 +1175,34 @@ impl<'a> Parser<'a> {
                 Some(b'}') => {
                     self.pos += 1;
                     self.depth -= 1;
+                    #[cfg(feature = "full")]
+                    if self.decode_internal_floats {
+                        if map.len() == 1
+                            && let Some(JsonValue::String(hex)) = map.get(INTERNAL_F64_BITS_KEY)
+                            && hex.len() == 16
+                            && let Ok(bits) = u64::from_str_radix(hex, 16)
+                        {
+                            let f = f64::from_bits(bits);
+                            if !f.is_finite() {
+                                return Ok(JsonValue::Float(f));
+                            }
+                        }
+                        if map.keys().any(|k| k.starts_with(INTERNAL_KEY_ESCAPE_PREFIX)) {
+                            let mut unescaped = BTreeMap::new();
+                            for (k, v) in map {
+                                if let Some(rest) = k.strip_prefix(INTERNAL_KEY_ESCAPE_PREFIX) {
+                                    let mut orig =
+                                        String::with_capacity(INTERNAL_KEY_PREFIX.len() + rest.len());
+                                    orig.push_str(INTERNAL_KEY_PREFIX);
+                                    orig.push_str(rest);
+                                    unescaped.insert(orig, v);
+                                } else {
+                                    unescaped.insert(k, v);
+                                }
+                            }
+                            return Ok(JsonValue::Object(unescaped));
+                        }
+                    }
                     return Ok(JsonValue::Object(map));
                 }
                 _ => {
@@ -735,5 +1229,92 @@ mod tests {
         let canon = v.to_canonical_string();
         let reparsed = parse(&canon).unwrap();
         assert_eq!(v, reparsed);
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn test_internal_json_preserves_non_finite_ieee_bits() {
+        let nan_payload_pos = f64::from_bits(0x7ff8_0000_0000_1234);
+        let nan_payload_neg = f64::from_bits(0xfff8_0000_0000_5678);
+        let mut obj = BTreeMap::new();
+        obj.insert("pos_inf".into(), JsonValue::Float(f64::INFINITY));
+        obj.insert("neg_inf".into(), JsonValue::Float(f64::NEG_INFINITY));
+        obj.insert("nan".into(), JsonValue::Float(f64::NAN));
+        obj.insert("nan_p".into(), JsonValue::Float(nan_payload_pos));
+        obj.insert("nan_n".into(), JsonValue::Float(nan_payload_neg));
+        obj.insert("neg_zero".into(), JsonValue::Float(-0.0));
+        obj.insert("finite".into(), JsonValue::Float(3.25));
+        obj.insert(
+            "arr".into(),
+            JsonValue::Array(vec![
+                JsonValue::Float(f64::INFINITY),
+                JsonValue::Float(f64::NEG_INFINITY),
+                JsonValue::Float(nan_payload_pos),
+                JsonValue::Null,
+            ]),
+        );
+        let val = JsonValue::Object(obj);
+
+        // External RFC-8259 canonical JSON still emits null for non-finite floats.
+        let ext = val.to_canonical_string();
+        let ext_parsed = parse(&ext).unwrap();
+        assert_eq!(ext_parsed.get("pos_inf"), Some(&JsonValue::Null));
+        assert_eq!(ext_parsed.get("neg_inf"), Some(&JsonValue::Null));
+        assert_eq!(ext_parsed.get("nan"), Some(&JsonValue::Null));
+
+        // Internal lossless JSON is valid RFC-8259 JSON and preserves exact 64-bit IEEE patterns.
+        let internal = val.to_internal_string();
+        assert!(parse(&internal).is_ok(), "internal encoding must be valid RFC-8259 JSON");
+        let rt = parse_internal(&internal).unwrap();
+        let bits = |k: &str| match rt.get(k) {
+            Some(JsonValue::Float(f)) => f.to_bits(),
+            other => panic!("expected float for {k}, got {other:?}"),
+        };
+        assert_eq!(bits("pos_inf"), f64::INFINITY.to_bits());
+        assert_eq!(bits("neg_inf"), f64::NEG_INFINITY.to_bits());
+        assert_eq!(bits("nan"), f64::NAN.to_bits());
+        assert_eq!(bits("nan_p"), nan_payload_pos.to_bits());
+        assert_eq!(bits("nan_n"), nan_payload_neg.to_bits());
+        assert_eq!(bits("neg_zero"), (-0.0f64).to_bits());
+        assert_eq!(bits("finite"), 3.25f64.to_bits());
+
+        let arr = rt.get("arr").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(arr.len(), 4);
+        assert_eq!(arr[0].as_f64().unwrap().to_bits(), f64::INFINITY.to_bits());
+        assert_eq!(arr[1].as_f64().unwrap().to_bits(), f64::NEG_INFINITY.to_bits());
+        assert_eq!(arr[2].as_f64().unwrap().to_bits(), nan_payload_pos.to_bits());
+        assert_eq!(arr[3], JsonValue::Null);
+
+        assert_eq!(format_f64_shortest(f64::INFINITY), "inf");
+        assert_eq!(format_f64_shortest(f64::NEG_INFINITY), "-inf");
+        assert_eq!(format_f64_shortest(f64::NAN), "nan");
+        assert_eq!(format_f64_shortest(-f64::NAN), "nan");
+
+        // User JSON object carrying the exact internal sentinel key (or escape key) MUST
+        // round-trip verbatim as JsonValue::Object and NEVER forge a non-finite float!
+        let mut forge = BTreeMap::new();
+        forge.insert(
+            INTERNAL_F64_BITS_KEY.to_string(),
+            JsonValue::String("7ff0000000000000".into()),
+        );
+        let forge_val = JsonValue::Object(forge);
+        let forge_encoded = forge_val.to_internal_string();
+        assert_eq!(
+            parse_internal(&forge_encoded).unwrap(),
+            forge_val,
+            "user object with sentinel key must round-trip verbatim and never morph into Float"
+        );
+
+        let mut esc_collision = BTreeMap::new();
+        esc_collision.insert(
+            format!("{INTERNAL_KEY_ESCAPE_PREFIX}f64_bits"),
+            JsonValue::String("7ff8000000000000".into()),
+        );
+        let esc_val = JsonValue::Object(esc_collision);
+        assert_eq!(
+            parse_internal(&esc_val.to_internal_string()).unwrap(),
+            esc_val,
+            "user object with escape-prefixed key must round-trip verbatim"
+        );
     }
 }

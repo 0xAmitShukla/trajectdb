@@ -6,7 +6,7 @@ Everything a developer needs on one page — copy-paste ready for **TrajectDB CL
 
 ---
 
-## 1. Start TrajectDB + Browser Studio in 30 Seconds
+## 1. Start TrajectDB + Browser Studio
 
 Run the [server](../interfaces/cli-reference.md) in one terminal and, from the repository root, install and open [Studio](trajectdb-studio.md) in another.
 

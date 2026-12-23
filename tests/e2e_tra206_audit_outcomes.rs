@@ -491,3 +491,64 @@ fn pgwire_records_login_outcomes_and_sql_queries_without_secret_leaks() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A PGwire login that presented a password is refused with SQLSTATE 58030, before
+/// AuthenticationOk, while its `auth.pgwire.success` record cannot be written
+/// (`--audit-on-failure fail-operation`, the default). Logins are accepted again once the
+/// ledger recovers.
+#[test]
+fn pgwire_login_is_refused_while_its_audit_record_cannot_be_written() {
+    let dir = temp_dir("pgwire_audit_gate");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.api_keys = vec!["admin:k-pg-gate-206".into()];
+    let db = TrajectDb::open(cfg).unwrap();
+    db.query("CREATE ROLE pg_gate SUPERUSER WRITE API_KEY 'pg-gate-secret-206'")
+        .unwrap();
+    let mut pg_cfg = PgWireConfig::new("127.0.0.1:0");
+    pg_cfg.auth_mode = PgAuthMode::Cleartext;
+    let pg = spawn_pgwire_server_with_config(db.clone(), pg_cfg).unwrap();
+    let addr = &pg.addr;
+    let first_reply_after_password = || {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write_pg_startup(&mut s, "pg_gate", "default");
+        let (tag, payload) = read_pg_msg(&mut s);
+        assert_eq!(tag, b'R');
+        assert_eq!(payload, 3u32.to_be_bytes());
+        write_pg_msg(&mut s, b'p', b"pg-gate-secret-206\0");
+        read_pg_msg(&mut s)
+    };
+
+    // A directory at the checkpoint's temporary path makes every synced append fail.
+    let audit_path = db.audit_logger().path();
+    let parent = audit_path.parent().unwrap().to_path_buf();
+    let anchor_dir = if parent.file_name().and_then(|n| n.to_str()) == Some("audit") {
+        parent.parent().unwrap().to_path_buf()
+    } else {
+        parent
+    };
+    let stem = audit_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("siem_audit")
+        .to_string();
+    let fault = anchor_dir.join(format!(".{stem}_anchor.json.tmp"));
+    std::fs::create_dir_all(&fault).unwrap();
+
+    let (tag, payload) = first_reply_after_password();
+    assert_eq!(tag, b'E', "the login must be refused before AuthenticationOk");
+    assert!(
+        String::from_utf8_lossy(&payload).contains("58030"),
+        "{}",
+        String::from_utf8_lossy(&payload)
+    );
+
+    std::fs::remove_dir(&fault).unwrap();
+    assert!(db.audit_logger().try_recover_transient().unwrap());
+    let (tag, payload) = first_reply_after_password();
+    assert_eq!((tag, payload), (b'R', 0u32.to_be_bytes().to_vec()));
+
+    drop(pg);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

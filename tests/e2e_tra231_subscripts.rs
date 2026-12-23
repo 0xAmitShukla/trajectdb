@@ -266,3 +266,501 @@ fn tra231_join_right_side_preserves_declared_subscript_types() {
         }
     });
 }
+
+/// Column names the parser also reads as the span `attributes` map.
+const SPAN_MAP_NAMES: [&str; 5] = [
+    "attributes",
+    "attributes_extra",
+    "attrs_string",
+    "attrs_number",
+    "attrs_bool",
+];
+
+/// Create `ms_<name>` with a `Map(String, String)` column and `mi_<name>` with a
+/// `Map(String, Int64)` column named `name`. Unless `name` is `attributes`, both tables also
+/// have an `attributes` column with other values for the same keys, so a subscript that reads
+/// that column instead of its own gives a different result.
+fn create_span_named_map_tables(db: &TrajectDb, name: &str) -> (String, String) {
+    let other_col = if name == "attributes" {
+        ""
+    } else {
+        ", attributes Map(String, String)"
+    };
+    let other = |value: &str| {
+        if name == "attributes" {
+            String::new()
+        } else {
+            format!(", {value}")
+        }
+    };
+    let ms = format!("ms_{name}");
+    let mi = format!("mi_{name}");
+    db.query(&format!(
+        "CREATE TABLE {ms} (id UInt64, tag String, {name} Map(String, String){other_col}) ENGINE = MergeTree ORDER BY id"
+    ))
+    .unwrap();
+    db.query(&format!(
+        "INSERT INTO {ms} VALUES (1, 'keep', map('tier', 'gold'){}), (2, 'keep', map('other', 'x'){})",
+        other("map('tier', 'other')"),
+        other("map('tier', 'other')")
+    ))
+    .unwrap();
+    db.query(&format!(
+        "CREATE TABLE {mi} (id UInt64, tag String, {name} Map(String, Int64){other_col}) ENGINE = MergeTree ORDER BY id"
+    ))
+    .unwrap();
+    db.query(&format!(
+        "INSERT INTO {mi} VALUES (1, 'keep', map('n', 5){}), (2, 'keep', map('m', 1){})",
+        other("map('n', '9')"),
+        other("map('n', '9')")
+    ))
+    .unwrap();
+    (ms, mi)
+}
+
+/// A custom `Map` column named like a span attribute map reads its own values through a
+/// subscript, and a missing key returns the declared value type's default (`''` or `0`), as for
+/// any other `Map` column. This holds for `!=`, `NOT IN`, `= ''` and `GROUP BY`, through a
+/// derived table, a CTE, a view and a qualified `JOIN` side, before and after a flush.
+#[test]
+fn span_named_custom_maps_read_their_own_column_with_declared_defaults() {
+    with_uncached_db(|db| {
+        db.query("CREATE TABLE accounts (id UInt64, label String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO accounts VALUES (1, 'one'), (2, 'two')").unwrap();
+        for name in SPAN_MAP_NAMES {
+            let (ms, mi) = create_span_named_map_tables(db, name);
+            db.query(&format!("CREATE VIEW v_{ms} AS SELECT * FROM {ms}")).unwrap();
+            db.query(&format!("CREATE VIEW v_{mi} AS SELECT * FROM {mi}")).unwrap();
+            for flush in [false, true] {
+                if flush {
+                    db.custom_tables().flush_table(&ms).unwrap();
+                    db.custom_tables().flush_table(&mi).unwrap();
+                }
+                let sql = format!("SELECT id, {name}['tier'] FROM {ms} ORDER BY id");
+                assert_eq!(
+                    rows(db, &sql),
+                    vec![vec![Int(1), string("gold")], vec![Int(2), string("")]],
+                    "{sql} flushed={flush}"
+                );
+                // `mapContains` reads the column it names, as on any other `Map` column. The
+                // sibling `attributes` column holds `tier` on both rows.
+                for sql in [
+                    format!("SELECT id, mapContains({name}, 'tier') FROM {ms} ORDER BY id"),
+                    format!(
+                        "SELECT id, mapContains({name}, 'tier') FROM (SELECT * FROM {ms}) ORDER BY id"
+                    ),
+                    format!(
+                        "WITH b AS (SELECT * FROM {ms}) SELECT id, mapContains({name}, 'tier') FROM b ORDER BY id"
+                    ),
+                    format!("SELECT id, mapContains({name}, 'tier') FROM v_{ms} ORDER BY id"),
+                    format!(
+                        "SELECT b.id, mapContains(b.{name}, 'tier') FROM accounts AS a JOIN {ms} AS b ON a.id = b.id ORDER BY b.id"
+                    ),
+                ] {
+                    assert_eq!(
+                        rows(db, &sql),
+                        vec![vec![Int(1), Bool(true)], vec![Int(2), Bool(false)]],
+                        "{sql} flushed={flush}"
+                    );
+                }
+                for sql in [
+                    format!("SELECT count() FROM {ms} WHERE mapContains({name}, 'tier')"),
+                    format!("SELECT count() FROM {ms} WHERE NOT mapContains({name}, 'tier')"),
+                ] {
+                    assert_eq!(rows(db, &sql), vec![vec![Int(1)]], "{sql} flushed={flush}");
+                }
+                // The subscript is not `mapContains`: a missing key reads '', which is not NULL.
+                let sql = format!("SELECT count() FROM {ms} WHERE {name}['tier'] IS NOT NULL");
+                assert_eq!(rows(db, &sql), vec![vec![Int(2)]], "{sql} flushed={flush}");
+                // `mapKeys` and `mapValues` read the column they name too.
+                let sql =
+                    format!("SELECT id, mapKeys({name}), mapValues({name}) FROM {ms} ORDER BY id");
+                assert_eq!(
+                    rows(db, &sql),
+                    vec![
+                        vec![
+                            Int(1),
+                            JsonValue::Array(vec![string("tier")]),
+                            JsonValue::Array(vec![string("gold")])
+                        ],
+                        vec![
+                            Int(2),
+                            JsonValue::Array(vec![string("other")]),
+                            JsonValue::Array(vec![string("x")])
+                        ],
+                    ],
+                    "{sql} flushed={flush}"
+                );
+                for filter in [
+                    format!("{name}['tier'] != 'gold'"),
+                    format!("{name}['tier'] NOT IN ('gold')"),
+                    format!("{name}['tier'] = ''"),
+                ] {
+                    for sql in [
+                        format!("SELECT count() FROM {ms} WHERE {filter}"),
+                        format!("SELECT count() FROM (SELECT * FROM {ms}) WHERE {filter}"),
+                        format!("WITH b AS (SELECT * FROM {ms}) SELECT count() FROM b WHERE {filter}"),
+                        format!("SELECT count() FROM v_{ms} WHERE {filter}"),
+                    ] {
+                        assert_eq!(rows(db, &sql), vec![vec![Int(1)]], "{sql} flushed={flush}");
+                    }
+                }
+                let sql = format!(
+                    "SELECT {name}['tier'] AS tier, count() AS c FROM {ms} GROUP BY tier ORDER BY tier"
+                );
+                assert_eq!(
+                    rows(db, &sql),
+                    vec![vec![string(""), Int(1)], vec![string("gold"), Int(1)]],
+                    "{sql} flushed={flush}"
+                );
+                let sql = format!(
+                    "SELECT b.id, b.{name}['tier'] FROM accounts AS a JOIN {ms} AS b ON a.id = b.id ORDER BY b.id"
+                );
+                assert_eq!(
+                    rows(db, &sql),
+                    vec![vec![Int(1), string("gold")], vec![Int(2), string("")]],
+                    "{sql} flushed={flush}"
+                );
+                let sql = format!("SELECT id, {name}['n'] FROM {mi} ORDER BY id");
+                assert_eq!(
+                    rows(db, &sql),
+                    vec![vec![Int(1), Int(5)], vec![Int(2), Int(0)]],
+                    "{sql} flushed={flush}"
+                );
+                let sql = format!("SELECT count() FROM {mi} WHERE {name}['n'] = 0");
+                assert_eq!(rows(db, &sql), vec![vec![Int(1)]], "{sql} flushed={flush}");
+
+                // The full matrix for both value types: filters and GROUP BY through the table,
+                // a derived table, a CTE and a view, and a JOIN whose right side is the table, a
+                // derived table, a CTE or a view.
+                for (table, key, present, default, lit_present, lit_default) in [
+                    (&ms, "tier", string("gold"), string(""), "'gold'", "''"),
+                    (&mi, "n", Int(5), Int(0), "5", "0"),
+                ] {
+                    for filter in [
+                        format!("{name}['{key}'] != {lit_present}"),
+                        format!("{name}['{key}'] NOT IN ({lit_present})"),
+                        format!("{name}['{key}'] = {lit_default}"),
+                    ] {
+                        for sql in [
+                            format!("SELECT count() FROM {table} WHERE {filter}"),
+                            format!("SELECT count() FROM (SELECT * FROM {table}) WHERE {filter}"),
+                            format!(
+                                "WITH b AS (SELECT * FROM {table}) SELECT count() FROM b WHERE {filter}"
+                            ),
+                            format!("SELECT count() FROM v_{table} WHERE {filter}"),
+                        ] {
+                            assert_eq!(rows(db, &sql), vec![vec![Int(1)]], "{sql} flushed={flush}");
+                        }
+                    }
+                    for source in [
+                        table.to_string(),
+                        format!("(SELECT * FROM {table})"),
+                        format!("v_{table}"),
+                    ] {
+                        let sql = format!(
+                            "SELECT {name}['{key}'] AS v, count() AS c FROM {source} GROUP BY v ORDER BY v"
+                        );
+                        assert_eq!(
+                            rows(db, &sql),
+                            vec![
+                                vec![default.clone(), Int(1)],
+                                vec![present.clone(), Int(1)]
+                            ],
+                            "{sql} flushed={flush}"
+                        );
+                    }
+                    for (with, join) in [
+                        (String::new(), format!("JOIN {table} AS b ON a.id = b.id")),
+                        (
+                            String::new(),
+                            format!("JOIN (SELECT * FROM {table}) AS b ON a.id = b.id"),
+                        ),
+                        (
+                            format!("WITH bc AS (SELECT * FROM {table}) "),
+                            "JOIN bc AS b ON a.id = b.id".to_string(),
+                        ),
+                        (String::new(), format!("JOIN v_{table} AS b ON a.id = b.id")),
+                    ] {
+                        let sql = format!(
+                            "{with}SELECT b.id, b.{name}['{key}'] FROM accounts AS a {join} ORDER BY b.id"
+                        );
+                        assert_eq!(
+                            rows(db, &sql),
+                            vec![
+                                vec![Int(1), present.clone()],
+                                vec![Int(2), default.clone()]
+                            ],
+                            "{sql} flushed={flush}"
+                        );
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// `mapContains` with a key that is not a string literal, here a column, on a custom `Map`
+/// column named like a span attribute map reads that column too: in a projection, a filter, a
+/// derived table, a qualified `JOIN` side and an `UPDATE` predicate, before and after a flush.
+/// Unless the column is `attributes`, the table also has an `attributes` column that holds the
+/// key on both rows, so a call that reads it instead gives a different result.
+#[test]
+fn span_named_custom_maps_bind_map_contains_with_a_column_key() {
+    with_uncached_db(|db| {
+        db.query("CREATE TABLE accounts (id UInt64, label String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO accounts VALUES (1, 'one'), (2, 'two')").unwrap();
+        for name in SPAN_MAP_NAMES {
+            let (other_col, other) = if name == "attributes" {
+                ("", "")
+            } else {
+                (", attributes Map(String, String)", ", map('tier', 'other')")
+            };
+            let t = format!("mk_{name}");
+            db.query(&format!(
+                "CREATE TABLE {t} (id UInt64, k String, tag String, {name} Map(String, String){other_col}) ENGINE = MergeTree ORDER BY id"
+            ))
+            .unwrap();
+            db.query(&format!(
+                "INSERT INTO {t} VALUES (1, 'tier', 'keep', map('tier', 'gold'){other}), (2, 'tier', 'keep', map('other', 'x'){other})"
+            ))
+            .unwrap();
+            for flush in [false, true] {
+                if flush {
+                    db.custom_tables().flush_table(&t).unwrap();
+                }
+                for sql in [
+                    format!("SELECT id, mapContains({name}, k) FROM {t} ORDER BY id"),
+                    format!(
+                        "SELECT id, mapContains({name}, k) FROM (SELECT * FROM {t}) ORDER BY id"
+                    ),
+                    format!(
+                        "SELECT b.id, mapContains(b.{name}, b.k) FROM accounts AS a JOIN {t} AS b ON a.id = b.id ORDER BY b.id"
+                    ),
+                ] {
+                    assert_eq!(
+                        rows(db, &sql),
+                        vec![vec![Int(1), Bool(true)], vec![Int(2), Bool(false)]],
+                        "{sql} flushed={flush}"
+                    );
+                }
+                let sql = format!("SELECT id FROM {t} WHERE mapContains({name}, k)");
+                assert_eq!(rows(db, &sql), vec![vec![Int(1)]], "{sql} flushed={flush}");
+                let sql = format!("SELECT id FROM {t} WHERE NOT mapContains({name}, k)");
+                assert_eq!(rows(db, &sql), vec![vec![Int(2)]], "{sql} flushed={flush}");
+            }
+            db.query(&format!("UPDATE {t} SET tag = 'missing' WHERE NOT mapContains({name}, k)"))
+                .unwrap();
+            assert_eq!(
+                rows(db, &format!("SELECT id, tag FROM {t} ORDER BY id")),
+                vec![vec![Int(1), string("keep")], vec![Int(2), string("missing")]],
+                "{name}: UPDATE"
+            );
+        }
+    });
+}
+
+/// A bound `mapContains`, `mapKeys` or `mapValues` call on a custom `Map` column named like a
+/// span attribute map gets the same default column label as the same call on any other `Map`
+/// column, not the executor's internal function name.
+#[test]
+fn span_named_custom_map_functions_keep_their_public_labels() {
+    with_db(|db| {
+        db.query(
+            "CREATE TABLE lbl (id UInt64, k String, attrs_string Map(String, String), plain Map(String, String)) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query("INSERT INTO lbl VALUES (1, 'tier', map('tier', 'gold'), map('tier', 'gold'))")
+            .unwrap();
+        let columns = |sql: &str| {
+            db.query(sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+                .columns
+        };
+        for call in [
+            "mapContains({m}, 'tier')",
+            "mapContains({m}, k)",
+            "mapKeys({m})",
+            "mapValues({m})",
+        ] {
+            let labels = |m: &str| columns(&format!("SELECT {} FROM lbl", call.replace("{m}", m)));
+            let bound = labels("attrs_string");
+            let plain: Vec<String> = labels("plain")
+                .iter()
+                .map(|c| c.replace("plain", "attrs_string"))
+                .collect();
+            assert_eq!(bound, plain, "{call}");
+            assert!(!bound.iter().any(|c| c.contains("_COLUMN")), "{call}: {bound:?}");
+        }
+    });
+}
+
+/// `UPDATE`, `DELETE`, `ALTER TABLE ... UPDATE` and `ALTER TABLE ... DELETE` predicates on a
+/// custom `Map` column named like a span attribute map read that column, with the declared
+/// default for a missing key. Each statement runs on unflushed rows and, in a second store, on
+/// rows flushed to segments first.
+#[test]
+fn span_named_custom_maps_bind_in_update_and_delete_predicates() {
+    for flush in [false, true] {
+        with_uncached_db(|db| span_named_dml_predicates_bind(db, flush));
+    }
+}
+
+fn span_named_dml_predicates_bind(db: &TrajectDb, flush: bool) {
+    {
+        for name in SPAN_MAP_NAMES {
+            let (ms, mi) = create_span_named_map_tables(db, name);
+            if flush {
+                db.custom_tables().flush_table(&ms).unwrap();
+                db.custom_tables().flush_table(&mi).unwrap();
+            }
+            db.query(&format!(
+                "UPDATE {ms} SET tag = 'defaulted' WHERE {name}['tier'] = ''"
+            ))
+            .unwrap();
+            assert_eq!(
+                rows(db, &format!("SELECT id, tag FROM {ms} ORDER BY id")),
+                vec![vec![Int(1), string("keep")], vec![Int(2), string("defaulted")]],
+                "{name} flushed={flush}: UPDATE"
+            );
+            db.query(&format!("DELETE FROM {ms} WHERE {name}['tier'] != 'gold'"))
+                .unwrap();
+            assert_eq!(
+                rows(db, &format!("SELECT id FROM {ms} ORDER BY id")),
+                vec![vec![Int(1)]],
+                "{name} flushed={flush}: DELETE"
+            );
+            db.query(&format!(
+                "ALTER TABLE {mi} UPDATE tag = 'zero' WHERE {name}['n'] = 0"
+            ))
+            .unwrap();
+            assert_eq!(
+                rows(db, &format!("SELECT id, tag FROM {mi} ORDER BY id")),
+                vec![vec![Int(1), string("keep")], vec![Int(2), string("zero")]],
+                "{name} flushed={flush}: ALTER TABLE ... UPDATE"
+            );
+            db.query(&format!("ALTER TABLE {mi} DELETE WHERE {name}['n'] = 5"))
+                .unwrap();
+            assert_eq!(
+                rows(db, &format!("SELECT id FROM {mi} ORDER BY id")),
+                vec![vec![Int(2)]],
+                "{name} flushed={flush}: ALTER TABLE ... DELETE"
+            );
+        }
+    }
+}
+
+/// `ALTER TABLE ... UPDATE` and `ALTER TABLE ... DELETE` predicates on ordinary `Map` columns
+/// (not named like a span attribute map) also return the declared value type's default for a
+/// missing key, before and after a flush.
+#[test]
+fn ordinary_map_alter_predicates_use_declared_defaults() {
+    for flush in [false, true] {
+        with_uncached_db(|db| {
+            db.query("CREATE TABLE billing_alter (id UInt64, tag String, meta Map(String, String), m Map(String, Int64)) ENGINE = MergeTree ORDER BY id").unwrap();
+            db.query("INSERT INTO billing_alter VALUES (1, 'keep', map('k', 'v'), map('n', 5)), (2, 'keep', map(), map()), (3, 'keep', map('k', 'w'), map('n', 7))").unwrap();
+            if flush {
+                db.custom_tables().flush_table("billing_alter").unwrap();
+            }
+            db.query("ALTER TABLE billing_alter UPDATE tag = 'zero' WHERE m['n'] = 0")
+                .unwrap();
+            assert_eq!(
+                rows(db, "SELECT id, tag FROM billing_alter ORDER BY id"),
+                vec![
+                    vec![Int(1), string("keep")],
+                    vec![Int(2), string("zero")],
+                    vec![Int(3), string("keep")],
+                ],
+                "flushed={flush}: ALTER TABLE ... UPDATE"
+            );
+            db.query("ALTER TABLE billing_alter DELETE WHERE meta['k'] = ''")
+                .unwrap();
+            assert_eq!(
+                rows(db, "SELECT id FROM billing_alter ORDER BY id"),
+                vec![vec![Int(1)], vec![Int(3)]],
+                "flushed={flush}: ALTER TABLE ... DELETE"
+            );
+        });
+    }
+}
+
+/// Statements run as schema migrations apply the way a replicated log entry does, so there a
+/// subscript on a span-named custom `Map` column keeps the span lookup and reads the table's
+/// `attributes` column. The same `UPDATE` sent as a query reads the column it names. This pins
+/// the exception listed in the `Map` section of docs/reference/data-types.md.
+#[test]
+fn span_named_subscripts_in_migrations_keep_the_span_lookup() {
+    with_uncached_db(|db| {
+        let (ms, _) = create_span_named_map_tables(db, "attrs_string");
+        let update =
+            format!("UPDATE {ms} SET tag = 'changed' WHERE attrs_string['tier'] = 'other'");
+        db.query(&update).unwrap();
+        assert_eq!(
+            rows(db, &format!("SELECT id, tag FROM {ms} ORDER BY id")),
+            vec![vec![Int(1), string("keep")], vec![Int(2), string("keep")]],
+            "a query reads attrs_string, where no row has tier = 'other'"
+        );
+        let mig_dir = std::env::temp_dir().join(format!(
+            "subscripts-migrations-{}",
+            SpanId::new_random().to_hex()
+        ));
+        std::fs::create_dir_all(&mig_dir).unwrap();
+        std::fs::write(mig_dir.join("0001_update.sql"), format!("{update};\n")).unwrap();
+        db.apply_migrations_dir(&mig_dir, None).unwrap();
+        assert_eq!(
+            rows(db, &format!("SELECT id, tag FROM {ms} ORDER BY id")),
+            vec![vec![Int(1), string("changed")], vec![Int(2), string("changed")]],
+            "a migration reads the attributes column, where every row has tier = 'other'"
+        );
+        let _ = std::fs::remove_dir_all(mig_dir);
+    });
+}
+
+/// The span tables keep the span attribute lookup next to a custom table: an unqualified
+/// subscript in a `spans` query still returns `NULL` for a missing key.
+#[test]
+fn span_named_subscripts_on_spans_stay_nullable_next_to_custom_maps() {
+    with_uncached_db(|db| {
+        db.query(
+            "CREATE TABLE ms_spans_neighbour (id UInt64, attrs_string Map(String, String)) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query("INSERT INTO ms_spans_neighbour VALUES (1, map('k', 'v'))").unwrap();
+        db.ingest_span(Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "test".into(),
+            start_ns: 1700000000000000000,
+            end_ns: 1700000000000000001,
+            attributes: BTreeMap::from([("present_key".to_string(), string("v"))]),
+            ..Span::default()
+        })
+        .unwrap();
+        for flush in [false, true] {
+            if flush {
+                db.flush().unwrap();
+            }
+            // `mapContains` on `spans` stays the span attribute lookup.
+            for (key, want) in [("absent_key", 0), ("present_key", 1)] {
+                let sql =
+                    format!("SELECT count() FROM spans WHERE mapContains(attrs_string, '{key}')");
+                assert_eq!(rows(db, &sql), vec![vec![Int(want)]], "{sql} flushed={flush}");
+            }
+            assert_eq!(
+                rows(
+                    db,
+                    "SELECT attributes['absent_key'], attrs_string['absent_key'] FROM spans"
+                ),
+                vec![vec![Null, Null]],
+                "flushed={flush}"
+            );
+            assert_eq!(
+                rows(db, "SELECT count() FROM spans WHERE attrs_string['absent_key'] IS NULL"),
+                vec![vec![Int(1)]],
+                "flushed={flush}"
+            );
+        }
+    });
+}

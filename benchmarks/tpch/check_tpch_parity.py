@@ -12,6 +12,18 @@ page-cache drop, repeated hot samples, engine order alternated per sample, a mat
 (DuckDB: execute + Arrow fetch), an optional DuckDB copy clustered on the TrajectDB sort keys, and
 a per-query bootstrap confidence interval for the speedup with a WIN / LOSS / INCONCLUSIVE verdict.
 Without `--fair-protocol` the behaviour below is unchanged.
+
+With `--bench-duckdb`, DuckDB is also timed on a second setup with TrajectDB's physical design
+(DECIMAL columns as DOUBLE, rows in TrajectDB's sort-key order). The `*_best_setup` win counts
+compare TrajectDB with the faster of the two setups for each query, and
+`hot_wins_vs_duckdb_best_setup_ci95` counts only best-setup hot wins whose 95% bootstrap interval
+of the median-time ratio also lies below 1 (it needs at least `MIN_HOT_RUNS_FOR_CI` hot runs per
+engine), so it never exceeds `hot_wins_vs_duckdb_best_setup`.
+
+Without `--fair-protocol`, TrajectDB and DuckDB are timed in separate processes: the `tpch_bench`
+run that wrote `--tdb-json` timed every TrajectDB query, and this checker then times DuckDB. The
+engines are not interleaved or alternated, and the report records no engine order. ClickHouse is
+not a comparator here.
 """
 
 from __future__ import annotations
@@ -19,12 +31,16 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import decimal
+import hashlib
+import http.client
 import json
 import math
 import os
 import platform
 import random
+import re
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -44,6 +60,25 @@ TPCH_TABLES = (
     "orders",
     "lineitem",
 )
+
+# Sort keys of each table in `build_tpch_table_plans` of examples/tpch_bench.rs. The same-design
+# DuckDB setup and the fair protocol's clustered DuckDB copy store their rows in this order, as
+# TrajectDB does.
+TRAJECTDB_SORT_KEYS: dict[str, tuple[str, ...]] = {
+    "region": ("r_regionkey",),
+    "nation": ("n_nationkey",),
+    "supplier": ("s_suppkey",),
+    "customer": ("c_custkey",),
+    "part": ("p_partkey",),
+    "partsupp": ("ps_partkey", "ps_suppkey"),
+    "orders": ("o_orderdate", "o_orderkey"),
+    "lineitem": ("l_shipdate", "l_orderkey"),
+}
+DEFAULT_SETUP = "duckdb_2_0_1"
+SAME_DESIGN_SETUP = "duckdb_2_0_1_same_design"
+# The confidence rule for a hot win needs at least this many hot runs from each engine.
+MIN_HOT_RUNS_FOR_CI = 10
+BOOTSTRAP_RESAMPLES = 2000
 
 
 def geomean(vals: list[float]) -> float:
@@ -86,19 +121,143 @@ def require_cache_drop() -> None:
         )
 
 
+def hardware_spec() -> dict[str, Any]:
+    """CPU, memory and OS of the host that ran the checker, read from Linux /proc where present."""
+    spec: dict[str, Any] = {
+        "machine": platform.machine(),
+        "os": platform.platform(),
+        "logical_cpus": os.cpu_count(),
+        "cpu_model": None,
+        "mem_total_kib": None,
+    }
+    try:
+        cpuinfo = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        cpuinfo = ""
+    fields: dict[str, str] = {}
+    for line in cpuinfo.splitlines():
+        key, sep, value = line.partition(":")
+        if sep and value.strip():
+            fields.setdefault(key.strip(), value.strip())
+    if "model name" in fields:
+        spec["cpu_model"] = fields["model name"]
+    elif "CPU implementer" in fields and "CPU part" in fields:
+        # ARM kernels name the core by implementer and part number instead of a model string.
+        spec["cpu_model"] = f"implementer {fields['CPU implementer']}, part {fields['CPU part']}"
+    try:
+        meminfo = Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        meminfo = ""
+    for line in meminfo.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "MemTotal:" and parts[1].isdigit():
+            spec["mem_total_kib"] = int(parts[1])
+            break
+    return spec
+
+
 def build_run_config(tdb: dict[str, Any], args: argparse.Namespace, os_cache_drops: int) -> dict[str, Any]:
     """Record the settings that decide whether the cold timings are cache-dropped trials.
 
     `trajectdb` is `tpch_bench`'s own `config` block (including its `drop_os_caches`
     flag), passed through unchanged. It is null when the input JSON has no such block.
+    `hardware_spec` describes the host that ran DuckDB; `instance_type` is recorded as given.
     """
     return {
         "drop_os_caches": bool(args.drop_os_caches),
         "duckdb_os_cache_drops_succeeded": os_cache_drops,
         "bench_duckdb": bool(args.bench_duckdb),
         "duckdb_tries": args.tries if args.bench_duckdb else 1,
+        "duckdb_decimal_as_double": bool(getattr(args, "duckdb_decimal_as_double", False)),
+        "duckdb_same_design": bool(args.bench_duckdb and getattr(args, "duckdb_same_design", False)),
+        "min_hot_runs_for_ci": MIN_HOT_RUNS_FOR_CI,
+        "bootstrap_resamples": BOOTSTRAP_RESAMPLES,
+        "instance_type": getattr(args, "instance_type", None),
+        "hardware_spec": hardware_spec(),
         "trajectdb": tdb.get("config"),
     }
+
+
+def trajectdb_load_record(tdb: dict[str, Any], load_report: dict[str, Any] | None) -> dict[str, Any]:
+    """TrajectDB load time for the summary.
+
+    A query sweep run with `tpch_bench --skip-load` records `load_secs: null`. The report of the
+    `tpch_bench --load-only --out-json` run that loaded its data directory records the time of
+    the ingest, any OPTIMIZE and the final flush, which includes building every index. That
+    report must describe the same tables, row for row.
+    """
+    if tdb.get("load_secs") is not None:
+        return {"load_secs": tdb["load_secs"], "optimize_secs": tdb.get("optimize_secs"),
+                "load_secs_source": "query_run"}
+    if load_report is None:
+        return {"load_secs": None, "optimize_secs": None, "load_secs_source": None}
+    if load_report.get("load_secs") is None:
+        raise ValueError("--tdb-load-json records no load_secs; pass the report of a "
+                         "`tpch_bench --load-only --out-json` run")
+    if load_report.get("table_rows") != tdb.get("table_rows"):
+        raise ValueError("--tdb-load-json and --tdb-json record different table_rows, so they "
+                         "describe different data")
+    return {"load_secs": load_report["load_secs"], "optimize_secs": load_report.get("optimize_secs"),
+            "load_secs_source": "load_only_report"}
+
+
+def same_design_create_sql(table: str, columns: list[tuple[str, str]], source: str) -> str:
+    """CREATE TABLE statement of the same-design DuckDB setup for one table.
+
+    TrajectDB stores the TPC-H DECIMAL columns as f64 and sorts each table on its keys (see
+    `build_tpch_table_plans` in examples/tpch_bench.rs). This setup gives DuckDB the same
+    physical design: DECIMAL columns become DOUBLE and rows are stored in sort-key order.
+    Integer and DATE columns keep their Parquet types. `source` is an escaped Parquet path.
+    """
+
+    def ident(name: str) -> str:
+        return '"' + name.replace('"', '""') + '"'
+
+    cols = ", ".join(
+        f"CAST({ident(name)} AS DOUBLE) AS {ident(name)}"
+        if ctype.strip().upper().startswith("DECIMAL")
+        else ident(name)
+        for name, ctype in columns
+    )
+    keys = ", ".join(ident(key) for key in TRAJECTDB_SORT_KEYS[table])
+    return f"CREATE TABLE {table} AS SELECT {cols} FROM read_parquet('{source}') ORDER BY {keys}"
+
+
+def cold_and_hot(runs: list[float]) -> tuple[float, float]:
+    """Run 0 is the cold run; the hot time is the fastest later run (run 0 when there is none)."""
+    cold = runs[0]
+    return cold, (min(runs[1:]) if len(runs) >= 2 else cold)
+
+
+def best_setup_wins(t_cold: float | None, t_hot: float | None,
+                    setup_times: list[tuple[float, float]]) -> tuple[bool, bool]:
+    """Whether TrajectDB's cold and hot times beat the faster DuckDB setup, given each setup's
+    (cold, hot) times for the query."""
+    best_cold = min(cold for cold, _ in setup_times)
+    best_hot = min(hot for _, hot in setup_times)
+    return (t_cold is not None and t_cold < best_cold, t_hot is not None and t_hot < best_hot)
+
+
+def hot_ratio_ci95(tdb_hot: list[float], duck_hot: list[float],
+                   resamples: int = BOOTSTRAP_RESAMPLES) -> tuple[float, float, float] | None:
+    """TrajectDB's median hot time over DuckDB's, with a 95% percentile-bootstrap interval.
+
+    Returns (ratio, low, high), or None when either side has fewer than MIN_HOT_RUNS_FOR_CI hot
+    runs. A ratio below 1 means TrajectDB was faster. The fixed seed makes the interval
+    reproducible from the recorded runs.
+    """
+    if len(tdb_hot) < MIN_HOT_RUNS_FOR_CI or len(duck_hot) < MIN_HOT_RUNS_FOR_CI:
+        return None
+    rng = random.Random(0)
+
+    def ratio(ours: list[float], theirs: list[float]) -> float:
+        return statistics.median(ours) / max(statistics.median(theirs), 1e-9)
+
+    samples = sorted(
+        ratio(rng.choices(tdb_hot, k=len(tdb_hot)), rng.choices(duck_hot, k=len(duck_hot)))
+        for _ in range(resamples)
+    )
+    return ratio(tdb_hot, duck_hot), samples[int(0.025 * resamples)], samples[int(0.975 * resamples) - 1]
 
 
 # Per-try fields of a `tpch_bench` query record (`queries[].per_try[]`) that are copied into the
@@ -154,6 +313,19 @@ def norm_val(v: Any) -> Any:
     if isinstance(v, (dt.date, dt.datetime)):
         return v.isoformat()
     return str(v)
+
+
+def rows_digest(rows: list[list[Any]]) -> str:
+    """Order-insensitive sha256 of a result: each row's normalized values as canonical JSON, the
+    row strings sorted, joined by newlines. Equal results give equal digests whatever the row
+    order; any changed value, including the last digit of a float, changes the digest, so it
+    fingerprints one engine's exact result across runs rather than replacing the tolerance-based
+    parity check."""
+    lines = sorted(
+        json.dumps([norm_val(c) for c in row], separators=(",", ":"), ensure_ascii=False)
+        for row in rows
+    )
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
 
 
 def _normalize_tie_groups(rows: list[list[Any]], key_col: int) -> list[list[Any]]:
@@ -233,20 +405,78 @@ def compare_rows(
     return False, max_rel_err2, note2
 
 
+def strip_leading_comments(stmt: str) -> str:
+    """`stmt` from its first line that is neither blank nor a `--` comment, or "" when there is none.
+
+    `qgen` output starts with such lines (the seed banner and the template header), so the kind of
+    a statement is read after them.
+    """
+    rest = stmt.lstrip()
+    while rest.startswith("--"):
+        rest = rest.partition("\n")[2].lstrip()
+    return rest
+
+
 def exec_duckdb_query(con: Any, sql: str) -> list[list[Any]]:
-    stmts = [s.strip() for s in sql.split(";") if s.strip()]
+    # A piece that holds only comments is not a statement.
+    stmts = [s.strip() for s in sql.split(";") if strip_leading_comments(s)]
     if len(stmts) == 1:
         return [[norm_val(c) for c in r] for r in con.execute(stmts[0]).fetchall()]
     out: list[list[Any]] = []
     for st in stmts:
-        head = st.split()[0].upper()
+        head = strip_leading_comments(st).split()[0].upper()
         cur = con.execute(st)
         if head in ("SELECT", "WITH"):
             out = [[norm_val(c) for c in r] for r in cur.fetchall()]
     return out
 
 
-def load_duckdb_from_parquet(parquet_dir: Path, db_path: Path) -> tuple[float, int]:
+def duckdb_table_select(escaped_glob: str, columns: list[tuple[str, str]]) -> str:
+    """Return the SELECT that loads one TPC-H table into DuckDB from Parquet.
+
+    `columns` holds (name, DuckDB type) pairs. Every DECIMAL column among them is cast to DOUBLE,
+    so DuckDB does the same binary floating-point arithmetic as `tpch_bench`, which loads TPC-H
+    decimals as f64. With no DECIMAL column listed, DuckDB keeps the Parquet types.
+    """
+    casts = []
+    for name, col_type in columns:
+        if col_type.strip().upper().startswith("DECIMAL"):
+            ident = '"' + name.replace('"', '""') + '"'
+            casts.append(f"CAST({ident} AS DOUBLE) AS {ident}")
+    replace = f" REPLACE ({', '.join(casts)})" if casts else ""
+    return f"SELECT *{replace} FROM read_parquet('{escaped_glob}')"
+
+
+def time_duckdb_query(duckdb_mod: Any, db_path: Path, sql: str, tries: int) -> tuple[list[float], list[list[Any]]]:
+    """Run one query `tries` times on a fresh connection; return the times (ms) and the rows of run 0."""
+    # Q15 creates a view, which a read-only connection refuses.
+    read_only = not any(strip_leading_comments(s).upper().split()[:2] == ["CREATE", "VIEW"]
+                        for s in sql.split(";"))
+    con = duckdb_mod.connect(str(db_path), read_only=read_only)
+    runs: list[float] = []
+    rows: list[list[Any]] = []
+    try:
+        for attempt in range(tries):
+            t0 = time.perf_counter()
+            res_rows = exec_duckdb_query(con, sql)
+            runs.append(round((time.perf_counter() - t0) * 1000.0, 3))
+            if attempt == 0:
+                rows = res_rows
+    finally:
+        con.close()
+    return runs, rows
+
+
+def load_duckdb_from_parquet(
+    parquet_dir: Path, db_path: Path, decimal_as_double: bool = False, same_design: bool = False
+) -> tuple[float, int]:
+    """Load the TPC-H tables from Parquet into a new DuckDB file at `db_path`.
+
+    With `same_design`, each table gets TrajectDB's physical design (`same_design_create_sql`:
+    DECIMAL columns as DOUBLE, rows in sort-key order). Otherwise each table keeps the Parquet
+    row order, and `decimal_as_double` casts its DECIMAL columns to DOUBLE
+    (`duckdb_table_select`). Returns the load time in seconds and the file size in bytes.
+    """
     import duckdb  # type: ignore
 
     if db_path.exists():
@@ -262,12 +492,523 @@ def load_duckdb_from_parquet(parquet_dir: Path, db_path: Path) -> tuple[float, i
         else:
             raise FileNotFoundError(f"missing parquet data for TPC-H table '{tbl}' in {parquet_dir}")
         esc = glob.replace("'", "''")
-        con.execute(f"CREATE TABLE {tbl} AS SELECT * FROM read_parquet('{esc}')")
+        if same_design:
+            described = con.execute(f"DESCRIBE SELECT * FROM read_parquet('{esc}')").fetchall()
+            con.execute(same_design_create_sql(tbl, [(row[0], row[1]) for row in described], esc))
+        else:
+            columns: list[tuple[str, str]] = []
+            if decimal_as_double:
+                described = con.execute(f"DESCRIBE SELECT * FROM read_parquet('{esc}')").fetchall()
+                columns = [(str(row[0]), str(row[1])) for row in described]
+            con.execute(f"CREATE TABLE {tbl} AS {duckdb_table_select(esc, columns)}")
     con.execute("CHECKPOINT")
     con.close()
     load_secs = time.perf_counter() - t0
     disk_bytes = db_path.stat().st_size if db_path.exists() else 0
     return load_secs, disk_bytes
+
+
+# --- Per-query win / tie / loss decision -------------------------------------------------
+#
+# One decision rule serves both this harness and the documentation gate: the per-query verdict
+# comes from `significance_verdict` in scripts/check_docs_site.py, which checks published win
+# counts against the raw per-try times in an artifact's `significance` block. It is a
+# randomization (permutation) test on the ratio of the engines' geometric-mean times, as in the
+# decision rule of ClickHouse's performance CI: a difference counts only at the 1% level and when
+# it is at least 5%; a 5% difference the test does not confirm is unstable, and so is a smaller
+# one when the noise itself exceeds 5%. Hot-min ("best of the warm tries") stays in the report
+# for display only; it is not the decision rule.
+
+DEFAULT_MIN_SAMPLES = 5
+DECISION_RULE = (
+    "Per query and phase, the verdict of significance_verdict in scripts/check_docs_site.py on the "
+    "raw per-try times: win or loss when a permutation test on the log ratio of the two engines' "
+    "geometric-mean times finds the difference at the 1% level and it is at least 5%; unstable "
+    "when the difference is at least 5% but not confirmed, or smaller but the 99th percentile of "
+    "the permutation distribution exceeds 5%; tie otherwise. Queries that fail parity or use a "
+    "Q11 FRACTION other than 0.0001/SF are invalid. Fewer than min_samples samples per engine is "
+    "insufficient_samples. Hot-min is shown for display only."
+)
+VERDICTS = ("win", "tie", "loss", "unstable", "insufficient_samples", "invalid")
+
+_GATE: Any = None
+
+
+def _significance_verdict(ours: list[float], theirs: list[float]) -> str:
+    """The documentation gate's verdict for one query (lower times are better)."""
+    global _GATE
+    if _GATE is None:
+        import importlib.util
+
+        scripts_dir = Path(__file__).resolve().parents[2] / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        spec = importlib.util.spec_from_file_location(
+            "check_docs_site", scripts_dir / "check_docs_site.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _GATE = module
+    return _GATE.significance_verdict(ours, theirs)
+
+
+def classify_samples(
+    tdb_ms: list[float],
+    duck_ms: list[float],
+    *,
+    min_samples: int = DEFAULT_MIN_SAMPLES,
+) -> dict[str, Any]:
+    """Classify one query phase as win, tie, loss, unstable or insufficient_samples."""
+    out: dict[str, Any] = {
+        "trajectdb_samples": len(tdb_ms),
+        "duckdb_samples": len(duck_ms),
+    }
+    if len(tdb_ms) < min_samples or len(duck_ms) < min_samples:
+        out["verdict"] = "insufficient_samples"
+        return out
+    g_t = geomean(tdb_ms)
+    g_d = geomean(duck_ms)
+    out.update(
+        {
+            "verdict": _significance_verdict(tdb_ms, duck_ms),
+            "trajectdb_median_ms": round(statistics.median(tdb_ms), 3),
+            "duckdb_median_ms": round(statistics.median(duck_ms), 3),
+            "speedup_geomean": round(g_d / g_t, 4) if g_t > 0 else None,
+        }
+    )
+    return out
+
+
+def q11_fraction_is_valid(q: dict[str, Any], scale_factor: Any) -> bool:
+    """Q11 must use FRACTION = 0.0001 / SF (TPC-H Clause 2.4.11.3)."""
+    if "q11_fraction" not in q:
+        return True
+    try:
+        expected = 0.0001 / float(scale_factor)
+        got = float(q["q11_fraction"])
+    except (TypeError, ValueError, ZeroDivisionError):
+        return False
+    return math.isclose(got, expected, rel_tol=1e-9, abs_tol=0.0)
+
+
+def count_verdicts(verdicts: list[str]) -> dict[str, int]:
+    counts = {v: 0 for v in VERDICTS}
+    for v in verdicts:
+        counts[v] = counts.get(v, 0) + 1
+    return counts
+
+
+def claims_from_counts(counts: dict[str, int], queries_total: int) -> dict[str, Any]:
+    """Which headline claims the verdict counts support.
+
+    "Undefeated" means no significant loss, with every query valid, stable and sampled
+    enough. A tie is not a defeat. "N/N wins" needs N significant wins.
+    """
+    blocked = counts.get("loss", 0) + counts.get("unstable", 0) + counts.get(
+        "insufficient_samples", 0
+    ) + counts.get("invalid", 0)
+    return {
+        "queries_total": queries_total,
+        "significant_wins": counts.get("win", 0),
+        "ties": counts.get("tie", 0),
+        "significant_losses": counts.get("loss", 0),
+        "undefeated_supported": queries_total > 0 and blocked == 0,
+        "all_wins_supported": queries_total > 0 and counts.get("win", 0) == queries_total,
+    }
+
+
+def load_extra_cold_runs(paths: list[Path], queries: list[dict[str, Any]]) -> dict[str, list[float]]:
+    """Cold first-try times of the same queries from further `tpch_bench` processes.
+
+    Each file must come from a separate `tpch_bench --skip-load` process over the same data,
+    so its first try is a cold run after a process restart. Raises `ValueError` when a file
+    ran different SQL, recorded query-cache hits, or misses a query.
+    """
+    by_id: dict[str, list[float]] = {q["id"]: [] for q in queries}
+    sql_by_id = {q["id"]: q["sql"] for q in queries}
+    for p in paths:
+        run = json.loads(p.read_text(encoding="utf-8"))
+        if run.get("query_cache_hits", 0) != 0:
+            raise ValueError(f"{p}: query_cache_hits={run.get('query_cache_hits')} (must be 0)")
+        seen = {rq["id"]: rq for rq in run.get("queries", [])}
+        for qid, sql in sql_by_id.items():
+            rq = seen.get(qid)
+            if rq is None or rq.get("cold_ms") is None:
+                raise ValueError(f"{p}: no cold_ms for {qid}")
+            if rq.get("sql") != sql:
+                raise ValueError(f"{p}: {qid} ran different SQL from --tdb-json")
+            by_id[qid].append(float(rq["cold_ms"]))
+    return by_id
+
+
+def query_verdicts(
+    qid: str,
+    parity_ok: bool,
+    q11_ok: bool,
+    samples: dict[str, tuple[list[float], list[float]]],
+    *,
+    min_samples: int,
+) -> dict[str, Any]:
+    """Hot and cold verdicts for one query. `samples[phase]` is (TrajectDB ms, DuckDB ms)."""
+    out: dict[str, Any] = {}
+    for phase in ("hot", "cold"):
+        if not parity_ok:
+            out[phase] = {"verdict": "invalid", "reason": f"{qid} result parity FAIL"}
+        elif not q11_ok:
+            out[phase] = {"verdict": "invalid", "reason": "Q11 FRACTION is not 0.0001/SF"}
+        else:
+            tdb_ms, duck_ms = samples[phase]
+            out[phase] = classify_samples(tdb_ms, duck_ms, min_samples=min_samples)
+    return out
+
+
+def significance_block(
+    rows: list[tuple[str, bool, dict[str, tuple[list[float], list[float]]]]],
+    min_samples: int,
+    configs: dict[str, str],
+) -> dict[str, Any]:
+    """Raw per-try times in the `significance` layout of benchmarks/schema/bench_result_v2.json.
+
+    `rows` holds (query id, parity and Q11 fraction valid, samples per phase). A phase is
+    included only when every query has at least `min_samples` tries per engine, which the
+    schema requires.
+    """
+    block: dict[str, Any] = {}
+    for phase in ("hot", "cold"):
+        if not rows or any(
+            len(s[phase][0]) < min_samples or len(s[phase][1]) < min_samples for _, _, s in rows
+        ):
+            continue
+        block[phase] = {
+            "config": configs[phase],
+            "queries": [
+                {
+                    "id": qid,
+                    "parity_ok": ok,
+                    "trajectdb_ms": list(s[phase][0]),
+                    "comparator_ms": list(s[phase][1]),
+                }
+                for qid, ok, s in rows
+            ],
+        }
+    return block
+
+
+def summarize_verdicts(
+    per_query: list[dict[str, Any]],
+    *,
+    min_samples: int,
+    duckdb_cold_trials: int,
+    tdb_cold_runs: int,
+) -> dict[str, Any]:
+    """Verdict counts, the claims they support, and the settings that produced them."""
+    hot = count_verdicts([v["hot"]["verdict"] for v in per_query])
+    cold = count_verdicts([v["cold"]["verdict"] for v in per_query])
+    n = len(per_query)
+    return {
+        "decision_rule": DECISION_RULE,
+        "method_source": (
+            "Randomization test with a 5% minimum change, as in the decision rule of "
+            "ClickHouse's performance CI (tests/performance/scripts/perf.py)"
+        ),
+        "min_samples": min_samples,
+        "hot_samples": "each engine's warm tries after its first try (runs_ms[1:])",
+        "cold_samples": (
+            "first try of each cold trial: TrajectDB, one per tpch_bench process "
+            "(--tdb-json and each --tdb-cold-json); DuckDB, one per new database instance"
+        ),
+        "trajectdb_cold_trials": tdb_cold_runs,
+        "duckdb_cold_trials": duckdb_cold_trials,
+        "engines_interleaved": False,
+        "engines_interleaved_note": (
+            "TrajectDB samples come from tpch_bench runs made before this script runs DuckDB "
+            "on the same machine; the two engines' tries are not interleaved"
+        ),
+        "hot": hot,
+        "cold": cold,
+        "claims": {
+            "hot": claims_from_counts(hot, n),
+            "cold": claims_from_counts(cold, n),
+        },
+    }
+
+
+# --- Provenance envelope (benchmarks/schema/bench_result_v2.json) ------------------------------
+#
+# The combined report is the file committed under benchmarks/tpch/results/<YYYYMMDD>/, so it
+# carries the provenance block that scripts/check_docs_site.py validates: the harness commit, the
+# tpch_bench binary's sha256 and build (from the `invocation` block tpch_bench writes), every
+# process's argv, the host, each engine's cold protocol, the TrajectDB result-cache counters and
+# the sha256 of every input file. A fact this script cannot establish is written as null, which
+# the schema rejects, so such a run cannot be committed as a result. DuckDB has no query result
+# cache, so `result_cache_hits` lists TrajectDB only.
+
+BENCH_RESULT_SCHEMA = "bench_result_v2"
+_HOME_DIR = re.compile(r"(?:/home|/Users)/[^/\s,]+")
+_BUCKET = re.compile(r"(?i)\b(gs|s3)://[^/\s,]+")
+
+
+def redact_arg(arg: str) -> str:
+    """`arg` with object-store bucket names and home directories hidden."""
+    return _HOME_DIR.sub("~", _BUCKET.sub(lambda m: f"{m.group(1)}://<bucket>", arg))
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def git_state(repo: Path) -> tuple[str | None, bool | None]:
+    """`(HEAD sha, tracked files differ from HEAD)` of the harness checkout, or `(None, None)`."""
+    try:
+        head = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=30, check=False
+        )
+        status = subprocess.run(
+            ["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=no"],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+    if head.returncode != 0 or status.returncode != 0:
+        return None, None
+    return head.stdout.strip() or None, bool(status.stdout.strip())
+
+
+def host_facts() -> dict[str, Any]:
+    """CPU model, CPU count, memory, kernel and, on Google Compute Engine only, the machine type and
+    zone (last path segment, so no project number). Other hosts are not probed."""
+    facts: dict[str, Any] = {
+        "cpu_model": None,
+        "nproc": os.cpu_count(),
+        "mem_total_kib": None,
+        "kernel": platform.release() or None,
+        "machine_type": None,
+        "zone": None,
+    }
+    try:
+        for line in Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace").splitlines():
+            key, _, value = line.partition(":")
+            if key.strip() in ("model name", "Model") and value.strip():
+                facts["cpu_model"] = value.strip()
+                break
+    except OSError:
+        pass
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemTotal:"):
+                facts["mem_total_kib"] = int(line.split()[1])
+                break
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        on_gce = "Google" in Path("/sys/class/dmi/id/product_name").read_text(encoding="utf-8")
+    except OSError:
+        on_gce = False
+    if on_gce:
+        for key, path in (("machine_type", "instance/machine-type"), ("zone", "instance/zone")):
+            conn = http.client.HTTPConnection("169.254.169.254", 80, timeout=2.0)
+            try:
+                conn.request("GET", f"/computeMetadata/v1/{path}", headers={"Metadata-Flavor": "Google"})
+                resp = conn.getresponse()
+                body = resp.read().decode("utf-8", errors="replace").strip()
+                if resp.status == 200 and body:
+                    facts[key] = body.rsplit("/", 1)[-1]
+            except (OSError, http.client.HTTPException):
+                pass
+            finally:
+                conn.close()
+    return facts
+
+
+def tpch_parquet_files(parquet_dir: Path) -> list[Path]:
+    """The Parquet files `load_duckdb_from_parquet` reads, in table order."""
+    files: list[Path] = []
+    for tbl in TPCH_TABLES:
+        tbl_dir = parquet_dir / tbl
+        if tbl_dir.is_dir():
+            files.extend(sorted(tbl_dir.glob("*.parquet")))
+        elif (parquet_dir / f"{tbl}.parquet").is_file():
+            files.append(parquet_dir / f"{tbl}.parquet")
+    return files
+
+
+def duckdb_facts(con: Any, version: str, decimal_as_double: bool) -> dict[str, Any]:
+    """DuckDB version and the settings that bear on the measurement, read from `con`. A setting
+    this DuckDB version does not report is null."""
+    settings: dict[str, Any] = {}
+    for name in ("threads", "memory_limit"):
+        try:
+            rows = con.execute(f"SELECT current_setting('{name}')").fetchall()
+            settings[name] = str(rows[0][0]) if rows else None
+        except Exception:  # noqa: BLE001 - any DuckDB error means the setting was not read
+            settings[name] = None
+    settings["decimal_as_double"] = bool(decimal_as_double)
+    return {"name": "duckdb", "version": version, "settings": settings}
+
+
+def _tdb_protocol(runs: list[dict[str, Any]]) -> dict[str, Any]:
+    """TrajectDB's cold protocol, the same in every tpch_bench run or null where runs differ.
+
+    tpch_bench runs all queries in one process, so no query but the first follows a process
+    restart: `restart_before_cold` is false. `drop_os_caches` makes tpch_bench drop the page cache
+    before each query and stop if the drop fails; `cache_clear_mode: per_query` clears the block
+    cache before each query."""
+    drops = {(r.get("config") or {}).get("drop_os_caches") for r in runs}
+    modes = {(r.get("config") or {}).get("cache_clear_mode") for r in runs}
+    drop = drops.pop() if len(drops) == 1 else None
+    mode = modes.pop() if len(modes) == 1 else None
+    return {
+        "restart_before_cold": False,
+        "os_cache_drop": drop if isinstance(drop, bool) else None,
+        "internal_caches_cleared": (
+            ["block_cache"] if mode == "per_query" else [] if mode == "first_run_only" else None
+        ),
+    }
+
+
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+
+
+def binary_identity_problems(
+    runs: list[dict[str, Any]],
+    harness_git_sha: str | None,
+    names: list[str] | None = None,
+) -> list[str]:
+    """Reasons the benchmark runs are not one identified binary built from the harness commit.
+
+    `runs` are the --tdb-json report followed by the --tdb-cold-json reports (or, with `names`,
+    any runner reports with an `invocation` block, named in messages by `names`). Each must record
+    in its `invocation` block the binary's sha256, its build profile, its argv and the commit it
+    was built from, and that commit must be the harness checkout's commit: build.rs does not record
+    uncommitted changes, so a binary built from another commit, or from an edited tree, cannot be
+    tied to the source the result names (the schema requires a clean harness tree). All runs must
+    record the same binary sha256 and build profile, since their samples are pooled. An empty list
+    means the runs are one binary."""
+    problems: list[str] = []
+    shas: set[str] = set()
+    profiles: set[str] = set()
+    for i, run in enumerate(runs):
+        if names is not None and i < len(names):
+            name = names[i]
+        else:
+            name = "--tdb-json" if i == 0 else f"--tdb-cold-json #{i}"
+        inv = run.get("invocation")
+        if not isinstance(inv, dict):
+            problems.append(f"{name}: no invocation block (a binary that does not record its build)")
+            continue
+        sha = inv.get("binary_sha256")
+        if isinstance(sha, str) and _SHA256_HEX.fullmatch(sha):
+            shas.add(sha)
+        else:
+            problems.append(f"{name}: no binary_sha256")
+        profile = inv.get("build_profile")
+        if isinstance(profile, str) and profile:
+            profiles.add(profile)
+        else:
+            problems.append(f"{name}: no build_profile")
+        run_argv = inv.get("argv")
+        if not isinstance(run_argv, list) or not run_argv:
+            problems.append(f"{name}: no argv")
+        built_from = inv.get("git_sha")
+        if not isinstance(built_from, str) or not built_from:
+            problems.append(f"{name}: no build commit (git_sha)")
+        elif built_from != harness_git_sha:
+            problems.append(f"{name}: binary built from commit {built_from}, harness checkout is at {harness_git_sha}")
+    if len(shas) > 1:
+        problems.append(f"runs used {len(shas)} different binaries (binary_sha256 differs)")
+    if len(profiles) > 1:
+        problems.append(f"runs recorded different build profiles: {', '.join(sorted(profiles))}")
+    return problems
+
+
+def tpch_provenance(
+    tdb: dict[str, Any],
+    args: argparse.Namespace,
+    *,
+    cold_runs: list[dict[str, Any]],
+    comparator: dict[str, Any],
+    argv: list[str] | None = None,
+    git: tuple[str | None, bool | None] | None = None,
+    host: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """The `provenance` block of the combined report.
+
+    `tdb` is the --tdb-json report and `cold_runs` the --tdb-cold-json reports, in order. `argv`,
+    `git` and `host` default to this process's argv, the harness checkout and this host.
+
+    The binary and build profile are the ones the tpch_bench runs recorded in their `invocation`
+    blocks (set by build.rs). All samples are pooled into one verdict per query, so the runs must
+    be one identified binary built from the harness commit (`binary_identity_problems`). When they
+    are not, `binaries` is empty, `build_profile` is null and `binary_problems` lists the reasons,
+    so the schema rejects the report."""
+    git_sha, git_dirty = git if git is not None else git_state(Path(__file__).resolve().parent)
+    runs = [tdb, *cold_runs]
+    argvs: dict[str, list[str]] = {
+        "check_tpch_parity": [redact_arg(a) for a in (sys.argv if argv is None else argv)],
+    }
+    for i, run in enumerate(runs):
+        inv = run.get("invocation") if isinstance(run.get("invocation"), dict) else {}
+        role = "tpch_bench" if i == 0 else f"tpch_bench_cold_run_{i}"
+        if inv.get("argv"):
+            argvs[role] = [redact_arg(str(a)) for a in inv["argv"]]
+    problems = binary_identity_problems(runs, git_sha)
+    binaries: list[dict[str, Any]] = []
+    build_profile: str | None = None
+    if not problems:
+        inv = tdb["invocation"]
+        build_profile = inv["build_profile"]
+        binaries.append({
+            "role": "tpch_bench",
+            "name": inv.get("binary_name") or "tpch_bench",
+            "sha256": inv["binary_sha256"],
+            "git_sha": inv["git_sha"],
+            "build_profile": build_profile,
+            "debug_assertions": inv.get("debug_assertions"),
+        })
+    hits: dict[str, int] = {}
+    for i, run in enumerate(runs):
+        value = run.get("query_cache_hits")
+        if isinstance(value, int) and not isinstance(value, bool):
+            hits["queries" if i == 0 else f"cold_run_{i}"] = value
+    tdb_inputs = [("tpch_bench_json", args.tdb_json)]
+    tdb_inputs += [(f"tpch_bench_cold_run_{i}_json", p) for i, p in enumerate(args.tdb_cold_json or [], 1)]
+    # The load-only report supplies `summary.trajectdb.load_secs`. Callers that build their own
+    # Namespace (run_interleaved.py, tests) have no such attribute.
+    if getattr(args, "tdb_load_json", None):
+        tdb_inputs.append(("tpch_bench_load_json", args.tdb_load_json))
+    datasets = [{"name": name, "sha256": sha256_file(Path(p))} for name, p in tdb_inputs]
+    datasets += [
+        {"name": f"parquet/{p.relative_to(args.parquet_dir).as_posix()}", "sha256": sha256_file(p)}
+        for p in tpch_parquet_files(args.parquet_dir)
+    ]
+    return {
+        "schema": BENCH_RESULT_SCHEMA,
+        "generated_at_utc": dt.datetime.now(tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "git_sha": git_sha,
+        "git_dirty": git_dirty,
+        "build_profile": build_profile,
+        "binaries": binaries,
+        "binary_problems": problems,
+        "argv": argvs,
+        "host": host if host is not None else host_facts(),
+        "comparators": [comparator],
+        "protocol": {
+            "trajectdb": _tdb_protocol(runs),
+            "duckdb": {
+                # Each query, and each further cold trial, opens a new DuckDB database instance in
+                # this process, so the buffer pool starts empty; the process is not restarted.
+                "restart_before_cold": False,
+                "os_cache_drop": bool(args.drop_os_caches and args.bench_duckdb),
+                "internal_caches_cleared": ["buffer_pool"] if args.bench_duckdb else [],
+            },
+        },
+        "result_cache_hits": {"trajectdb": hits},
+        "datasets": datasets,
+    }
 
 
 # =============================================================================
@@ -317,18 +1058,6 @@ FAIR_CACHE_DROP_MESSAGE = (
     "--cold-samples 0 to run hot samples only."
 )
 
-# Sort keys `tpch_bench` gives each table (`build_tpch_table_plans` in examples/tpch_bench.rs).
-TRAJECTDB_SORT_KEYS: dict[str, tuple[str, ...]] = {
-    "region": ("r_regionkey",),
-    "nation": ("n_nationkey",),
-    "supplier": ("s_suppkey",),
-    "customer": ("c_custkey",),
-    "part": ("p_partkey",),
-    "partsupp": ("ps_partkey", "ps_suppkey"),
-    "orders": ("o_orderdate", "o_orderkey"),
-    "lineitem": ("l_shipdate", "l_orderkey"),
-}
-
 # Tables `tpch_bench` range-partitions on the order key, with the same boundaries for both
 # (`compute_range_shard` in examples/tpch_bench.rs). `partsupp` is also range-partitioned, on
 # `ps_partkey`, but that is its leading sort key, so a shard prefix would not change its order.
@@ -358,9 +1087,10 @@ TIMING_SCOPE_TRAJECTDB = (
     "tpch_bench (examples/tpch_bench.rs, run_query_phase) times execute_tpch_sql(): "
     "TrajectDb::query() for every statement of the query (Q15: CREATE VIEW, SELECT, DROP VIEW). "
     "This covers parsing, planning, execution and materialisation of every result row as "
-    "Vec<Vec<JsonValue>> (QueryResult.rows) in process memory. Not timed: process start, the "
-    "data-directory size walk, TrajectDb::open (reported as open_ms), the block-cache clear, and "
-    "writing the JSON report. Cold sample: --tries 1, the only run. Hot sample: "
+    "Vec<Vec<JsonValue>> (QueryResult.rows) in process memory. Not timed: process start, hashing "
+    "the tpch_bench binary for the invocation block (it reads the whole executable into the page "
+    "cache), the data-directory size walk, TrajectDb::open (reported as open_ms), the block-cache "
+    "clear, and writing the JSON report. Cold sample: --tries 1, the only run. Hot sample: "
     "--tries hot_warmups+1, the last run."
 )
 TIMING_SCOPE_DUCKDB = (
@@ -517,8 +1247,11 @@ def compare_query_samples(
     }
 
 
-def summarize_verdicts(verdicts: list[str]) -> dict[str, Any]:
-    """Count verdicts. `undefeated` is true only when all 22 TPC-H queries are WIN."""
+def summarize_fair_verdicts(verdicts: list[str]) -> dict[str, Any]:
+    """Count fair-protocol verdicts. `undefeated` is true only when all 22 TPC-H queries are WIN.
+
+    The legacy flow's win / tie / loss counts are `summarize_verdicts` above.
+    """
     wins = sum(1 for v in verdicts if v == VERDICT_WIN)
     losses = sum(1 for v in verdicts if v == VERDICT_LOSS)
     inconclusive = sum(1 for v in verdicts if v == VERDICT_INCONCLUSIVE)
@@ -569,7 +1302,8 @@ def clustered_order_by_sql(table: str, cluster_shards: int = 0, max_orderkey: in
 
 def sql_creates_view(sql: str) -> bool:
     """Same rule the legacy flow uses to open a writable DuckDB connection (Q15)."""
-    return any(s.strip().upper().startswith("CREATE VIEW") for s in sql.split(";"))
+    return any(strip_leading_comments(s).upper().split()[:2] == ["CREATE", "VIEW"]
+               for s in sql.split(";"))
 
 
 def parquet_glob(parquet_dir: Path, tbl: str) -> str:
@@ -633,12 +1367,13 @@ def resolve_arrow_fetch_method(con: Any) -> str:
 
 def exec_duckdb_query_arrow(con: Any, sql: str, fetch_method: str) -> Any:
     """Run `sql` and fetch the SELECT result as an Arrow table (statement rules as `exec_duckdb_query`)."""
-    stmts = [s.strip() for s in sql.split(";") if s.strip()]
+    # A piece that holds only comments is not a statement.
+    stmts = [s.strip() for s in sql.split(";") if strip_leading_comments(s)]
     if len(stmts) == 1:
         return getattr(con.execute(stmts[0]), fetch_method)()
     table = None
     for st in stmts:
-        head = st.split()[0].upper()
+        head = strip_leading_comments(st).split()[0].upper()
         cur = con.execute(st)
         if head in ("SELECT", "WITH"):
             table = getattr(cur, fetch_method)()
@@ -937,7 +1672,7 @@ def fair_summary(results: list[dict[str, Any]], parity_failures: int) -> dict[st
         blocks = [r[temp] for r in results if temp in r]
         if not blocks:
             continue
-        s = summarize_verdicts([b["verdict"] for b in blocks])
+        s = summarize_fair_verdicts([b["verdict"] for b in blocks])
         chosen: dict[str, int] = {}
         for b in blocks:
             chosen[b["duckdb_variant"]] = chosen.get(b["duckdb_variant"], 0) + 1
@@ -1188,7 +1923,7 @@ def run_fair_protocol(args: argparse.Namespace) -> int:
             return {
                 "protocol": "fair_v1",
                 "completed": completed,
-                "benchmark": f"TPC-H SF{tdb.get('scale_factor', '?')} ({len(queries)} Queries), fair protocol",
+                "benchmark": f"Derived from TPC-H SF{tdb.get('scale_factor', '?')} ({len(queries)} Queries), fair protocol",
                 "scale_factor": scale_factor,
                 "q11_fraction": tdb.get("q11_fraction"),
                 "duckdb_version": duckdb.__version__,
@@ -1388,31 +2123,105 @@ def main() -> int:
     ap.add_argument("--bench-duckdb", action="store_true", help="Benchmark DuckDB cold/hot latencies on the same VM")
     ap.add_argument("--tries", type=int, default=3)
     ap.add_argument("--drop-os-caches", action="store_true")
+    ap.add_argument(
+        "--duckdb-decimal-as-double",
+        action="store_true",
+        help="Load DuckDB DECIMAL columns as DOUBLE, matching the f64 columns tpch_bench loads",
+    )
+    ap.add_argument(
+        "--duckdb-cold-trials",
+        type=int,
+        default=1,
+        help="Cold trials per query for DuckDB, each on a new database instance (with --bench-duckdb)",
+    )
+    ap.add_argument(
+        "--tdb-cold-json",
+        type=Path,
+        action="append",
+        default=None,
+        help="Further tpch_bench --skip-load JSON whose first tries add TrajectDB cold trials (repeatable)",
+    )
+    ap.add_argument(
+        "--min-samples",
+        type=int,
+        default=DEFAULT_MIN_SAMPLES,
+        help="Samples per engine and phase needed before a query gets a win/tie/loss verdict",
+    )
+    ap.add_argument(
+        "--duckdb-same-design",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="With --bench-duckdb, also time DuckDB with TrajectDB's physical design (DECIMAL as "
+        "DOUBLE, rows in TrajectDB's sort-key order) and count wins against the faster of the two "
+        "setups (default: on)",
+    )
+    ap.add_argument(
+        "--tdb-load-json",
+        type=Path,
+        default=None,
+        help="Report of the `tpch_bench --load-only --out-json` run that loaded the data; supplies "
+        "the TrajectDB load time when --tdb-json comes from a --skip-load query run",
+    )
+    ap.add_argument("--instance-type", default=None, help="Cloud instance type, recorded as given")
     args = ap.parse_args()
 
     import duckdb  # type: ignore
 
     tdb = json.loads(args.tdb_json.read_text(encoding="utf-8"))
     queries = tdb["queries"]
+    tdb_cold_paths: list[Path] = list(args.tdb_cold_json or [])
+    try:
+        extra_tdb_cold = load_extra_cold_runs(tdb_cold_paths, queries)
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: --tdb-cold-json: {exc}", file=sys.stderr, flush=True)
+        return 2
+    per_query_verdicts: list[dict[str, Any]] = []
+    significance_rows: list[tuple[str, bool, dict[str, tuple[list[float], list[float]]]]] = []
+    load_report = json.loads(args.tdb_load_json.read_text(encoding="utf-8")) if args.tdb_load_json else None
+    try:
+        tdb_load = trajectdb_load_record(tdb, load_report)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr, flush=True)
+        return 2
+    same_design = bool(args.bench_duckdb and args.duckdb_same_design)
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="tdb_tpch_duck_"))
     db_path = tmp_dir / "tpch.duckdb"
+    same_design_path = tmp_dir / "tpch_same_design.duckdb"
     os_cache_drops = 0
     try:
         if args.drop_os_caches:
             require_cache_drop()
             os_cache_drops += 1
-        d_load_secs, d_disk_bytes = load_duckdb_from_parquet(args.parquet_dir, db_path)
+        d_load_secs, d_disk_bytes = load_duckdb_from_parquet(
+            args.parquet_dir, db_path, decimal_as_double=args.duckdb_decimal_as_double
+        )
+        setups = [(DEFAULT_SETUP, db_path)]
+        if same_design:
+            if args.drop_os_caches:
+                require_cache_drop()
+                os_cache_drops += 1
+            s_load_secs, s_disk_bytes = load_duckdb_from_parquet(args.parquet_dir, same_design_path, same_design=True)
+            setups.append((SAME_DESIGN_SETUP, same_design_path))
 
         passed = 0
         failed = 0
+        s_passed = 0
+        s_failed = 0
         d_cold_vals: list[float] = []
         d_hot_vals: list[float] = []
+        s_cold_vals: list[float] = []
+        s_hot_vals: list[float] = []
         t_cold_vals: list[float] = []
         t_hot_vals: list[float] = []
         cold_wins = 0
         hot_wins = 0
+        best_cold_wins = 0
+        best_hot_wins = 0
+        ci_hot_wins = 0
+        ci_for_every_query = True
         combined_queries: list[dict[str, Any]] = []
+        tries = args.tries if args.bench_duckdb else 1
 
         for q in queries:
             qid = q["id"]
@@ -1425,22 +2234,33 @@ def main() -> int:
             except ValueError as exc:
                 raise SystemExit(f"ERROR: {args.tdb_json}: {exc}") from exc
 
-            if args.drop_os_caches and args.bench_duckdb:
-                require_cache_drop()
-                os_cache_drops += 1
+            setup_runs: dict[str, list[float]] = {}
+            setup_rows: dict[str, list[list[Any]]] = {}
+            for name, path in setups:
+                if args.drop_os_caches and args.bench_duckdb:
+                    require_cache_drop()
+                    os_cache_drops += 1
+                setup_runs[name], setup_rows[name] = time_duckdb_query(duckdb, path, sql, tries)
+            d_runs = setup_runs[DEFAULT_SETUP]
+            duck_rows = setup_rows[DEFAULT_SETUP]
+            # The further cold trials below open the first setup by the rule `time_duckdb_query`
+            # uses: Q15 creates a view, which a read-only connection refuses, and a view statement
+            # behind `--` comment lines (qgen output) still counts.
+            read_only = not sql_creates_view(sql)
 
-            con = duckdb.connect(str(db_path), read_only=not any(s.strip().upper().startswith("CREATE VIEW") for s in sql.split(";")))
-            d_runs: list[float] = []
-            duck_rows: list[list[Any]] = []
-            tries = args.tries if args.bench_duckdb else 1
-            for attempt in range(tries):
-                t0 = time.perf_counter()
-                res_rows = exec_duckdb_query(con, sql)
-                ms = (time.perf_counter() - t0) * 1000.0
-                d_runs.append(round(ms, 3))
-                if attempt == 0:
-                    duck_rows = res_rows
-            con.close()
+            # Further DuckDB cold trials: each opens a new database instance (the previous one
+            # closed with its last connection) after the same cache drop as the first trial.
+            d_cold_trials: list[float] = [d_runs[0]]
+            if args.bench_duckdb:
+                for _ in range(max(1, args.duckdb_cold_trials) - 1):
+                    if args.drop_os_caches:
+                        require_cache_drop()
+                        os_cache_drops += 1
+                    con = duckdb.connect(str(db_path), read_only=read_only)
+                    t0 = time.perf_counter()
+                    exec_duckdb_query(con, sql)
+                    d_cold_trials.append(round((time.perf_counter() - t0) * 1000.0, 3))
+                    con.close()
 
             tie_col = 1 if qid == "Q11" else None
             ok, max_rel_err, note = compare_rows(tdb_rows, duck_rows, tie_key_col=tie_col)
@@ -1449,8 +2269,7 @@ def main() -> int:
             else:
                 failed += 1
 
-            d_cold = d_runs[0]
-            d_hot = min(d_runs[1:]) if len(d_runs) >= 2 else d_cold
+            d_cold, d_hot = cold_and_hot(d_runs)
             t_cold = q.get("cold_ms")
             t_hot = q.get("hot_min_ms")
             d_cold_vals.append(d_cold)
@@ -1472,6 +2291,7 @@ def main() -> int:
                     "runs_ms": d_runs,
                     "cold_ms": round(d_cold, 3),
                     "hot_min_ms": round(d_hot, 3),
+                    "result_digest": rows_digest(duck_rows),
                 },
                 "trajectdb": {
                     "runs_ms": q["runs_ms"],
@@ -1480,6 +2300,7 @@ def main() -> int:
                     "parity": "PASS" if ok else "FAIL",
                     "max_rel_err": round(max_rel_err, 16) if math.isfinite(max_rel_err) else None,
                     "parity_note": note,
+                    "result_digest": rows_digest(tdb_rows),
                 },
                 "speedup_vs_duckdb": {
                     "cold": round(d_cold / t_cold, 3) if t_cold else None,
@@ -1488,17 +2309,79 @@ def main() -> int:
             }
             if "q11_fraction" in q:
                 q_out["q11_fraction"] = q["q11_fraction"]
+            q11_ok = q11_fraction_is_valid(q, tdb.get("scale_factor"))
+            if "q11_fraction" in q:
+                q_out["q11_fraction_valid"] = q11_ok
+            tdb_cold_trials = ([float(t_cold)] if t_cold is not None else []) + extra_tdb_cold.get(qid, [])
+            q_out["trajectdb"]["cold_trials_ms"] = tdb_cold_trials
+            q_out["duckdb_2_0_1"]["cold_trials_ms"] = d_cold_trials
+            phase_samples = {
+                "hot": ([float(v) for v in q.get("runs_ms", [])[1:]], d_runs[1:]),
+                "cold": (tdb_cold_trials, d_cold_trials),
+            }
+            verdict = query_verdicts(qid, ok, q11_ok, phase_samples, min_samples=args.min_samples)
+            q_out["verdict"] = verdict
+            per_query_verdicts.append(verdict)
+            significance_rows.append((qid, ok and q11_ok, phase_samples))
             if tdb_per_try is not None:
                 q_out["trajectdb"]["per_try"] = tdb_per_try
+            same_note = ""
+            if same_design:
+                s_runs = setup_runs[SAME_DESIGN_SETUP]
+                s_cold, s_hot = cold_and_hot(s_runs)
+                s_cold_vals.append(s_cold)
+                s_hot_vals.append(s_hot)
+                s_ok, s_max_rel_err, s_note = compare_rows(tdb_rows, setup_rows[SAME_DESIGN_SETUP], tie_key_col=tie_col)
+                if s_ok:
+                    s_passed += 1
+                else:
+                    s_failed += 1
+                q_out[SAME_DESIGN_SETUP] = {
+                    "runs_ms": s_runs,
+                    "cold_ms": round(s_cold, 3),
+                    "hot_min_ms": round(s_hot, 3),
+                    "parity": "PASS" if s_ok else "FAIL",
+                    "max_rel_err": round(s_max_rel_err, 16) if math.isfinite(s_max_rel_err) else None,
+                    "parity_note": s_note,
+                }
+                best_cold, best_hot = min(d_cold, s_cold), min(d_hot, s_hot)
+                q_out["speedup_vs_duckdb_best_setup"] = {
+                    "cold": round(best_cold / t_cold, 3) if t_cold else None,
+                    "hot_min": round(best_hot / t_hot, 3) if t_hot else None,
+                }
+                cold_won, hot_won = best_setup_wins(t_cold, t_hot, [(d_cold, d_hot), (s_cold, s_hot)])
+                best_cold_wins += cold_won
+                best_hot_wins += hot_won
+                # The confidence rule compares TrajectDB's hot runs with those of the DuckDB setup
+                # whose median hot time is lower.
+                hot_runs = {name: runs[1:] for name, runs in setup_runs.items()}
+                ci = None
+                if all(len(runs) >= MIN_HOT_RUNS_FOR_CI for runs in hot_runs.values()):
+                    rival = min(hot_runs, key=lambda name: statistics.median(hot_runs[name]))
+                    ci = hot_ratio_ci95(list(q["runs_ms"][1:]), hot_runs[rival])
+                if ci is None:
+                    ci_for_every_query = False
+                else:
+                    ratio, low, high = ci
+                    q_out["hot_median_ratio_vs_duckdb_best_setup"] = {
+                        "setup": rival,
+                        "ratio": round(ratio, 4),
+                        "ci95": [round(low, 4), round(high, 4)],
+                    }
+                    # An interval win must also be a best-setup hot win (fastest hot run), so this
+                    # count never exceeds hot_wins_vs_duckdb_best_setup.
+                    ci_hot_wins += hot_won and high < 1.0
+                same_note = f" | same_design=({s_cold},{s_hot})ms parity={'PASS' if s_ok else 'FAIL'}"
             combined_queries.append(q_out)
             print(
                 f"  {qid}: rows={q['row_count']:>4d} | tdb=({t_cold},{t_hot})ms | "
-                f"duck=({d_cold},{d_hot})ms | parity={'PASS' if ok else 'FAIL'} (max_rel_err={max_rel_err:.2e})",
+                f"duck=({d_cold},{d_hot})ms | parity={'PASS' if ok else 'FAIL'} (max_rel_err={max_rel_err:.2e})"
+                f"{same_note}",
                 flush=True,
             )
 
         out = {
-            "benchmark": f"TPC-H SF{tdb.get('scale_factor', '?')} ({len(queries)} Queries)",
+            "benchmark": f"Derived from TPC-H SF{tdb.get('scale_factor', '?')} ({len(queries)} Queries)",
             "scale_factor": tdb.get("scale_factor"),
             "q11_fraction": tdb.get("q11_fraction"),
             "duckdb_version": duckdb.__version__,
@@ -1509,7 +2392,7 @@ def main() -> int:
             },
             "summary": {
                 "trajectdb": {
-                    "load_secs": tdb.get("load_secs"),
+                    **tdb_load,
                     "disk_bytes": tdb.get("disk_bytes"),
                     "queries_passed": passed,
                     "queries_total": len(queries),
@@ -1534,11 +2417,74 @@ def main() -> int:
             },
             "queries": combined_queries,
         }
+        duckdb_cold_trials = max(1, args.duckdb_cold_trials) if args.bench_duckdb else 1
+        out["statistics"] = summarize_verdicts(
+            per_query_verdicts,
+            min_samples=args.min_samples,
+            duckdb_cold_trials=duckdb_cold_trials,
+            tdb_cold_runs=1 + len(tdb_cold_paths),
+        )
+        significance = significance_block(
+            significance_rows,
+            args.min_samples,
+            {
+                "hot": (
+                    f"warm tries after the first: tpch_bench --tries {(tdb.get('config') or {}).get('tries')}, "
+                    f"DuckDB --tries {args.tries}; same machine, engines not interleaved"
+                ),
+                "cold": (
+                    f"first tries: {1 + len(tdb_cold_paths)} tpch_bench processes, "
+                    f"{duckdb_cold_trials} new DuckDB database instances; "
+                    f"drop_os_caches={bool(args.drop_os_caches)}"
+                ),
+            },
+        )
+        if significance:
+            out["significance"] = significance
+        if same_design:
+            summary_tdb = out["summary"]["trajectdb"]
+            summary_tdb["cold_wins_vs_duckdb_best_setup"] = best_cold_wins
+            summary_tdb["hot_wins_vs_duckdb_best_setup"] = best_hot_wins
+            # Null when any query has too few hot runs for the interval.
+            summary_tdb["hot_wins_vs_duckdb_best_setup_ci95"] = (
+                ci_hot_wins if ci_for_every_query and queries else None)
+            out["summary"][f"{SAME_DESIGN_SETUP}_same_vm"] = {
+                "design": "DECIMAL columns as DOUBLE; rows sorted on the TrajectDB sort keys",
+                "load_secs": round(s_load_secs, 3),
+                "disk_bytes": s_disk_bytes,
+                "queries_passed": s_passed,
+                "queries_total": len(queries),
+                "cold_sum_ms": round(sum(s_cold_vals), 3),
+                "cold_geomean_ms": round(geomean(s_cold_vals), 3),
+                "hot_min_sum_ms": round(sum(s_hot_vals), 3),
+                "hot_min_geomean_ms": round(geomean(s_hot_vals), 3),
+            }
         if args.out_json:
+            # Provenance is built after all timing (it hashes every input file). The DuckDB
+            # settings are those every timed connection used: this script sets none, so a fresh
+            # connection reports the same values.
+            facts_con = duckdb.connect(str(db_path), read_only=True)
+            try:
+                comparator = duckdb_facts(facts_con, duckdb.__version__, args.duckdb_decimal_as_double)
+            finally:
+                facts_con.close()
+            out["provenance"] = tpch_provenance(
+                tdb,
+                args,
+                cold_runs=[json.loads(Path(p).read_text(encoding="utf-8")) for p in tdb_cold_paths],
+                comparator=comparator,
+            )
             args.out_json.parent.mkdir(parents=True, exist_ok=True)
             args.out_json.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
             print(f"[tpch_parity] Wrote {args.out_json}", flush=True)
-        return 1 if failed > 0 else 0
+            if out["provenance"]["binary_problems"]:
+                print(
+                    "[tpch_parity] The runs are not one identified binary, so this file fails the results "
+                    f"schema and cannot be committed as a result: {'; '.join(out['provenance']['binary_problems'])}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        return 1 if failed > 0 or s_failed > 0 else 0
     except CacheDropError as exc:
         print(f"ERROR: {exc}", file=sys.stderr, flush=True)
         return 2

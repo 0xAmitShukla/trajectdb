@@ -87,11 +87,24 @@ optimize_wasm_binary() {
   local best_label="pre-opt"
   if command -v wasm-opt >/dev/null 2>&1; then
     local flags="--enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --strip-debug --strip-producers"
-    for opt_level in -O1 -Oz; do
+    # Each candidate is one pass list; the smallest gzip within the raw budget wins. The last one
+    # runs whole-program flow analysis (--gufa) and dead-argument elimination before -O1, which
+    # -O1 alone does not, and repeats -O1 until the size stops shrinking. Older wasm-opt releases
+    # (for example the Ubuntu 24.04 binaryen package) reject `--gufa`; a candidate the installed
+    # wasm-opt rejects is skipped, and the size budget is still checked on whichever file wins.
+    # Without --gufa the remaining candidates have measured over the gzip budget, so that check can
+    # fail; docs/playground.md tells the reader to install a wasm-opt that accepts --gufa.
+    local candidate=0 opt_level
+    for opt_level in "-O1" "-Oz" "--gufa --dae-optimizing -O1 --converge"; do
+      candidate=$((candidate + 1))
       echo "==> Optimizing trajectdb.wasm with Binaryen wasm-opt ${opt_level}..."
-      local tmp_opt="${wasm_dst}.${opt_level#-}.tmp"
+      local tmp_opt="${wasm_dst}.opt${candidate}.tmp"
       # shellcheck disable=SC2086
-      wasm-opt $flags "$opt_level" "$wasm_src" -o "$tmp_opt"
+      if ! wasm-opt $flags $opt_level "$wasm_src" -o "$tmp_opt"; then
+        echo "  [skip] installed wasm-opt rejected ${opt_level}"
+        rm -f "$tmp_opt"
+        continue
+      fi
       local cand_raw cand_gz
       cand_raw=$(wc -c < "$tmp_opt" | tr -d ' ')
       cand_gz=$(gzip -9 -c "$tmp_opt" | wc -c | tr -d ' ')
@@ -254,6 +267,8 @@ stage_npm_package() {
   cp sdk/wasm/trajectdb_wasm.mjs "$stage_dir/trajectdb_wasm.mjs"
   cp sdk/wasm/trajectdb_wasm.d.ts "$stage_dir/trajectdb_wasm.d.ts"
   cp sdk/wasm/package.json "$stage_dir/package.json"
+  cp sdk/wasm/README.md "$stage_dir/README.md"
+  cp LICENSE "$stage_dir/LICENSE"
   local raw_bytes gz_bytes raw_budget_kb gz_budget_kb
   raw_bytes=$(wc -c < "$stage_dir/trajectdb.wasm" | tr -d ' ')
   gz_bytes=$(gzip -9 -c "$stage_dir/trajectdb.wasm" | wc -c | tr -d ' ')

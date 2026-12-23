@@ -57,7 +57,7 @@ differently from the Unix build.
 - **Stopping the server.** The graceful drain that `SIGTERM` and `SIGINT` start on Unix has no
   Windows trigger yet: Ctrl+C or stopping the process ends it without the drain and the final
   memtable flush. The next start recovers from the WAL as it does after any crash.
-- **Commands that are Unix-only:** `embedded-open` and `embedded-pack` (they take the bundle lock
+- **Commands that are Unix-only:** `embedded-open`, `embedded-pack`, and `embedded-retire` (they take the bundle lock
   over an inherited descriptor).
 
 ## Known differences on Windows
@@ -105,13 +105,13 @@ the recommended Windows equivalent. Line numbers refer to this revision.
 
 2. **Owner-only modes are not applied.**
    - Where (files, `0600`): `cluster/geo_replication.rs:172`, `:178`, `:198`;
-     `cluster/rebalancer.rs:1592`, `:1598`, `:1617`; `engine.rs:29158`, `:29160`, `:29172` (KMS key
+     `cluster/rebalancer.rs:1592`, `:1598`, `:1617`; `engine.rs:29393`, `:29395`, `:29407` (KMS key
      files); `security/enterprise.rs:9784` (audit checkpoint);
      `security/enterprise/audit_recovery.rs:88`; `storage/branching.rs:618`, `:624`;
      `storage/dlpack_feeder.rs:1754`, `:1762`, `:5306`; `storage/external_lake.rs:7299`, `:7305`;
      `streaming/mod.rs:450`, `:456`; `streaming/pg_cdc.rs:4624`, `:5222`.
      Where (directories, `0700`): `cluster/coordinator.rs:1567`, `:28910`;
-     `cluster/shuffle.rs:3853`; `engine.rs:29145` (KMS directory); `query/spill.rs:343`, `:345`,
+     `cluster/shuffle.rs:3853`; `engine.rs:29380` (KMS directory); `query/spill.rs:343`, `:345`,
      `:3001`, `:3003`.
    - Unix: creates the file or directory owner-only, or sets that mode right after creation.
    - Windows today: the file or directory inherits the parent directory's ACL.
@@ -170,7 +170,7 @@ the recommended Windows equivalent. Line numbers refer to this revision.
      exists.").
 
 6. **PITR mount-point check.**
-   - Where: `engine.rs:24859`.
+   - Where: `engine.rs:25021`.
    - Unix: refuses a PITR target directory that is a mount point.
    - Windows today: no check.
    - Recommended: compare `GetVolumePathNameW` of the target and its parent.
@@ -299,7 +299,7 @@ the recommended Windows equivalent. Line numbers refer to this revision.
         - PostgreSQL CDC: the source over TLS (`streaming/pg_cdc.rs:1486`) takes
           `--pg-ca-cert`, and the HTTPS TrajectDB sink (`streaming/pg_cdc.rs:3938`, through
           `streaming/mod.rs:400`) takes `--target-ca-cert`.
-        - Client commands against an `https://` `--url` (`bin/trajectdb.rs:5958`): `--ca-cert`.
+        - Client commands against an `https://` `--url` (`bin/trajectdb.rs:6262`): `--ca-cert`.
     - No CA option today, so these always use the store, and a private CA must be added to it:
         - OIDC keys from an `https://` `--oidc-jwks-uri` (`security/enterprise.rs:1745`):
           nothing sets the JWKS TLS config (`set_jwks_tls_config`,
@@ -310,7 +310,7 @@ the recommended Windows equivalent. Line numbers refer to this revision.
           loaded, the webhook worker drops the error when it starts, and every HTTPS delivery
           then fails with "TLS client root CAs unavailable for HTTPS webhook".
         - Kafka and NATS JetStream stream sources with TLS turned on: the poller passes no TLS
-          config (`engine.rs:35017`, `:35029`), so the connection always uses the fallback
+          config (`engine.rs:35252`, `:35264`), so the connection always uses the fallback
           (`streaming/mod.rs:400`).
         - GCS metadata token fetch from an `https://` `TRAJECTDB_GCS_METADATA_ENDPOINT`
           (`storage/gcs_store.rs:2275`); `--gcs-ca-cert` is not used there. The default
@@ -414,7 +414,7 @@ the recommended Windows equivalent. Line numbers refer to this revision.
       are not readable on Windows, because those paths have no drive.
 
 19. **Stateless catalog bundle restore.** Changed in this revision.
-    - Where: `engine.rs:27873` (catalog files) and `engine.rs:27904` (seen-run files), in
+    - Where: `engine.rs:28035` (catalog files) and `engine.rs:28066` (seen-run files), in
       `restore_stateless_catalog_bundle`.
     - Unix: an entry of `catalog_bundle.json` is skipped when its path is empty, contains `..`
       or starts with `/`, and a seen-run name when it is empty or contains `..` or `/`.

@@ -10,6 +10,10 @@
 //!    and exact P50 / P95 / P99 / P99.9 per-event latency (`ns`/`µs`, verifying `< 50 µs` budget!).
 //! 4. `1,000,000` batched evaluations (`evaluate_batch`, batch=256) across 10 active rules.
 //! 5. `1,000,000` events across 16 concurrent writer threads (simulating 16-stripe ingest hot path).
+//! 6. Per-span LWW alert dedup on 16 concurrent writer threads: `262,144` events, each with a
+//!    distinct span, run with no rules, with 10 rules per tenant and no span identity, and with
+//!    10 rules per tenant and span identity plus `_version`. The report gives the dedup run's
+//!    throughput as a percentage of the run without dedup. It reports only; it asserts no bound.
 //!
 //! Run:
 //!   `cargo run --locked --release --example bench_streaming_alerts`
@@ -411,6 +415,72 @@ fn main() {
             eps,
             dt.as_secs_f64() * 1e3,
             actual_events
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Per-span LWW alert dedup on 16 concurrent writer threads (10 rules per tenant)
+    // -------------------------------------------------------------------------
+    // The events of sections 1-5 name no span, so they never reach the per-span LWW dedup
+    // store. Here the same events run three times on 16 threads: on an engine with no rules,
+    // on one with 10 rules per tenant while the events carry no span identity, and on one
+    // with 10 rules per tenant while every event carries a distinct trace id, span id and
+    // `_version`, so each event reads and writes a dedup record.
+    {
+        const LWW_THREADS: usize = 16;
+        const LWW_PER_THREAD: usize = 16_384;
+        const LWW_BATCH: usize = 128;
+        let tenant = |t: usize| format!("tenant_lww_{t}");
+        let mut per_thread: Vec<Vec<StreamingEvent>> = (0..LWW_THREADS)
+            .map(|t| {
+                let pool = build_event_pool(&tenant(t));
+                (0..LWW_PER_THREAD)
+                    .map(|i| pool[i & (POOL_SIZE - 1)].clone())
+                    .collect()
+            })
+            .collect();
+        let run = |engine: &StreamingAlertEngine, events: &[Vec<StreamingEvent>]| -> f64 {
+            let t0 = Instant::now();
+            thread::scope(|s| {
+                let handles: Vec<_> = events
+                    .iter()
+                    .map(|evs| {
+                        s.spawn(move || {
+                            for chunk in evs.chunks(LWW_BATCH) {
+                                black_box(engine.evaluate_batch(chunk));
+                            }
+                        })
+                    })
+                    .collect();
+                for h in handles {
+                    h.join().unwrap();
+                }
+            });
+            (LWW_THREADS * LWW_PER_THREAD) as f64 / t0.elapsed().as_secs_f64()
+        };
+
+        let no_rules = StreamingAlertEngine::new();
+        let with_rules = StreamingAlertEngine::new();
+        let with_dedup = StreamingAlertEngine::new();
+        for t in 0..LWW_THREADS {
+            register_10_active_rules(&with_rules, &tenant(t));
+            register_10_active_rules(&with_dedup, &tenant(t));
+        }
+        let eps_rules = run(&with_rules, &per_thread);
+        // Distinct span identity per event, set outside the timed runs.
+        for (t, evs) in per_thread.iter_mut().enumerate() {
+            for (i, e) in evs.iter_mut().enumerate() {
+                let n = ((t as u64) << 32) | i as u64;
+                e.trace_id = format!("{n:032x}");
+                e.span_id = format!("{:016x}", n + 1);
+                e.extra_metrics.push(("_version".into(), 1.0));
+            }
+        }
+        let eps_no_rules = run(&no_rules, &per_thread);
+        let eps_dedup = run(&with_dedup, &per_thread);
+        let pct = 100.0 * eps_dedup / eps_rules;
+        println!(
+            "[6] 16 Threads LWW Dedup (160R) : no rules {eps_no_rules:>12.0} | 10R no span id {eps_rules:>12.0} | 10R + LWW dedup {eps_dedup:>12.0} events/sec | dedup at {pct:.1}% of 10R without dedup"
         );
     }
 

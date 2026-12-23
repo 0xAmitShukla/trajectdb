@@ -1,97 +1,58 @@
 name: CI
 
+# Every protected branch gets CI on its pull requests and on every pushed commit. There are no
+# path filters: a required check from a workflow that does not run stays Pending.
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
-    branches: [main]
+    branches: [main, dev]
+  merge_group:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# Pull requests share one group per PR, and a newer push cancels the older run. Every other event
+# gets a group per commit, so a quick follow-up merge never cancels or replaces the run for the
+# commit before it.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Clippy, the full test suite, doctests, the release build and the latency gate. The steps live
+  # in rust-gate.yml, which release.yml and publish-private.yml call as well, so tag and publish
+  # runs use the same gate as this workflow.
   rust-check-and-test:
-    name: Rust Clippy, Unit, DST & E2E Tests
+    name: Rust Gate
+    permissions:
+      contents: read
+    uses: ./.github/workflows/rust-gate.yml
+
+  # The edge-feature library tests that release.yml runs before it builds release artifacts, run
+  # on every pull request and push as well, so a tag cannot fail on a test that CI never ran.
+  edge-feature-tests:
+    name: Edge Feature Test Suite
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
-      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - name: Free runner disk space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/boost /usr/local/lib/node_modules /usr/local/share/chromium /usr/local/.ghcup
           sudo apt-get clean
-          df -h /
-      - name: Add swap for the test build
-        # The runner (about 7.7 GiB RAM) is shut down with exit 143 while compiling the
-        # crate in test mode; extra swap and two build jobs keep the build alive.
-        run: |
-          sudo swapoff -a || true
-          sudo fallocate -l 8G /mnt/tdb-swapfile
-          sudo chmod 600 /mnt/tdb-swapfile
-          sudo mkswap /mnt/tdb-swapfile
-          sudo swapon /mnt/tdb-swapfile
-          free -h
-          df -h /
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-      - name: Install PostgreSQL 17 server & client and lld linker
-        # docs/interfaces/cli-reference.md gives PostgreSQL 15-17 as the tested source range.
-        # The image ships PostgreSQL 18 and its Ubuntu archive has no postgresql-17, so enable
-        # the PGDG repository with postgresql-common's script and install 17. PG_BIN_DIR points
-        # the e2e_v120 live-PG helper (which does not search PATH) at it.
-        run: |
-          sudo apt-get update && sudo apt-get install -y postgresql-common
-          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
-          sudo apt-get install -y postgresql-17 postgresql-client-17 lld
-          sudo systemctl stop postgresql || true
-          PG_BIN=/usr/lib/postgresql/17/bin
-          echo "$PG_BIN" >> "$GITHUB_PATH"
-          echo "PG_BIN_DIR=$PG_BIN" >> "$GITHUB_ENV"
-          "$PG_BIN/postgres" --version
-          "$PG_BIN/initdb" --version
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
-      - name: Setup uv (for live Python clickhouse-driver TCP tests)
-        uses: astral-sh/setup-uv@v7
-      - name: Pre-warm clickhouse-driver + lz4 + clickhouse-cityhash
-        run: uv run --with clickhouse-driver --with lz4 --with clickhouse-cityhash python3 -c "import clickhouse_driver, lz4, clickhouse_cityhash"
-      - name: Pre-warm pyarrow + protobuf (for the offline Flight SQL snapshot test)
-        # tests/e2e_tra269_flight_snapshots.rs runs `uv run --offline --with pyarrow --with protobuf`.
-        run: uv run --with pyarrow --with protobuf python3 -c "import pyarrow.flight, google.protobuf"
-      - name: Verify all integration test files are registered in suites
-        run: python3 scripts/check_test_suites.py
-      - name: Clippy (-D warnings)
-        run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Full Test Suite (Unit + DST + Fuzz + E2E)
-        env:
-          TDB_REQUIRE_LIVE_PG: "1"
-          CARGO_BUILD_JOBS: "2"
-        run: cargo nextest run --locked --all-targets --no-fail-fast
-      - name: Rust Doctests
-        run: cargo test --locked --doc
       - name: Edge Feature Test Suite
         # The release gate runs the edge-feature lib tests, so CI runs them too.
         run: cargo test --locked --lib --no-default-features --features edge
-      - name: Free debug test binaries before release build
-        run: |
-          rm -rf target/debug
-          df -h /
-      - name: Release Build
-        run: cargo build --locked --release
-      - name: Release Latency Gate (<5ms zero-overflow Pass-0 queries)
-        run: |
-          cargo test --locked --release --test suite_query e2e_v104_fulltext_and_trajectory_fast::
 
   supply-chain-security:
     name: Supply-Chain Security (cargo-audit & cargo-deny)
@@ -185,6 +146,11 @@ jobs:
           ')
       - name: Python SDK E2E
         run: /tmp/tdb-py-venv/bin/python sdk/python/test_sdk_e2e.py
+      - name: Python embedded crash recovery (killed writer, interrupted extraction, legacy workspace)
+        # TRAJECTDB_LIB points the tests at the library built above; without it they would skip.
+        env:
+          TRAJECTDB_LIB: ${{ github.workspace }}/target/release/libtrajectdb.so
+        run: /tmp/tdb-py-venv/bin/python sdk/python/test_embedded_crash.py -v
       - name: TrajectDB Studio Security & Read-Only E2E
         run: python3 -m unittest discover -s studio -p 'test_*.py' -v
       - uses: actions/setup-node@v7
@@ -225,10 +191,12 @@ jobs:
       - uses: azure/setup-helm@v5
       - name: Lint Helm Chart (--strict)
         run: helm lint deploy/helm/trajectdb --strict && helm template trajectdb deploy/helm/trajectdb >/dev/null
-      - name: Helm Security/Upgrade & ClickHouse Migration Pagination Unit Tests
+      - name: Helm Security/Upgrade, ClickHouse Migration & Sandbox Validation Unit Tests
         run: |
           python3 -m unittest discover -s deploy/helm -p 'test_*.py' -v
           python3 -m unittest discover -s deploy/migration -p 'test_*.py' -v
+          python3 -m unittest discover -s deploy/sandbox -p 'test_*.py' -v
+          python3 -m unittest benchmarks/prod_10k_suite/test_cutover_rollback.py -v
       - name: Verify Helm & Sandbox Image Tags Match Release Workflows (TRA-51)
         run: |
           python3 - << 'PYEOF'
@@ -276,7 +244,9 @@ jobs:
           cache-to: type=gha,mode=max
       - name: Verify single workflow owner per GHCR image tag (TRA-109)
         run: python3 scripts/check_workflow_ghcr_owners.py
-      - name: Verify fuzz.yml matrix matches fuzz/fuzz_targets/ (TRA-133)
+      - name: Verify release.yml alone attaches GitHub Release assets incl. the Python SDK (TRA-162)
+        run: python3 scripts/check_workflow_release_assets.py
+      - name: "Verify fuzz targets agree: fuzz.yml matrix, fuzz/Cargo.toml [[bin]] names and fuzz/fuzz_targets/*.rs (TRA-133)"
         run: python3 scripts/check_fuzz_matrix.py
       - name: Verify GitHub repo owner URLs & installer shell usage (TRA-114)
         run: python3 scripts/check_docs_github_urls.py
@@ -322,9 +292,127 @@ jobs:
           kotlinc sdk/android/TrajectEdge.kt sdk/android/test_kotlin_jni.kt -include-runtime -d /tmp/traject_kotlin_jni_test.jar
           java -Djava.library.path="$GITHUB_WORKSPACE/target/debug" -jar /tmp/traject_kotlin_jni_test.jar
       - name: Run required C++20, ROS 2, Swift 6, and Kotlin live SDK tests
+        # The Swift 6 and Kotlin JNI tests are #[ignore] in the main test job, which has neither
+        # compiler; --include-ignored runs them here, where a missing compiler fails the step.
         env:
           TRAJECTDB_REQUIRE_NATIVE_DRIVERS: "1"
-        run: cargo test --locked --test suite_platform e2e_v110_redteam_fix_flight_iceberg_sdks::test_10_rt5_2_8_9_11_live_cpp20_ros2_swift6_and_kotlin_redteam_verification -- --nocapture
+        run: cargo test --locked --test suite_platform e2e_v110_redteam_fix_flight_iceberg_sdks::test_10 -- --include-ignored --nocapture
+
+  fuzz-check:
+    name: Fuzz Targets Compile Check (cargo check on the fuzz workspace)
+    # Type-checks every [[bin]] in fuzz/Cargo.toml against the current crate on each PR and push,
+    # so a src/ API change that breaks a fuzz target fails here. The nightly fuzz.yml run still
+    # builds and runs each target under libFuzzer.
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Add swap for the fuzz workspace check
+        run: |
+          sudo swapoff -a || true
+          sudo fallocate -l 8G /mnt/tdb-fuzz-check-swapfile
+          sudo chmod 600 /mnt/tdb-fuzz-check-swapfile
+          sudo mkswap /mnt/tdb-fuzz-check-swapfile
+          sudo swapon /mnt/tdb-fuzz-check-swapfile
+          free -h
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Start the fuzz workspace from the root Cargo.lock
+        # fuzz/ is its own workspace with no committed lockfile. Starting from the root lockfile
+        # keeps the crate's dependencies at the versions the main build uses; Cargo adds only the
+        # fuzz-only packages (libfuzzer-sys and its dependencies).
+        run: cp Cargo.lock fuzz/Cargo.lock
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "fuzz -> target"
+          prefix-key: "v1-fuzz-check"
+      - name: Type-check all fuzz targets (cargo check --bins)
+        run: cargo check --manifest-path fuzz/Cargo.toml --bins
+
+  studio-browser:
+    name: Studio Browser Test (integers above 2^53, headless Chrome)
+    # Runs the Chrome test that the studio unittests in sdk-e2e skip. This job has no disk
+    # cleanup step, so the runner's preinstalled /usr/bin/google-chrome stays. CI is set on hosted
+    # runners, so a missing Chrome fails the test instead of skipping it. cdp.mjs needs the
+    # built-in WebSocket of Node 22, and the test starts studio/server.py with python3.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Studio JSON integers above 2^53 in the browser (TRA-353)
+        run: node studio/tests_js/test_studio_json_bigint.mjs
+
+  ci-required:
+    name: ci-required
+    # The single check a branch ruleset requires. `always()` makes it run when a dependency fails
+    # or is skipped or cancelled, and the step below fails unless every dependency succeeded.
+    if: always()
+    needs: [rust-check-and-test, edge-feature-tests, supply-chain-security, edge-wasm-budget, sdk-e2e, container-and-k8s, native-edge-sdks, fuzz-check, studio-browser, windows-embedded, windows-build-and-unit-tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Fail unless every CI job succeeded
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS_JSON" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          if [ "$(echo "$NEEDS_JSON" | jq 'length')" -eq 0 ]; then
+            echo "::error::ci-required has no jobs to check"
+            exit 1
+          fi
+          if ! echo "$NEEDS_JSON" | jq -e 'all(.[]; .result == "success")' >/dev/null; then
+            echo "::error::a CI job did not succeed; skipped and cancelled jobs count as failures"
+            exit 1
+          fi
+
+  windows-embedded:
+    # docs/getting-started/embedded.md labels Windows embedded mode experimental until this job
+    # passes on every pull request.
+    name: Windows Embedded Lock & Crash Recovery (LockFileEx, TerminateProcess, taskkill /F)
+    runs-on: windows-latest
+    timeout-minutes: 150
+    defaults:
+      run:
+        # Git Bash, so `--` reaches cargo unchanged, as in windows-build-and-unit-tests below.
+        shell: bash
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      # Two parallel rustc jobs keep the release and test builds of this crate within runner memory.
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - name: Allow long paths in git
+        # Some committed benchmark result files have paths longer than 260 characters.
+        run: git config --system core.longpaths true
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Build the native library (trajectdb.dll)
+        run: cargo build --locked --release --lib
+      - name: Portable embedded lock tests (second process refused, killed holder recovered, stale sidecar)
+        # Quoted: unquoted, the `: ` in `portable:: --` starts a YAML mapping value and the file
+        # does not parse ("mapping values are not allowed here").
+        run: 'cargo test --locked --test suite_storage e2e_tra76_embedded_tdb_lock_portable:: -- --nocapture'
+      - name: Python embedded crash recovery (killed writer, taskkill /F, legacy workspace)
+        # TRAJECTDB_LIB points the tests at the library built above; without it they would skip.
+        env:
+          TRAJECTDB_LIB: ${{ github.workspace }}\target\release\trajectdb.dll
+        run: python sdk/python/test_embedded_crash.py -v
 
   windows-build-and-unit-tests:
     name: Windows Build, Clippy & Unit Tests

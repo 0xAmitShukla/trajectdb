@@ -4,7 +4,7 @@ TRA-82: the Qdrant and LanceDB blocks in the archived JSON come from harnesses t
 repository, so no Markdown page may publish them or a speedup ratio over them. Every figure on a
 README or docs line that cites the Cohere scorecard or artifact, and every figure on the Cohere
 docs page, must be a TrajectDB value from the artifact. No README or docs line may say 'Sub-ms
-Hybrid', and no docs line may pair the embedded 9,738 QPS figure with a SQL, RLS, LWW or GDPR claim.
+Hybrid', or pair the embedded 9,738 QPS figure with a SQL, RLS, LWW or GDPR claim.
 
 CI runs this file from tests/e2e_tra82_cohere_scorecard.rs. Run it by hand with
 `python3 benchmarks/ann/test_cohere_scorecard.py`.
@@ -27,8 +27,6 @@ FIGURE = re.compile(r"(?<![\w.])\d[\d,]*(?:\.\d+)?")
 DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 LINK_TARGET = re.compile(r"\]\([^)]*\)")
 FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
-# The owner's scorecard page names the engines it was run beside; it publishes no ratio over them.
-NAMES_REFERENCE_ENGINES = Path("docs/benchmarks/grand-slam-scorecards.md")
 # Acceptance items 1 and 3: the 9,738 QPS sweep calls the `.tivf` index directly, with no SQL, RLS,
 # LWW or GDPR path, and the artifact's SQL hybrid median is 40.95 ms, not sub-millisecond.
 EMBEDDED_QPS = re.compile(r"9,?738")
@@ -64,6 +62,19 @@ def figures(line):
     """Number tokens in a line, ignoring link targets and dates, with thousands separators dropped."""
     prose = DATE.sub("", LINK_TARGET.sub("]", line))
     return [token.rstrip(",").replace(",", "") for token in FIGURE.findall(prose)]
+
+
+def pairing_errors(rel, text):
+    """Lines of one README or docs page that pair the embedded 9,738 QPS figure with a SQL claim.
+
+    `rel` is the page path relative to the repository root. Every page is checked, README.md
+    included; a filter on `rel` here would hide the README rows this check exists for.
+    """
+    return [
+        f"{rel}:{lineno}: pairs the embedded index throughput with a SQL, RLS, LWW, GDPR or Sub-ms claim"
+        for lineno, line in enumerate(text.splitlines(), 1)
+        if EMBEDDED_QPS.search(line) and SQL_PATH_CLAIM.search(line)
+    ]
 
 
 def numeric_leaves(value):
@@ -124,8 +135,6 @@ class Scorecard(unittest.TestCase):
             rel = page.relative_to(REPO_ROOT)
             # Acceptance check 4: grep -rn 'LanceDB\|5.08x' README.md docs/ benchmarks/ann/*.md
             for needle in ("LanceDB", "5.08x"):
-                if needle == "LanceDB" and rel == NAMES_REFERENCE_ENGINES:
-                    continue
                 self.assertNotIn(needle, text, f"{rel} still publishes {needle}")
         for name, text in (("SCORECARD_COHERE_1M_GCP.md", self.scorecard), ("docs/benchmarks/ann.md", self.ann_page)):
             for needle in ("Qdrant", "Lance", *ratios):
@@ -134,22 +143,43 @@ class Scorecard(unittest.TestCase):
         self.assertNotIn("9.41x", self.scorecard)
 
     def test_embedded_throughput_is_not_sold_as_sql(self):
-        # README.md:77 still pairs the figure with 'SQL-Native + RLS/LWW/GDPR' and waits on the
-        # owner's ruling, so the pairing check covers docs/ only until then; the 'Sub-ms Hybrid'
-        # check covers README.md too.
+        # Acceptance items 1 and 3, over README.md and every docs page.
+        readme_lines = 0
         for page in [REPO_ROOT / "README.md", *sorted((REPO_ROOT / "docs").rglob("*.md"))]:
             rel = page.relative_to(REPO_ROOT)
-            for lineno, line in enumerate(page.read_text(encoding="utf-8").splitlines(), 1):
+            text = page.read_text(encoding="utf-8")
+            for lineno, line in enumerate(text.splitlines(), 1):
                 self.assertIsNone(
                     SUB_MS_HYBRID.search(line),
                     f"{rel}:{lineno}: the artifact's SQL hybrid median is not sub-millisecond",
                 )
-                if rel.parts[0] == "docs" and EMBEDDED_QPS.search(line):
-                    self.assertIsNone(
-                        SQL_PATH_CLAIM.search(line),
-                        f"{rel}:{lineno}: pairs the embedded index throughput with a SQL, RLS, LWW, "
-                        "GDPR or Sub-ms claim",
-                    )
+                if EMBEDDED_QPS.search(line) and rel == Path("README.md"):
+                    readme_lines += 1
+            self.assertEqual(pairing_errors(rel, text), [])
+        self.assertGreater(readme_lines, 0, "README.md no longer quotes 9,738; the pairing check reads no README line")
+
+    def test_pairing_check_reports_the_published_rows(self):
+        # README.md:76 and grand-slam-scorecards.md:15 at 8391143878dd, and the correction.
+        published = (
+            "| **[VectorDBBench Cohere 1M](benchmarks/ann/SCORECARD_COHERE_1M_GCP.md)** | `1,000,000 × 768d` "
+            "| **`9,738 QPS @ 0.958 Recall@10`** (`.tivf` FWHT + `vdotq_s32`) | Dedicated Vector DBs "
+            "| **SQL-Native + RLS/LWW/GDPR** |",
+            "| **VectorDBBench (Cohere 768-d)** | **1M vectors** | **9,738 QPS @ 0.958 Recall@10** "
+            "(`.tivf` Block-256 FWHT) | Dedicated Vector DBs | **Sub-ms Hybrid Vector + SQL** |",
+        )
+        for line in published:
+            self.assertTrue(EMBEDDED_QPS.search(line) and SQL_PATH_CLAIM.search(line), line)
+        # Through the helper the page walk uses, with the README path: a filter that skipped
+        # README.md (as the docs-only walk once did) returns nothing here.
+        readme_row, grand_slam_row = published
+        error = "pairs the embedded index throughput with a SQL, RLS, LWW, GDPR or Sub-ms claim"
+        self.assertEqual(pairing_errors(Path("README.md"), readme_row), [f"README.md:1: {error}"])
+        grand_slam = Path("docs/benchmarks/grand-slam-scorecards.md")
+        self.assertEqual(pairing_errors(grand_slam, grand_slam_row), [f"{grand_slam}:1: {error}"])
+        corrected = ("| **`9,738 QPS @ 0.958 Recall@10`** | None *(TrajectDB-only scorecard)* "
+                     "| **Embedded in-process index throughput** *(SQL path not used)* |")
+        self.assertIsNone(SQL_PATH_CLAIM.search(corrected))
+        self.assertEqual(pairing_errors(Path("README.md"), corrected), [])
 
     def test_reference_blocks_stay_marked_unreproducible(self):
         self.assertIn("TrajectDB-only", self.scorecard)

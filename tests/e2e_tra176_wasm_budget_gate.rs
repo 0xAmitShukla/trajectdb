@@ -301,7 +301,11 @@ fn node_e2e_prints_the_selected_file_and_both_sizes_before_rejecting_it() {
         .output()
         .is_ok_and(|o| o.status.success())
     {
-        eprintln!("SKIPPED: node is not on PATH, so sdk/wasm/test_wasm_e2e.mjs cannot run");
+        // Panics under TDB_STRICT_SKIPS=1 (CI); otherwise prints a skip line.
+        crate::require::require_or_skip(
+            crate::require::Capability::Node,
+            "node is not on PATH, so sdk/wasm/test_wasm_e2e.mjs cannot run",
+        );
         return;
     }
     let dir = scratch("node");

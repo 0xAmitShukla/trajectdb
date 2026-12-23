@@ -135,6 +135,17 @@ def pct(vals: list[float], q: float) -> float:
     return s[idx]
 
 
+def iceberg_export_dir(data_dir: Path) -> Path:
+    """Local Iceberg export target for a server started with `--data data_dir`.
+
+    The server is started without `--copy-allowed-dir`, so it accepts local Iceberg exports only
+    inside `<data_dir>/exports` and answers HTTP 400 for any other path
+    (`validate_local_export_path` in src/server/routes.rs, `validate_copy_path` in
+    src/security/mod.rs). The target therefore sits inside that directory.
+    """
+    return data_dir / "exports" / "iceberg_out"
+
+
 def bench_suite_1_and_2_one_million_spans():
     """Suite 1 & 2: 1,000,000 spans concurrent ingest + Cold & Warm SIMD vectorized SQL."""
     print("\n" + "=" * 78)
@@ -330,7 +341,7 @@ def bench_suite_1_and_2_one_million_spans():
         print(f"  {'Q6_trace_tree_point_get':26s}  p50={pct(trace_lats, 0.50):5.2f} ms | p99={pct(trace_lats, 0.99):5.2f} ms (over {total_ing:,} spans!)")
 
         # Suite 5a: Apache Iceberg v2 Zero-ETL export of 100,000 rows from this 1M-span DB!
-        ice_dir = tmp / "iceberg_out"
+        ice_dir = iceberg_export_dir(tmp / "db")
         t_ice0 = time.perf_counter()
         _, ice_raw = http_json(
             http_port, "POST", "/api/v1/iceberg/export",

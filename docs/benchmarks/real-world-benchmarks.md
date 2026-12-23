@@ -75,7 +75,7 @@ For each dataset the runner reports the following in its JSON output (`--output-
 | **T4** | Partial Substring `ILIKE` + `CONTAINS` | `SELECT trace_id, tool_name, duration_ms FROM spans WHERE name ILIKE '%replace_string%' AND CONTAINS(tool_name, 'file') LIMIT 50` | `.tidx` FST postings + `trigram_bloom` |
 | **T5** | Linear Regex (`~*`) on Rare Tool Attr | `SELECT trace_id, tool_name, attributes->>'tool.name' FROM spans WHERE attributes->>'tool.name' ~* '^tool_960e73fa'` | Literal trigram extraction + linear NFA regex |
 | **T6** | Numeric Range (`BETWEEN` + Tokens + Cache%) | `SELECT COUNT(*), AVG(duration_ms), SUM(cache_read_tokens) FROM spans WHERE duration_ms BETWEEN 5000 AND 30000 AND input_tokens > 50000 AND attributes->'tokens.cached_pct' > 80.0` | Vectorized columnar + `SA02` ALP float scan |
-| **T7** | Hourly Multi-Series Graph (HLL + P95 + Err%) | `SELECT toStartOfHour(start_ns) AS hr, model, COUNT(*) AS calls, COUNT(DISTINCT trace_id) AS turns, COUNT(DISTINCT session_id) AS sessions, P50(duration_ms) AS p50, P95(duration_ms) AS p95, COUNT_IF(status = 'ERROR') * 100.0 / COUNT(*) AS err_pct, SUM(input_tokens) AS prompt_toks, SUM(cache_read_tokens) AS cached_toks FROM spans WHERE kind = 'LLM' GROUP BY hr, model ORDER BY hr ASC, calls DESC` | Parallel vectorized `GROUP BY` + HLL++ + DDSketch |
+| **T7** | Hourly Multi-Series Graph (exact distinct + P95 + Err%) | `SELECT toStartOfHour(start_ns) AS hr, model, COUNT(*) AS calls, COUNT(DISTINCT trace_id) AS turns, COUNT(DISTINCT session_id) AS sessions, P50(duration_ms) AS p50, P95(duration_ms) AS p95, COUNT_IF(status = 'ERROR') * 100.0 / COUNT(*) AS err_pct, SUM(input_tokens) AS prompt_toks, SUM(cache_read_tokens) AS cached_toks FROM spans WHERE kind = 'LLM' GROUP BY hr, model ORDER BY hr ASC, calls DESC` | Parallel vectorized `GROUP BY` + exact distinct sets + DDSketch |
 | **T8** | LLM Latency Histogram (`WIDTH_BUCKET` 10) | `SELECT WIDTH_BUCKET(duration_ms, 0, 20000, 10) AS bucket, COUNT(*) AS cnt FROM spans WHERE kind = 'LLM' GROUP BY 1 ORDER BY 1 ASC` | Vectorized L1 flat-array `WIDTH_BUCKET` |
 | **T9a** | Columnar Traces Entity Rollup (Top-20) | `SELECT trace_id, session_id, span_count, start_ns, end_ns FROM traces ORDER BY span_count DESC LIMIT 20` | Columnar `traces` entity rollup |
 | **T9b** | Columnar Sessions Entity Rollup (Top-20) | `SELECT session_id, trace_count, span_count FROM sessions ORDER BY span_count DESC LIMIT 20` | Columnar `sessions` entity rollup |
@@ -94,7 +94,7 @@ For each dataset the runner reports the following in its JSON output (`--output-
 | **S3** | Partial Substring `ILIKE` + `CONTAINS` | `SELECT trace_id, session_id, model FROM spans WHERE session_id ILIKE '%charset_normalizer%' AND CONTAINS(attributes->'repo', 'charset') LIMIT 50` | `.tidx` FST postings + `attr_trigram_bloom` |
 | **S4** | Linear Regex (`~*`) on Instance ID Attr | `SELECT trace_id, model, attributes->>'instance_id' FROM spans WHERE attributes->>'instance_id' ~* 'pdfplumber\|exceptiongroup' LIMIT 50` | Trigram filter + linear NFA regex |
 | **S5** | Numeric Range (`step_index` + `patch_bytes`) | `SELECT COUNT(*), AVG(attributes->'patch_bytes'), MAX(input_tokens) FROM spans WHERE step_index BETWEEN 10 AND 40 AND attributes->'patch_bytes' > 2000 AND input_tokens > 1000` | Vectorized columnar + `SA02` numeric scan |
-| **S6** | Multi-Series Model × Kind Rollup | `SELECT model, kind, COUNT(*) AS turns, COUNT(DISTINCT trace_id) AS trajs, COUNT(DISTINCT user_id) AS orgs, P50(input_tokens) AS p50_in, P95(input_tokens) AS p95_in, COUNT_IF(status = 'ERROR') * 100.0 / COUNT(*) AS term_err_pct FROM spans GROUP BY model, kind ORDER BY turns DESC` | Vectorized `GROUP BY` + HLL++ + DDSketch |
+| **S6** | Multi-Series Model × Kind Rollup | `SELECT model, kind, COUNT(*) AS turns, COUNT(DISTINCT trace_id) AS trajs, COUNT(DISTINCT user_id) AS orgs, P50(input_tokens) AS p50_in, P95(input_tokens) AS p95_in, COUNT_IF(status = 'ERROR') * 100.0 / COUNT(*) AS term_err_pct FROM spans GROUP BY model, kind ORDER BY turns DESC` | Vectorized `GROUP BY` + exact distinct sets + DDSketch |
 | **S7a** | Columnar Traces + Child Repo Attr Filter | `SELECT trace_id, user_id, span_count FROM traces WHERE attributes->'repo' = 'davidhalter__parso' ORDER BY span_count DESC LIMIT 20` | Columnar `traces` rollup + child attr pushdown |
 | **S7b** | Columnar Users (Repo Org) Rollup Top-20 | `SELECT user_id, trace_count, session_count, span_count FROM users ORDER BY span_count DESC LIMIT 20` | Columnar `users` entity rollup |
 | **S7c** | Columnar Sessions (Task Instance) Rollup | `SELECT session_id, user_id, trace_count, span_count FROM sessions ORDER BY span_count DESC LIMIT 20` | Columnar `sessions` entity rollup |
@@ -116,7 +116,7 @@ For each dataset the runner reports the following in its JSON output (`--output-
 | **R3** | Partial Substring `ILIKE` + `CONTAINS` | `SELECT trace_id, model, user_id FROM spans WHERE attributes->'building' ILIKE '%Mila%' AND CONTAINS(model, 'Kitchen') LIMIT 50` | `attr_trigram_bloom` + `.tidx` FST |
 | **R4** | Linear Regex (`~*`) on Lab Building Attr | `SELECT trace_id, model, attributes->>'building' FROM spans WHERE attributes->>'building' ~* '^Bayes.*Kitchen' LIMIT 50` | Trigram filter + linear NFA regex |
 | **R5** | 3D Kinematics + Gripper + Reward | `SELECT COUNT(*), AVG(attributes->'ee_z'), MAX(attributes->'gripper_pos') FROM spans WHERE attributes->'ee_z' BETWEEN 0.40 AND 0.65 AND attributes->'gripper_pos' > 0.5 AND attributes->'reward' > 0.0` | `SA02` ALP float subcolumns + vectorized SIMD scan |
-| **R6** | Multi-Series Lab Fleet Rollup | `SELECT model AS lab, COUNT(*) AS frames, COUNT(DISTINCT trace_id) AS episodes, COUNT(DISTINCT user_id) AS collectors, AVG(attributes->'ee_z') AS avg_z, P95(step_index) AS p95_len, COUNT_IF(status = 'OK') * 100.0 / COUNT(*) AS success_pct FROM spans GROUP BY model ORDER BY frames DESC LIMIT 15` | Vectorized `GROUP BY` + HLL++ + DDSketch |
+| **R6** | Multi-Series Lab Fleet Rollup | `SELECT model AS lab, COUNT(*) AS frames, COUNT(DISTINCT trace_id) AS episodes, COUNT(DISTINCT user_id) AS collectors, AVG(attributes->'ee_z') AS avg_z, P95(step_index) AS p95_len, COUNT_IF(status = 'OK') * 100.0 / COUNT(*) AS success_pct FROM spans GROUP BY model ORDER BY frames DESC LIMIT 15` | Vectorized `GROUP BY` + exact distinct sets + DDSketch |
 | **R7a** | Episode Step Histogram (`WIDTH_BUCKET` 10) | `SELECT WIDTH_BUCKET(step_index, 0, 1000, 10) AS bucket, COUNT(*) AS frames FROM spans GROUP BY 1 ORDER BY 1 ASC` | Vectorized L1 flat-array `WIDTH_BUCKET` |
 | **R7b** | Joint-0 Angle Histogram (`Gates` Lab) | `SELECT WIDTH_BUCKET(attributes->'j0', -2.5, 2.5, 10) AS bucket, COUNT(*) AS frames FROM spans WHERE model = 'Gates' GROUP BY 1 ORDER BY 1 ASC` | Vectorized L1 shredded float `WIDTH_BUCKET` |
 | **R7c** | Global Joint-0 `WIDTH_BUCKET(-3,3,12)` | `SELECT WIDTH_BUCKET(attributes->'j0', -3.0, 3.0, 12) AS bucket, COUNT(*) AS frames FROM spans GROUP BY 1 ORDER BY 1 ASC` | Vectorized L1 shredded float `WIDTH_BUCKET` |
@@ -179,7 +179,7 @@ The runner reports sustained ingest, `.tseg` disk against raw JSON, bytes per sp
 | **Q13** | Single Trace Tree (`GET /api/v1/traces/<id>/tree`) |
 | **Q14** | Late Eval Scores Rollup (`FROM scores GROUP BY name`) |
 | **Q15** | Autocomplete / CH HTTP / Tenant RLS (leak check) |
-| **Q16** | Hourly Multi-Series Graph (`DATE_TRUNC` + HLL++ + P95 + Err%) |
+| **Q16** | Hourly Multi-Series Graph (`DATE_TRUNC` + exact `COUNT(DISTINCT)` + P95 + Err%) |
 | **Q17** | Latency Histogram (`WIDTH_BUCKET`) |
 | **Q18** | Linear-Time Regex (`~*`) + `ANY_ATTR_CONTAINS` |
 | **Q19** | Eval Semi-Join (`trace_id IN (SELECT ... FROM scores)`) |
@@ -312,7 +312,7 @@ python3 deploy/benchmarks/bench_lossless_codecs.py
 python3 deploy/benchmarks/bench_v4_massive_scale.py
 ```
 
-**Live 5-Process Multi-Node Chaos Soak (`3 → 4` Online Rebalance + 2× `SIGKILL` + Bit-Rot Injection, zero-lost-ack audit) ([`accelerated_endurance_soak.py`](https://github.com/future-agi/trajectdb/blob/main/deploy/benchmarks/accelerated_endurance_soak.py)):**
+**Live 5-Process Multi-Node Chaos Soak (`3 → 4` Online Rebalance + 2× `SIGKILL` + Bit-Rot Injection; checks that every acknowledged `span_id` is stored exactly once and that cluster RSS and open FDs stay within `2.5×` of the post-rebalance sample; prints PASS only when all five chaos steps and every check ran and passed, and needs `lsof` for the FD check) ([`accelerated_endurance_soak.py`](https://github.com/future-agi/trajectdb/blob/main/deploy/benchmarks/accelerated_endurance_soak.py)):**
 
 <!-- illustrative -->
 ```bash

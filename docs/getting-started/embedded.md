@@ -20,10 +20,20 @@ holds the bundle lock until close. Older clients may lack this coordination.
 Never open a second writer. After a failed close, preserve
 the reported working directory for recovery.
 
-A native open extracts into a private directory before publishing a complete
-working copy. If extraction stops early, the next open uses the original
-bundle. If a native writer exits without closing, the next open by a native
-or matching Node client replays that working copy and repacks the bundle.
+On Windows the bundle lock uses `LockFileEx`. The `windows-embedded` CI job
+builds `trajectdb.dll` and runs the portable lock tests and the Python
+embedded crash-recovery tests on Windows. The `windows-amd64` release archives
+hold `trajectdb.exe` and `trajectdb-edge.exe`, one per archive, but no
+embedded library, and the Windows release build does not run the embedded
+tests. Treat Windows
+embedded mode as experimental until the `windows-embedded` job is required on
+every pull request.
+
+Both native and matching Node opens extract into a private directory before
+publishing a complete sibling working copy. If extraction stops early, the next
+open uses the original bundle. If a native or Node writer exits or crashes
+without closing, the next open by a native or matching Node client replays that
+working copy and repacks the bundle.
 
 An older client may have left a partial extraction or unsaved writes in a
 directory such as `.agent.tdb.work.123.0`. If opening reports an unverified
@@ -33,6 +43,37 @@ folder for separate inspection before reopening the bundle. Compare any
 recovered rows with the saved version before choosing which data to keep.
 The [recovery rules](sdks-and-ingestion.md#embedded-mode) list each
 directory name that an open checks.
+
+`trajectdb embedded-recover` resolves such a directory while no handle has the
+bundle open. With `--inspect` it lists each `.<stem>.tdb.work.*` directory,
+the writer process its name records and how its files compare with the
+bundle, and changes neither. `--adopt DIR` packs the directory into the bundle
+only when all of these checks pass:
+
+- no older client recorded in the directory name or the lock sidecar is
+  running;
+- no other `.<stem>.tdb.work.*` directory is beside the bundle (set the
+  others aside with `--discard` first);
+- every file in the bundle is present in the directory, byte-identical or with
+  data appended;
+- nothing in the directory changes while it is checked and copied;
+- a copy of the directory opens and replays its log.
+
+Otherwise it refuses, names the failed check and leaves the bundle and the
+directory unchanged. A directory in which the writer flushed or compacted
+after unpacking has rewritten bundle files, so it is refused; compare its rows
+with the bundle and keep the data by hand. An adopted directory is renamed to
+`.<stem>.tdb.recovered-legacy.<id>` and kept. `--discard DIR` renames a
+directory to `.<stem>.tdb.discarded.<id>` so the bundle opens without it.
+Neither option deletes anything. On Unix and Windows the command checks
+whether the recorded process is running. On other platforms that check is not
+available, so a directory or sidecar that records a process is refused.
+
+Earlier native releases leave a `pid=N` line in the lock sidecar
+`.<stem>.tdb.lock` after close, and the system can later give that process ID
+to an unrelated program. If a refusal names the lock sidecar and process N is
+not a TrajectDB client, the record is stale: with no client open, remove the
+`pid=` line from the sidecar and retry.
 
 The persistent native API uses the [native configuration](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs)
 of `SyncMode::EveryN(64)` for the span WAL. Acknowledged writes since the

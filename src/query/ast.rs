@@ -434,6 +434,9 @@ pub enum Statement {
         source_dir: String,
         target_dir: String,
         target_lsn: u64,
+        /// `BASE '<backup>'`: start from this retained backup instead of the WAL from LSN 1
+        /// or the local `pitr_base/` copy.
+        base_backup: Option<String>,
     },
     ShowTree {
         trace_id: String,
@@ -525,6 +528,8 @@ pub enum Statement {
         table: String,
         final_modifier: bool,
         deduplicate: bool,
+        /// `OPTIMIZE TABLE ... FINAL CLEANUP`: also drop `ReplacingMergeTree` delete rows.
+        cleanup: bool,
     },
     CheckTable {
         database: Option<String>,
@@ -572,6 +577,7 @@ pub enum Statement {
     DiffTrajectories {
         trace_a: String,
         trace_b: String,
+        lcs_mode: bool,
     },
     DiffTrajectoryFailureCluster {
         where_clause: Option<Expr>,
@@ -965,16 +971,24 @@ pub enum Literal {
     Null,
     Bool(bool),
     Int(i64),
+    UInt(u64),
     Float(f64),
     Str(String),
 }
 
 impl Literal {
-    /// Keep integers exact (including values beyond f64's 53-bit mantissa).
+    /// Keep integers exact (including values beyond f64's 53-bit mantissa and UInt64 values above `i64::MAX`).
     pub(crate) fn parse_numeric(text: &str) -> Option<Self> {
         let text = text.trim();
         if let Ok(i) = text.parse::<i64>() {
             return Some(Self::Int(i));
+        }
+        #[cfg(feature = "full")]
+        let allow_uint = !crate::cluster::apply_level::legacy_uint64_literals_and_json_active();
+        #[cfg(not(feature = "full"))]
+        let allow_uint = true;
+        if allow_uint && let Ok(u) = text.parse::<u64>() {
+            return Some(Self::UInt(u));
         }
         let f = text.parse::<f64>().ok()?;
         f.is_finite().then_some(Self::Float(f))
@@ -1028,6 +1042,51 @@ pub(crate) fn combine_predicates(op: BinOp, terms: Vec<Expr>) -> Option<Expr> {
     level.pop_front()
 }
 
+/// The column name a map subscript was written with when the parser read it as a lookup on
+/// the span `attributes` map: `attrs_string` in `attrs_string['k']` or `t.attrs_string['k']`,
+/// and `attributes` in `attributes['k']`. It is `None` for the other `attributes` lookup forms
+/// (`attributes->'k'` and typed paths). The second field tells a subscript from
+/// `mapContains(attrs_string, 'k')`, which the parser reads as `attributes->'k' IS NOT NULL`
+/// ([`SubscriptForm`]).
+///
+/// The executor uses it to read a custom table's own `Map` column of that name instead of the
+/// span attributes, as ClickHouse reads `m[k]` from the source's column `m`. It records only
+/// how the query was written, so it never takes part in expression equality: `attrs_string['k']`
+/// and `attributes['k']` compare equal, as they did before it existed.
+#[derive(Debug, Clone, Default)]
+pub struct SubscriptSource(pub Option<String>, pub SubscriptForm);
+
+/// How a lookup that records its written column name ([`SubscriptSource`]) was written.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SubscriptForm {
+    /// A subscript, `m['k']`.
+    #[default]
+    Subscript,
+    /// `mapContains(m, 'k')`. The parser reads it as `m['k'] IS NOT NULL`, so this marks the
+    /// `JsonExtract` inside that `IsNull`. On a custom `Map` column the two differ: a missing
+    /// key gives the value type's default, so `m['k'] IS NOT NULL` is true there.
+    MapContains,
+}
+
+impl PartialEq for SubscriptSource {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl SubscriptSource {
+    /// `column` (the parser's `attributes` or `<qualifier>.attributes`) spelled with the column
+    /// name the subscript was written with, keeping any qualifier. `None` when there is no
+    /// written name.
+    pub fn written_column(&self, column: &str) -> Option<String> {
+        let written = self.0.as_deref()?;
+        Some(match column.rsplit_once('.') {
+            Some((qualifier, _)) => format!("{qualifier}.{written}"),
+            None => written.to_string(),
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Literal(Literal),
@@ -1035,6 +1094,8 @@ pub enum Expr {
     JsonExtract {
         column: String,
         path: String,
+        /// The column name a subscript was written with; see [`SubscriptSource`].
+        source_column: SubscriptSource,
     },
     Function {
         name: String,

@@ -376,6 +376,7 @@ fn streaming_and_generic_rrf_agree_beyond_64_row_cap() {
 ///   both hold one term in two tokens, tie, and the lower id ranks first on the lexical leg.
 /// - s03 has a string `input` attribute and the term only in an input message.
 /// - s04 has the term only in linked media, computer-action and voice text.
+/// - s05 has the term only in its non-hex raw parent span ID, which neither ranker reads.
 ///
 /// The top-k plan (LIMIT, no alias) and the generic ranker must return the same rows and values,
 /// hot and cold.
@@ -426,6 +427,7 @@ fn input_attribute_messages_and_linked_text_rank_alike_on_both_paths() {
                             .insert("input".into(), JsonValue::String("hello".into()));
                         sp.input_messages = vec![ChatMessage::new("user", "zebrakw zebrakw")];
                     }
+                    5 => sp.set_raw_ids(None, None, Some("zebrakw")),
                     _ => {}
                 }
                 sp
@@ -575,6 +577,301 @@ fn input_attribute_messages_and_linked_text_rank_alike_on_both_paths() {
         let position = |i: u64| lexical.iter().position(|&(_, s)| s == i).unwrap();
         assert!(position(1) < position(2), "{phase}: {lexical:?}");
     }
+    drop(db);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// `RRF(...) ... LIMIT k` keeps a window of each leg (81 spans for the default weights, 25 for
+/// weights 5 and 1) and, for a window span outside the other leg's window, counts the distinct
+/// spans ranked ahead of it in that leg. With weights 5 and 1 the top 10 includes BM25 leaders
+/// whose vector rank lies past the vector window, so their scores depend on those counts. The
+/// top 10 must equal an independent rank oracle and the generic ranker's values. After spans
+/// 20 to 250 are ingested a second time, it must still equal the oracle over distinct spans: a
+/// span counts once in each leg however many rows it has.
+///
+/// The windows are used only when fusing the full legs could need more than half of the query
+/// memory left, so the top-k query runs under a 512 KiB budget: about 0.9 KiB per stored row
+/// for 400 rows is more than half of it, and the windows need far less. Under an ample budget
+/// the same query fuses the full legs in one read and must return the same rows and values.
+#[test]
+fn windowed_rrf_counts_deep_ranks_and_repeated_rows_once() {
+    const WINDOW_BUDGET: usize = 512 << 10;
+    let n = 400usize;
+    // Span i holds 1 + i % 3 copies of `needle` out of 3 words, so the BM25 leg orders by that
+    // count and then by span ID. The cosine distance to [1,0,0,0] grows with i.
+    let needles = |i: usize| 1 + i % 3;
+    let make = |i: usize| {
+        let words: Vec<&str> = (0..3)
+            .map(|w| if w < needles(i) { "needle" } else { "filler" })
+            .collect();
+        Span {
+            trace_id: TraceId(((i + 1) as u128).to_be_bytes()),
+            span_id: SpanId(((i + 1) as u64).to_be_bytes()),
+            name: format!("w{i:03}"),
+            output_text: words.join(" "),
+            embedding: Some(vec![1.0, (i as f32 + 1.0) / 100.0, 0.0, 0.0]),
+            start_ns: 1_750_000_000_000_000_000 + i as u64,
+            end_ns: 1_750_000_000_000_001_000 + i as u64,
+            ..Default::default()
+        }
+    };
+    let oracle = |wb: f64, wv: f64| -> Vec<(String, f64)> {
+        let mut lexical: Vec<usize> = (0..n).collect();
+        lexical.sort_by_key(|&i| (std::cmp::Reverse(needles(i)), i));
+        let mut lexical_rank = vec![0usize; n];
+        for (rank, &i) in lexical.iter().enumerate() {
+            lexical_rank[i] = rank + 1;
+        }
+        let score: Vec<f64> = lexical_rank
+            .iter()
+            .enumerate()
+            .map(|(i, &rb)| wb / (60.0 + rb as f64) + wv / (60.0 + (i + 1) as f64))
+            .collect();
+        let mut fused: Vec<usize> = (0..n).collect();
+        fused.sort_by(|&a, &b| score[b].total_cmp(&score[a]).then(a.cmp(&b)));
+        fused
+            .into_iter()
+            .take(10)
+            .map(|i| (format!("w{i:03}"), score[i]))
+            .collect()
+    };
+    let path = std::env::temp_dir().join(format!("rrf_window_{}", SpanId::new_random().to_hex()));
+    let mut cfg = DbConfig::new(&path);
+    cfg.enable_query_cache = false;
+    cfg.vector_dim = 4;
+    let db = TrajectDb::open(cfg).unwrap();
+    db.ingest_spans((0..n).map(make).collect()).unwrap();
+    let check = |phase: &str, with_generic: bool| {
+        for (wb, wv) in [(1.0, 1.0), (5.0, 1.0)] {
+            let rrf = format!(
+                "RRF(BM25_SCORE('needle'), COSINE_DISTANCE(embedding,[1,0,0,0]), 60, {wb}, {wv})"
+            );
+            let sql = format!("SELECT name, {rrf} AS h FROM spans ORDER BY h DESC LIMIT 10");
+            let (got, windowed) = run_budgeted(&db, &sql, WINDOW_BUDGET);
+            assert_eq!(
+                windowed, 1,
+                "{phase} wb={wb}: the windows answer under {WINDOW_BUDGET} bytes"
+            );
+            let (full, windowed) = run_budgeted(&db, &sql, 1 << 30);
+            assert_eq!(
+                windowed, 0,
+                "{phase} wb={wb}: an ample budget fuses the full legs in one read"
+            );
+            assert_eq!(got, full, "{phase} wb={wb}: windows and full legs");
+            // The public query path, under the store's own budget, returns the same rows.
+            let public: Vec<(String, f64)> = db
+                .query(&sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+                .rows
+                .iter()
+                .map(|r| (r[0].as_str().unwrap().to_owned(), r[1].as_f64().unwrap()))
+                .collect();
+            assert_eq!(public, got, "{phase} wb={wb}: db.query and the windows");
+            let want = oracle(wb, wv);
+            assert_eq!(got.len(), 10, "{phase} wb={wb}: {got:?}");
+            for ((name, h), (want_name, want_h)) in got.iter().zip(&want) {
+                assert_eq!(name, want_name, "{phase} wb={wb}: {got:?} vs {want:?}");
+                assert!(
+                    (h - want_h).abs() < 1e-12,
+                    "{phase} wb={wb}: {name} scored {h}, expected {want_h}"
+                );
+            }
+            if with_generic {
+                let sql = format!("SELECT name, {rrf} AS h FROM spans ORDER BY h DESC");
+                let generic = db.query(&sql).unwrap_or_else(|e| panic!("{sql}: {e}")).rows;
+                for (name, h) in &got {
+                    let row = generic
+                        .iter()
+                        .find(|r| r[0].as_str() == Some(name.as_str()))
+                        .unwrap_or_else(|| panic!("{phase}: {name} missing from {sql}"));
+                    let g = row[1].as_f64().unwrap();
+                    assert!((g - h).abs() < 1e-12, "{phase} wb={wb}: {name} {h} vs generic {g}");
+                }
+            }
+        }
+    };
+    check("hot", true);
+    db.flush().unwrap();
+    check("cold", true);
+    db.ingest_spans((20..=250).map(make).collect()).unwrap();
+    check("repeated rows, hot", false);
+    db.flush().unwrap();
+    check("repeated rows, cold", false);
+    drop(db);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// Runs `sql` with its own query memory budget of `budget` bytes on the SQL vector top-k route.
+/// Returns the `(name, h)` rows and the number of answers the per-leg `RRF` windows gave.
+fn run_budgeted(db: &TrajectDb, sql: &str, budget: usize) -> (Vec<(String, f64)>, u64) {
+    use trajectdb::query::executor::{QueryExecutionContext, execute_statement_with_ctx};
+    use trajectdb::query::parser::parse_query;
+    let qctx = QueryExecutionContext::new(None, budget, None);
+    let stmt = parse_query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let rows = execute_statement_with_ctx(db, stmt, None, "__default__", &qctx)
+        .unwrap_or_else(|e| panic!("{sql} with a {budget}-byte budget: {e}"))
+        .rows;
+    assert_eq!(qctx.exec_stats.vector_topk_routes(), 1, "{sql}");
+    let named = rows
+        .iter()
+        .map(|r| (r[0].as_str().unwrap().to_owned(), r[1].as_f64().unwrap()))
+        .collect();
+    (named, qctx.exec_stats.rrf_window_answers())
+}
+
+/// A flushed store of `n` spans with `dim`-dimension embeddings. Span i is named `prefix` plus
+/// i, has trace and span ID i + 1, the output text `text(i)` and an embedding whose cosine
+/// distance to `[1,0,...]` never decreases with i, so the vector leg ranks span i at i + 1.
+fn ranked_store(
+    prefix: &str,
+    n: usize,
+    dim: usize,
+    text: impl Fn(usize) -> String,
+) -> (std::path::PathBuf, TrajectDb) {
+    let dir = format!("rrf_{prefix}_{}", SpanId::new_random().to_hex());
+    let path = std::env::temp_dir().join(dir);
+    let mut cfg = DbConfig::new(&path);
+    cfg.enable_query_cache = false;
+    cfg.disable_inmem_secondary_indexes = true;
+    cfg.vector_dim = dim;
+    let db = TrajectDb::open(cfg).unwrap();
+    let make = |i: usize| {
+        let mut embedding = vec![0f32; dim];
+        embedding[0] = 1.0;
+        embedding[1] = (i + 1) as f32 / n as f32;
+        Span {
+            trace_id: TraceId(((i + 1) as u128).to_be_bytes()),
+            span_id: SpanId(((i + 1) as u64).to_be_bytes()),
+            name: format!("{prefix}{i:05}"),
+            output_text: text(i),
+            embedding: Some(embedding),
+            start_ns: 1_750_000_000_000_000_000 + i as u64,
+            end_ns: 1_750_000_000_000_001_000 + i as u64,
+            ..Default::default()
+        }
+    };
+    for start in (0..n).step_by(10_000) {
+        let end = (start + 10_000).min(n);
+        db.ingest_spans((start..end).map(&make).collect()).unwrap();
+        db.flush().unwrap();
+    }
+    (path, db)
+}
+
+/// Compares `got` with the oracle's `(name, h)` rows.
+fn assert_top(what: &str, got: &[(String, f64)], want: &[(String, f64)]) {
+    assert_eq!(got.len(), want.len(), "{what}: {got:?} vs {want:?}");
+    for ((name, h), (want_name, want_h)) in got.iter().zip(want) {
+        assert_eq!(name, want_name, "{what}: {got:?} vs {want:?}");
+        assert!(
+            (h - want_h).abs() < 1e-12,
+            "{what}: {name} scored {h}, expected {want_h}"
+        );
+    }
+}
+
+/// Agreeing legs: every span has the same text, so every BM25 score ties and the BM25 leg ranks
+/// span i at i + 1, as the vector leg does. Both windows hold spans 0 to 80, so no second read
+/// is needed and the windows charge about 41 KB whatever the span count. Fusing the full legs of
+/// 20,000 spans would charge about 18 MB, far above the 2 MiB budget, so the windows must
+/// answer, with the oracle's rows and the same values as an ample budget. With
+/// TRAJECTDB_VECTOR_STRESS=1 the store holds 50,100 spans with 1,536-dimension embeddings and the
+/// budget is 64 MiB.
+#[test]
+fn windowed_rrf_fits_a_budget_the_full_legs_exceed() {
+    let stress = std::env::var_os("TRAJECTDB_VECTOR_STRESS").is_some();
+    let (n, dim, budget) = if stress {
+        (50_100, 1_536, 64 << 20)
+    } else {
+        (20_000, 4, 2 << 20)
+    };
+    let (path, db) = ranked_store("a", n, dim, |_| "needle filler filler".to_owned());
+    let query = format!("[1{}]", ",0".repeat(dim - 1));
+    let sql = format!(
+        "SELECT name, RRF(BM25_SCORE('needle'), COSINE_DISTANCE(embedding,{query})) AS h \
+         FROM spans ORDER BY h DESC LIMIT 10"
+    );
+    let want: Vec<(String, f64)> = (0..10usize)
+        .map(|i| {
+            let rank = (i + 1) as f64;
+            (format!("a{i:05}"), 1.0 / (60.0 + rank) + 1.0 / (60.0 + rank))
+        })
+        .collect();
+    let (got, windowed) = run_budgeted(&db, &sql, budget);
+    assert_eq!(
+        windowed, 1,
+        "n={n}: the windows answer under {budget} bytes"
+    );
+    assert_top(&format!("n={n} windows"), &got, &want);
+    let (full, windowed) = run_budgeted(&db, &sql, 1 << 30);
+    assert_eq!(
+        windowed, 0,
+        "n={n}: an ample budget fuses the full legs in one read"
+    );
+    assert_eq!(got, full, "n={n}: windows and full legs");
+    drop(db);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// Unrelated legs: span i holds 1 + i % 3 copies of `needle` out of 3 words, so the BM25 leg
+/// ranks every third span first, while the vector leg ranks span i at i + 1. The vector window's
+/// spans then rank deep in the BM25 leg, and the second read keeps one 96-byte entry for each
+/// span outside the BM25 window ranked ahead of the deepest of them: about two thirds of the
+/// spans, about 1.3 MB for 20,000 spans. That memory grows with the span count, but stays
+/// below fusing the full legs (about 0.9 KiB per span): under a 4 MiB budget the windows must
+/// answer, with the oracle's rows and the same values as an ample budget. With
+/// TRAJECTDB_VECTOR_STRESS=1 the store holds 50,100 spans with 1,536-dimension embeddings and the
+/// budget is 64 MiB.
+#[test]
+fn windowed_rrf_with_unrelated_legs_counts_within_the_budget() {
+    let stress = std::env::var_os("TRAJECTDB_VECTOR_STRESS").is_some();
+    let (n, dim, budget) = if stress {
+        (50_100, 1_536, 64 << 20)
+    } else {
+        (20_000, 4, 4 << 20)
+    };
+    let needles = |i: usize| 1 + i % 3;
+    let (path, db) = ranked_store("u", n, dim, |i| {
+        let words: Vec<&str> = (0..3)
+            .map(|w| if w < needles(i) { "needle" } else { "filler" })
+            .collect();
+        words.join(" ")
+    });
+    let mut lexical: Vec<usize> = (0..n).collect();
+    lexical.sort_by_key(|&i| (std::cmp::Reverse(needles(i)), i));
+    let mut lexical_rank = vec![0usize; n];
+    for (rank, &i) in lexical.iter().enumerate() {
+        lexical_rank[i] = rank + 1;
+    }
+    let score: Vec<f64> = lexical_rank
+        .iter()
+        .enumerate()
+        .map(|(i, &rb)| 1.0 / (60.0 + rb as f64) + 1.0 / (60.0 + (i + 1) as f64))
+        .collect();
+    let mut fused: Vec<usize> = (0..n).collect();
+    fused.sort_by(|&a, &b| score[b].total_cmp(&score[a]).then(a.cmp(&b)));
+    let want: Vec<(String, f64)> = fused
+        .into_iter()
+        .take(10)
+        .map(|i| (format!("u{i:05}"), score[i]))
+        .collect();
+    let query = format!("[1{}]", ",0".repeat(dim - 1));
+    let sql = format!(
+        "SELECT name, RRF(BM25_SCORE('needle'), COSINE_DISTANCE(embedding,{query})) AS h \
+         FROM spans ORDER BY h DESC LIMIT 10"
+    );
+    let (got, windowed) = run_budgeted(&db, &sql, budget);
+    assert_eq!(
+        windowed, 1,
+        "n={n}: the windows answer under {budget} bytes"
+    );
+    assert_top(&format!("n={n} windows"), &got, &want);
+    let (full, windowed) = run_budgeted(&db, &sql, 1 << 30);
+    assert_eq!(
+        windowed, 0,
+        "n={n}: an ample budget fuses the full legs in one read"
+    );
+    assert_eq!(got, full, "n={n}: windows and full legs");
     drop(db);
     std::fs::remove_dir_all(path).unwrap();
 }

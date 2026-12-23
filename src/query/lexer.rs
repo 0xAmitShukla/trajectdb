@@ -1,12 +1,16 @@
 //! Lexer for SQL + ATQL (Agent Trajectory Query Language).
 
+use std::cell::Cell;
+
 use crate::error::{DbError, Result};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token {
     Ident(String),
+    QuotedIdent(String),
     StringLit(String),
     IntLit(i64),
+    UintLit(u64),
     FloatLit(f64),
     // Symbols & operators
     Comma,
@@ -45,15 +49,88 @@ pub enum Token {
 ///   while explicit `E'...'` decodes backslash escapes).
 /// - [`SqlDialect::ClickHouse`]: ClickHouse SQL single-quoted `'...'` literals decode ClickHouse
 ///   backslash escapes (`\\`, `\'`, `\"`, `\n`, `\t`, `\r`, `\0`, `\b`, `\f`, `\a`, `\v`, `\e`,
-///   `\xHH`) in addition to `''` doubling, while preserving unknown `\c` pairs (e.g. `\.`, `\_`,
-///   `\%`) as literal `\c`. Note: because TrajectDB strings are UTF-8, `\x80`–`\xFF` map to Unicode
-///   scalar values `U+0080`..`U+00FF` rather than raw non-UTF-8 bytes (differing from ClickHouse's
-///   byte-oriented `ReadHelpers::readQuotedStringInto` for high bytes).
+///   `\xHH`) in addition to `''` doubling. As in ClickHouse, a backslash before `/`, `=`, a
+///   backtick or an ASCII control character (bytes `0x00`..`0x1F`) is dropped, `\N` decodes to an
+///   empty string, and every other `\c` pair (e.g. `\.`, `\_`, `\%`) is kept as literal `\c`. A
+///   `\x` not followed by two hex digits is a syntax error. Note: because TrajectDB strings are
+///   UTF-8, `\x80`–`\xFF` map to Unicode scalar values `U+0080`..`U+00FF` rather than raw
+///   non-UTF-8 bytes (differing from ClickHouse's byte-oriented
+///   `ReadHelpers::readQuotedStringInto` for high bytes). While a replicated log entry is applied
+///   (and under `LegacyClickHouseEscapes`), the earlier rules apply instead: the backslash is
+///   kept before `/`, `=`, a backtick, a control character and `N`, and a `\x` without two hex
+///   digits stays as typed, so committed entries decode the same way on every version (`TRA-21`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SqlDialect {
     #[default]
     Standard,
     ClickHouse,
+}
+
+thread_local! {
+    static LEGACY_CLICKHOUSE_ESCAPES: Cell<bool> = const { Cell::new(false) };
+    /// Worker-side copy of whether backtick-quoted SQL text must keep the earlier
+    /// `Token::Ident` reading (and skip backtick header trimming) while a scoped worker pool
+    /// executes a task on behalf of a replicated-apply caller below
+    /// [`crate::cluster::apply_level::LEVEL_BACKTICK_QUOTED_IDENT`].
+    static BACKTICK_QUOTED_IDENT_LEGACY_WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Scope guard: while it lives, this thread lexes ClickHouse string literals with the escape
+/// rules that replicas use while applying a replicated log entry (see
+/// [`SqlDialect::ClickHouse`]). The Multi-Raft leader uses it to refuse a write whose literals
+/// would decode differently there.
+pub(crate) struct LegacyClickHouseEscapes {
+    prev: bool,
+}
+
+impl LegacyClickHouseEscapes {
+    pub(crate) fn enter() -> Self {
+        Self {
+            prev: LEGACY_CLICKHOUSE_ESCAPES.replace(true),
+        }
+    }
+}
+
+impl Drop for LegacyClickHouseEscapes {
+    fn drop(&mut self) {
+        LEGACY_CLICKHOUSE_ESCAPES.set(self.prev);
+    }
+}
+
+/// `true` when ClickHouse literals are lexed with the earlier escape rules: under
+/// [`LegacyClickHouseEscapes`], or while this thread applies a replicated entry (Raft apply
+/// determinism: an entry an older version committed decodes the same way on every replica).
+fn legacy_clickhouse_escapes() -> bool {
+    LEGACY_CLICKHOUSE_ESCAPES.get()
+        || crate::engine::in_replicated_apply()
+        || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+}
+
+/// `true` when backtick-quoted SQL text should lex as [`Token::QuotedIdent`] (and header
+/// trimming strips backticks on `PREPARE`, `CREATE MATERIALIZED VIEW` and tuple `ENGINE(...)`
+/// arguments). Outside Multi-Raft apply and at apply level
+/// [`crate::cluster::apply_level::LEVEL_BACKTICK_QUOTED_IDENT`] or higher, this returns `true`.
+/// Below that level during Multi-Raft apply (unstamped or level 1), on a scoped pool worker
+/// acting for such a caller, or during migration replay, it returns `false` so committed entries
+/// keep the earlier [`Token::Ident`] reading.
+pub(crate) fn backtick_quoted_ident_enabled() -> bool {
+    !BACKTICK_QUOTED_IDENT_LEGACY_WORKER.get()
+        && !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_BACKTICK_QUOTED_IDENT,
+        )
+}
+
+/// Run `f` with this thread's worker-forwarded legacy-backtick flag set to `legacy`, restoring
+/// the previous value afterwards (including on unwind).
+pub(crate) fn with_backtick_quoted_ident_legacy<R>(legacy: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BACKTICK_QUOTED_IDENT_LEGACY_WORKER.set(self.0);
+        }
+    }
+    let _restore = Restore(BACKTICK_QUOTED_IDENT_LEGACY_WORKER.replace(legacy));
+    f()
 }
 
 /// Scan a ClickHouse quoted literal starting at byte offset `start` (`sql.as_bytes()[start] == quote`)
@@ -95,6 +172,8 @@ pub fn tokenize_query_with_dialect(input: &str, dialect: SqlDialect) -> Result<V
     let len = bytes.len();
     let mut i = 0usize;
     let mut tokens = Vec::new();
+    // Earlier ClickHouse escape rules while a replicated entry is applied (`TRA-21`).
+    let legacy_ch = dialect == SqlDialect::ClickHouse && legacy_clickhouse_escapes();
 
     while i < len {
         let b = bytes[i];
@@ -241,7 +320,9 @@ pub fn tokenize_query_with_dialect(input: &str, dialect: SqlDialect) -> Result<V
                     tokens.last(),
                     Some(
                         Token::Ident(_)
+                            | Token::QuotedIdent(_)
                             | Token::IntLit(_)
+                            | Token::UintLit(_)
                             | Token::FloatLit(_)
                             | Token::StringLit(_)
                             | Token::RParen
@@ -349,12 +430,15 @@ pub fn tokenize_query_with_dialect(input: &str, dialect: SqlDialect) -> Result<V
                 }
                 tokens.push(Token::StringLit(s));
             }
-            // Single-quoted and double-quoted literals:
+            // Single-quoted and double-quoted string literals:
             // - Under `SqlDialect::ClickHouse`, single-quoted `'...'` literals interpret ClickHouse
             //   backslash escapes (`\\`, `\'`, `\"`, `\n`, `\t`, `\r`, `\0`, `\b`, `\f`, `\a`,
-            //   `\v`, `\e`, `\xHH`) plus `''` doubling, keeping any other `\c` verbatim (`\.`, `\_`,
-            //   `\%`). Note: `\x80`–`\xFF` decode to Unicode scalars `U+0080`..`U+00FF` in UTF-8
-            //   strings rather than raw non-UTF-8 bytes (`TRA-21`).
+            //   `\v`, `\e`, `\xHH`) plus `''` doubling, drop the backslash before `/`, `=`, a
+            //   backtick or an ASCII control character, read `\N` as an empty string, refuse a
+            //   `\x` without two hex digits, and keep any other `\c` verbatim (`\.`, `\_`, `\%`).
+            //   Note: `\x80`–`\xFF` decode to Unicode scalars `U+0080`..`U+00FF` in UTF-8
+            //   strings rather than raw non-UTF-8 bytes. Replicated apply keeps the earlier rules
+            //   (`legacy_ch`, see `SqlDialect::ClickHouse`) (`TRA-21`).
             // - Under `SqlDialect::Standard` (PGwire, REST, default), `standard_conforming_strings = on`:
             //   backslash is an ordinary literal character and only doubled quotes (`''`/`""`) escape.
             b'\'' | b'"' => {
@@ -427,6 +511,25 @@ pub fn tokenize_query_with_dialect(input: &str, dialect: SqlDialect) -> Result<V
                                 s.push(((hi << 4) | lo) as u8 as char);
                                 i += 3;
                             }
+                            // ClickHouse reads the two bytes after `\x` as hex digits, so
+                            // `'\x4'` (the closing quote taken as a digit) is a syntax error
+                            // there. Any `\x` without two hex digits is refused.
+                            b'x' if !legacy_ch => {
+                                return Err(DbError::QueryParse(
+                                    "invalid \\x escape in string literal: expected two hex digits"
+                                        .into(),
+                                ));
+                            }
+                            // ClickHouse reads `\N` (the text form of NULL) as an empty string.
+                            b'N' if !legacy_ch => {
+                                i += 1;
+                            }
+                            // ClickHouse drops the backslash before `/`, `=`, a backtick and an
+                            // ASCII control character (bytes 0x00..=0x1F, e.g. a raw TAB).
+                            c @ (b'/' | b'=' | b'`' | 0x00..=0x1F) if !legacy_ch => {
+                                s.push(c as char);
+                                i += 1;
+                            }
                             _ => {
                                 // ClickHouse preserves unknown `\c` verbatim (e.g. `\.`, `\_`, `\%`).
                                 s.push('\\');
@@ -455,15 +558,24 @@ pub fn tokenize_query_with_dialect(input: &str, dialect: SqlDialect) -> Result<V
                 }
                 tokens.push(Token::StringLit(s));
             }
-            // ClickHouse backtick-quoted identifiers (`col_name`)
+            // ClickHouse backtick-quoted identifiers (`col_name`). Doubled backticks escape.
+            // Double-quoted strings remain `Token::StringLit` to preserve the v1.12.0 SQL string
+            // contract. Backtick-quoted text emits `Token::QuotedIdent` outside Multi-Raft apply
+            // and at `LEVEL_BACKTICK_QUOTED_IDENT` (2)+; below that level during Multi-Raft apply
+            // (including scoped worker pool tasks acting for the apply thread) and migration
+            // replay, it emits plain `Token::Ident` so committed entries keep earlier replay
+            // semantics. Stored views/MVs are re-parsed outside apply, so stored v1.12.0 view
+            // bodies containing backticked keywords such as `true`, `null`, or `case` are read as
+            // column identifiers outside apply.
             b'`' => {
+                let quote = b;
                 i += 1;
                 let mut s = String::new();
                 let mut closed = false;
                 while i < len {
-                    if bytes[i] == b'`' {
-                        if i + 1 < len && bytes[i + 1] == b'`' {
-                            s.push('`');
+                    if bytes[i] == quote {
+                        if i + 1 < len && bytes[i + 1] == quote {
+                            s.push(quote as char);
                             i += 2;
                         } else {
                             i += 1;
@@ -481,7 +593,11 @@ pub fn tokenize_query_with_dialect(input: &str, dialect: SqlDialect) -> Result<V
                         "unterminated backtick identifier".into(),
                     ));
                 }
-                tokens.push(Token::Ident(s));
+                if backtick_quoted_ident_enabled() {
+                    tokens.push(Token::QuotedIdent(s));
+                } else {
+                    tokens.push(Token::Ident(s));
+                }
             }
             b'0'..=b'9' => {
                 let start = i;
@@ -518,10 +634,20 @@ pub fn tokenize_query_with_dialect(input: &str, dialect: SqlDialect) -> Result<V
                         .map_err(|_| DbError::QueryParse(format!("invalid float '{num}'")))?;
                     tokens.push(Token::FloatLit(f));
                 } else {
-                    let iv = num
-                        .parse::<i64>()
-                        .map_err(|_| DbError::QueryParse(format!("invalid integer '{num}'")))?;
-                    tokens.push(Token::IntLit(iv));
+                    if let Ok(iv) = num.parse::<i64>() {
+                        tokens.push(Token::IntLit(iv));
+                    } else {
+                        #[cfg(feature = "full")]
+                        let allow_uint =
+                            !crate::cluster::apply_level::legacy_uint64_literals_and_json_active();
+                        #[cfg(not(feature = "full"))]
+                        let allow_uint = true;
+                        if allow_uint && let Ok(uv) = num.parse::<u64>() {
+                            tokens.push(Token::UintLit(uv));
+                        } else {
+                            return Err(DbError::QueryParse(format!("invalid integer '{num}'")));
+                        }
+                    }
                 }
             }
             c if c.is_ascii_alphabetic()
@@ -547,4 +673,159 @@ pub fn tokenize_query_with_dialect(input: &str, dialect: SqlDialect) -> Result<V
     }
     tokens.push(Token::Eof);
     Ok(tokens)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The first token of `sql` lexed as ClickHouse SQL, which must be a string literal.
+    fn ch_literal(sql: &str) -> Result<String> {
+        let tokens = tokenize_query_with_dialect(sql, SqlDialect::ClickHouse)?;
+        match tokens.into_iter().next() {
+            Some(Token::StringLit(s)) => Ok(s),
+            other => panic!("`{sql}`: expected a string literal, got {other:?}"),
+        }
+    }
+
+    /// TRA-21: the escapes a real ClickHouse 24.8 server decodes unlike a kept `\c` pair: `\/`,
+    /// `\=` and backslash-backtick give the bare character, a backslash before TAB (or any other
+    /// ASCII control character) gives that character, `\N` gives an empty string, and a `\x`
+    /// without two hex digits is a syntax error. Every other pair keeps its backslash.
+    #[test]
+    fn tra21_clickhouse_escapes_decode_like_clickhouse() {
+        for (sql, want) in [
+            (r"'\/'", "/"),
+            (r"'\='", "="),
+            ("'\\`'", "`"),
+            ("'\\\t'", "\t"),
+            ("'a\\\u{1}b'", "a\u{1}b"),
+            (r"'\N'", ""),
+            (r"'a\Nb'", "ab"),
+            (r"'\_'", r"\_"),
+            (r"'\%'", r"\%"),
+            (r"'\.'", r"\."),
+            (r"'\1'", r"\1"),
+            (r"'\n'", "\n"),
+            (r"'\x41'", "A"),
+            (r"'it\'s'", "it's"),
+        ] {
+            assert_eq!(ch_literal(sql).unwrap(), want, "`{sql}`");
+        }
+        for sql in [r"'\x4'", r"'\x'", r"'\xZZ'", r"'\x4g'"] {
+            let err = ch_literal(sql).expect_err(sql);
+            assert!(err.to_string().contains("\\x escape"), "`{sql}`: {err}");
+        }
+    }
+
+    /// TRA-21 control: Standard SQL keeps every backslash in a plain literal.
+    #[test]
+    fn tra21_standard_literals_keep_every_backslash() {
+        for sql in [r"'\/'", r"'\N'", "'\\`'", "'\\\t'", r"'\x4'"] {
+            let tokens = tokenize_query(sql).unwrap();
+            assert_eq!(
+                tokens[0],
+                Token::StringLit(sql[1..sql.len() - 1].to_string()),
+                "`{sql}`"
+            );
+        }
+    }
+
+    /// TRA-21: while a replicated log entry is applied, and under `LegacyClickHouseEscapes`, the
+    /// earlier rules hold, so an entry an older version committed decodes the same way on every
+    /// replica. Dropping the guard restores the current rules.
+    #[test]
+    fn tra21_replicated_apply_keeps_the_earlier_clickhouse_rules() {
+        let earlier = [
+            (r"'\/'", r"\/"),
+            (r"'\='", r"\="),
+            ("'\\`'", "\\`"),
+            ("'\\\t'", "\\\t"),
+            (r"'\N'", r"\N"),
+            (r"'\x4'", r"\x4"),
+            (r"'\x41'", "A"),
+            (r"'\_'", r"\_"),
+        ];
+        {
+            let _legacy = LegacyClickHouseEscapes::enter();
+            for (sql, want) in earlier {
+                assert_eq!(ch_literal(sql).unwrap(), want, "legacy guard: `{sql}`");
+            }
+        }
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            for (sql, want) in earlier {
+                assert_eq!(ch_literal(sql).unwrap(), want, "replicated apply: `{sql}`");
+            }
+        }
+        assert_eq!(ch_literal(r"'\/'").unwrap(), "/");
+        assert!(ch_literal(r"'\x4'").is_err());
+    }
+
+    #[test]
+    fn quoted_identifiers_produce_quoted_ident_tokens() {
+        let bt = tokenize_query("SELECT `order`, `group`, `a``b` - 1 FROM t").unwrap();
+        assert_eq!(bt[0], Token::Ident("SELECT".into()));
+        assert_eq!(bt[1], Token::QuotedIdent("order".into()));
+        assert_eq!(bt[2], Token::Comma);
+        assert_eq!(bt[3], Token::QuotedIdent("group".into()));
+        assert_eq!(bt[4], Token::Comma);
+        assert_eq!(bt[5], Token::QuotedIdent("a`b".into()));
+        assert_eq!(bt[6], Token::Minus);
+        assert_eq!(bt[7], Token::IntLit(1));
+
+        let dq = tokenize_query("SELECT \"order\", \"a\"\"b\", 'lit' FROM t").unwrap();
+        assert_eq!(dq[0], Token::Ident("SELECT".into()));
+        assert_eq!(dq[1], Token::StringLit("order".into()));
+        assert_eq!(dq[2], Token::Comma);
+        assert_eq!(dq[3], Token::StringLit("a\"b".into()));
+        assert_eq!(dq[4], Token::Comma);
+        assert_eq!(dq[5], Token::StringLit("lit".into()));
+    }
+
+    #[test]
+    fn backtick_quoted_ident_follows_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_BACKTICK_QUOTED_IDENT};
+
+        let tok = |sql: &str| tokenize_query(sql).unwrap()[0].clone();
+        // Outside Multi-Raft: backticks emit QuotedIdent.
+        assert_eq!(tok("`order`"), Token::QuotedIdent("order".into()));
+        assert_eq!(tok("`true`"), Token::QuotedIdent("true".into()));
+
+        // Under ReplicatedApplyGuard (migration replay): plain Ident.
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_eq!(tok("`order`"), Token::Ident("order".into()));
+            assert_eq!(tok("`true`"), Token::Ident("true".into()));
+        }
+
+        // Inside Multi-Raft: unstamped and level 1 emit plain Ident; level 2 emits QuotedIdent.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 1, || {
+            assert_eq!(tok("`order`"), Token::Ident("order".into()));
+            assert_eq!(tok("`true`"), Token::Ident("true".into()));
+            {
+                let _lvl1 = ApplyLevelScope::enter(LEVEL_BACKTICK_QUOTED_IDENT - 1);
+                assert_eq!(tok("`order`"), Token::Ident("order".into()));
+                assert_eq!(tok("`true`"), Token::Ident("true".into()));
+            }
+            {
+                let _lvl2 = ApplyLevelScope::enter(LEVEL_BACKTICK_QUOTED_IDENT);
+                assert_eq!(tok("`order`"), Token::QuotedIdent("order".into()));
+                assert_eq!(tok("`true`"), Token::QuotedIdent("true".into()));
+            }
+            assert_eq!(tok("`order`"), Token::Ident("order".into()));
+        });
+        assert_eq!(tok("`order`"), Token::QuotedIdent("order".into()));
+
+        // Worker-forwarded flag keeps the earlier Ident reading without forwarding the full apply
+        // context, and restores cleanly afterwards.
+        with_backtick_quoted_ident_legacy(true, || {
+            assert!(!crate::cluster::apply_level::replicated_apply_below(
+                LEVEL_BACKTICK_QUOTED_IDENT
+            ));
+            assert_eq!(tok("`order`"), Token::Ident("order".into()));
+            assert_eq!(tok("`true`"), Token::Ident("true".into()));
+        });
+        assert_eq!(tok("`order`"), Token::QuotedIdent("order".into()));
+    }
 }

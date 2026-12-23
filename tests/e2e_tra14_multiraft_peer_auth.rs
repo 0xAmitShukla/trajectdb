@@ -182,6 +182,44 @@ fn http_req_tls(
     Ok((status, body_str))
 }
 
+/// A bodiless TLS request with extra headers, written in one TLS record like `http_req_tls`.
+fn http_req_tls_with_headers(
+    addr: &str,
+    tls: &TlsClientConfig,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> Result<(u16, String), String> {
+    let tcp = TcpStream::connect_timeout(&addr.parse().unwrap(), Duration::from_secs(3))
+        .map_err(|e| format!("connect: {e}"))?;
+    let mut s = tls
+        .connect_with_deadline("localhost", tcp, Instant::now() + Duration::from_secs(5))
+        .map_err(|e| format!("tls: {e}"))?;
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: 0\r\n"
+    );
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    s.flush().map_err(|e| e.to_string())?;
+    let mut resp = Vec::new();
+    let _ = s.read_to_end(&mut resp);
+    let text = String::from_utf8_lossy(&resp).into_owned();
+    let status = text
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body_str = text
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_string())
+        .unwrap_or_default();
+    Ok((status, body_str))
+}
+
 fn wait_until<F: FnMut() -> bool>(timeout: Duration, desc: &str, mut f: F) {
     let start = Instant::now();
     while start.elapsed() < timeout {
@@ -442,6 +480,48 @@ fn test_tra14_cli_refusal_flag_registration_and_crlf_fail_closed() {
     .expect("auth probe");
     assert_eq!(ok_code, 200);
 
+    // A plaintext peer-token listener reports `peer_auth=token` in /raft/status and /metrics.
+    let (st_status, status_body) = http_req_plain(
+        &mr_addr3,
+        "GET",
+        "/raft/status",
+        &[("X-TrajectDB-Raft-Peer-Token", "tra14_cli_secret_tok")],
+        &[],
+    )
+    .expect("token /raft/status");
+    assert_eq!(st_status, 200, "{status_body}");
+    assert_eq!(
+        json::parse(&status_body)
+            .unwrap()
+            .get("peer_auth")
+            .and_then(|v| v.as_str()),
+        Some("token"),
+        "token mode must report peer_auth=token: {status_body}"
+    );
+    let (_, group_status) = http_req_plain(
+        &mr_addr3,
+        "GET",
+        "/raft/group/0/status",
+        &[("X-TrajectDB-Raft-Peer-Token", "tra14_cli_secret_tok")],
+        &[],
+    )
+    .expect("token group status");
+    assert_eq!(
+        json::parse(&group_status)
+            .unwrap()
+            .get("peer_auth")
+            .and_then(|v| v.as_str()),
+        Some("token"),
+        "the group status must also report peer_auth=token: {group_status}"
+    );
+    let (st_metrics, metrics) =
+        http_req_plain(&http_addr3, "GET", "/metrics", &[], &[]).expect("token /metrics");
+    assert_eq!(st_metrics, 200, "{metrics}");
+    assert!(
+        metrics.contains("trajectdb_multi_raft_peer_auth_mode{mode=\"token\"} 1"),
+        "token mode must export the peer auth gauge: {metrics}"
+    );
+
     // Verify victim spans were NOT deleted (count == 2) AND `pwned` is absent from SHOW TABLES!
     let cnt_v = sql_query_json(&http_addr3, "SELECT count() FROM spans WHERE user_id = 'victim'");
     let victim_cnt = cnt_v
@@ -465,6 +545,283 @@ fn test_tra14_cli_refusal_flag_registration_and_crlf_fail_closed() {
         "unauthenticated execute_ddl MUST NOT create table pwned; SHOW TABLES={tables_str}"
     );
 
+    // Authenticated token-mode caller_role contract:
+    // - empty / unknown caller_role returns 403 and creates no table;
+    // - non-string caller_role returns 400 and creates no table;
+    // - omitted caller_role commits on the cluster-admin path and increments
+    //   trajectdb_multi_raft_roleless_without_assertion_total when admin_assertion is absent.
+    let auth_hdrs = [
+        ("X-TrajectDB-Raft-Peer-Token", "tra14_cli_secret_tok"),
+        ("Content-Type", "application/json"),
+    ];
+    for (label, body, expected_status) in [
+        (
+            "empty caller_role",
+            br#"{"cmd":{"op":"execute_ddl","fencing_term":0,"sql":"CREATE TABLE role_empty_t (x Int64) ENGINE=MergeTree ORDER BY x","caller_role":""},"timeout_ms":3000}"#.as_slice(),
+            403u16,
+        ),
+        (
+            "unknown caller_role",
+            br#"{"cmd":{"op":"execute_ddl","fencing_term":0,"sql":"CREATE TABLE role_unknown_t (x Int64) ENGINE=MergeTree ORDER BY x","caller_role":"ghost_role"},"timeout_ms":3000}"#.as_slice(),
+            403u16,
+        ),
+        (
+            "non-string caller_role",
+            br#"{"cmd":{"op":"execute_ddl","fencing_term":0,"sql":"CREATE TABLE role_int_t (x Int64) ENGINE=MergeTree ORDER BY x","caller_role":123},"timeout_ms":3000}"#.as_slice(),
+            400u16,
+        ),
+    ] {
+        let (st, resp) = http_req_plain(
+            &mr_addr3,
+            "POST",
+            "/raft/group/0/propose",
+            &auth_hdrs,
+            body,
+        )
+        .expect(label);
+        assert_eq!(st, expected_status, "{label} must return {expected_status}, got {st}: {resp}");
+    }
+    let tables_after_reject = sql_query_json(&http_addr3, "SHOW TABLES").to_canonical_string();
+    for forbidden in ["\"role_empty_t\"", "\"role_unknown_t\"", "\"role_int_t\""] {
+        assert!(
+            !tables_after_reject.contains(forbidden),
+            "rejected caller_role created {forbidden}: {tables_after_reject}"
+        );
+    }
+    let parse_roleless_counter = |metrics_text: &str| -> u64 {
+        metrics_text
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix("trajectdb_multi_raft_roleless_without_assertion_total ")
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+            })
+            .unwrap_or(0)
+    };
+    let (_, metrics_before) =
+        http_req_plain(&http_addr3, "GET", "/metrics", &[], &[]).expect("metrics before roleless");
+    let before_unasserted = parse_roleless_counter(&metrics_before);
+    let (st_asserted, body_asserted) = http_req_plain(
+        &mr_addr3,
+        "POST",
+        "/raft/group/0/propose",
+        &auth_hdrs,
+        br#"{"cmd":{"op":"execute_ddl","fencing_term":0,"sql":"CREATE TABLE roleless_asserted_t (x Int64) ENGINE=MergeTree ORDER BY x"},"admin_assertion":{"actor":"api_key_role:admin","reason":"roleless test"},"timeout_ms":5000}"#,
+    )
+    .expect("asserted roleless ddl");
+    assert_eq!(st_asserted, 200, "asserted roleless ddl failed: {body_asserted}");
+    let (_, metrics_mid) =
+        http_req_plain(&http_addr3, "GET", "/metrics", &[], &[]).expect("metrics after asserted");
+    assert_eq!(
+        parse_roleless_counter(&metrics_mid),
+        before_unasserted,
+        "asserted roleless ddl must not increment missing-assertion counter"
+    );
+    let (st_unasserted, body_unasserted) = http_req_plain(
+        &mr_addr3,
+        "POST",
+        "/raft/group/0/propose",
+        &auth_hdrs,
+        br#"{"cmd":{"op":"execute_ddl","fencing_term":0,"sql":"CREATE TABLE roleless_unasserted_t (x Int64) ENGINE=MergeTree ORDER BY x"},"timeout_ms":5000}"#,
+    )
+    .expect("unasserted roleless ddl");
+    assert_eq!(st_unasserted, 200, "unasserted roleless ddl failed: {body_unasserted}");
+    let (_, metrics_after) =
+        http_req_plain(&http_addr3, "GET", "/metrics", &[], &[]).expect("metrics after unasserted");
+    assert_eq!(
+        parse_roleless_counter(&metrics_after),
+        before_unasserted + 1,
+        "unasserted roleless ddl must increment missing-assertion counter by 1"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `--allow-insecure-bind` still starts a non-loopback Multi-Raft listener with no peer
+/// authentication, but it is never silent: `/raft/status` reports `peer_auth=none`, `/metrics`
+/// exports the mode, and stderr carries a warning written before the listener starts.
+#[test]
+fn test_tra14_insecure_bind_reports_peer_auth_none_and_warns() {
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let dir = make_temp_dir("tra14_insecure");
+    let http_p = free_port();
+    let mr_p = free_port();
+    let http_addr = format!("127.0.0.1:{http_p}");
+    let mr_local = format!("127.0.0.1:{mr_p}");
+    let mut child = Command::new(bin)
+        .args([
+            "serve",
+            "--data",
+            dir.join("d").to_str().unwrap(),
+            "--bind",
+            &http_addr,
+            "--workers",
+            "4",
+            "--drain-secs",
+            "0",
+            "--scrub-interval-secs",
+            "0",
+            "--multi-raft-shard-id",
+            "0",
+            "--multi-raft-node-id",
+            "1",
+            "--multi-raft-bind",
+            &format!("0.0.0.0:{mr_p}"),
+            "--multi-raft-peers",
+            &format!("1={mr_local}"),
+            "--allow-insecure-bind",
+        ])
+        .env_remove("TRAJECTDB_RAFT_PEER_TOKEN")
+        .env_remove("TRAJECTDB_TLS_CLIENT_CA")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn insecure serve");
+
+    let mut status_body = String::new();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        if let Ok((200, body)) = http_req_plain(&mr_local, "GET", "/raft/status", &[], &[]) {
+            status_body = body;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let metrics = http_req_plain(&http_addr, "GET", "/metrics", &[], &[]);
+    let _ = child.kill();
+    let out = child.wait_with_output().expect("collect insecure serve output");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!status_body.is_empty(), "insecure Multi-Raft listener never answered; stderr={stderr}");
+    assert_eq!(
+        json::parse(&status_body)
+            .unwrap()
+            .get("peer_auth")
+            .and_then(|v| v.as_str()),
+        Some("none"),
+        "insecure bind must report peer_auth=none: {status_body}"
+    );
+    let (st_metrics, metrics) = metrics.expect("insecure /metrics");
+    assert_eq!(st_metrics, 200, "{metrics}");
+    assert!(
+        metrics.contains("trajectdb_multi_raft_peer_auth_mode{mode=\"none\"} 1"),
+        "insecure bind must export the peer auth gauge: {metrics}"
+    );
+    assert!(
+        stderr.contains("peer_auth=none") && stderr.contains("warning"),
+        "insecure bind must warn on stderr: {stderr}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Server TLS (`--tls-cert`/`--tls-key`) without `--tls-client-ca`, plus `--raft-peer-token`,
+/// runs the Multi-Raft listener in `tls_token` mode: TLS without client certificates, with peers
+/// authenticated by the shared token. `/raft/status` and `/metrics` report the mode, a TLS
+/// request without the token gets 401, and stderr carries the shared-token warning.
+#[test]
+fn test_multiraft_tls_token_mode_reports_peer_auth_and_warns() {
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let dir = make_temp_dir("mr_tls_token");
+    let (ca_cert, ca_key) = make_ca_and_leaf("Multi-Raft TLS token CA", &[], None);
+    let (srv_cert, srv_key) = make_ca_and_leaf("node-1", &[], Some((&ca_cert, &ca_key)));
+    let ca_pem = ca_cert.pem().into_bytes();
+    let cert_p = dir.join("srv.crt");
+    let key_p = dir.join("srv.key");
+    fs::write(&cert_p, srv_cert.pem()).unwrap();
+    fs::write(&key_p, srv_key.serialize_pem()).unwrap();
+    // A TLS client with no client certificate: the listener must not require one.
+    let tls_no_cert = TlsClientConfig::from_pem_bytes(&ca_pem, None).unwrap();
+
+    let http_p = free_port();
+    let mr_p = free_port();
+    let http_addr = format!("127.0.0.1:{http_p}");
+    let mr_addr = format!("127.0.0.1:{mr_p}");
+    let token = "mr_tls_token_secret_tok";
+    let mut child = Command::new(bin)
+        .args([
+            "serve",
+            "--data",
+            dir.join("d").to_str().unwrap(),
+            "--bind",
+            &http_addr,
+            "--tls-cert",
+            cert_p.to_str().unwrap(),
+            "--tls-key",
+            key_p.to_str().unwrap(),
+            "--workers",
+            "4",
+            "--drain-secs",
+            "0",
+            "--scrub-interval-secs",
+            "0",
+            "--multi-raft-shard-id",
+            "0",
+            "--multi-raft-node-id",
+            "1",
+            "--multi-raft-bind",
+            &mr_addr,
+            "--multi-raft-peers",
+            &format!("1={mr_addr}"),
+            "--raft-peer-token",
+            token,
+        ])
+        .env_remove("TRAJECTDB_RAFT_PEER_TOKEN")
+        .env_remove("TRAJECTDB_TLS_CLIENT_CA")
+        .env_remove("TRAJECTDB_MULTI_RAFT_CA")
+        .env_remove("TRAJECTDB_ALLOW_INSECURE_BIND")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn tls_token serve");
+
+    let token_hdr = [("X-TrajectDB-Raft-Peer-Token", token)];
+    let mut status_body = String::new();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        if let Ok((200, body)) =
+            http_req_tls_with_headers(&mr_addr, &tls_no_cert, "GET", "/raft/status", &token_hdr)
+        {
+            status_body = body;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let no_token = http_req_tls_with_headers(&mr_addr, &tls_no_cert, "GET", "/raft/status", &[]);
+    let plaintext = http_req_plain(&mr_addr, "GET", "/raft/status", &token_hdr, &[]);
+    let metrics = http_req_tls_with_headers(&http_addr, &tls_no_cert, "GET", "/metrics", &[]);
+    let _ = child.kill();
+    let out = child.wait_with_output().expect("collect tls_token serve output");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    assert!(
+        !status_body.is_empty(),
+        "the tls_token Multi-Raft listener never answered a TLS request carrying the token; stderr={stderr}"
+    );
+    assert_eq!(
+        json::parse(&status_body)
+            .unwrap()
+            .get("peer_auth")
+            .and_then(|v| v.as_str()),
+        Some("tls_token"),
+        "server TLS without a client CA plus a peer token must report peer_auth=tls_token: {status_body}"
+    );
+    let (st_no_token, body_no_token) = no_token.expect("TLS /raft/status without the token");
+    assert_eq!(
+        st_no_token, 401,
+        "a TLS request without the peer token must get 401: {body_no_token}"
+    );
+    assert!(
+        !matches!(plaintext, Ok((200, _))),
+        "the tls_token listener must not answer plaintext HTTP: {plaintext:?}"
+    );
+    let (st_metrics, metrics) = metrics.expect("tls_token /metrics over TLS");
+    assert_eq!(st_metrics, 200, "{metrics}");
+    assert!(
+        metrics.contains("trajectdb_multi_raft_peer_auth_mode{mode=\"tls_token\"} 1"),
+        "tls_token mode must export the peer auth gauge: {metrics}"
+    );
+    assert!(
+        stderr.contains("peer_auth=tls_token") && stderr.contains("warning"),
+        "tls_token mode must print the shared-token warning on stderr: {stderr}"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -575,6 +932,16 @@ fn test_tra14_mtls_peer_identity_and_sender_node_id_binding_on_serve_binary() {
         http_req_tls(&mr_addr1, &tls_node2, "GET", "/raft/status", &[])
             .is_ok_and(|(c, _)| c == 200)
     });
+    let (_, mtls_status) =
+        http_req_tls(&mr_addr1, &tls_node2, "GET", "/raft/status", &[]).expect("mTLS status");
+    assert_eq!(
+        json::parse(&mtls_status)
+            .unwrap()
+            .get("peer_auth")
+            .and_then(|v| v.as_str()),
+        Some("mtls"),
+        "mTLS mode must report peer_auth=mtls: {mtls_status}"
+    );
 
     // 1. No client cert -> TLS handshake fails or non-200
     let no_cert_res = http_req_tls(&mr_addr1, &tls_no_cert, "GET", "/raft/status", &[]);

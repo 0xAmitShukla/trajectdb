@@ -276,8 +276,10 @@ fn run_python_clickhouse_driver(py_script: &str) -> bool {
             .output()
             .is_ok_and(|o| o.status.success());
         if !has_py_driver {
-            eprintln!(
-                "SKIPPING live Python clickhouse_driver TCP step: neither `uv` nor `python3` with clickhouse_driver/lz4/clickhouse_cityhash found in PATH"
+            // Panics under TDB_STRICT_SKIPS=1 (CI); otherwise prints a skip line.
+            crate::require::require_or_skip(
+                crate::require::Capability::ClickHouseDriver,
+                "neither `uv` nor `python3` with clickhouse_driver/lz4/clickhouse_cityhash found in PATH",
             );
             return false;
         }

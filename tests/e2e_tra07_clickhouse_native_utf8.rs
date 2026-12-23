@@ -2,7 +2,8 @@
 //! ClickHouse Native TCP (:9000) and HTTP `FORMAT Native` must fail closed with
 //! explicit invalid-UTF-8 errors (storing 0 rows) on non-UTF-8 `FixedString(N)`
 //! and `String` payloads, while accepting valid UTF-8 `FixedString(4)` payloads
-//! on both TCP and HTTP.
+//! on both TCP and HTTP. A rejected Native TCP INSERT keeps the connection open;
+//! read and framing errors close it.
 //!
 //! The Rust harness builds with just `std` and `CARGO_BIN_EXE_trajectdb`, including
 //! on the pre-fix baseline. The real-client case needs clickhouse-driver, lz4
@@ -161,6 +162,23 @@ fn skip_block_info<R: Read>(r: &mut R) {
     }
 }
 
+/// Skip a Server::ProfileEvents payload: an uncompressed 0-row block that carries the
+/// ClickHouse sample column header (name, type and, from rev 54454, a custom-serialization byte).
+fn skip_profile_events_block<R: Read>(r: &mut R, rev: u64) {
+    let _tbl = read_ch_string(r, 256).unwrap();
+    skip_block_info(r);
+    let ncols = read_varint(r).unwrap();
+    let _nrows = read_varint(r).unwrap();
+    for _ in 0..ncols {
+        let _name = read_ch_string(r, 4096).unwrap();
+        let _ty = read_ch_string(r, 4096).unwrap();
+        if rev >= 54454 {
+            let mut cs = [0u8; 1];
+            r.read_exact(&mut cs).unwrap();
+        }
+    }
+}
+
 fn ch_tcp_connect(addr: &str) -> (TcpStream, u64) {
     let mut s = TcpStream::connect(addr).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -209,6 +227,18 @@ fn ch_tcp_insert_raw_single_col_blocks(
     blocks: &[(usize, &[u8])],
 ) -> Result<(), String> {
     let (mut s, rev) = ch_tcp_connect(addr);
+    ch_tcp_insert_blocks_on(&mut s, rev, table, col_name, col_type, blocks)
+}
+
+/// Run one raw single-column INSERT on an open connection and read its result packets.
+fn ch_tcp_insert_blocks_on(
+    mut s: &mut TcpStream,
+    rev: u64,
+    table: &str,
+    col_name: &str,
+    col_type: &str,
+    blocks: &[(usize, &[u8])],
+) -> Result<(), String> {
     let sql = format!("INSERT INTO {table} ({col_name}) VALUES");
     let mut pkt = Vec::new();
     write_varint(&mut pkt, 1).unwrap(); // CLIENT_QUERY
@@ -299,12 +329,7 @@ fn ch_tcp_insert_raw_single_col_blocks(
                     let _ = read_varint(&mut s).unwrap();
                 }
             }
-            14 => {
-                let _tbl = read_ch_string(&mut s, 256).unwrap();
-                skip_block_info(&mut s);
-                let _ = read_varint(&mut s).unwrap();
-                let _ = read_varint(&mut s).unwrap();
-            }
+            14 => skip_profile_events_block(&mut s, rev),
             other => return Err(format!("unexpected packet {other}")),
         }
     }
@@ -323,6 +348,11 @@ fn ch_tcp_insert_raw_single_col(
 
 fn ch_tcp_select_single_string_col(addr: &str, sql: &str) -> Result<Vec<String>, String> {
     let (mut s, rev) = ch_tcp_connect(addr);
+    ch_tcp_select_on(&mut s, rev, sql)
+}
+
+/// Run a one-column String/FixedString SELECT on an open connection.
+fn ch_tcp_select_on(mut s: &mut TcpStream, rev: u64, sql: &str) -> Result<Vec<String>, String> {
     let mut pkt = Vec::new();
     write_varint(&mut pkt, 1).unwrap(); // CLIENT_QUERY
     write_ch_string(&mut pkt, "q-tra07-sel").unwrap();
@@ -413,12 +443,7 @@ fn ch_tcp_select_single_string_col(addr: &str, sql: &str) -> Result<Vec<String>,
                 s.read_exact(&mut b).unwrap();
                 let _ = read_varint(&mut s).unwrap();
             }
-            14 => {
-                let _tbl = read_ch_string(&mut s, 256).unwrap();
-                skip_block_info(&mut s);
-                let _ = read_varint(&mut s).unwrap();
-                let _ = read_varint(&mut s).unwrap();
-            }
+            14 => skip_profile_events_block(&mut s, rev),
             other => return Err(format!("unexpected SELECT packet {other}")),
         }
     }
@@ -718,6 +743,109 @@ fn tra07_tcp_single_and_two_block_atomic_reject_no_partial_commit() {
     let vals = ch_tcp_select_single_string_col(&tcp_addr, "SELECT k FROM h4_two ORDER BY k ASC")
         .expect("Native TCP SELECT on h4_two failed");
     assert_eq!(vals, vec!["aa".to_string(), "bb".to_string()]);
+}
+
+// After a rejected INSERT the server drains the remaining data blocks, sends Exception 271 and
+// keeps the session, so the next query runs on the same socket. Read and framing errors still
+// close the connection.
+#[test]
+fn tra07_tcp_rejected_insert_keeps_the_connection() {
+    let g = DirGuard(temp_dir("tcp_keepalive"));
+    let (_guard, http_addr, tcp_port) = start_server(&g);
+    let tcp_addr = format!("127.0.0.1:{tcp_port}");
+    for ddl in [
+        "CREATE TABLE keep4 (k FixedString(4)) ENGINE = MergeTree ORDER BY k",
+        "CREATE TABLE keep_s (v String) ENGINE = MergeTree ORDER BY v",
+    ] {
+        let (st, body) = ch_http_sql(&http_addr, ddl);
+        assert_eq!(st, 200, "DDL failed ({ddl}): {body}");
+    }
+    let count = |table: &str| {
+        let (st, body) = ch_http_sql(&http_addr, &format!("SELECT COUNT(*) FROM {table}"));
+        assert_eq!(st, 200, "count {table}: {body}");
+        body.trim().to_string()
+    };
+
+    let (mut s, rev) = ch_tcp_connect(&tcp_addr);
+    let alive = |s: &mut TcpStream, step: &str| {
+        let vals = ch_tcp_select_on(s, rev, "SELECT 'alive' AS v")
+            .unwrap_or_else(|e| panic!("{step}: SELECT on the same connection failed: {e}"));
+        assert_eq!(vals, vec!["alive".to_string()], "{step}");
+    };
+
+    // 1. One invalid block, then the empty block.
+    let err = ch_tcp_insert_blocks_on(
+        &mut s,
+        rev,
+        "keep4",
+        "k",
+        "FixedString(4)",
+        &[(1, b"\xff\xfeA\x00")],
+    )
+    .expect_err("invalid FixedString(4) must be rejected");
+    assert!(
+        err.starts_with("Code 271 ") && err.contains("invalid UTF-8 in FixedString(4)"),
+        "unexpected error: {err}"
+    );
+    alive(&mut s, "single invalid block");
+    assert_eq!(count("keep4"), "0");
+
+    // 2. Valid, invalid, valid, then the empty block: nothing is stored.
+    let err = ch_tcp_insert_blocks_on(
+        &mut s,
+        rev,
+        "keep4",
+        "k",
+        "FixedString(4)",
+        &[(1, b"good"), (1, b"\xff\xfeA\x00"), (1, b"fine")],
+    )
+    .expect_err("an INSERT with an invalid middle block must be rejected");
+    assert!(
+        err.starts_with("Code 271 ") && err.contains("invalid UTF-8 in FixedString(4)"),
+        "unexpected error: {err}"
+    );
+    alive(&mut s, "invalid middle block");
+    assert_eq!(count("keep4"), "0", "no block of a rejected INSERT may be stored");
+
+    // 3. String column, two invalid blocks.
+    let mut str_bad = Vec::new();
+    write_varint(&mut str_bad, 2).unwrap();
+    str_bad.extend_from_slice(&[0xff, 0xfe]);
+    let err = ch_tcp_insert_blocks_on(
+        &mut s,
+        rev,
+        "keep_s",
+        "v",
+        "String",
+        &[(1, &str_bad), (1, &str_bad)],
+    )
+    .expect_err("invalid String must be rejected");
+    assert!(
+        err.starts_with("Code 271 ") && err.contains("invalid UTF-8"),
+        "unexpected error: {err}"
+    );
+    alive(&mut s, "invalid String blocks");
+    assert_eq!(count("keep_s"), "0");
+
+    // 4. The same session then inserts and reads valid rows.
+    ch_tcp_insert_blocks_on(&mut s, rev, "keep4", "k", "FixedString(4)", &[(1, b"ok\x00\x00")])
+        .expect("valid INSERT after rejected INSERTs");
+    let vals = ch_tcp_select_on(&mut s, rev, "SELECT k FROM keep4").expect("SELECT k");
+    assert_eq!(vals, vec!["ok".to_string()]);
+
+    // 5. A String length over the decode cap is a framing error: the connection closes.
+    let mut huge_len = Vec::new();
+    write_varint(&mut huge_len, 1u64 << 40).unwrap();
+    let res = ch_tcp_insert_blocks_on(&mut s, rev, "keep_s", "v", "String", &[(1, &huge_len)]);
+    assert!(res.is_err(), "oversized String length must fail: {res:?}");
+    let mut buf = [0u8; 1];
+    let after = s.read(&mut buf);
+    assert!(
+        !matches!(after, Ok(n) if n > 0),
+        "connection must be closed after a framing error, read {after:?}"
+    );
+    assert_eq!(count("keep_s"), "0");
+    assert_eq!(count("keep4"), "1");
 }
 
 #[test]

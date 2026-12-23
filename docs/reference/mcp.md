@@ -2,6 +2,8 @@
 
 The standalone [JSON-RPC dispatcher](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs) accepts JSON at `POST /mcp` and advertises protocol version `2024-11-05`. Use an HTTP host that accepts ordinary JSON responses. A host that requires SSE or stdio needs an adapter.
 
+On a distributed cluster, the coordinator's `POST /mcp` endpoint advertises and executes the 5 cluster-routed tools (`trajectdb_query_sql`, `trajectdb_recall_memory`, `trajectdb_store_memory`, `trajectdb_mcp_tool_analytics`, and `trajectdb_mine_rl`), enforcing the same authentication, role, and tenant isolation checks as single-node shards.
+
 ## Configure a client
 
 Set the local URL to `http://127.0.0.1:4318/mcp`, method to `POST`, `Content-Type` to `application/json` and `Authorization` to `Bearer` followed by the API key. For remote hosts use HTTPS and verify the certificate. Use [authentication](../getting-started/quickstart.md#enable-authentication) even on loopback. These examples assume a key in `TRAJECTDB_API_KEY`.
@@ -49,7 +51,7 @@ The [generator](https://github.com/future-agi/trajectdb/blob/main/scripts/genera
 | `prove_trace` | Read | Read | `tenant_id`, `trace_id*` |
 | `prove_erasure` | Read | Superuser | `key_name*` |
 | `manage_branch` | Read/write | Read list/diff/spans, Write create/write_spans/merge, Admin drop | `action*`, `base`, `description`, `if_exists`, `name`, `parent`, `policy`, `source`, `spans`, `target`, `tenant_id`, `trace_id` |
-| `manage_continuous_alert` | Read/write | Read list/history, Admin create/drop, Superuser for global changes | `action*`, `condition`, `cooldown_ms`, `if_exists`, `if_not_exists`, `limit`, `metric`, `name`, `severity`, `since_seq`, `tenant_id`, `threshold`, `webhook_url` |
+| `manage_continuous_alert` | Read/write | Read list/history, Admin create/drop, Superuser for global changes | `action*`, `condition`, `cooldown_ms`, `dedup_window_secs`, `if_exists`, `if_not_exists`, `limit`, `metric`, `name`, `severity`, `since_seq`, `tenant_id`, `threshold`, `webhook_url` |
 | `get_attestation_public_key` | Read | Read | — |
 | `slice_video` | Read | Read | `end_ns*`, `format`, `start_ns*`, `tenant_id`, `track_or_rig*` |
 | `query_spatial_4d` | Read | Read | `lat`, `limit`, `lon`, `max_xyz`, `min_xyz`, `radius_m`, `t_end_ns`, `t_start_ns`, `tenant_id` |
@@ -65,7 +67,7 @@ The [generator](https://github.com/future-agi/trajectdb/blob/main/scripts/genera
 
 ## Limits
 
-Check [JSON-RPC errors](error-codes.md#mcp) and `result.isError` even on HTTP success. Retries with the same `Idempotency-Key` are limited to [one process and a bounded time window](../interfaces/http-rest-api.md#replay-limits). Inspect the result of a write before retrying after a timeout.
+Check [JSON-RPC errors](error-codes.md#mcp) and `result.isError` even on HTTP success. Retries with the same `Idempotency-Key` are limited to [one process and a bounded time window](../interfaces/http-rest-api.md#replay-limits). Inspect the result of a write before retrying after a timeout. Alert `seq_id` values used by `manage_continuous_alert` (`action="history"`, `since_seq`) are backed by a durable high-water mark (`alerts/.alert_seq_hwm`) and continue strictly above pre-restart IDs after clean or unclean restarts.
 
 ## Not supported
 

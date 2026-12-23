@@ -38,8 +38,13 @@ def dynamic_routes():
         else:
             yield method[1], path.replace("/replay/{id}/{id}", "/replay/{id}/{step}")
     iceberg = section("fn handle_iceberg_rest_dynamic(", "const MAX_EDGE_SYNC_SPANS")
+    iceberg_prefixes = ["/v1/namespaces/{namespace}"]
+    if 'segs[1] == "trajectdb"' in dispatch:
+        iceberg_prefixes.append("/v1/trajectdb/namespaces/{namespace}")
     for method, count in re.findall(r'\("(\w+)", (\d+)\)', iceberg):
-        yield method, "/v1/namespaces/{namespace}" + {3: "", 4: "/tables", 5: "/tables/{table}"}[int(count)]
+        suffix = {2: "", 3: "/tables", 4: "/tables/{table}"}[int(count)]
+        for prefix in iceberg_prefixes:
+            yield method, prefix + suffix
     refs = "/api/v1/iceberg/v1/namespaces/{namespace}/tables/{table}/refs"
     yield "POST", refs
     yield "DELETE", refs
@@ -64,6 +69,18 @@ def privilege(method, path):
         return "SQL grants"
     if not path.startswith(("/api/", "/v1/")):
         return "Open"
+    if (
+        path.startswith(("/api/v1/admin/", "/api/v1/audit/"))
+        or path in (
+            "/api/v1/internal/shard/export",
+            "/api/v1/internal/shard/export_scores",
+            "/api/v1/internal/shard/import",
+            "/api/v1/internal/shard/prune_traces",
+            "/api/v1/replication/wal",
+            "/api/v1/stream",
+        )
+    ):  # Whole-store endpoints unfiltered by row-level security.
+        return "Superuser, or Admin without row-level security policies"
     if path.startswith(SUPERUSER):
         return "Superuser"
     if path.startswith("/api/v1/security/"):
@@ -74,8 +91,10 @@ def privilege(method, path):
         return "Read registered tables, Superuser for URIs"
     if path == "/api/v1/query":
         return "SQL grants"
-    if path.startswith(("/v1/namespaces", "/api/v1/iceberg/v1/namespaces/")):
-        return "Read" if method == "GET" else "Write"
+    if path == "/v1/config":
+        return "Read"
+    if path.startswith(("/v1/namespaces", "/v1/trajectdb/namespaces", "/api/v1/iceberg/v1/namespaces/")):
+        return "Read" if method in ("GET", "HEAD") else "Write"
     if method == "DELETE":
         return "Write" if path.startswith(("/api/v1/traces/", "/api/v1/streaming/rollups/")) else "Admin"
     if path in ("/api/v1/branches/{id}/spans", "/api/v1/branches/{id}/traces/{id}"):
@@ -93,10 +112,19 @@ def privilege(method, path):
     return "Admin"
 
 
+def guard_routes():
+    """Routes answered before dispatch, so Multi-Raft log apply never reaches them."""
+    guard = section("fn handle_authenticated_request_with_replica_guard(", "fn handle_request_with_principal(")
+    if 'req.method == "POST"' in guard and "route_fence::ROUTE_FENCE_PATH" in guard:
+        fence = (ROOT / "src/server/route_fence.rs").read_text()
+        yield "POST", re.search(r'pub const ROUTE_FENCE_PATH: &str = "([^"]+)";', fence)[1]
+
+
 def routes():
     dispatch = section("fn dispatch_http_route(", "fn handle_dynamic_routes(")
     literal = re.findall(r'\("([A-Z]+)", "(/[^"]*)"\)', dispatch)
-    endpoints = set(literal) | set(dynamic_routes()) | {("POST", "/"), ("GET", "/?query=…"), ("POST", "/mcp")}
+    endpoints = (set(literal) | set(dynamic_routes()) | set(guard_routes())
+                 | {("POST", "/"), ("GET", "/?query=…"), ("POST", "/mcp")})
     rows = ["| Method | Path | Required access |", "| --- | --- | --- |"]
     for method, path in sorted(endpoints, key=lambda x: (x[1], x[0])):
         rows.append(f"| `{method}` | `{path}` | {privilege(method, path)} |")

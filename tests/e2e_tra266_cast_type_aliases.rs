@@ -293,3 +293,59 @@ fn test_tra266_two_shard_coordinator_parity() {
     drop(srv0);
     drop(srv1);
 }
+
+/// The coordinator evaluates some casts itself: a projection or `HAVING` over merged aggregates
+/// and the outer query of a derived table. An unknown target type there must fail as it does on
+/// a single node, not turn into `NULL`.
+#[test]
+fn test_coordinator_unknown_cast_target_fails_where_the_coordinator_evaluates_it() {
+    let dir0 = TempDirGuard::new("castcheck0");
+    let dir1 = TempDirGuard::new("castcheck1");
+    let db0 = TrajectDb::open(DbConfig::new(dir0.path())).unwrap();
+    let db1 = TrajectDb::open(DbConfig::new(dir1.path())).unwrap();
+    for db in [&db0, &db1] {
+        db.query("CREATE TABLE t (id Int64, v Float64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+    }
+    db0.query("INSERT INTO t VALUES (1, 9.5), (3, 100)").unwrap();
+    db1.query("INSERT INTO t VALUES (2, 25)").unwrap();
+
+    let srv0 = spawn_server(db0, "127.0.0.1:0", 2).unwrap();
+    let srv1 = spawn_server(db1, "127.0.0.1:0", 2).unwrap();
+    let ring = parse_shard_spec(&format!("0=http://{},1=http://{}", srv0.addr, srv1.addr)).unwrap();
+    let coord =
+        spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+    let coord_addr = coord.addr.to_string();
+    let single_addr = srv0.addr.to_string();
+
+    // Control: a supported target over a merged aggregate still works.
+    let (st, j) = http_query(&coord_addr, "SELECT CAST(count() AS Int64) AS c FROM t");
+    assert_eq!(st, 200, "supported cast over count(): {j:?}");
+    let rows = j.get("rows").and_then(|v| v.as_array()).expect("rows");
+    assert_eq!(rows.len(), 1, "rows: {rows:?}");
+    assert_eq!(rows[0].get("c"), Some(&JsonValue::Int(3)), "{rows:?}");
+
+    for sql in [
+        "SELECT CAST(count() AS NOSUCHTYPE) AS c FROM t",
+        "SELECT id, count() AS n FROM t GROUP BY id HAVING CAST(n AS NOSUCHTYPE) IS NULL",
+        "SELECT CAST(c AS NOSUCHTYPE) AS x FROM (SELECT count() AS c FROM t) AS s",
+    ] {
+        let (single_status, single_body) = http_query(&single_addr, sql);
+        assert_eq!(single_status, 400, "single node `{sql}`: {single_body:?}");
+        assert!(
+            single_body.to_canonical_string().contains("NOSUCHTYPE"),
+            "single node `{sql}` must fail on the target type: {single_body:?}"
+        );
+        let (st, j) = http_query(&coord_addr, sql);
+        assert_eq!(st, 400, "coordinator `{sql}` must fail like a single node: {j:?}");
+        let text = j.to_canonical_string();
+        assert!(
+            text.contains("NOSUCHTYPE"),
+            "coordinator `{sql}` must name the target type: {text}"
+        );
+    }
+
+    drop(coord);
+    drop(srv0);
+    drop(srv1);
+}

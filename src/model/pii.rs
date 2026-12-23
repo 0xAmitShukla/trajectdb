@@ -15,18 +15,34 @@ impl RedactionReport {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CardRedactionMode {
+    /// Match both ungrouped 13-19 digit Luhn runs and separator-grouped card numbers.
+    All,
+    /// Match only separator-grouped Luhn-valid card numbers with at least three digit groups
+    /// (`separator_count >= 2`) and every non-final digit group of 3..=6 digits (such as
+    /// `4111-1111-1111-1111`, `3782-822463-10005`, or `6011-0009-9013-9424`), preserving
+    /// single-token ungrouped numeric IDs, two-part `<timestamp>-<seq>` / `<YYYYMMDD>-<seq>` IDs,
+    /// and date-prefixed IDs (`2026-12-22-...`).
+    GroupedOnly,
+}
+
 pub fn redact_pii(input: &str) -> (String, RedactionReport) {
-    redact(input, false, true)
+    redact(input, false, CardRedactionMode::All)
 }
 
 /// Share complete-address boundaries with span redaction. In SQL previews,
 /// also mask a mailbox when the domain is a partial LIKE pattern or uses
 /// escaped separators.
 pub(crate) fn redact_sql_preview(input: &str) -> String {
-    redact(input, true, true).0
+    redact(input, true, CardRedactionMode::All).0
 }
 
-fn redact(input: &str, sql_preview: bool, redact_cards: bool) -> (String, RedactionReport) {
+fn redact(
+    input: &str,
+    sql_preview: bool,
+    card_mode: CardRedactionMode,
+) -> (String, RedactionReport) {
     let mut report = RedactionReport::default();
     let bytes = input.as_bytes();
     let len = bytes.len();
@@ -54,9 +70,7 @@ fn redact(input: &str, sql_preview: bool, redact_cards: bool) -> (String, Redact
         }
 
         // 3. Luhn-validated credit card number (13..19 digits with optional - or space)
-        if redact_cards
-            && let Some(end) = match_credit_card(bytes, i)
-        {
+        if let Some(end) = match_credit_card(bytes, i, card_mode) {
             out.push_str("[REDACTED_CARD]");
             report.credit_cards += 1;
             i = end;
@@ -102,13 +116,21 @@ fn redact_string(text: &mut String) -> u64 {
 }
 
 /// Redact emails, API keys, and SSNs from structural identifier columns without
-/// collapsing 13-19 digit Luhn-valid numeric IDs (snowflakes, nanosecond IDs,
-/// prefixed call/session IDs) to `[REDACTED_CARD]`.
+/// collapsing single-token ungrouped 13-19 digit Luhn-valid numeric IDs (snowflakes,
+/// nanosecond IDs, prefixed call/session IDs) or date-prefixed IDs to `[REDACTED_CARD]`.
+/// A value containing whitespace is treated as free text and receives full card detection;
+/// a single-token value still redacts separator-grouped card numbers such as
+/// `4111-1111-1111-1111` or `3782-822463-10005`.
 fn redact_identifier_string(text: &mut String) -> u64 {
     if text.is_empty() {
         return 0;
     }
-    let (clean, report) = redact(text, false, false);
+    let card_mode = if text.chars().any(char::is_whitespace) {
+        CardRedactionMode::All
+    } else {
+        CardRedactionMode::GroupedOnly
+    };
+    let (clean, report) = redact(text, false, card_mode);
     let count = report.total() as u64;
     if count > 0 {
         *text = clean;
@@ -208,7 +230,11 @@ pub fn redact_json_value_pii(v: &mut crate::codec::json::JsonValue) -> u64 {
         JsonValue::String(s) => redact_string(s),
         JsonValue::Array(arr) => arr.iter_mut().map(redact_json_value_pii).sum(),
         JsonValue::Object(map) => map.values_mut().map(redact_json_value_pii).sum(),
-        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::Float(_) => 0,
+        JsonValue::Null
+        | JsonValue::Bool(_)
+        | JsonValue::Int(_)
+        | JsonValue::UInt(_)
+        | JsonValue::Float(_) => 0,
     }
 }
 
@@ -272,9 +298,10 @@ fn redact_parts(message: &mut crate::model::span::ChatMessage) -> u64 {
 /// identifiers, server routing metadata, and numeric structural IDs intact.
 pub fn redact_span_pii(sp: &mut crate::model::span::Span) -> u64 {
     let mut total = 0;
-    // Structural ID/metadata columns: still redact emails, API keys, and SSNs,
-    // but do NOT apply Luhn card redaction so numeric snowflake/nanosecond IDs
-    // never collapse to `[REDACTED_CARD]`.
+    // Structural ID/metadata columns: still redact emails, API keys, SSNs, and
+    // separator-grouped card numbers, while keeping single-token ungrouped numeric
+    // snowflake/nanosecond IDs and date-prefixed IDs intact. A value containing
+    // whitespace is treated as free text and receives full card detection.
     for id_field in [
         &mut sp.user_id,
         &mut sp.session_id,
@@ -419,7 +446,7 @@ fn is_ssn_at(bytes: &[u8], i: usize) -> bool {
         && s[10].is_ascii_digit()
 }
 
-fn match_credit_card(bytes: &[u8], i: usize) -> Option<usize> {
+fn match_credit_card(bytes: &[u8], i: usize, card_mode: CardRedactionMode) -> Option<usize> {
     if !bytes[i].is_ascii_digit() {
         return None;
     }
@@ -429,13 +456,22 @@ fn match_credit_card(bytes: &[u8], i: usize) -> Option<usize> {
     let mut digits = [0u8; 20];
     let mut dcount = 0usize;
     let mut j = i;
+    let mut separator_count = 0usize;
+    let mut group_len = 0usize;
+    let mut non_final_groups_valid = true;
     while j < bytes.len() && dcount < 20 {
         let b = bytes[j];
         if b.is_ascii_digit() {
             digits[dcount] = b - b'0';
             dcount += 1;
+            group_len += 1;
             j += 1;
         } else if (b == b'-' || b == b' ') && j + 1 < bytes.len() && bytes[j + 1].is_ascii_digit() {
+            separator_count += 1;
+            if !(3..=6).contains(&group_len) {
+                non_final_groups_valid = false;
+            }
+            group_len = 0;
             j += 1;
         } else {
             break;
@@ -445,6 +481,11 @@ fn match_credit_card(bytes: &[u8], i: usize) -> Option<usize> {
         return None;
     }
     if j < bytes.len() && bytes[j].is_ascii_alphanumeric() {
+        return None;
+    }
+    if card_mode == CardRedactionMode::GroupedOnly
+        && (separator_count < 2 || !non_final_groups_valid)
+    {
         return None;
     }
     // Luhn check
@@ -538,9 +579,104 @@ fn match_email(bytes: &[u8], i: usize, at: usize, sql_preview: bool) -> Option<u
     Some(match_api_key(bytes, domain_start).map_or(j, |end| end.max(j)))
 }
 
+/// Prefix of a keyed identifier pseudonym (see [`pseudonymize_identifier`]).
+pub const PSEUDONYM_PREFIX: &str = "pid1:";
+
+/// Deterministic keyed pseudonym of an identity value: [`PSEUDONYM_PREFIX`] followed by the
+/// unpadded lowercase RFC 4648 base32 encoding of HMAC-SHA256(`key`, `value`). Under one key,
+/// equal values give equal pseudonyms and different values give different ones, so erasure and
+/// row-level security can still tell users apart, unlike a constant marker. A value that already
+/// has the exact pseudonym form (the prefix and 52 base32 characters) is returned unchanged, so
+/// applying the function twice changes nothing. Any other value, including one that only starts
+/// with the prefix, is pseudonymized.
+///
+/// Span redaction does not call this function yet. Using it requires one cluster-wide key kept
+/// under the key ring and re-wrapped, not re-derived, on key rotation, so that every replica and
+/// every later leader computes the same pseudonym. `DELETE USER`, row-level security policies and
+/// `user_id` predicates must also map their literals through it.
+pub fn pseudonymize_identifier(key: &[u8; 32], value: &str) -> String {
+    if is_identifier_pseudonym(value) {
+        return value.to_string();
+    }
+    let mac = crate::crypto::blake3::hmac_sha256(key, value.as_bytes());
+    let mut out = String::with_capacity(PSEUDONYM_PREFIX.len() + 52);
+    out.push_str(PSEUDONYM_PREFIX);
+    push_base32_lower(&mut out, &mac);
+    out
+}
+
+/// `true` when `value` has the exact form [`pseudonymize_identifier`] produces: the prefix
+/// followed by 52 characters of the lowercase base32 alphabet.
+pub fn is_identifier_pseudonym(value: &str) -> bool {
+    value.strip_prefix(PSEUDONYM_PREFIX).is_some_and(|body| {
+        body.len() == 52
+            && body
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
+    })
+}
+
+/// Append the unpadded lowercase RFC 4648 base32 encoding of `bytes` to `out`.
+fn push_base32_lower(out: &mut String, bytes: &[u8]) {
+    const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    for &b in bytes {
+        buffer = ((buffer << 8) | u32::from(b)) & 0xffff;
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(char::from(ALPHABET[((buffer >> bits) & 0x1f) as usize]));
+        }
+    }
+    if bits > 0 {
+        out.push(char::from(ALPHABET[((buffer << (5 - bits)) & 0x1f) as usize]));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base32_matches_rfc4648_vectors() {
+        for (input, expected) in [
+            ("", ""),
+            ("f", "my"),
+            ("fo", "mzxq"),
+            ("foo", "mzxw6"),
+            ("foob", "mzxw6yq"),
+            ("fooba", "mzxw6ytb"),
+            ("foobar", "mzxw6ytboi"),
+        ] {
+            let mut out = String::new();
+            push_base32_lower(&mut out, input.as_bytes());
+            assert_eq!(out, expected, "base32 of {input:?}");
+        }
+    }
+
+    #[test]
+    fn identifier_pseudonyms_are_keyed_distinct_and_idempotent() {
+        let key = [7u8; 32];
+        let alice = pseudonymize_identifier(&key, "alice@example.com");
+        let bob = pseudonymize_identifier(&key, "bob@example.com");
+        assert_ne!(alice, bob, "two users must never share a pseudonym");
+        assert_eq!(alice, pseudonymize_identifier(&key, "alice@example.com"));
+        assert_eq!(pseudonymize_identifier(&key, &alice), alice, "already pseudonymized");
+        assert_ne!(alice, pseudonymize_identifier(&[8u8; 32], "alice@example.com"));
+        assert!(is_identifier_pseudonym(&alice));
+        assert_eq!(alice.len(), PSEUDONYM_PREFIX.len() + 52);
+        assert!(!alice.contains("alice"));
+        // A value that only starts with the prefix is not a pseudonym and is not kept verbatim.
+        let spoofed = "pid1:alice@example.com";
+        assert!(!is_identifier_pseudonym(spoofed));
+        let mapped = pseudonymize_identifier(&key, spoofed);
+        assert_ne!(mapped, spoofed);
+        assert!(is_identifier_pseudonym(&mapped));
+        assert!(!is_identifier_pseudonym(&format!("{alice}x")));
+        // The output is not itself PII: redaction leaves it unchanged.
+        assert_eq!(redact_pii(&alice).1.total(), 0);
+    }
 
     #[test]
     fn structured_values_are_filtered_once_and_keep_their_shape() {
@@ -800,6 +936,152 @@ mod tests {
         assert_eq!(
             span.input_messages[0].tool_call_id.as_deref(),
             Some("[REDACTED_SSN]")
+        );
+    }
+
+    #[test]
+    fn identifier_fields_card_redact_free_text_and_grouped_cards() {
+        use crate::codec::json::JsonValue;
+        use crate::model::span::{ChatMessage, Span, ToolCall};
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        // Identifier values that contain whitespace (including Unicode NBSP) or separator-grouped
+        // Luhn-valid cards get card detection across columns, tool-call IDs, and attributes.
+        let mut span = Span {
+            conversation_id: "dispute 4111 1111 1111 1111".into(),
+            session_id: "4111 1111 1111 1111".into(),
+            user_id: "4111-1111-1111-1111".into(),
+            agent_name: "3782-822463-10005".into(),
+            experiment_id: "card:4111-1111-1111-1111".into(),
+            dataset_item_id: "dispute\u{00a0}4111111111111111".into(),
+            output_text: "card 4111111111111111".into(),
+            ..Span::default()
+        };
+        let mut msg = ChatMessage::new("assistant", "ok");
+        msg.tool_call_id = Some("4111-1111-1111-1111".into());
+        msg.tool_calls.push(ToolCall {
+            id: "call_3782-822463-10005".into(),
+            name: "lookup".into(),
+            arguments: "{}".into(),
+        });
+        let mut part_obj = BTreeMap::new();
+        part_obj.insert("type".into(), JsonValue::String("tool_call".into()));
+        part_obj.insert("id".into(), JsonValue::String("4111-1111-1111-1111".into()));
+        msg.parts = Some(Arc::from(vec![JsonValue::Object(part_obj)]));
+        span.input_messages.push(msg);
+
+        span.attributes.insert(
+            "session.id".into(),
+            JsonValue::String("4111 1111 1111 1111".into()),
+        );
+        span.attributes.insert(
+            "livekit.room.name".into(),
+            JsonValue::String("dispute 4111 1111 1111 1111".into()),
+        );
+        span.attributes.insert(
+            "service.name".into(),
+            JsonValue::String("4111-1111-1111-1111".into()),
+        );
+        span.attributes.insert(
+            "device.serial".into(),
+            JsonValue::String("3782-822463-10005".into()),
+        );
+        assert_eq!(redact_span_pii(&mut span), 14);
+        assert_eq!(span.conversation_id, "dispute [REDACTED_CARD]");
+        assert_eq!(span.session_id, "[REDACTED_CARD]");
+        assert_eq!(span.user_id, "[REDACTED_CARD]");
+        assert_eq!(span.agent_name, "[REDACTED_CARD]");
+        assert_eq!(span.experiment_id, "card:[REDACTED_CARD]");
+        assert_eq!(span.dataset_item_id, "dispute\u{00a0}[REDACTED_CARD]");
+        assert_eq!(
+            span.input_messages[0].tool_call_id.as_deref(),
+            Some("[REDACTED_CARD]")
+        );
+        assert_eq!(span.input_messages[0].tool_calls[0].id, "call_[REDACTED_CARD]");
+        assert_eq!(
+            span.input_messages[0].parts.as_ref().unwrap()[0]
+                .get("id")
+                .and_then(JsonValue::as_str),
+            Some("[REDACTED_CARD]")
+        );
+        assert_eq!(
+            span.attributes["session.id"].as_str(),
+            Some("[REDACTED_CARD]")
+        );
+        assert_eq!(
+            span.attributes["livekit.room.name"].as_str(),
+            Some("dispute [REDACTED_CARD]")
+        );
+        assert_eq!(
+            span.attributes["service.name"].as_str(),
+            Some("[REDACTED_CARD]")
+        );
+        assert_eq!(
+            span.attributes["device.serial"].as_str(),
+            Some("[REDACTED_CARD]")
+        );
+        // Positive control: free-text columns always get card detection.
+        assert_eq!(span.output_text, "card [REDACTED_CARD]");
+
+        // Negative controls: single-token ungrouped numeric IDs, two-part timestamp/date-sequence
+        // IDs (Redis stream / Unix-ms / Unix-sec / YYYYMMDD-seq), date-prefixed IDs (even when
+        // Luhn-valid in free text), 20-digit dash sequences, and Luhn-invalid grouped digits stay
+        // as received in identifier fields.
+        for luhn_id in [
+            "2026-12-22-1234568",
+            "1765555200000-4",
+            "1765555200-0004",
+            "20261222-123451",
+        ] {
+            assert_eq!(
+                redact_pii(luhn_id).0,
+                "[REDACTED_CARD]",
+                "positive control: {luhn_id} is Luhn-valid in free text"
+            );
+        }
+        let mut other = Span {
+            session_id: "1765555200000000002".into(),
+            user_id: "1765555200000-4".into(),
+            conversation_id: "2026-12-22-1234568".into(),
+            generation_id: "1765555200-0004".into(),
+            embodiment_id: "20261222-123451".into(),
+            agent_version: "4111111111111111".into(),
+            experiment_id: "4111-1111-1111-1111-9999".into(),
+            dataset_item_id: "4111-1111-1111-1112".into(),
+            rollout_group_id: "550e8400-e29b-41d4-a716-446655440000".into(),
+            ..Span::default()
+        };
+        let mut other_msg = ChatMessage::new("assistant", "ok");
+        other_msg.tool_call_id = Some("1765555200000-4".into());
+        other_msg.tool_calls.push(ToolCall {
+            id: "1765555200-0004".into(),
+            name: "lookup".into(),
+            arguments: "{}".into(),
+        });
+        other.input_messages.push(other_msg);
+        other.attributes.insert(
+            "session.id".into(),
+            JsonValue::String("20261222-123451".into()),
+        );
+        assert_eq!(redact_span_pii(&mut other), 0);
+        assert_eq!(other.session_id, "1765555200000000002");
+        assert_eq!(other.user_id, "1765555200000-4");
+        assert_eq!(other.conversation_id, "2026-12-22-1234568");
+        assert_eq!(other.generation_id, "1765555200-0004");
+        assert_eq!(other.embodiment_id, "20261222-123451");
+        assert_eq!(other.agent_version, "4111111111111111");
+        assert_eq!(other.experiment_id, "4111-1111-1111-1111-9999");
+        assert_eq!(other.dataset_item_id, "4111-1111-1111-1112");
+        assert_eq!(other.rollout_group_id, "550e8400-e29b-41d4-a716-446655440000");
+        assert_eq!(
+            other.input_messages[0].tool_call_id.as_deref(),
+            Some("1765555200000-4")
+        );
+        assert_eq!(other.input_messages[0].tool_calls[0].id, "1765555200-0004");
+        assert_eq!(
+            other.attributes["session.id"].as_str(),
+            Some("20261222-123451")
         );
     }
 

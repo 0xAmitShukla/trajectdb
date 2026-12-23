@@ -58,9 +58,11 @@ fn restore_writes_only_inside_the_target_and_preserves_its_inode() -> trajectdb:
         let _ = fs::remove_file(&probe);
         drop(guard);
         fs::remove_dir_all(&dir)?;
-        eprintln!(
-            "SKIPPED restore_writes_only_inside_the_target_and_preserves_its_inode: \
-             running as root (a 0555 parent does not block writes)"
+        // Panics under TDB_STRICT_SKIPS=1; otherwise prints one skip line.
+        crate::require::require_or_skip(
+            crate::require::Capability::NonRoot,
+            "restore_writes_only_inside_the_target_and_preserves_its_inode did not run: \
+             running as root (a 0555 parent does not block writes)",
         );
         return Ok(());
     }

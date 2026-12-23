@@ -311,6 +311,112 @@ fn tra414_upgrade_refused_on_object_store_primary_with_plaintext_cold_segment() 
     Ok(())
 }
 
+/// On an `object_store_primary` node, a published segment whose local file is still in place
+/// next to its remote copy is not a cold-remote segment, but the shared object-store manifest
+/// still lists its plaintext object. The upgrade is refused before anything changes, exactly as
+/// for a cold segment: no key ring is installed and no object or local `MANIFEST` byte changes.
+#[test]
+fn upgrade_refused_on_object_store_primary_with_local_segment_and_remote_copy() -> Result<()> {
+    let scratch = Scratch::new("primary_local_copy");
+    let data = scratch.0.join("data");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let mut cfg = config(&data);
+    cfg.cold_store = Some(store.clone());
+    cfg.object_store_primary = true;
+    cfg.object_store_prefix = "primary-local-copy/shard-0".to_string();
+    let db = TrajectDb::open(cfg)?;
+    let spans: Vec<Span> = (1..=3).map(|i| span("alice", i)).collect();
+    db.ingest_spans(spans.clone())?;
+    db.flush()?;
+    let segments_dir = data.join("segments");
+    let manifest_path = segments_dir.join("MANIFEST");
+    let manifest_before = fs::read(&manifest_path)?;
+    // Put each published segment's local file back next to its remote copy.
+    let mut restored = 0;
+    for line in String::from_utf8_lossy(&manifest_before).lines() {
+        let Some(rest) = line.trim().strip_prefix("cold_seg=") else {
+            continue;
+        };
+        let parts: Vec<&str> = rest.split('|').collect();
+        assert_eq!(parts.len(), 3, "unexpected MANIFEST line: {line}");
+        fs::write(segments_dir.join(parts[0]), store.get(parts[1])?)?;
+        restored += 1;
+    }
+    assert!(restored > 0, "precondition: the flush published a segment");
+    let objects_before = object_snapshot(store.as_ref())?;
+
+    let refused = db
+        .rotate_encryption_key(1, TDE_KEY)
+        .expect_err("the upgrade must be refused while the shared manifest lists the segment");
+    assert!(
+        refused.to_string().contains("shared object-store manifest"),
+        "unexpected error: {refused}"
+    );
+    assert!(!db.has_key_ring(), "the refused upgrade must not install a key ring");
+    assert_eq!(
+        object_snapshot(store.as_ref())?,
+        objects_before,
+        "no object the shared manifest lists may be overwritten or deleted"
+    );
+    assert_eq!(fs::read(&manifest_path)?, manifest_before, "the local MANIFEST changed");
+    assert_spans_readable(&db, &spans)?;
+    db.ingest_spans(vec![span("bob", 4)])?;
+    Ok(())
+}
+
+/// A plaintext cold segment whose local file was put back next to its remote copy is sealed
+/// under a new object key on a node without a shared object-store manifest. The
+/// plaintext object is not overwritten in place; it is deleted once the whole upgrade succeeded,
+/// and every span stays readable, also after reopening with the key.
+#[test]
+fn upgrade_seals_local_segment_with_remote_copy_under_new_key() -> Result<()> {
+    let scratch = Scratch::new("local_copy");
+    let data = scratch.0.join("data");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let open = |key_ring: Option<KeyRing>| {
+        let mut cfg = config(&data);
+        cfg.cold_store = Some(store.clone());
+        cfg.key_ring = key_ring;
+        TrajectDb::open(cfg)
+    };
+    let spans: Vec<Span> = (1..=3).map(|i| span("alice", i)).collect();
+    let db = open(None)?;
+    tier_cold(&db, &spans)?;
+    let plain_keys = cold_segment_keys(store.as_ref())?;
+    assert_eq!(plain_keys.len(), 1, "{plain_keys:?}");
+    let plain_bytes = store.get(&plain_keys[0])?;
+    let segments_dir = data.join("segments");
+    let manifest = fs::read_to_string(segments_dir.join("MANIFEST"))?;
+    let local_name = manifest
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("cold_seg="))
+        .find_map(|rest| {
+            let parts: Vec<&str> = rest.split('|').collect();
+            (parts.len() == 3 && parts[1] == plain_keys[0]).then(|| parts[0].to_string())
+        })
+        .expect("MANIFEST names the cold segment");
+    fs::write(segments_dir.join(&local_name), &plain_bytes)?;
+
+    db.rotate_encryption_key(1, TDE_KEY)?;
+    assert_spans_readable(&db, &spans)?;
+    let sealed_keys = cold_segment_keys(store.as_ref())?;
+    assert_eq!(sealed_keys.len(), 1, "{sealed_keys:?}");
+    assert_ne!(
+        sealed_keys, plain_keys,
+        "the sealed copy must not overwrite the plaintext object in place"
+    );
+    assert!(
+        !store.exists(&plain_keys[0])?,
+        "the replaced plaintext object must be deleted after the switch"
+    );
+    db.ingest_spans(vec![span("bob", 4)])?;
+    drop(db);
+
+    let db = open(Some(KeyRing::new(1, TDE_KEY)))?;
+    assert_spans_readable(&db, &spans)?;
+    Ok(())
+}
+
 /// In-memory object store whose `put` calls fail while `fail_puts` is set.
 struct FailingPutStore {
     inner: InMemoryObjectStore,
@@ -447,5 +553,81 @@ fn tra414_later_step_failure_keeps_plaintext_cold_object() -> Result<()> {
         "a failure after the re-encrypt must keep the plaintext cold object"
     );
     assert_eq!(store.get(&plain_keys[0])?, plain_bytes);
+    Ok(())
+}
+
+fn eval_score(n: u64) -> trajectdb::EvalScore {
+    trajectdb::EvalScore {
+        score_id: format!("s{n:08}"),
+        trace_id: TraceId::new_random(),
+        span_id: None,
+        name: "quality".into(),
+        value_num: Some(0.9),
+        value_bool: None,
+        value_cat: None,
+        source: trajectdb::ScoreSource::Heuristic,
+        evaluator_version: String::new(),
+        rationale: String::new(),
+        experiment_id: String::new(),
+        dataset_item_id: String::new(),
+        created_ns: BASE_NS + n,
+        version_ns: BASE_NS + n,
+    }
+}
+
+/// On an `object_store_primary` node a flush publishes eval `.tsst` files to the shared
+/// object-store manifest. The upgrade would overwrite those objects under their existing keys,
+/// which that manifest still lists with the old SST id and size, so it is refused before
+/// anything changes: no key ring is installed, no object or `LSM_MANIFEST` byte changes, and the
+/// node keeps accepting writes.
+#[test]
+fn upgrade_refused_on_object_store_primary_with_remote_eval_sst() -> Result<()> {
+    let scratch = Scratch::new("remote_eval_sst");
+    let data = scratch.0.join("data");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let mut cfg = config(&data);
+    cfg.cold_store = Some(store.clone());
+    cfg.object_store_primary = true;
+    cfg.object_store_prefix = "remote-eval-sst/shard-0".to_string();
+    let db = TrajectDb::open(cfg)?;
+    for n in 1..=3 {
+        db.put_score(eval_score(n))?;
+    }
+    db.flush()?;
+    let objects_before = object_snapshot(store.as_ref())?;
+    assert!(
+        objects_before.iter().any(|(k, _)| k.ends_with(".tsst")),
+        "precondition: the flush published an eval SST: {:?}",
+        objects_before.iter().map(|(k, _)| k).collect::<Vec<_>>()
+    );
+    assert!(
+        !objects_before.iter().any(|(k, _)| k.ends_with(".tseg")),
+        "precondition: no cold segment, so the cold-segment refusal does not apply"
+    );
+    let lsm_manifest_path = data.join("eval_lsm").join("LSM_MANIFEST");
+    let lsm_manifest_before = fs::read(&lsm_manifest_path)?;
+
+    let refused = db
+        .rotate_encryption_key(1, TDE_KEY)
+        .expect_err("the upgrade must be refused while a remote eval SST is published");
+    assert!(
+        refused.to_string().contains("remote eval .tsst files are listed in a shared object-store manifest"),
+        "unexpected error: {refused}"
+    );
+    assert!(matches!(refused, DbError::InvalidArgument(_)), "unexpected error kind: {refused:?}");
+    assert!(!db.has_key_ring(), "the refused upgrade must not install a key ring");
+    assert_eq!(
+        object_snapshot(store.as_ref())?,
+        objects_before,
+        "no remote eval SST object may be overwritten or deleted"
+    );
+    assert_eq!(
+        fs::read(&lsm_manifest_path)?,
+        lsm_manifest_before,
+        "LSM_MANIFEST changed"
+    );
+    // The refusal happened before any store changed, so the node did not latch read-only.
+    db.put_score(eval_score(4))?;
+    db.ingest_spans(vec![span("bob", 4)])?;
     Ok(())
 }

@@ -1,5 +1,8 @@
 //! Consolidated integration test harness: edge, embedded, and sensor suites.
 
+#[path = "support/require.rs"]
+mod require;
+
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "e2e_tra43_edge_set_encryption_key.rs"]
 mod e2e_tra43_edge_set_encryption_key;

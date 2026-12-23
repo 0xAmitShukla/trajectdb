@@ -2894,16 +2894,22 @@ fn test_09_rt5_2_3_4_10_14_jni_and_c_abi_hardening() {
 
 // ============================================================================
 // TEST 10: [RT5-#2, #8, #9, #11] Live Compiled C++20, ROS 2, Swift 6 & Kotlin Adversarial Checks
+//
+// Split by toolchain. 10a (C++20 and ROS 2) and 10d (Kotlin SDK source checks) run in every
+// test job. 10b (Swift 6) and 10c (Kotlin JNI) need swiftc, kotlinc and java, so they are
+// ignored by default and run in the native-edge-sdks CI job with `--include-ignored`; there a
+// missing compiler fails the test instead of reporting a pass.
 // ============================================================================
 
 #[test]
-fn test_10_rt5_2_8_9_11_live_cpp20_ros2_swift6_and_kotlin_redteam_verification() {
+fn test_10a_live_cpp20_and_ros2_redteam_verification() {
     let root = repo_root();
     let lib_dir = build_edge_lib_dir();
     let tmp = temp_dir("native_rt");
     let rpath_arg = format!("-Wl,-rpath,{}", lib_dir.display());
+    // TDB_STRICT_SKIPS or TRAJECTDB_REQUIRE_NATIVE_DRIVERS (tests/support/require.rs).
     let require_native_drivers =
-        std::env::var("TRAJECTDB_REQUIRE_NATIVE_DRIVERS").as_deref() == Ok("1");
+        crate::require::strict_var(crate::require::Capability::NativeDrivers).is_some();
 
     // 1. Live C++20 Adversarial Driver
     if let Some(cxx) = find_tool(&["clang++", "c++", "g++"]) {
@@ -3107,6 +3113,16 @@ int main() {{
         );
     }
 
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+#[ignore = "needs swiftc; run by the native-edge-sdks CI job"]
+fn test_10b_live_swift6_redteam_verification() {
+    let root = repo_root();
+    let lib_dir = build_edge_lib_dir();
+    let tmp = temp_dir("native_rt_swift");
+
     // 3. Live Swift 6 Adversarial Driver (`-swift-version 6 -warnings-as-errors`)
     if let Some(swiftc) = find_tool(&["swiftc"]) {
         let swift_src = tmp.join("main.swift");
@@ -3243,13 +3259,24 @@ do {{
             String::from_utf8_lossy(&run_sw.stderr)
         );
         assert!(String::from_utf8_lossy(&run_sw.stdout).contains("RT_SWIFT6_OK"));
-    } else if require_native_drivers {
-        panic!("Swift 6 live driver requires swiftc in PATH (TRAJECTDB_REQUIRE_NATIVE_DRIVERS=1)");
     } else {
-        report_native_driver_skip("Swift 6 driver skipped: swiftc not found in PATH");
+        panic!(
+            "Swift 6 live driver requires swiftc in PATH; this ignored test runs in the \
+             native-edge-sdks CI job, which provides it"
+        );
     }
 
-    // 4. Kotlin / Android SDK (`sdk/android/TrajectEdge.kt`) Live JNI & Static Checks
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+#[ignore = "needs kotlinc and java; run by the native-edge-sdks CI job"]
+fn test_10c_live_kotlin_jni_redteam_verification() {
+    let root = repo_root();
+    let lib_dir = build_edge_lib_dir();
+    let tmp = temp_dir("native_rt_kotlin");
+
+    // 4. Kotlin / Android SDK (`sdk/android/TrajectEdge.kt`) Live JNI
     if let (Some(kotlinc), Some(java)) = (find_tool(&["kotlinc"]), find_tool(&["java"])) {
         let kt_jar = tmp.join("traject_kotlin_jni_test.jar");
         let comp_kt = Command::new(&kotlinc)
@@ -3283,12 +3310,21 @@ do {{
             "Kotlin JNI test did not print KOTLIN_JNI_E2E_OK:\n{}",
             String::from_utf8_lossy(&run_kt.stdout)
         );
-    } else if require_native_drivers {
-        panic!("Kotlin live JNI driver requires kotlinc and java in PATH (TRAJECTDB_REQUIRE_NATIVE_DRIVERS=1)");
     } else {
-        report_native_driver_skip("Kotlin JNI driver skipped: kotlinc or java not found in PATH");
+        panic!(
+            "Kotlin live JNI driver requires kotlinc and java in PATH; this ignored test runs in \
+             the native-edge-sdks CI job, which provides them"
+        );
     }
 
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// 4b. Kotlin / Android SDK source checks. They read `sdk/android/TrajectEdge.kt` only, so they
+/// need no compiler and run in every test job.
+#[test]
+fn test_10d_kotlin_sdk_source_redteam_checks() {
+    let root = repo_root();
     let kt = fs::read_to_string(root.join("sdk/android/TrajectEdge.kt")).expect("read TrajectEdge.kt");
     assert!(
         !kt.contains("java.util.Base64"),
@@ -3318,6 +3354,4 @@ do {{
         kt.contains("findTopLevelJsonValueSpan") && kt.contains("parseJsonStringAt"),
         "Kotlin SDK must use structural JSON walker supporting \\uXXXX escapes"
     );
-
-    let _ = fs::remove_dir_all(&tmp);
 }

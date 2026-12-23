@@ -118,6 +118,58 @@ impl AuditLabels {
             eprintln!("[trajectdb] audit outcome append failed for {action}: {e}");
         }
     }
+
+    /// Append a record for an authenticated login (synced when `audit_fsync` is on, the default)
+    /// and apply `--audit-on-failure` when it cannot be written. Returns `Err(message)` naming SQLSTATE 58030 when the login must be
+    /// refused (fail-operation); logs a warning and returns `Ok` under continue; exits the process
+    /// under shutdown. Only for the node that accepts the login, never during replicated apply.
+    pub(crate) fn record_login(
+        &self,
+        db: &TrajectDb,
+        action: &str,
+        resource: &str,
+    ) -> std::result::Result<(), String> {
+        let logged = db.audit_logger().log_event(
+            &self.actor,
+            &self.role,
+            &self.tenant,
+            action,
+            resource,
+            "allow",
+        );
+        match logged {
+            Ok(_) => Ok(()),
+            Err(err) => login_audit_failure(db, action, &err),
+        }
+    }
+}
+
+/// Apply `--audit-on-failure` to a login whose `action` record could not be appended.
+pub(crate) fn login_audit_failure(
+    db: &TrajectDb,
+    action: &str,
+    err: &DbError,
+) -> std::result::Result<(), String> {
+    use crate::security::enterprise::AuditFailurePolicy;
+    match db.audit_logger().failure_policy() {
+        AuditFailurePolicy::Continue => {
+            if db.audit_logger().append_failures().is_power_of_two() {
+                eprintln!(
+                    "WARN: accepting logins without their {action} audit record (--audit-on-failure continue): {err}"
+                );
+            }
+            Ok(())
+        }
+        AuditFailurePolicy::Shutdown => {
+            eprintln!(
+                "FATAL: {action} audit record could not be written; stopping (--audit-on-failure shutdown): {err}"
+            );
+            std::process::exit(1);
+        }
+        AuditFailurePolicy::FailOperation => Err(format!(
+            "audit record could not be written; login refused (SQLSTATE 58030): {err}"
+        )),
+    }
 }
 
 pub(crate) fn outcome<T>(result: &Result<T>) -> &'static str {

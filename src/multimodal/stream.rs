@@ -888,9 +888,48 @@ impl MediaTrack {
     }
 }
 
+/// Track columns whose stored values depend on content stored by other tracks or tenants.
+///
+/// Chunk blobs live in one content-addressed store shared by every tenant, so a chunk whose
+/// bytes another track already stored counts toward `dedup_chunks` and adds 0 to
+/// `stored_bytes_total`; `compression_ratio` is derived from those two. A caller who reads them
+/// for its own track learns whether someone else uploaded the same bytes. Only callers that may
+/// read physical storage statistics (admins without row-level security) see these values.
+pub const MEDIA_TRACK_PHYSICAL_STAT_COLUMNS: [&str; 3] =
+    ["stored_bytes_total", "compression_ratio", "dedup_chunks"];
+
+/// Replace the physical storage statistics of a track row with NULL for callers that may not
+/// read them. Every other column is left unchanged.
+pub fn mask_media_track_physical_stats(row: &mut BTreeMap<String, JsonValue>) {
+    for col in MEDIA_TRACK_PHYSICAL_STAT_COLUMNS {
+        if let Some(v) = row.get_mut(col) {
+            *v = JsonValue::Null;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mask_media_track_physical_stats_nulls_only_shared_store_columns() {
+        let mut row = BTreeMap::new();
+        row.insert("track_id".to_string(), JsonValue::String("t".into()));
+        row.insert("raw_bytes_total".to_string(), JsonValue::Int(100));
+        row.insert("stored_bytes_total".to_string(), JsonValue::Int(0));
+        row.insert("compression_ratio".to_string(), JsonValue::Float(100.0));
+        row.insert("dedup_chunks".to_string(), JsonValue::Int(1));
+        row.insert("delta_chunks".to_string(), JsonValue::Int(2));
+        mask_media_track_physical_stats(&mut row);
+        assert_eq!(row.get("stored_bytes_total"), Some(&JsonValue::Null));
+        assert_eq!(row.get("compression_ratio"), Some(&JsonValue::Null));
+        assert_eq!(row.get("dedup_chunks"), Some(&JsonValue::Null));
+        assert_eq!(row.get("raw_bytes_total"), Some(&JsonValue::Int(100)));
+        assert_eq!(row.get("delta_chunks"), Some(&JsonValue::Int(2)));
+        assert_eq!(row.get("track_id"), Some(&JsonValue::String("t".into())));
+        assert_eq!(row.len(), 6, "masking must not add columns");
+    }
 
     fn synth_pcm16_sine(sample_rate_hz: u32, duration_ms: u64, freq_hz: f64, amp: f64) -> Vec<u8> {
         let n = ((sample_rate_hz as u64 * duration_ms) / 1000) as usize;

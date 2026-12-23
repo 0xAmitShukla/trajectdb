@@ -1555,9 +1555,14 @@ impl HybridSearchPlan {
     }
 }
 
-/// Cost-based optimizer selecting between `PrefilterFirst`, `IndexFirstFusedRrf`,
-/// `VectorOnlyTopK`, `Bm25OnlyTopK`, and `FullScanFallback` for SQL-native hybrid/vector/BM25
-/// top-K queries.
+/// Planner selecting between `PrefilterFirst`, `IndexFirstFusedRrf`, `VectorOnlyTopK`,
+/// `Bm25OnlyTopK`, and `FullScanFallback` for SQL-native hybrid/vector/BM25 top-K queries.
+///
+/// A filtered `HybridRrf` query takes the cheaper of `PrefilterFirst` and `IndexFirstFusedRrf`
+/// (`prefilter_threshold` breaks a tie); an unfiltered one is always index-first. `VectorOnly`
+/// and `Bm25Only` do not compare costs: they push the prefilter when the query is filtered and
+/// the estimated filtered rows are at most `prefilter_threshold`. `FullScanFallback` is taken
+/// when `HybridRrf` has neither index, or a single-leg query lacks its index.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HybridSearchCostModel {
     /// Single-leg row threshold and tie-breaker for equally priced hybrid alternatives.
@@ -1624,14 +1629,16 @@ impl HybridSearchCostModel {
         raw.clamp(lo, cap)
     }
 
-    /// Select the lowest-cost [`HybridSearchPlan`] for `input`.
+    /// Select the [`HybridSearchPlan`] for `input` by the rules on [`HybridSearchCostModel`].
     pub fn plan(&self, input: &HybridSearchInput) -> HybridSearchPlan {
         self.plan_with_rls(input, false)
     }
 
-    /// Select the lowest-cost [`HybridSearchPlan`] for `input`, treating active Row-Level Security
-    /// (`has_rls == true`) as filtered (`is_filtered = true`, `fallback_expand_on_underfill = true`)
-    /// so top-K execution never starves under RLS policies.
+    /// Select the [`HybridSearchPlan`] for `input` by the rules on [`HybridSearchCostModel`]:
+    /// the cheaper of the two costs for a filtered `HybridRrf` query, the `prefilter_threshold`
+    /// row cutoff for `VectorOnly` and `Bm25Only`. Active Row-Level Security
+    /// (`has_rls == true`) counts as filtered, so an index-first plan sets
+    /// `fallback_expand_on_underfill` and top-K execution never starves under RLS policies.
     pub fn plan_with_rls(&self, input: &HybridSearchInput, has_rls: bool) -> HybridSearchPlan {
         let s = if input.where_selectivity.is_finite() {
             input.where_selectivity.clamp(0.0, 1.0)
@@ -1870,6 +1877,41 @@ mod tests {
             }
         }
         assert!(inversions.is_empty(), "expensive hybrid plans: {inversions:?}");
+    }
+
+    /// Pins the single-leg rule the `HybridSearchCostModel` docs state: `VectorOnly` and
+    /// `Bm25Only` push the prefilter exactly when the query is filtered and the estimated
+    /// filtered rows are at most `prefilter_threshold`, whatever the two costs are.
+    #[test]
+    fn single_leg_plans_prefilter_by_the_row_threshold() {
+        let model = HybridSearchCostModel::default();
+        let threshold = DEFAULT_HYBRID_PREFILTER_THRESHOLD as f64;
+        for query_kind in [HybridQueryKind::VectorOnly, HybridQueryKind::Bm25Only] {
+            for corpus_rows in [1_000u64, 100_000, 10_000_000] {
+                for where_selectivity in [0.0001, 0.001, 0.04, 0.5, 1.0] {
+                    for has_rls in [false, true] {
+                        let input = HybridSearchInput {
+                            corpus_rows,
+                            where_selectivity,
+                            limit: 10,
+                            has_tiv2_vector_index: true,
+                            has_fulltext_index: true,
+                            query_kind,
+                            vector_metric: None,
+                            has_tenant_filter: false,
+                        };
+                        let plan = model.plan_with_rls(&input, has_rls);
+                        let filtered = where_selectivity < 1.0 || has_rls;
+                        let est_rows = corpus_rows as f64 * where_selectivity;
+                        assert_eq!(
+                            plan.push_prefilter,
+                            filtered && est_rows <= threshold,
+                            "{query_kind:?} N={corpus_rows} s={where_selectivity} rls={has_rls}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn mk_table(name: &str, rows: u64, ndvs: &[(&str, u64)], sel: f64) -> TableStats {

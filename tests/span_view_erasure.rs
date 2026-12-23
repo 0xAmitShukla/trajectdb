@@ -624,13 +624,15 @@ fn bundle_files(bytes: &[u8]) -> Result<std::collections::BTreeMap<String, JsonV
     Ok(files.clone())
 }
 
-/// With only rollup views, a span batch changes no bundle entry except the rollup snapshot.
-/// Stateless mode has no WAL, so a plain batch that updates a rollup view publishes the
-/// current rollup snapshot for a replacement node (`TRA-282`). LWW ingest publishes nothing
-/// until FLUSH, and an erasure publishes the erased state.
+/// With only rollup views, span batches do not publish the catalog bundle. The first batch
+/// that updates a rollup view in a process publishes a rollup checkpoint: the snapshot and
+/// the list of committed segments it holds, and no other entry changes. Later plain and LWW
+/// batches publish nothing; a replacement node feeds their segments to the rollups at open.
+/// An erasure still publishes the erased state at once.
 #[test]
-fn stateless_rollup_only_ingest_does_not_publish_a_catalog_per_batch() -> Result<()> {
+fn stateless_rollup_only_ingest_publishes_checkpoints_not_batches() -> Result<()> {
     const ROLLUP_SNAPSHOT: &str = "streaming/incremental_mvs.timv";
+    const ROLLUP_COVERAGE: &str = "streaming/incremental_mvs.covered";
     let dir = TestDir::new();
     let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
     let db = TrajectDb::open_stateless_s3(
@@ -640,21 +642,120 @@ fn stateless_rollup_only_ingest_does_not_publish_a_catalog_per_batch() -> Result
     let bundle = stateless_state_key("rollup-only", "catalog_bundle.json")?;
     let before = store.get(&bundle)?;
     db.ingest_spans(vec![versioned("alice", 1, false)])?;
-    let after_plain = store.get(&bundle)?;
+    let checkpoint = store.get(&bundle)?;
     let mut old_files = bundle_files(&before)?;
-    let mut new_files = bundle_files(&after_plain)?;
+    let mut new_files = bundle_files(&checkpoint)?;
+    assert!(!old_files.contains_key(ROLLUP_COVERAGE));
+    new_files
+        .remove(ROLLUP_COVERAGE)
+        .ok_or("the checkpoint lists the segments its snapshot holds")?;
     let old_snapshot = old_files.remove(ROLLUP_SNAPSHOT).ok_or("no rollup snapshot before")?;
     let new_snapshot = new_files.remove(ROLLUP_SNAPSHOT).ok_or("no rollup snapshot after")?;
-    assert_ne!(new_snapshot, old_snapshot, "the bundle must carry the current rollup snapshot");
-    assert_eq!(new_files, old_files, "only the rollup snapshot may change per batch");
+    assert_ne!(new_snapshot, old_snapshot, "the checkpoint carries the current rollup snapshot");
+    assert_eq!(new_files, old_files, "only the rollup checkpoint may change");
+    db.ingest_spans(vec![versioned("carol", 1, false)])?;
+    assert_eq!(store.get(&bundle)?, checkpoint, "a plain batch publishes no bundle");
     db.ingest_spans_lww(vec![versioned("bob", 1, false)])?;
-    assert_eq!(db.query_rollup_view("usage_buckets", "", None, None)?.rows.len(), 2);
-    assert_eq!(store.get(&bundle)?, after_plain);
+    assert_eq!(db.query_rollup_view("usage_buckets", "", None, None)?.rows.len(), 3);
+    assert_eq!(store.get(&bundle)?, checkpoint);
     db.delete_user_data("alice")?;
     let erased = store.get(&bundle)?;
     assert_ne!(erased, before);
-    assert_ne!(erased, after_plain);
-    assert_eq!(db.query_rollup_view("usage_buckets", "", None, None)?.rows.len(), 1);
+    assert_ne!(erased, checkpoint);
+    assert_eq!(db.query_rollup_view("usage_buckets", "", None, None)?.rows.len(), 2);
+    Ok(())
+}
+
+/// Stateless rollup record runs hold the group key of each span, here `user_id`, and are
+/// stored as content-addressed objects under `stateless_state/state_blobs/`. After `DELETE
+/// USER`, and again after `VACUUM`, no object under `stateless_state/` holds the erased value,
+/// neither a blob nor a file inline in the catalog bundle, and a fresh pod restores the
+/// rebuilt rollup.
+#[test]
+fn stateless_rollup_erasure_deletes_the_run_blobs_that_held_the_user() -> Result<()> {
+    const PREFIX: &str = "rollup-blob-erasure";
+    const ERASED: &str = "erase-me-user-7f3a";
+    // More spans than a view keeps in memory, so the first checkpoint moves the records to a
+    // run; one in 70 belongs to the erased user.
+    const SPANS: u32 = 70_000;
+    let dir = TestDir::new();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let open = |node: &str| {
+        TrajectDb::open_stateless_s3(
+            Arc::clone(&store),
+            StatelessS3Config::new(PREFIX, dir.0.join(node)).with_manifest_poll_ttl_ms(0),
+            None,
+        )
+    };
+    let state_prefix = stateless_state_key(PREFIX, "catalog_bundle.json")?
+        .trim_end_matches("catalog_bundle.json")
+        .to_string();
+    // Objects under `stateless_state/` that hold `value`, also inside the bundle's inline files.
+    let holders = |value: &[u8]| -> Result<Vec<String>> {
+        let mut found = Vec::new();
+        for key in store.list(&state_prefix)? {
+            let bytes = store.get(&key)?;
+            let mut contents = vec![bytes.clone()];
+            if key.ends_with("catalog_bundle.json") {
+                for entry in bundle_files(&bytes)?.values() {
+                    if let Some(b64) = entry.as_str() {
+                        contents.push(trajectdb::codec::base64::base64_decode(b64)?);
+                    }
+                }
+            }
+            if contents.iter().any(|c| c.windows(value.len()).any(|w| w == value)) {
+                found.push(key);
+            }
+        }
+        Ok(found)
+    };
+    let total = |db: &TrajectDb| -> Result<u64> {
+        let res = db.query_rollup_view("per_user", "", None, None)?;
+        let c = res.columns.iter().position(|c| c == "count").ok_or("no count column")?;
+        Ok(res.rows.iter().filter_map(|r| r[c].as_u64()).sum())
+    };
+    let kept = u64::from(SPANS - SPANS / 70);
+
+    let db = open("writer")?;
+    db.query("CREATE ROLLUP VIEW per_user BUCKET 60s GROUP BY user_id METRICS COUNT")?;
+    let spans: Vec<Span> = (0..SPANS)
+        .map(|i| versioned(if i % 70 == 0 { ERASED } else { "kept-user" }, 1, false))
+        .collect();
+    db.ingest_spans(spans)?;
+    db.flush()?;
+    let before = holders(ERASED.as_bytes())?;
+    assert!(
+        before.iter().any(|key| key.contains("/state_blobs/")),
+        "the fixture must hold the erased user's records in a run blob: {before:?}"
+    );
+    // The rollup snapshot holds the erased user's group key too, and the bundle lists it by
+    // hash as a blob, so the checks below also pin that the erasure deletes that blob at once.
+    let published = store.get(&format!("{state_prefix}catalog_bundle.json"))?;
+    let snapshot = bundle_files(&published)?
+        .remove("streaming/incremental_mvs.timv")
+        .ok_or("the bundle lists no rollup snapshot")?;
+    let snapshot_hash = snapshot
+        .get("blake3")
+        .and_then(JsonValue::as_str)
+        .ok_or("the bundle does not list the rollup snapshot by hash")?;
+    let snapshot_key = format!("{state_prefix}state_blobs/{snapshot_hash}");
+    assert!(
+        before.contains(&snapshot_key),
+        "the rollup snapshot blob must hold the erased user's group key: {before:?}"
+    );
+
+    db.delete_user_data(ERASED)?;
+    assert_eq!(holders(ERASED.as_bytes())?, Vec::<String>::new(), "after DELETE USER");
+    db.vacuum()?;
+    assert_eq!(holders(ERASED.as_bytes())?, Vec::<String>::new(), "after VACUUM");
+    assert_eq!(db.query_rollup_view("per_user", "", None, None)?.rows.len(), 1);
+    assert_eq!(total(&db)?, kept);
+    drop(db);
+
+    // Every blob the published bundle lists is still stored: a fresh pod restores the rollup.
+    let fresh = open("fresh")?;
+    assert_eq!(fresh.query_rollup_view("per_user", "", None, None)?.rows.len(), 1);
+    assert_eq!(total(&fresh)?, kept);
     Ok(())
 }
 

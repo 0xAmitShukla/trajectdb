@@ -4,8 +4,9 @@
 //! the whole table rendered from `gcp_100m_c4a_standard_16.json`, and the parity summary to agree
 //! with the per-query verdicts. The `ArchivedScorecard` tests in
 //! `benchmarks/clickbench/test_parity.py` show that the check rejects a changed timing, a
-//! contradicting summary and a repeated query identifier, and that a subset report stays
-//! unverified. Both need only `python3`, and CI runs `cargo nextest run --all-targets`, so no
+//! contradicting summary and a repeated query identifier, that a subset report stays
+//! unverified, and that the scorecard notes the literal-keyed build behind its Q28 row (TRA-98).
+//! Both need only `python3`, and CI runs `cargo nextest run --all-targets`, so no
 //! workflow change is needed. The DuckDB-backed `ClickBenchParity` tests in the same file need
 //! Python DuckDB and a built example; run them as that file describes.
 
@@ -35,10 +36,10 @@ fn tra3_clickbench_scorecard_matches_artifact_and_rejects_drift() {
     run_python(root, &["benchmarks/clickbench/generate_scorecard.py", "--check"]);
     let archive_tests = ["benchmarks/clickbench/test_parity.py", "-v", "ArchivedScorecard"];
     let output = run_python(root, &archive_tests);
-    // unittest prints its summary on stderr; check that both archive tests ran and passed.
+    // unittest prints its summary on stderr; check that all three archive tests ran and passed.
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("Ran 2 tests") && stderr.contains("\nOK"),
-        "test_parity.py did not run both archive tests:\n{stderr}"
+        stderr.contains("Ran 3 tests") && stderr.contains("\nOK"),
+        "test_parity.py did not run all three archive tests:\n{stderr}"
     );
 }

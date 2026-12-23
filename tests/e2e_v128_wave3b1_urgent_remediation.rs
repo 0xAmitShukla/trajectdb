@@ -349,6 +349,49 @@ fn read_standby_acks(stream: &mut TcpStream, timeout: Duration) -> Vec<u64> {
     acks
 }
 
+/// Like `read_standby_acks`, but ends on a condition: it reads for at least `min_window`, then
+/// stops once an ack at or above `final_ack` has arrived. It gives up at `max_wait` or on the
+/// first read error, so a slow runner still records the final acks.
+fn read_standby_acks_until(
+    stream: &mut TcpStream,
+    final_ack: u64,
+    min_window: Duration,
+    max_wait: Duration,
+) -> Vec<u64> {
+    let started = Instant::now();
+    let mut acks = Vec::new();
+    let mut reached = false;
+    loop {
+        let end = started + if reached { min_window } else { max_wait };
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(left));
+        let mut hdr = [0u8; 5];
+        if stream.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        let tag = hdr[0];
+        let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        if !(4..=65536).contains(&len) {
+            break;
+        }
+        let mut body = vec![0u8; len - 4];
+        if stream.read_exact(&mut body).is_err() {
+            break;
+        }
+        if tag == b'd' && body.len() >= 25 && body[0] == b'r' {
+            let flush_lsn = u64::from_be_bytes(body[9..17].try_into().unwrap());
+            reached |= flush_lsn >= final_ack;
+            acks.push(flush_lsn);
+        } else if tag == b'X' {
+            break;
+        }
+    }
+    acks
+}
+
 fn parse_start_repl_lsn(sql: &str) -> u64 {
     let parts: Vec<&str> = sql.split_whitespace().collect();
     for i in 0..parts.len() {
@@ -1387,6 +1430,445 @@ fn test_tra5_hold_carry_keeps_checkpoint_below_older_prepare_resolved_first() {
 
     stop.store(true, Ordering::Release);
     let _ = srv.join();
+}
+
+// ============================================================================
+// TRA-5 (Mock): scripted multi-session replication server for the tests below
+// ============================================================================
+
+/// Frames one replication session streams, given its 1-based session number and the LSN the
+/// mirror asked to start from.
+type Tra5Script = dyn Fn(usize, u64) -> Vec<Vec<u8>> + Send + Sync;
+
+/// How long a mock session reads standby status updates after its last frame, at least.
+const TRA5_ACK_MIN_WINDOW: Duration = Duration::from_millis(400);
+/// Upper bound on waiting for the expected final ack, for a slow runner.
+const TRA5_ACK_MAX_WAIT: Duration = Duration::from_secs(10);
+
+#[derive(Clone)]
+struct Tra5MockState {
+    slot: &'static str,
+    system_id: &'static str,
+    tables: &'static [&'static str],
+    session_num: Arc<AtomicUsize>,
+    acks: Arc<Mutex<Vec<(usize, u64)>>>,
+    starts: Arc<Mutex<Vec<(usize, u64)>>>,
+    script: Arc<Tra5Script>,
+    final_ack: Option<u64>,
+}
+
+/// Mock PostgreSQL server: it answers the setup queries for the published `tables` (columns
+/// `id bigint` primary key and `val text`), streams the `script` frames on every
+/// START_REPLICATION, records every standby status update the mirror sends in that session,
+/// then ends the session with CopyDone. With `final_ack` set, each session keeps collecting
+/// acks until one at or above it arrives (up to `TRA5_ACK_MAX_WAIT`) instead of for a fixed
+/// window, so a test that asserts the final ack does not depend on runner speed.
+struct Tra5ScriptedMock {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    state: Tra5MockState,
+    srv: Option<thread::JoinHandle<()>>,
+}
+
+impl Tra5ScriptedMock {
+    fn spawn(
+        slot: &'static str,
+        system_id: &'static str,
+        tables: &'static [&'static str],
+        final_ack: Option<u64>,
+        script: Arc<Tra5Script>,
+    ) -> Self {
+        let state = Tra5MockState {
+            slot,
+            system_id,
+            tables,
+            session_num: Arc::new(AtomicUsize::new(0)),
+            acks: Arc::new(Mutex::new(Vec::new())),
+            starts: Arc::new(Mutex::new(Vec::new())),
+            script,
+            final_ack,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop_c = Arc::clone(&stop);
+        let state_c = state.clone();
+        let srv = thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !stop_c.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let st = state_c.clone();
+                        workers.push(thread::spawn(move || tra5_mock_serve(stream, st)));
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+        Self {
+            port,
+            stop,
+            state,
+            srv: Some(srv),
+        }
+    }
+
+    /// Flush LSNs of the standby status updates received in `session`, in the order sent.
+    fn acks_of(&self, session: usize) -> Vec<u64> {
+        self.state
+            .acks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(s, _)| *s == session)
+            .map(|(_, a)| *a)
+            .collect()
+    }
+
+    fn start_of(&self, session: usize) -> Option<u64> {
+        self.state
+            .starts
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(s, _)| *s == session)
+            .map(|(_, l)| *l)
+    }
+}
+
+impl Drop for Tra5ScriptedMock {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(srv) = self.srv.take() {
+            let _ = srv.join();
+        }
+    }
+}
+
+fn tra5_mock_serve(mut stream: TcpStream, st: Tra5MockState) {
+    if !read_startup(&mut stream) {
+        return;
+    }
+    while let Some(sql) = read_frontend_query(&mut stream) {
+        let up = sql.trim().to_ascii_uppercase();
+        if up == "SHOW WAL_LEVEL" {
+            send_result_set(&mut stream, &["wal_level"], &[vec![Some("logical")]]);
+        } else if up == "IDENTIFY_SYSTEM" {
+            send_result_set(
+                &mut stream,
+                &["systemid", "timeline", "xlogpos", "dbname"],
+                &[vec![Some(st.system_id), Some("1"), Some("0/1000"), Some("postgres")]],
+            );
+        } else if up.contains("FROM PG_PUBLICATION WHERE") {
+            send_result_set(&mut stream, &["pubname"], &[vec![Some("p_test")]]);
+        } else if up.contains("FROM PG_PUBLICATION_TABLES") {
+            let rows: Vec<Vec<Option<&str>>> =
+                st.tables.iter().map(|t| vec![Some("public"), Some(*t)]).collect();
+            send_result_set(&mut stream, &["schemaname", "tablename"], &rows);
+        } else if up.contains("FROM PG_REPLICATION_SLOTS") {
+            if st.session_num.load(Ordering::Acquire) > 0 {
+                send_result_set(&mut stream, &["slot_name"], &[vec![Some(st.slot)]]);
+            } else {
+                send_result_set(&mut stream, &["slot_name"], &[]);
+            }
+        } else if up.starts_with("CREATE_REPLICATION_SLOT") {
+            send_result_set(
+                &mut stream,
+                &["slot_name", "consistent_point", "snapshot_name", "output_plugin"],
+                &[vec![
+                    Some(st.slot),
+                    Some("0/1000"),
+                    Some("00000001-00000001-1"),
+                    Some("pgoutput"),
+                ]],
+            );
+        } else if up.contains("FROM PG_ATTRIBUTE") && !up.contains("PG_INDEX") {
+            send_result_set(
+                &mut stream,
+                &["attname", "atttypid", "nullable"],
+                &[
+                    vec![Some("id"), Some("20"), Some("f")],
+                    vec![Some("val"), Some("25"), Some("t")],
+                ],
+            );
+        } else if up.contains("FROM PG_INDEX") {
+            send_result_set(&mut stream, &["attname"], &[vec![Some("id")]]);
+        } else if up.starts_with("COPY ") {
+            let _ = stream.write_all(&pg_frame(b'H', &[0, 0, 2, 0, 0, 0, 0]));
+            let _ = stream.write_all(&pg_frame(b'c', &[]));
+            let _ = stream.write_all(&pg_command_complete("COPY 0"));
+            let _ = stream.write_all(&pg_ready());
+            let _ = stream.flush();
+        } else if up.starts_with("START_REPLICATION") {
+            let sess = st.session_num.fetch_add(1, Ordering::AcqRel) + 1;
+            let start_lsn = parse_start_repl_lsn(&sql);
+            st.starts.lock().unwrap().push((sess, start_lsn));
+            let _ = stream.write_all(&pg_copy_both_resp());
+            let script: &Tra5Script = st.script.as_ref();
+            for f in script(sess, start_lsn) {
+                let _ = stream.write_all(&f);
+            }
+            let _ = stream.flush();
+            let (min, max) = (TRA5_ACK_MIN_WINDOW, TRA5_ACK_MAX_WAIT);
+            let acks = match st.final_ack {
+                Some(lsn) => read_standby_acks_until(&mut stream, lsn, min, max),
+                None => read_standby_acks(&mut stream, min),
+            };
+            for a in acks {
+                st.acks.lock().unwrap().push((sess, a));
+            }
+            let _ = stream.write_all(&pg_frame(b'c', &[]));
+            let _ = stream.flush();
+            return;
+        } else {
+            let _ = stream.write_all(&pg_command_complete("OK"));
+            let _ = stream.write_all(&pg_ready());
+            let _ = stream.flush();
+        }
+    }
+}
+
+// ============================================================================
+// TRA-5 (Mock): standby status updates never decrease across commit-then-PREPARE adjacency
+// ============================================================================
+
+/// An ordinary commit is acknowledged at E, then a PREPARE starts exactly at E. While it is
+/// pending, the keepalive reply (`safe_ack_lsn`), the in-memory flush (`flush_committed_batches`)
+/// and the spilled flush (`flush_spilled_tx`) each keep the ack from passing the PREPARE. Each
+/// must repeat the already-sent E: without the `last_acked_lsn` floor, each sends E - 1 after E.
+#[test]
+fn test_tra5_acks_never_decrease_across_commit_then_prepare_adjacency() {
+    let tmp = TempDir::new("tra5_ack_mono");
+    let db = Arc::new(TrajectDb::open(DbConfig::new(tmp.0.join("db"))).unwrap());
+    let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
+    let ck_path = tmp.0.join("slot_2pc_ackmono.pgcd");
+
+    let rel_cols = [(true, "id", 20u32), (false, "val", 25u32)];
+    // E: the end of the first ordinary commit and the LSN of the adjacent PREPARE.
+    let adj = 0x2100u64;
+    let commit_prepared_end = 0x2400u64;
+    let big = "x".repeat(8192);
+    let frames: Vec<Vec<u8>> = vec![
+        pg_xlog_data(0x1F00, 0x1F10, &enc_relation(16385, "public", "t", &rel_cols)),
+        // Ordinary commit ending at E, acknowledged at E while nothing is prepared.
+        pg_xlog_data(0x2080, adj, &enc_begin(0x20E0, 1000, 301)),
+        pg_xlog_data(0x2080, adj, &enc_insert(16385, &[Some("1"), Some("a")])),
+        pg_xlog_data(0x2080, adj, &enc_commit(0x20E0, adj, 1000)),
+        // PREPARE g_adj starting exactly at E.
+        pg_xlog_data(adj, 0x2140, &enc_begin_prepare(adj, 0x2140, 1100, 302, "g_adj")),
+        pg_xlog_data(adj, 0x2140, &enc_insert(16385, &[Some("2"), Some("p")])),
+        pg_xlog_data(adj, 0x2140, &enc_prepare(adj, 0x2140, 1100, 302, "g_adj")),
+        // Keepalive reply while g_adj is pending.
+        pg_keepalive(0x2140, true),
+        // Small ordinary commit: flushed in memory while g_adj is pending.
+        pg_xlog_data(0x2180, 0x2200, &enc_begin(0x21E0, 1200, 303)),
+        pg_xlog_data(0x2180, 0x2200, &enc_insert(16385, &[Some("3"), Some("b")])),
+        pg_xlog_data(0x2180, 0x2200, &enc_commit(0x21E0, 0x2200, 1200)),
+        pg_keepalive(0x2200, true),
+        // Ordinary commit above the spill threshold: flushed from its spill file while pending.
+        pg_xlog_data(0x2280, 0x2300, &enc_begin(0x22E0, 1300, 304)),
+        pg_xlog_data(0x2280, 0x2300, &enc_insert(16385, &[Some("4"), Some(big.as_str())])),
+        pg_xlog_data(0x2280, 0x2300, &enc_commit(0x22E0, 0x2300, 1300)),
+        pg_keepalive(0x2300, true),
+        // COMMIT PREPARED g_adj releases the hold.
+        pg_xlog_data(
+            0x23E0,
+            commit_prepared_end,
+            &enc_commit_prepared(0x23E0, commit_prepared_end, 1400, 302, "g_adj"),
+        ),
+        pg_keepalive(commit_prepared_end, true),
+    ];
+    // The asserts below need the final ack at COMMIT PREPARED's end, so wait for it.
+    let mock = Tra5ScriptedMock::spawn(
+        "slot_2pc_ackmono",
+        "5555558",
+        &["t"],
+        Some(commit_prepared_end),
+        Arc::new(move |_sess: usize, _start: u64| frames.clone()),
+    );
+
+    let mut cfg = make_mock_cfg(mock.port, "slot_2pc_ackmono", ck_path.clone());
+    // Only the 8 KiB row passes this threshold, so commits 301 and 303 stay in memory.
+    cfg.tx_spill_threshold_bytes = Some(4096);
+    let runner = PgMirrorRunner::new(cfg, Arc::clone(&sink)).unwrap();
+    let _ = runner.run_single_session(&AtomicBool::new(false));
+
+    assert!(
+        runner.metrics().tx_spills_total.load(Ordering::Relaxed) >= 1,
+        "the large ordinary commit must take the spilled flush path"
+    );
+    let acks = mock.acks_of(1);
+    assert!(
+        acks.contains(&adj),
+        "the first ordinary commit must be acknowledged at E ({adj:#x}); acks: {acks:#x?}"
+    );
+    for w in acks.windows(2) {
+        assert!(
+            w[1] >= w[0],
+            "TRA-5: standby status update {:#x} sent after {:#x}; acks must never decrease \
+             across commit-then-PREPARE adjacency: {acks:#x?}",
+            w[1],
+            w[0]
+        );
+    }
+    for a in &acks {
+        assert!(
+            *a <= adj || *a >= commit_prepared_end,
+            "TRA-5: ack {a:#x} passed the PREPARE at {adj:#x} before COMMIT PREPARED: {acks:#x?}"
+        );
+    }
+    assert_eq!(
+        acks.iter().max().copied(),
+        Some(commit_prepared_end),
+        "the ack must reach COMMIT PREPARED's end once the hold is released: {acks:#x?}"
+    );
+    let ck = PgMirrorCheckpoint::load(&ck_path, None, None).unwrap().unwrap();
+    assert_eq!(ck.confirmed_flush_lsn, commit_prepared_end);
+    let ids = db
+        .query("SELECT id FROM t FINAL WHERE _peerdb_is_deleted = 0 ORDER BY id ASC")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        ids,
+        (1..=4).map(|i| vec![JsonValue::Int(i)]).collect::<Vec<_>>(),
+        "every commit and the prepared row must be mirrored"
+    );
+}
+
+// ============================================================================
+// TRA-5 (Mock): a replayed ordinary TRUNCATE must not wipe an applied two-phase insert
+// ============================================================================
+
+/// `g_hold` (on `u`) pins the restart point below its PREPARE. Behind it, an ordinary TRUNCATE
+/// of `t` commits, then `g_x` prepares and commits an insert into `t`. After a restart
+/// PostgreSQL replays both. Session 1 already applied them, so both must be skipped. Applying
+/// the replayed TRUNCATE again would wipe `g_x`'s row, and `g_x`'s skipped COMMIT PREPARED would
+/// not restore it. The last write to `t` is the two-phase commit, so replaying the ordinary
+/// commits in order does not hide a missing skip, as it does when an ordinary insert comes last.
+#[test]
+fn test_tra5_replay_skips_applied_ordinary_truncate_before_two_phase_insert() {
+    let tmp = TempDir::new("tra5_trunc_2pc");
+    let db = Arc::new(TrajectDb::open(DbConfig::new(tmp.0.join("db"))).unwrap());
+    let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
+    let ck_path = tmp.0.join("slot_2pc_trunc2.pgcd");
+
+    let rel_cols = [(true, "id", 20u32), (false, "val", 25u32)];
+    let hold_prepare_lsn = 0x2000u64;
+    let gx_commit_end = 0x2200u64;
+    let hold_commit_end = 0x2300u64;
+    let frames: Vec<Vec<u8>> = vec![
+        pg_xlog_data(0x1F00, 0x1F10, &enc_relation(16385, "public", "t", &rel_cols)),
+        pg_xlog_data(0x1F10, 0x1F20, &enc_relation(16386, "public", "u", &rel_cols)),
+        // g_hold: prepared on u, unresolved through session 1.
+        pg_xlog_data(0x2000, 0x2040, &enc_begin_prepare(0x2000, 0x2040, 1000, 401, "g_hold")),
+        pg_xlog_data(0x2000, 0x2040, &enc_insert(16386, &[Some("50"), Some("hold")])),
+        pg_xlog_data(0x2000, 0x2040, &enc_prepare(0x2000, 0x2040, 1000, 401, "g_hold")),
+        // Ordinary TRUNCATE t.
+        pg_xlog_data(0x2080, 0x2100, &enc_begin(0x20E0, 1100, 402)),
+        pg_xlog_data(0x2080, 0x2100, &tra5r_enc_truncate(&[16385])),
+        pg_xlog_data(0x2080, 0x2100, &enc_commit(0x20E0, 0x2100, 1100)),
+        // g_x: prepared insert t.5, committed after the TRUNCATE.
+        pg_xlog_data(0x2140, 0x2180, &enc_begin_prepare(0x2140, 0x2180, 1200, 403, "g_x")),
+        pg_xlog_data(0x2140, 0x2180, &enc_insert(16385, &[Some("5"), Some("twopc")])),
+        pg_xlog_data(0x2140, 0x2180, &enc_prepare(0x2140, 0x2180, 1200, 403, "g_x")),
+        pg_xlog_data(
+            0x21E0,
+            gx_commit_end,
+            &enc_commit_prepared(0x21E0, gx_commit_end, 1300, 403, "g_x"),
+        ),
+    ];
+    let mock = Tra5ScriptedMock::spawn(
+        "slot_2pc_trunc2",
+        "5555559",
+        &["t", "u"],
+        None,
+        Arc::new(move |sess: usize, start_lsn: u64| {
+            let mut out: Vec<Vec<u8>> = Vec::new();
+            if sess == 1 {
+                out.extend(frames.iter().cloned());
+                out.push(pg_keepalive(gx_commit_end, true));
+                return out;
+            }
+            // Like PostgreSQL: a restart at or below g_hold's PREPARE replays everything after
+            // it, then the post-restart COMMIT PREPARED of g_hold.
+            if start_lsn <= hold_prepare_lsn {
+                out.extend(frames.iter().cloned());
+            } else {
+                out.extend(frames.iter().take(2).cloned());
+            }
+            out.push(pg_xlog_data(
+                0x22E0,
+                hold_commit_end,
+                &enc_commit_prepared(0x22E0, hold_commit_end, 1400, 401, "g_hold"),
+            ));
+            out.push(pg_keepalive(hold_commit_end, true));
+            out
+        }),
+    );
+
+    let live_rows = |table: &str| {
+        db.query(&format!(
+            "SELECT id, val FROM {table} FINAL WHERE _peerdb_is_deleted = 0 ORDER BY id ASC"
+        ))
+        .unwrap()
+        .rows
+    };
+    let only_gx_row = vec![vec![JsonValue::Int(5), JsonValue::String("twopc".into())]];
+
+    // Session 1: the TRUNCATE and g_x's insert are applied while g_hold pins the checkpoint.
+    let runner1 = PgMirrorRunner::new(
+        make_mock_cfg(mock.port, "slot_2pc_trunc2", ck_path.clone()),
+        Arc::clone(&sink),
+    )
+    .unwrap();
+    let _ = runner1.run_single_session(&AtomicBool::new(false));
+    let ck1 = PgMirrorCheckpoint::load(&ck_path, None, None).unwrap().unwrap();
+    assert!(
+        ck1.confirmed_flush_lsn < hold_prepare_lsn,
+        "g_hold must pin confirmed_flush_lsn ({:#x}) below its PREPARE ({hold_prepare_lsn:#x})",
+        ck1.confirmed_flush_lsn
+    );
+    assert_eq!(
+        ck1.applied_end_lsn, gx_commit_end,
+        "session 1 must apply the TRUNCATE and COMMIT PREPARED g_x"
+    );
+    assert_eq!(live_rows("t"), only_gx_row, "session 1 must mirror PostgreSQL's t = {{5}}");
+    assert!(live_rows("u").is_empty(), "g_hold is still prepared after session 1");
+
+    // Session 2: the replay from below g_hold's PREPARE carries the TRUNCATE and g_x again.
+    let runner2 = PgMirrorRunner::new(
+        make_mock_cfg(mock.port, "slot_2pc_trunc2", ck_path.clone()),
+        Arc::clone(&sink),
+    )
+    .unwrap();
+    let _ = runner2.run_single_session(&AtomicBool::new(false));
+    let s2_start = mock.start_of(2).expect("session 2 START_REPLICATION observed");
+    assert!(
+        s2_start <= hold_prepare_lsn,
+        "session 2 must restart at or below g_hold's PREPARE, got {s2_start:#x}"
+    );
+    assert_eq!(
+        live_rows("t"),
+        only_gx_row,
+        "TRA-5: the replayed ordinary TRUNCATE was already applied and must be skipped; \
+         applying it again wipes g_x's row, and g_x's skipped COMMIT PREPARED does not restore it"
+    );
+    assert_eq!(
+        live_rows("u"),
+        vec![vec![JsonValue::Int(50), JsonValue::String("hold".into())]],
+        "g_hold's prepared row must commit after restart"
+    );
+    let ck2 = PgMirrorCheckpoint::load(&ck_path, None, None).unwrap().unwrap();
+    assert_eq!(ck2.confirmed_flush_lsn, hold_commit_end);
 }
 
 // ============================================================================

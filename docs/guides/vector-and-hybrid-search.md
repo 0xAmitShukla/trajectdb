@@ -49,6 +49,18 @@ TrajectDB's native `.tivf` vector engine delivers **9,738 QPS @ 0.958 Recall@10*
 
 For an application with a separate [IVF vector index](https://github.com/future-agi/trajectdb/blob/main/src/storage/ivf_vector.rs), callers with read access, subject to table and tenant permissions, can supply a numeric `vector` to `POST /api/v1/vectors/search` and tune `k` and `nprobe`. A caller limited to RLS tenant scopes can search only those tenants; see the [REST reference](../interfaces/http-rest-api.md). SQL filters use the permitted rows. Only direct Rust callers can pass `IdPrefilter::DenseBitmap` to `IvfVectorIndex`.
 
+Each response names the index that answered, in `index` and in `index_used`: `ivf` when the IVF index answered, and `hnsw` when no IVF index is attached and the in-memory HNSW span index answered instead. `degraded_reason` explains an HNSW answer (`ivf_not_attached`, `ivf_remote_detached_after_exclusions` or `ivf_dropped_after_corruption`) or a local IVF index whose masked vectors exceed 20% of it (`ivf_needs_rebuild`), and is `null` otherwise. Deletes, purges, retention expiry and `VACUUM` check the masks of a local index against its file and unmask the ids it does not hold, so ids that were never in the index stop counting at the next check. A remote index never reports `ivf_needs_rebuild`, because its masks are not checked against the file. Send `"require_index": "ivf"` to receive HTTP 503 instead of an HNSW answer. In `--stateless-s3` mode with no IVF index attached, `POST /api/v1/vectors/search` always returns HTTP 503 (`ivf_not_attached`) even without `require_index`, after RBAC, RLS and tenant checks (which still return HTTP 403 first), rather than falling back to an empty in-memory HNSW index or scanning the object store; SQL `COSINE_DISTANCE` remains available for exact scans. To serve vector search on a stateless node, attach an IVF index with `POST /api/v1/vectors/build` (or `TrajectDb::build_ivf_vector_index` / attaching a `.tivf` object). Because stateless mode uses a fresh scratch directory per process and `/api/v1/vectors/build` builds from caller-supplied items, the index must be rebuilt or re-attached after a restart. In a cluster, upgrade the coordinators before clients send `require_index`: an older coordinator forwards the field to the shards, and treats a shard's 503 as a draining replica. A coordinator reports `index_used` as `mixed` when its shards named different indexes, and otherwise as `unknown` when a shard named none: a shard on an earlier release does not report the field and may have answered from either index. Each HNSW answer is counted in the `trajectdb_vector_index_fallback_total` metric. The detach and corruption reasons are kept in memory, so after a restart a node without an attached IVF index reports `ivf_not_attached`. The Rust call `TrajectDb::search_vector_index` returns the same information, and `TrajectDb::search_vector_ivf_reporting_index` returns the index name. The C call `trajectdb_vector_search_json` returns the same fields, and with `require_index` it returns an error instead of an HNSW answer.
+
+A remote `.tivf` attached from object storage cannot be compacted locally. When a delete, purge, retention expiry or `VACUUM` must exclude vectors from it, the node detaches it and logs a warning, `trajectdb_ivf_index_attached` drops to `0`, and searches answer from HNSW with `ivf_remote_detached_after_exclusions`. To restore IVF answers, build a new index with `TrajectDb::build_ivf_vector_index` or `POST /api/v1/vectors/build`, or attach an object built after the deletes. The detached object still holds the deleted vectors. Attaching it again is safe only when every delete since it was built was made on this release while the descriptor described below or `ivf_exclusions_remote.bin` existed: the node journals those deletes and masks them when the object is attached again. Deletes made while an earlier release ran are not journaled, so after them build a new index instead, or search can return the deleted vectors. A local `.tivf` is compacted instead. Search skips deleted and replaced vectors and widens its probes until it finds `k` live vectors or has probed every partition.
+
+On a writable store, the attach and every later delete, purge and last-write-wins update record the excluded IDs in `ivf_exclusions_remote.bin`. Once the base `.bin` exceeds 1 KiB, new exclusions append incremental CRC32C-checked delta frames to `ivf_exclusions_remote.log` in O(batch) I/O and compact back into a deduplicated `ivf_exclusions_remote.bin` snapshot once the `.log` reaches `max(64 KiB, bin_bytes)` (giving O(1) amortized write cost per exclusion, though entries in `ivf_exclusions_remote.bin` are never pruned without a local `.tivf` and stay proportional to unique excluded IDs). Attaching a remote `.tivf` masks every ID listed there, also after a restart and when a local `vectors.tivf` was built, compacted or removed meanwhile.
+
+Attaching a remote `.tivf` with `TrajectDb::attach_remote_ivf_vector_index` on a writer first saves a descriptor of it in `indexes/remote_tivf.json` (object key, size and dimension). While the descriptor exists without a local `.tivf`, the node appends incremental exclusions to `ivf_exclusions.log` (compacting into `ivf_exclusions.bin` at `max(64 KiB, bin_bytes)`), also after a restart and before the index is attached again, and attaching the index again masks those vectors. When the node opens, it also journals the deletes and superseding updates it replays from the write-ahead log, in case it stopped between a write and its journal entry. The node does not attach the index again by itself when it opens: attach it again with its object store. Building a local `.tivf` removes the descriptor. Earlier releases ignore the descriptor.
+
+A node that will not attach a remote index again can call `TrajectDb::forget_remote_ivf_vector_index`: it detaches the remote index and removes `ivf_exclusions.bin`/`.log`, `indexes/ivf_delta.bin`, and then the descriptor, after which writes stop journaling in `ivf_exclusions.bin`. It keeps `ivf_exclusions_remote.bin`, and writes keep appending to that file while it exists. While a local `.tivf` exists, the call removes only the descriptor and keeps the journal the local file needs.
+
+Explicit span embeddings up to `65,536` dimensions across up to `64` distinct non-default explicit dimensions per store are indexed via a single unified path (covering local ingest, replicated WAL apply, PITR, and reopen) into the primary HNSW graph (when matching `vector_dim`, default 128) or into persisted per-dimension HNSW partitions (`indexes/vectors_d{dim}.thnsw`, automatically backfilled on the first writable open of a pre-partition store); REST vector searches for dimensions exceeding those limits return HTTP 400 rather than empty HTTP 200 results, including across restarts and maintenance rebuilds (see [Limits](../reference/limits.md)). A `.tivf` index holds the vectors it was built from; ordinary brand-new spans written after a local or detached remote `.tivf` build are kept out of `ivf_delta` when live-segment probing confirms the span ID is absent (for local segments and verified remote segments), whereas cold remote segments with Bloom hits or pending legacy CRC verification conservatively treat probed IDs as potentially live so no LWW update is missed (bounded by the 50,000-entry cap with automatic HNSW fallback). When a local or remote `.tivf` index is active (or while a remote descriptor is persisted), updates, replacements, and post-purge trace-reuse spans carrying explicit embeddings of the `.tivf` width are tracked in `ivf_delta` (up to 50,000 live spans) and persisted in `indexes/ivf_delta.bin` on explicit, auto, and background flushes (and folded from WAL on open, including unflushed updates across open-time local `.tivf` compaction) bound to the local `.tivf` fingerprint or remote descriptor, while exact vectors come directly from `vectors.thnsw` or `vectors_d{dim}.thnsw` (surviving restarts, local `.tivf` compaction, and remote detach/reattach without scanning historical segments on open, and restoring excluded live spans from local storage when needed). With a `tenant_id`, delta entries are pre-filtered via fixed-size 64-bit `tenant_hash_u64` hashes (at most 5 hashes / 48 bytes inline per entry, ~2.4 MiB max at the 50,000-entry cap) before ranking and cutting top-`k`. If live delta updates exceed 50,000, the index is marked stale (`ivf_needs_rebuild`), a warning is logged (both at runtime and on open), and searches fall back to HNSW (RaBitQ shortlist with exact rerank for cosine width `>= 32`, exact scan up to 32,768 nodes for width `< 32`, and approximate HNSW above 32,768 nodes) instead of silently dropping updates. Erased spans and purged traces are removed from HNSW partitions and `ivf_delta` so erased vectors never resurface, while new spans reusing a purged trace remain searchable. SQL vector queries score spans outside `.tivf` coverage directly.
+
 ### Pure Vector ANN Query
 
 SQL `COSINE_DISTANCE` over `spans` uses the span vector index or a scan of the filtered rows (see [Limits](#limits)). The `.tivf` engine above is reached through the vector search endpoint.
@@ -73,7 +85,7 @@ LIMIT 10;
 TrajectDB accelerates text predicates (`LIKE '%needle%'`, `ILIKE`, `POSITION`, `BM25_SCORE(...)`) using:
 
 - **`.ctidx` Compressed Token Inverted Index** for custom tables: per-segment token postings in 128-document BP128 blocks with Block-Max WAND skip tables for exact top-K scoring ([`ct_text_index.rs`](https://github.com/future-agi/trajectdb/blob/main/src/storage/ct_text_index.rs)). It is built for `String` columns declared with a `text` or `inverted` index. Span queries such as the `BM25_SCORE` example below use the span text indexes instead (see [Index files](#files) and [Limits](#limits)).
-- **SIMD Byte-Search & FST Prefilters** for substring and case-insensitive search — achieving **57 / 57 wins vs Datadog BYOC** on the SearchBench 1B shared subset (cold times exclude the per-query metadata mount; see [SearchBench](../benchmarks/searchbench.md)).
+- **SIMD Byte-Search & FST Prefilters** for substring and case-insensitive search — achieving **57 / 57 wins vs Datadog BYOC** on the SearchBench 1B shared subset (historical run from an unrecorded earlier commit, not re-measured; cold times exclude the per-query metadata mount; see [SearchBench](../benchmarks/searchbench.md)).
 
 ### Ranked Full-Text Search (BM25)
 
@@ -89,9 +101,23 @@ ORDER BY relevance DESC
 LIMIT 20;
 ```
 
+### Search a custom table {#logs}
+
+This example requires table creation and write privileges. It uses a substring predicate on the message column.
+
+<!-- test -->
+```sql
+CREATE TABLE logs (ts DateTime, service String, message String) ENGINE = MergeTree;
+INSERT INTO logs (ts, service, message) VALUES ('2026-12-02 00:00:00', 'worker', 'deadlock detected');
+SELECT service, COUNT(*) AS error_hits FROM logs
+WHERE message ILIKE '%deadlock detected%' GROUP BY service;
+```
+
 ### Log / Substring Analytics
 
-<!-- illustrative -->
+Uses the `logs` table created in [Search a custom table](#logs).
+
+<!-- test -->
 ```sql
 SELECT
   service,
@@ -102,18 +128,6 @@ WHERE message ILIKE '%deadlock detected%'
 GROUP BY service
 ORDER BY error_hits DESC
 LIMIT 20;
-```
-
-### Search a custom table {#logs}
-
-This example requires table creation and write privileges. It uses a substring predicate on the message column.
-
-<!-- test -->
-```sql
-CREATE TABLE logs (service String, message String) ENGINE = MergeTree;
-INSERT INTO logs (service, message) VALUES ('worker', 'deadlock detected');
-SELECT service, COUNT(*) AS error_hits FROM logs
-WHERE message ILIKE '%deadlock detected%' GROUP BY service;
 ```
 
 ---
@@ -144,7 +158,7 @@ SQL vector and hybrid queries such as this one honor **Row-Level Security (RLS)*
 
 ## 4. Schema-Less JSON Shredding (100M+ Documents)
 
-Columns declared with type `JSON` are **automatically recursively shredded** into native typed `.ctseg` subcolumns at ingest time (ints, floats, dictionary-coded strings, sparse presence bitmaps, and Bloom filters) — delivering **0.716 s Hot / 5.25 s Cold (5/5 wins)** on the official 100M Bluesky JSONBench (sum of Q1–Q5 against same-VM DuckDB 2.0.1; see [JSONBench](../benchmarks/jsonbench.md))!
+Columns declared with type `JSON` are **automatically recursively shredded** into native typed `.ctseg` subcolumns at ingest time (ints, floats, dictionary-coded strings, sparse presence bitmaps, and Bloom filters) — delivering **0.716 s Hot / 5.25 s Cold (5/5 wins)** on the official 100M Bluesky JSONBench (sum of Q1–Q5 against same-VM DuckDB 2.0.1; see [JSONBench](../benchmarks/jsonbench.md)).
 
 <!-- illustrative -->
 ```sql
@@ -213,9 +227,19 @@ The [in-memory span indexes](https://github.com/future-agi/trajectdb/blob/main/s
 
 Rebuilds happen, for example, on SQL `VACUUM` (unless writes keep arriving while it rebuilds) and when deleting spans, purging a trace or deleting a user's data removes rows. The rebuilt index covers every span again only if every live span fits these limits and no span segment has moved to cold object storage. A query also scans while last-write-wins read deduplication is active, or while the number of span documents in the index differs from the number of stored span rows. Top-k `ORDER BY BM25_SCORE(...) ... LIMIT k` queries scan as well while the index holds any document without an indexed span body. Such a document holds text from a media track chunk, or from a media asset, computer action or voice turn that names no span or names a span the index does not hold. The scan behind `HYBRID SEARCH` and `search_fulltext` fails with an error when it passes the store's query deadline (`max_query_ms`, `--max-query-ms`, 30,000 ms by default in both the CLI and `DbConfig::new`; no deadline when `max_query_ms` is set to `None`) or its query memory budget (`max_query_memory_bytes`, `--max-query-memory-mb`, default 256 MiB).
 
-A media asset, computer action or voice turn can name a span ID that has no stored span. The BM25 leg of `HYBRID SEARCH` and `search_fulltext` match its text under that span ID while the index covers every span. A scan does not, because it adds only records that name no span.
+A media asset, computer action or voice turn can name a span ID that has no stored span. The BM25 leg of `HYBRID SEARCH` and `search_fulltext` match its text under that span ID, both while the index covers every span and when they scan. SQL `WHERE MATCHES` also matches that text, and the text of media assets, computer actions and voice turns that name no span ID and of media track chunk transcripts, both while the index covers every span and when it scans. No stored span has those IDs, so a `spans` row never matches through that text, but a row without a `span_id`, such as a `traces` row, matches when its trace holds matching text. `ORDER BY BM25_SCORE(...)` returns span rows only, so that text never produces a row there, and its scan leaves the text out of the corpus statistics.
 
 [Text-only hybrid search](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs) combines BM25 and HNSW ranks. Incomplete lexical coverage can trigger a full BM25 scan. The sketch leg still searches the resident graph. SQL vector ranking can scan live rows when filtering or index coverage prevents an index-only plan. [SQL fusion](https://github.com/future-agi/trajectdb/blob/main/src/storage/vector.rs) ranks every row that passes `WHERE` and row-level security, so `RRF(...)` returns the same rows and values whatever the query shape. Hybrid fusion ranks every filtered row within the query memory budget (`max_query_memory_bytes`) and fails with a budget error rather than return approximate scores.
+
+[SQL `RRF(...)` top-k](https://github.com/future-agi/trajectdb/blob/main/src/query/executor/vector_topk.rs) does not hold every filtered row of both legs. Each leg keeps a window of its best `W` distinct spans, with `W = ceil((wb + wv) / max(wb, wv) × (c + n)) − c + 1` and at least `n + 1`, where `c` is the RRF constant (60 by default), `wb` and `wv` are the leg weights and `n` is `OFFSET + LIMIT`. That is 81 spans per leg for the defaults and `LIMIT 10`. A span outside both windows scores below the `n`-th best window span, so it cannot be returned. When a window span is outside the other leg's window and that leg has more spans than its window, a second read of the same rows counts the distinct spans ranked ahead of it in that leg. A span stored in more than one row counts once, as in full fusion. The returned rows, scores and `BM25_SCORE` values are the same as fusing every filtered row. Memory is the two windows plus one entry for each distinct span ranked between a window's last span and the lowest-ranked window span that needs a count. That entry count grows with the number of spans: when the two legs rank spans in unrelated orders, a window span usually ranks near the end of the other leg, so the entries cover most of that leg: most of the embedded spans for the vector leg, or most of the spans that match the BM25 query for the BM25 leg. Each entry is charged 96 bytes, about a fifth of the charge for one leg's hit when every filtered row is fused. Under last-write-wins read deduplication, the per-key winner map still grows with the number of keys. The second read scans the rows again, so such a query reads its spans one more time.
+
+The query fuses every filtered row instead, as described above, when:
+
+- that fits easily in the query memory budget: the stored rows (every segment row and memtable span, before `WHERE`) times about 0.9 KiB is at most half of the budget the query has left, or the query has no memory budget. One read of the full legs then costs less than the second read the windows can need;
+- both weights are 0, or the window would exceed 65,536 spans;
+- `WHERE` calls a volatile function such as `rand()`, which could pass different rows on the second read;
+- it runs while a replicated log entry is applied;
+- the windows cannot prove the top `n`. For example, with one weight 0 and fewer than `n` spans in the other leg, spans with score 0 fill the remaining rows in span ID order. The same happens when a span has several stored rows and the second read finds a value in a leg that the first read did not record for that span.
 
 ## Not supported
 

@@ -705,6 +705,7 @@ fn test_rt1_p0_3_and_rt2_p0_3_remote_publish_collision_drop_recreate_tde_and_man
                 tde_encrypted: false,
                 text_index_object_keys: std::collections::BTreeMap::new(),
                 text_index_ts_col_id: None,
+                temporal_zm_modes: std::collections::BTreeMap::new(),
             }],
         }],
     };
@@ -728,8 +729,14 @@ fn test_rt1_p0_3_and_rt2_p0_3_remote_publish_collision_drop_recreate_tde_and_man
 struct CraftedRangeStore {
     inner: InMemoryObjectStore,
     fake_headers: HashMap<String, Vec<u8>>,
+    /// Half-open `(start, end)` byte ranges requested against keys in `fake_headers`.
+    fake_reads: Mutex<Vec<(u64, u64)>>,
     range_calls: AtomicUsize,
+    /// Fails every range read that covers this byte offset, however the reader batches its
+    /// reads (one exact read at the offset, or a larger read that includes it).
     fail_range_offset: Option<u64>,
+    /// Fails only a range read that starts at this byte offset.
+    fail_range_start: Option<u64>,
 }
 
 impl CraftedRangeStore {
@@ -737,8 +744,10 @@ impl CraftedRangeStore {
         Self {
             inner: InMemoryObjectStore::new(),
             fake_headers: HashMap::new(),
+            fake_reads: Mutex::new(Vec::new()),
             range_calls: AtomicUsize::new(0),
             fail_range_offset: None,
+            fail_range_start: None,
         }
     }
 }
@@ -754,20 +763,37 @@ impl ObjectStore for CraftedRangeStore {
         if key.ends_with(".ctseg") {
             self.range_calls.fetch_add(1, Ordering::Relaxed);
         }
-        if self.fail_range_offset == Some(start) {
+        if self
+            .fail_range_offset
+            .is_some_and(|off| start <= off && off <= end_inclusive)
+            || self.fail_range_start == Some(start)
+        {
             return Err(DbError::Io(std::io::Error::other(
                 "injected remote range read failure",
             )));
         }
         if let Some(hdr) = self.fake_headers.get(key) {
-            let s = start as usize;
-            let e = end_inclusive as usize;
-            if e < hdr.len() && s <= e {
-                return Ok(hdr[s..=e].to_vec());
+            if end_inclusive < start {
+                self.fake_reads.lock().unwrap().push((start, start));
+                return Ok(Vec::new());
             }
-            return Err(DbError::Corruption(
-                "unexpected read beyond crafted fake header".into(),
-            ));
+            let req_len = (end_inclusive as u128) - (start as u128) + 1;
+            let end_exclusive = start.saturating_add(u64::try_from(req_len).unwrap_or(u64::MAX));
+            self.fake_reads.lock().unwrap().push((start, end_exclusive));
+            if req_len > 64 * 1024 {
+                return Err(DbError::Io(std::io::Error::other(format!(
+                    "fake header store refused range read of {req_len} bytes at [{start}, {end_exclusive})"
+                ))));
+            }
+            let len = req_len as usize;
+            let mut buf = vec![0u8; len];
+            let hdr_len = hdr.len() as u64;
+            if start < hdr_len {
+                let s = start as usize;
+                let copy_len = ((hdr_len - start) as usize).min(len);
+                buf[..copy_len].copy_from_slice(&hdr[s..s + copy_len]);
+            }
+            return Ok(buf);
         }
         self.inner.get_range(key, start, end_inclusive)
     }
@@ -851,6 +877,7 @@ fn put_single_seg_manifest(
                 tde_encrypted,
                 text_index_object_keys: std::collections::BTreeMap::new(),
                 text_index_ts_col_id: None,
+                temporal_zm_modes: std::collections::BTreeMap::new(),
             }],
         }],
     };
@@ -884,15 +911,39 @@ fn test_rt1_p0_4_ctseg_unbounded_dir_and_offset_overflow_rejected() {
         None,
     );
     let res = CustomTableStore::mount_from_object_store(store_4g.clone(), "p", Some(&mkey));
-    assert!(
-        matches!(res, Err(DbError::Corruption(_))),
-        "4 GiB dir_len MUST be rejected with Corruption"
-    );
+    match res {
+        Err(DbError::Corruption(msg)) => {
+            assert!(
+                msg.contains("directory length") && msg.contains("exceeds safety cap"),
+                "4 GiB dir_len MUST be rejected by the dir_len safety cap, got: {msg}"
+            );
+        }
+        Err(other) => panic!(
+            "4 GiB dir_len MUST be rejected with DbError::Corruption from dir_len safety cap, got: {other:?}"
+        ),
+        Ok(_) => panic!("4 GiB dir_len MUST be rejected with Corruption, but mount succeeded"),
+    }
     assert_eq!(
         store_4g.range_calls.load(Ordering::Relaxed),
-        1,
-        "MUST reject oversized dir_len before issuing directory Range-GET"
+        2,
+        "MUST issue only the fixed header+footer mount prefetch (2 range calls) before rejecting oversized dir_len"
     );
+    let recorded_reads = store_4g.fake_reads.lock().unwrap().clone();
+    assert_eq!(
+        recorded_reads.len(),
+        2,
+        "expected exactly the 2 fixed mount prefetch reads, got: {recorded_reads:?}"
+    );
+    for &(start, end) in &recorded_reads {
+        assert_ne!(
+            start, 64,
+            "MUST NOT issue a directory range read starting at offset 64: {recorded_reads:?}"
+        );
+        assert!(
+            end.saturating_sub(start) <= 8 * 1024,
+            "mount prefetch read [{start}, {end}) exceeded 8 KiB bound: {recorded_reads:?}"
+        );
+    }
 
     // 3B. Unchecked `u64` offset wraparound (`offset = u64::MAX - 16, compressed_len = 64`)
     let mut dir_wrap = Vec::new();
@@ -1130,7 +1181,9 @@ fn test_rt1_p0_5_remote_prefix_confinement_tde_enforcement_and_sniff_error() {
         "prepare_remote_refresh MUST reject rseg.tde_encrypted=true with unencrypted segment"
     );
 
-    // 4C. Error propagation on `WRITE_SEQ_COL_ID` 1-byte sniff read (no silent `let Ok(...)` swallow)
+    // 4C. Error propagation when the read that supplies the `WRITE_SEQ_COL_ID` sniff byte fails.
+    // A remote mount reads the first 8 KiB of a small segment in one request, so the sniff byte
+    // comes from that read: the fault fails any read that covers it.
     let dir_len = u32::from_le_bytes(seg_bytes[56..60].try_into().unwrap()) as u64;
     let first_block_off = 64 + dir_len; // WRITE_SEQ_COL_ID is written first in `.ctseg`!
     let mut fault_store = CraftedRangeStore::new();
@@ -1149,7 +1202,71 @@ fn test_rt1_p0_5_remote_prefix_confinement_tde_enforcement_and_sniff_error() {
     let err = CustomTableStore::mount_from_object_store(fault_store, "tenantA", Some(&m_fault));
     assert!(
         err.is_err(),
-        "I/O failure during WRITE_SEQ_COL_ID codec sniff MUST propagate instead of being swallowed"
+        "I/O failure on the read that supplies the WRITE_SEQ_COL_ID sniff byte MUST propagate"
+    );
+
+    // 4D. The sniff's own 1-byte read (no silent `let Ok(...)` swallow). A wide table's directory
+    // pushes the first block past the mount prefix, so the sniff reads it on its own; the fault
+    // fails only a read that starts at that offset.
+    let wide_tmp = TempDir::new("rt1_p0_5_wide");
+    let wide = CustomTableStore::open(&wide_tmp.0).unwrap();
+    let wide_cols: Vec<CustomColDef> = (0..1000)
+        .map(|i| CustomColDef::new(format!("wide_column_{i:04}"), CustomColType::Int64))
+        .collect();
+    wide.create_table(
+        CustomTableSchema::new("t", wide_cols, CustomTableEngine::MergeTree, vec![]),
+        false,
+    )
+    .unwrap();
+    let mut wr = CustomRow::new();
+    for i in 0..1000 {
+        wr.insert(format!("wide_column_{i:04}"), JsonValue::Int(i));
+    }
+    wide.insert_rows("t", vec![wr]).unwrap();
+    wide.flush_all().unwrap();
+    let wide_bytes = fs::read(wide_tmp.0.join("custom_tables/t/seg_000001.ctseg")).unwrap();
+    let wide_dir_len = u32::from_le_bytes(wide_bytes[56..60].try_into().unwrap()) as u64;
+    let wide_first_block_off = 64 + wide_dir_len;
+    assert!(
+        wide_first_block_off > 8 * 1024,
+        "the wide segment's first block ({wide_first_block_off}) must lie past the 8 KiB mount prefix"
+    );
+    let mounted_wide = {
+        let store = Arc::new(CraftedRangeStore::new());
+        store.put(valid_seg, &wide_bytes).unwrap();
+        let m = put_single_seg_manifest(
+            store.as_ref(),
+            "tenantA",
+            1,
+            valid_seg,
+            wide_bytes.len() as u64,
+            false,
+            None,
+        );
+        CustomTableStore::mount_from_object_store(store, "tenantA", Some(&m))
+    };
+    assert!(
+        mounted_wide.is_ok(),
+        "the wide segment mounts without a fault: {:?}",
+        mounted_wide.err()
+    );
+    let mut wide_fault = CraftedRangeStore::new();
+    wide_fault.fail_range_start = Some(wide_first_block_off);
+    let wide_fault = Arc::new(wide_fault);
+    wide_fault.put(valid_seg, &wide_bytes).unwrap();
+    let m_wide_fault = put_single_seg_manifest(
+        wide_fault.as_ref(),
+        "tenantA",
+        1,
+        valid_seg,
+        wide_bytes.len() as u64,
+        false,
+        None,
+    );
+    let err = CustomTableStore::mount_from_object_store(wide_fault, "tenantA", Some(&m_wide_fault));
+    assert!(
+        err.is_err(),
+        "I/O failure during the WRITE_SEQ_COL_ID 1-byte sniff read MUST propagate instead of being swallowed"
     );
 }
 

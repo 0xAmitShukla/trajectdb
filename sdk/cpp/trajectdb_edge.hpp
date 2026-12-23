@@ -805,6 +805,46 @@ public:
         return rc == 1;
     }
 
+    /// `.tedge` format level of the snapshots this handle writes: `1` (the default, the layout
+    /// earlier releases read) or `2` (snapshots sealed by a passphrase key also carry a KDF block
+    /// with the KDF id, round count and salt; releases before level 2 refuse these files).
+    [[nodiscard]] Result<uint32_t> format_level() const {
+        if (!handle_) return closed_err();
+        int32_t level = traject_edge_format_level(handle_.get());
+        if (level < 1) {
+            return EdgeError{ErrorCode::ExecutionFailed, detail::last_error_or("format_level failed")};
+        }
+        return static_cast<uint32_t>(level);
+    }
+
+    /// Choose the `.tedge` format level (`1` or `2`) of the snapshots this handle writes. Lowering
+    /// the level to `1` is refused while the active key came from a level-2 passphrase.
+    [[nodiscard]] Result<void> set_format_level(uint32_t level) {
+        if (!handle_) return closed_err();
+        if (traject_edge_set_format_level(handle_.get(), level) != 0) {
+            return EdgeError{ErrorCode::InvalidArgument, detail::last_error_or("set_format_level failed")};
+        }
+        return {};
+    }
+
+    /// At format level 2, derive a key with PBKDF2-HMAC-SHA256 (600,000 iterations) from the
+    /// passphrase and a 16-byte salt from the platform CSPRNG, and activate it. The salt is written
+    /// to the KDF block of every snapshot this key seals. Refused at format level 1.
+    [[nodiscard]] Result<void> set_encryption_passphrase_generated_salt(std::string_view passphrase) {
+        if (!handle_) return closed_err();
+        int32_t rc = traject_edge_set_encryption_passphrase_generated_salt(
+            handle_.get(),
+            passphrase.data(),
+            passphrase.size()
+        );
+        if (rc != 0) {
+            return EdgeError{
+                ErrorCode::EncryptionFailed,
+                detail::last_error_or("set_encryption_passphrase_generated_salt failed")};
+        }
+        return {};
+    }
+
     // ── Snapshots & Crash-Safe WAL ───────────────────────────────────────────────────────────────
 
     [[nodiscard]] Result<std::vector<std::byte>> save_snapshot() const {

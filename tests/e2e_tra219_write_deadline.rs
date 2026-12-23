@@ -605,3 +605,80 @@ fn test_tra219_http_writes_behind_write_lock_status_and_audit_match_data() {
 
     drop(srv);
 }
+
+/// Resets the calling thread's ALTER action test pause when dropped, so a failed assertion
+/// never leaves it set.
+struct AlterActionPauseGuard;
+
+impl AlterActionPauseGuard {
+    fn set(ms: u64) -> Self {
+        trajectdb::query::executor::set_alter_action_test_pause_ms(ms);
+        Self
+    }
+}
+
+impl Drop for AlterActionPauseGuard {
+    fn drop(&mut self) {
+        trajectdb::query::executor::set_alter_action_test_pause_ms(0);
+    }
+}
+
+/// A multi-action ALTER TABLE whose deadline expires after its first action committed must not
+/// report a retryable max_query_ms timeout: later actions run without the deadline, so the
+/// statement returns Ok and applies once. Control: the same ALTER behind a held write lock
+/// either applies once with Ok or changes nothing with Err.
+#[test]
+fn test_tra219_multi_action_alter_never_times_out_after_an_action_commits() {
+    let dir = TempDirGuard::new("alter_multi");
+    let tid_purge = TraceId::from_hex("7172737475767778797a7b7c7d7e7f80").unwrap();
+    let tid_other = TraceId::from_hex("8182838485868788898a8b8c8d8e8f90").unwrap();
+    seed_write_targets(dir.path(), tid_purge, tid_other);
+
+    let mut cfg = DbConfig::new(dir.path());
+    cfg.max_query_ms = Some(LOCK_CASE_BUDGET_MS);
+    let db = TrajectDb::open(cfg).unwrap();
+    assert_eq!(scalar_i64(&db, "SELECT SUM(n) FROM counters"), 300 * 10);
+    assert_eq!(scalar_i64(&db, "SELECT COUNT(*) FROM counters"), 300);
+
+    let alter_sql = "ALTER TABLE counters UPDATE n = n + 1 WHERE id > 0, DELETE WHERE id > 100000";
+    {
+        // The pause after the UPDATE outlasts the budget, so the deadline has passed by the
+        // time the DELETE action runs. The pause applies to this thread only.
+        let _pause = AlterActionPauseGuard::set(LOCK_CASE_BUDGET_MS + 500);
+        let res = db.query(alter_sql);
+        let sum_n = scalar_i64(&db, "SELECT SUM(n) FROM counters");
+        if let Err(e) = &res {
+            panic!(
+                "multi-action ALTER returned Err({e}) after its UPDATE committed (SUM(n) = {sum_n})"
+            );
+        }
+        assert_eq!(sum_n, 300 * 11, "the UPDATE action must apply exactly once");
+        assert_eq!(scalar_i64(&db, "SELECT COUNT(*) FROM counters"), 300);
+    }
+
+    // Control (acceptance 1 rule) with the pause at 0: behind a held write lock the same ALTER
+    // either applies once with Ok or changes nothing with Err.
+    let before = scalar_i64(&db, "SELECT SUM(n) FROM counters");
+    let job_db = db.clone();
+    let job: Job<Result<(), String>> = Box::new(move || {
+        job_db
+            .query(alter_sql)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    });
+    let outcomes = run_behind_write_lock(&db, vec![job]);
+    let (res, _) = &outcomes[0];
+    let now = scalar_i64(&db, "SELECT SUM(n) FROM counters");
+    match res {
+        Ok(()) => assert_eq!(
+            now,
+            before + 300,
+            "ALTER behind the write lock returned Ok but did not apply exactly once"
+        ),
+        Err(e) => assert_eq!(
+            now, before,
+            "ALTER behind the write lock returned Err({e}) AFTER changing data"
+        ),
+    }
+    assert_eq!(scalar_i64(&db, "SELECT COUNT(*) FROM counters"), 300);
+}

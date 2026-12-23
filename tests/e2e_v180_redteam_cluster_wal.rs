@@ -1113,8 +1113,66 @@ fn multi_raft_qualified_writes_and_drop_replay() {
     assert!(matches!(ddl("DROP TABLE staging.events"), Err(DbError::NotFound(_))));
     assert_eq!(db.query("SELECT id FROM analytics.events").expect("retained").rows.len(), 1);
     ddl("DROP TABLE analytics.events").expect("drop");
-    ddl("DROP TABLE analytics.events").expect("replayed drop");
+    // TRA-229: the leader refuses a repeated DROP of the dropped table before the log, with the
+    // definite NotFound a single node gives (SQLSTATE 42P01). Nothing is appended, the group
+    // keeps applying, and the IF EXISTS form still succeeds.
+    let before = group.status().expect("status");
+    assert!(
+        matches!(ddl("DROP TABLE analytics.events"), Err(DbError::NotFound(_))),
+        "repeated drop"
+    );
+    let after = group.status().expect("status");
+    assert_eq!(after.commit_index, before.commit_index, "a refused DROP appends nothing");
+    assert!(after.last_apply_error.is_none(), "{:?}", after.last_apply_error);
+    ddl("DROP TABLE IF EXISTS analytics.events").expect("optional repeated drop");
     assert!(db.query("SELECT id FROM analytics.events").is_err());
+
+    // Replay: a committed log that holds the same DROP twice (as a leader without that check
+    // wrote it) still applies on a replica. The second DROP finds nothing and applies as a no-op
+    // instead of halting apply.
+    let replica_db =
+        Arc::new(TrajectDb::open(DbConfig::new(dir.join("replica_db"))).expect("open replica db"));
+    let mut leader_peer = HashMap::new();
+    leader_peer.insert(1u64, "127.0.0.1:1".to_string());
+    let replica = ShardRaftGroup::open(ShardRaftConfig::new(
+        0,
+        2,
+        "127.0.0.1:2",
+        leader_peer,
+        dir.join("replica_raft"),
+        replica_db.clone(),
+    ))
+    .expect("open replica group");
+    let entries: Vec<RaftLogEntry> = [
+        "CREATE DATABASE analytics",
+        "CREATE TABLE analytics.events (id Int64) ENGINE = MergeTree ORDER BY id",
+        "DROP TABLE analytics.events",
+        "DROP TABLE analytics.events",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, sql)| RaftLogEntry {
+        index: i as u64 + 1,
+        term: 1,
+        command: MultiRaftCmd::execute_ddl(1, (*sql).to_string(), None).to_bytes(),
+    })
+    .collect();
+    let resp = replica
+        .handle_append_entries(&AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries,
+            leader_commit: 4,
+        })
+        .expect("append entries");
+    assert!(resp.success);
+    let st = replica.status().expect("replica status");
+    assert_eq!(st.last_applied, 4, "replayed drop: {:?}", st.last_apply_error);
+    assert!(st.last_apply_error.is_none(), "{:?}", st.last_apply_error);
+    assert!(replica_db.query("SELECT id FROM analytics.events").is_err());
+    drop(replica);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1167,13 +1225,56 @@ fn test_bug11_multi_raft_poison_pill_advances_applied_index() {
         .wait_for_commit(idx2, term2, 1, Duration::from_secs(5))
         .unwrap();
 
-    // Propose poison-pill `InsertCustomRows` targeting the dropped table!
+    // Typed `InsertCustomRows` targeting a missing/dropped table is now rejected cleanly at
+    // leader pre-check BEFORE entering the Raft log, preventing cluster-wide follower halts.
+    let before_st = group.status().unwrap();
+    let log_before = before_st.snapshot_index + before_st.log_len as u64;
+    let precheck_res = group.propose_cmd_local(
+        MultiRaftCmd::insert_custom_rows(
+            0,
+            "dropped_tbl".to_string(),
+            r#"[{"id":"x","v":1}]"#.to_string(),
+            None,
+        ),
+        None,
+    );
+    assert!(
+        matches!(precheck_res, Err(DbError::NotFound(_))),
+        "proposer must reject missing-table InsertCustomRows with NotFound before Raft append, got: {precheck_res:?}"
+    );
+    let after_st = group.status().unwrap();
+    assert_eq!(
+        after_st.snapshot_index + after_st.log_len as u64,
+        log_before,
+        "missing-table InsertCustomRows must not append a Raft log entry"
+    );
+
+    // Also prove that a committed poison-pill entry that reaches apply still returns a
+    // deterministic error and advances `applied_index` so the shard never bricks: create a
+    // second table with a Vector(3) column and propose an insert whose row fails vector
+    // dimension validation at apply time.
+    let (idx3, term3, _) = group
+        .propose_cmd_local(
+            MultiRaftCmd::execute_ddl(
+                0,
+                "CREATE TABLE typed_tbl (id String, vec Vector(3)) ENGINE = MergeTree ORDER BY id"
+                    .to_string(),
+                None,
+            ),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    group
+        .wait_for_commit(idx3, term3, 1, Duration::from_secs(5))
+        .unwrap();
+
     let (poison_idx, poison_term, _) = group
         .propose_cmd_local(
             MultiRaftCmd::insert_custom_rows(
                 0,
-                "dropped_tbl".to_string(),
-                r#"[{"id":"x","v":1}]"#.to_string(),
+                "typed_tbl".to_string(),
+                r#"[{"id":"x","vec":[1.0,2.0]}]"#.to_string(),
                 None,
             ),
             None,
@@ -1182,8 +1283,8 @@ fn test_bug11_multi_raft_poison_pill_advances_applied_index() {
         .unwrap();
     let poison_res = group.wait_for_commit(poison_idx, poison_term, 1, Duration::from_secs(5));
     assert!(
-        matches!(poison_res, Err(DbError::NotFound(_))),
-        "proposer must receive deterministic NotFound error, got: {poison_res:?}"
+        matches!(poison_res, Err(DbError::InvalidArgument(_))),
+        "proposer must receive deterministic validation error, got: {poison_res:?}"
     );
     assert!(
         group.last_applied_index() >= poison_idx,
@@ -1863,9 +1964,28 @@ fn delete_user_purges_linked_scores_on_leader_replay_and_follower() {
         assert_eq!(result.rows[0][3].as_i64(), Some(3));
         check(&leader);
         let mut purge = leader.wal_entries_since(before, 100).unwrap();
-        assert_eq!(purge.iter().filter(|e| e.record_type == WalRecordType::EvalDelete).count(), 3);
+        // The whole erasure is one WAL append: a single `GdprPurgeUser` record carries the
+        // linked score keys, and no separate `EvalDelete` record precedes it.
+        assert_eq!(purge.iter().filter(|e| e.record_type == WalRecordType::EvalDelete).count(), 0);
+        let purge_records: Vec<_> = purge
+            .iter()
+            .filter(|e| e.record_type == WalRecordType::GdprPurgeUser)
+            .collect();
+        assert_eq!(purge_records.len(), 1, "exactly one GdprPurgeUser record per DELETE USER");
+        let payload_has = |needle: &str| {
+            purge_records[0]
+                .payload
+                .windows(needle.len())
+                .any(|w| w == needle.as_bytes())
+        };
+        for erased in ["private-span", "private-trace", "shared-a"] {
+            assert!(payload_has(&format!(":quality:{erased}")), "purge record must log score {erased}");
+        }
+        for kept in ["shared-b", "shared-trace", "bob", "carol"] {
+            assert!(!payload_has(&format!(":quality:{kept}")), "purge record must not log score {kept}");
+        }
         assert_eq!(purge.last().unwrap().record_type, WalRecordType::GdprPurgeUser);
-        if flush_first {
+        if flush_first && purge.len() > 1 {
             let last_page = purge.split_off(purge.len() - 1);
             follower.apply_replicated_wal_entries(purge).unwrap();
             follower.apply_replicated_wal_entries(last_page).unwrap();
@@ -1916,6 +2036,99 @@ fn delete_user_preserves_scoped_scores_when_span_ids_are_reused() {
         db.query("SELECT score_id FROM scores").unwrap().rows,
         vec![vec![JsonValue::String("two".into())]]
     );
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Builds before tenant-scoped score keys stored a scoped score under its unscoped key. DELETE
+/// USER must erase such a row when it links to the user's span: on the leader, on a WAL
+/// follower that applies the leader's purge record, and after reopen. Another user's score stays.
+#[test]
+fn delete_user_erases_scores_stored_under_legacy_unscoped_keys() {
+    let dir = tmp_dir("legacy_score_keys");
+    let leader_dir = dir.join("leader");
+    let follower_dir = dir.join("follower");
+    let leader = TrajectDb::open(DbConfig::new(&leader_dir)).unwrap();
+    let follower = TrajectDb::open(DbConfig::new(&follower_dir)).unwrap();
+    let [private, other]: [TraceId; 2] = std::array::from_fn(|_| TraceId::new_random());
+    let alice = make_span(private, "alice", "private");
+    let mut legacy = make_score(private, "quality", 0.4, "legacy-scoped");
+    legacy.span_id = Some(alice.span_id);
+    legacy.set_tenant_scope("acme");
+    let legacy_key = legacy.legacy_unscoped_lsm_key();
+    assert_ne!(legacy_key, legacy.lsm_key(), "fixture must use an older unscoped key");
+    leader.ingest_spans(vec![alice, make_span(other, "bob", "keep")]).unwrap();
+    leader.put_score(make_score(other, "quality", 0.9, "bob")).unwrap();
+    follower.apply_replicated_wal_entries(leader.wal_entries_since(0, 100).unwrap()).unwrap();
+    // Plant the row as an earlier build stored it: scoped content under the unscoped key.
+    let chunk = format!(
+        r#"[[1,"{legacy_key}","{}"]]"#,
+        trajectdb::codec::base64::base64_encode(&legacy.encode_bin())
+    );
+    for db in [&leader, &follower] {
+        db.import_keyed_tables_json(&chunk).unwrap();
+    }
+    let sql = "SELECT score_id FROM scores ORDER BY score_id";
+    let ids = |want: &[&str]| -> Vec<Vec<JsonValue>> {
+        want.iter().map(|id| vec![JsonValue::String((*id).into())]).collect()
+    };
+    // Control: the planted row is visible before the erasure.
+    for db in [&leader, &follower] {
+        assert_eq!(db.query(sql).unwrap().rows, ids(&["bob", "legacy-scoped"]));
+    }
+    leader.query("DELETE USER 'alice'").unwrap();
+    assert_eq!(leader.query(sql).unwrap().rows, ids(&["bob"]), "leader");
+    let entries = leader.wal_entries_since(follower.last_replicated_lsn(), 100).unwrap();
+    follower.apply_replicated_wal_entries(entries).unwrap();
+    assert_eq!(follower.query(sql).unwrap().rows, ids(&["bob"]), "follower");
+    drop(leader);
+    drop(follower);
+    for path in [&leader_dir, &follower_dir] {
+        let db = TrajectDb::open(DbConfig::new(path)).unwrap();
+        assert_eq!(db.query(sql).unwrap().rows, ids(&["bob"]), "after reopen");
+        drop(db);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A migration on a single node runs its statements as a replicated apply, but no Multi-Raft log
+/// entry replays them on other replicas. `DELETE USER` there erases a linked score's row stored
+/// under its older unscoped key, as a direct `DELETE USER` does.
+#[test]
+fn delete_user_in_a_standalone_migration_erases_legacy_unscoped_score_keys() {
+    let dir = tmp_dir("legacy_score_keys_migration");
+    let db_dir = dir.join("db");
+    let db = TrajectDb::open(DbConfig::new(&db_dir)).unwrap();
+    let [private, other]: [TraceId; 2] = std::array::from_fn(|_| TraceId::new_random());
+    let alice = make_span(private, "alice", "private");
+    let mut legacy = make_score(private, "quality", 0.4, "legacy-scoped");
+    legacy.span_id = Some(alice.span_id);
+    legacy.set_tenant_scope("acme");
+    let legacy_key = legacy.legacy_unscoped_lsm_key();
+    assert_ne!(legacy_key, legacy.lsm_key(), "fixture must use an older unscoped key");
+    db.ingest_spans(vec![alice, make_span(other, "bob", "keep")]).unwrap();
+    db.put_score(make_score(other, "quality", 0.9, "bob")).unwrap();
+    // Plant the row as an earlier build stored it: scoped content under the unscoped key.
+    db.import_keyed_tables_json(&format!(
+        r#"[[1,"{legacy_key}","{}"]]"#,
+        trajectdb::codec::base64::base64_encode(&legacy.encode_bin())
+    ))
+    .unwrap();
+    let sql = "SELECT score_id FROM scores ORDER BY score_id";
+    let ids = |want: &[&str]| -> Vec<Vec<JsonValue>> {
+        want.iter().map(|id| vec![JsonValue::String((*id).into())]).collect()
+    };
+    // Control: the planted row is visible before the erasure.
+    assert_eq!(db.query(sql).unwrap().rows, ids(&["bob", "legacy-scoped"]));
+    let mig_dir = dir.join("migrations");
+    fs::create_dir_all(&mig_dir).unwrap();
+    fs::write(mig_dir.join("0001_erase_alice.sql"), "DELETE USER 'alice';\n").unwrap();
+    db.apply_migrations_dir(&mig_dir, None).unwrap();
+    assert!(db.get_trace_spans(&private).unwrap().is_empty(), "alice's span is erased");
+    assert_eq!(db.query(sql).unwrap().rows, ids(&["bob"]), "after the migration");
+    drop(db);
+    let db = TrajectDb::open(DbConfig::new(&db_dir)).unwrap();
+    assert_eq!(db.query(sql).unwrap().rows, ids(&["bob"]), "after reopen");
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
@@ -2827,6 +3040,553 @@ fn test_tra199_snapshot_catchup_delivers_roles_policies_and_views_created_while_
 
     for n in &nodes {
         n.stop();
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// Leaders on a build before the snapshot format marker stream chunks without it. A transport
+// test hook on both active replicas stands in for them, whichever one leads. Lagging follower F
+// refuses those chunks, reports why in its shard status and keeps its state. Once leadership
+// moves to a replica that sends the marker, F installs the snapshot, the reason clears, and a
+// role, policy and view dropped while F lagged are gone from F: the dropped role's API key no
+// longer resolves there, so a request with it is not authenticated.
+#[test]
+fn snapshot_catchup_refuses_unmarked_chunks_until_leadership_moves_to_an_upgraded_replica() {
+    fn wait_for(what: &str, timeout: Duration, mut ok: impl FnMut() -> bool) {
+        let deadline = Instant::now() + timeout;
+        while !ok() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let wait = Duration::from_secs(10);
+
+    let dir = tmp_dir("snap_format_gate");
+    let mut nodes: Vec<Arc<MultiRaftClusterNode>> = Vec::new();
+    let mut dbs: Vec<Arc<TrajectDb>> = Vec::new();
+    for i in 0..3 {
+        let nid = (i + 1) as u64;
+        let mut cfg =
+            MultiRaftNodeConfig::new(nid, "127.0.0.1:0", dir.join(format!("mr_{nid}")));
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 240;
+        cfg.snapshot_threshold = 0;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).unwrap());
+    }
+    for (i, node) in nodes.iter().enumerate() {
+        let nid = (i + 1) as u64;
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join(format!("db_{nid}")))).unwrap());
+        dbs.push(db.clone());
+        let peers: HashMap<u64, String> = nodes
+            .iter()
+            .filter(|n| n.node_id() != nid)
+            .map(|n| (n.node_id(), n.addr().to_string()))
+            .collect();
+        node.add_shard(0, peers, db, None).unwrap();
+    }
+
+    let mut leader_idx = None;
+    wait_for("3-node Multi-Raft leader election", wait, || {
+        leader_idx = nodes.iter().position(|n| {
+            n.shard_status(0)
+                .is_ok_and(|st| st.role == RaftRole::Leader && st.commit_index >= 1)
+        });
+        leader_idx.is_some()
+    });
+    let lag_idx = (leader_idx.unwrap() + 1) % 3;
+    let active: Vec<usize> = (0..3).filter(|&i| i != lag_idx).collect();
+    let is_leader = |i: usize| {
+        nodes[i]
+            .shard_status(0)
+            .is_ok_and(|st| st.role == RaftRole::Leader)
+    };
+
+    let mut topology: HashMap<u32, Vec<ShardReplicaEndpoint>> = HashMap::new();
+    topology.insert(
+        0,
+        nodes
+            .iter()
+            .map(|n| ShardReplicaEndpoint {
+                node_id: n.node_id(),
+                shard_id: 0,
+                raft_addr: n.addr().to_string(),
+                http_addr: n.addr().to_string(),
+            })
+            .collect(),
+    );
+    let router = ShardLeaderRouter::with_replicas(topology, None, "localhost");
+    let ddl = |sql: &str| {
+        router
+            .propose_ddl_quorum(0, sql.to_string(), None, Duration::from_secs(5))
+            .expect(sql);
+    };
+
+    // Created before the partition and dropped while F lags (below).
+    for sql in [
+        "CREATE ROLE doomed_reader API_KEY 'k-snapfmt-doomed'",
+        "CREATE POLICY doomed_pol ON spans FOR doomed_reader USING (user_id = 'bob')",
+        "CREATE VIEW doomed_view AS SELECT name FROM spans",
+    ] {
+        ddl(sql);
+    }
+    let has_doomed_role = |db: &TrajectDb| -> bool {
+        db.resolve_api_key_role(Some("k-snapfmt-doomed")).as_deref() == Some("doomed_reader")
+    };
+    let has_doomed_policy = |db: &TrajectDb| -> bool {
+        db.list_policies()
+            .is_ok_and(|ps| ps.iter().any(|p| p.policy_name.eq_ignore_ascii_case("doomed_pol")))
+    };
+    let has_doomed_view =
+        |db: &TrajectDb| -> bool { db.query("SELECT name FROM doomed_view").is_ok() };
+    let has_any_doomed = |db: &TrajectDb| -> bool {
+        has_doomed_role(db) || has_doomed_policy(db) || has_doomed_view(db)
+    };
+    wait_for("doomed role, policy and view on every replica", wait, || {
+        dbs.iter()
+            .all(|db| has_doomed_role(db) && has_doomed_policy(db) && has_doomed_view(db))
+    });
+
+    // Both active replicas now send snapshots the way an earlier build did.
+    for &i in &active {
+        nodes[i].set_test_strip_snapshot_format_version(true);
+    }
+
+    nodes[lag_idx].set_partitioned(true);
+    for sql in [
+        "CREATE ROLE late_reader API_KEY 'k-snapfmt-late'",
+        "GRANT SELECT ON spans TO late_reader",
+        "CREATE POLICY late_pol ON spans FOR late_reader USING (user_id = 'alice')",
+        "CREATE VIEW late_view AS SELECT name FROM spans",
+    ] {
+        ddl(sql);
+    }
+    router
+        .propose_span_batch_quorum(
+            0,
+            vec![make_span(TraceId::new_random(), "alice", "snapfmt-span")],
+            Duration::from_secs(5),
+        )
+        .expect("insert span while F lags");
+    // The policy goes before the role it names.
+    for sql in [
+        "DROP POLICY doomed_pol",
+        "DROP ROLE doomed_reader",
+        "DROP VIEW doomed_view",
+    ] {
+        ddl(sql);
+    }
+
+    let has_late_state = |db: &TrajectDb| -> bool {
+        db.resolve_api_key_role(Some("k-snapfmt-late")).as_deref() == Some("late_reader")
+            && db.list_policies().is_ok_and(|ps| {
+                ps.iter().any(|p| {
+                    p.policy_name.eq_ignore_ascii_case("late_pol")
+                        && p.role_name.eq_ignore_ascii_case("late_reader")
+                })
+            })
+            && db
+                .query("SELECT name FROM late_view")
+                .is_ok_and(|r| r.rows.len() == 1)
+    };
+    let target_commit = active
+        .iter()
+        .filter_map(|&i| nodes[i].shard_status(0).ok().map(|st| st.commit_index))
+        .max()
+        .unwrap_or(0);
+    wait_for("late state and the drops on both active replicas", wait, || {
+        active.iter().all(|&i| {
+            nodes[i]
+                .shard_status(0)
+                .is_ok_and(|st| st.commit_index >= target_commit)
+                && has_late_state(&dbs[i])
+                && !has_any_doomed(&dbs[i])
+        })
+    });
+    assert!(!has_late_state(&dbs[lag_idx]));
+    assert!(
+        has_doomed_role(&dbs[lag_idx])
+            && has_doomed_policy(&dbs[lag_idx])
+            && has_doomed_view(&dbs[lag_idx]),
+        "F must still hold the doomed role, policy and view before any install"
+    );
+
+    // Compact both active replicas so F can only catch up through a snapshot.
+    let mut snap_idx = u64::MAX;
+    for &i in &active {
+        snap_idx = snap_idx.min(nodes[i].force_compact_snapshot(0).unwrap());
+    }
+    assert!(snap_idx >= target_commit);
+
+    nodes[lag_idx].set_partitioned(false);
+    wait_for("F to refuse the unmarked snapshot", wait, || {
+        nodes[lag_idx].shard_status(0).is_ok_and(|st| {
+            st.snapshot_install_blocked_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("snapshot_format_too_old"))
+        })
+    });
+    let st = nodes[lag_idx].shard_status(0).unwrap();
+    assert!(st.snapshot_install_refused_count >= 1, "each refusal is counted");
+    assert!(st.last_apply_error.is_none(), "a refusal is not an apply error");
+    assert!(
+        st.snapshot_index < snap_idx && st.last_applied < snap_idx,
+        "F must stay behind rather than install an unmarked snapshot"
+    );
+    assert!(!has_late_state(&dbs[lag_idx]), "nothing from the refused snapshot is installed");
+    assert!(
+        has_doomed_role(&dbs[lag_idx])
+            && has_doomed_policy(&dbs[lag_idx])
+            && has_doomed_view(&dbs[lag_idx]),
+        "a refusal leaves F's catalog and keyed namespaces as they were"
+    );
+
+    // The active replica that does not lead now is upgraded, and leadership moves to it. F's
+    // log stays behind the compaction point, so it is never a transfer target and never wins
+    // an election. The replica that keeps stripping hands leadership over whenever it leads, so
+    // only the upgraded replica's snapshot can reach F.
+    let mut current = None;
+    wait_for("an active replica to lead", wait, || {
+        current = active.iter().copied().find(|&i| is_leader(i));
+        current.is_some()
+    });
+    let earlier = current.unwrap();
+    let upgraded = active.iter().copied().find(|&i| i != earlier).unwrap();
+    nodes[upgraded].set_test_strip_snapshot_format_version(false);
+    wait_for("F to install the upgraded leader's snapshot", Duration::from_secs(30), || {
+        if nodes[lag_idx]
+            .shard_status(0)
+            .is_ok_and(|st| st.snapshot_index >= snap_idx && st.last_applied >= snap_idx)
+        {
+            return true;
+        }
+        if is_leader(earlier) {
+            let _ = nodes[earlier].transfer_all_leaderships_gracefully(Duration::from_secs(3));
+        }
+        false
+    });
+    let st = nodes[lag_idx].shard_status(0).unwrap();
+    assert!(
+        st.snapshot_install_blocked_reason.is_none(),
+        "the refusal reason clears once F installs: {:?}",
+        st.snapshot_install_blocked_reason
+    );
+    assert!(
+        has_late_state(&dbs[lag_idx]),
+        "F must hold the role, policy and view created while it lagged"
+    );
+    assert_eq!(
+        dbs[lag_idx].resolve_api_key_role(Some("k-snapfmt-doomed")),
+        None,
+        "F must not authenticate the API key of a role dropped while it lagged"
+    );
+    assert!(
+        !has_doomed_policy(&dbs[lag_idx]),
+        "F must not keep an RLS policy dropped while it lagged"
+    );
+    assert!(
+        !has_doomed_view(&dbs[lag_idx]),
+        "F must not keep a view dropped while it lagged"
+    );
+
+    for n in &nodes {
+        n.stop();
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_multiraft_three_replica_coordinator_delete_user_commits_all_shards() {
+    let dir = tmp_dir("mr_3rep_coord_deluser");
+
+    // Spin up 2 shards, each backed by an independent 3-replica Multi-Raft group + HTTP servers.
+    let mut ring = ConsistentHashRing::new(128);
+    let mut replica_map: HashMap<u32, Vec<ShardReplicaEndpoint>> = HashMap::new();
+    let mut shard_nodes: Vec<Vec<Arc<MultiRaftClusterNode>>> = Vec::new();
+    let mut shard_dbs: Vec<Vec<Arc<TrajectDb>>> = Vec::new();
+    let mut shard_http_servers = Vec::new();
+
+    for sid in 0..2u32 {
+        let mut nodes = Vec::new();
+        let mut dbs = Vec::new();
+        let mut http_eps = Vec::new();
+        let mut mr_reps = Vec::new();
+
+        for r in 0..3u64 {
+            let nid = u64::from(sid) * 10 + r + 1;
+            let mut cfg = MultiRaftNodeConfig::new(
+                nid,
+                "127.0.0.1:0",
+                dir.join(format!("s{sid}_raft_{nid}")),
+            );
+            cfg.heartbeat_ms = 50;
+            cfg.election_timeout_ms = 240;
+            nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn multiraft node"));
+        }
+        for node in &nodes {
+            let nid = node.node_id();
+            let db = Arc::new(
+                TrajectDb::open(DbConfig::new(dir.join(format!("s{sid}_db_{nid}"))))
+                    .expect("open shard replica db"),
+            );
+            let srv = spawn_server((*db).clone(), "127.0.0.1:0", 2).expect("spawn replica http");
+            let http_url = format!("http://{}", srv.addr);
+            http_eps.push(http_url.clone());
+            mr_reps.push(ShardReplicaEndpoint::new(
+                nid,
+                sid,
+                http_url,
+                node.addr().to_string(),
+            ));
+            let peers: HashMap<u64, String> = nodes
+                .iter()
+                .filter(|n| n.node_id() != nid)
+                .map(|n| (n.node_id(), n.addr().to_string()))
+                .collect();
+            node.add_shard(sid, peers, db.clone(), None)
+                .expect("add multiraft shard");
+            dbs.push(db);
+            shard_http_servers.push(srv);
+        }
+        ring.add_shard(sid, http_eps);
+        replica_map.insert(sid, mr_reps);
+        shard_nodes.push(nodes);
+        shard_dbs.push(dbs);
+    }
+
+    // Wait for leader election and initial term commit on both 3-replica Raft groups.
+    let mut leader_idxs = Vec::new();
+    for (sid, nodes) in shard_nodes.iter().enumerate() {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut found = None;
+        while Instant::now() < deadline {
+            for (i, n) in nodes.iter().enumerate() {
+                if let Ok(st) = n.shard_status(sid as u32)
+                    && st.role == RaftRole::Leader
+                    && st.commit_index >= 1
+                {
+                    found = Some(i);
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        leader_idxs.push(found.expect("multiraft shard must elect a leader"));
+    }
+
+    let router = Arc::new(ShardLeaderRouter::with_replicas(
+        replica_map,
+        None,
+        "localhost",
+    ));
+    let coord = spawn_coordinator_with_config(
+        ring.clone(),
+        CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+    )
+    .expect("spawn multiraft coordinator");
+
+    // Pick traces routing to shard 0 and shard 1, including a mixed trace (alice + bob spans) on
+    // each shard with span-level and trace-level eval scores.
+    let pick_traces_for_shard = |target_sid: u32, count: usize, start: u128| -> Vec<TraceId> {
+        let mut out = Vec::with_capacity(count);
+        let mut i = start;
+        while out.len() < count {
+            let tid = TraceId(i.to_be_bytes());
+            if ring.route(&tid.to_hex()).map(|s| s.shard_id) == Some(target_sid) {
+                out.push(tid);
+            }
+            i += 1;
+        }
+        out
+    };
+
+    for sid in 0..2u32 {
+        let tids = pick_traces_for_shard(sid, 3, (u128::from(sid) + 1) * 10_000);
+        let (t_alice, t_bob, t_mixed) = (tids[0], tids[1], tids[2]);
+
+        let sp_alice = make_span(t_alice, "alice", "alice-private-payload");
+        let sp_bob = make_span(t_bob, "bob", "bob-retained-payload");
+        let sp_mix_alice = make_span(t_mixed, "alice", "alice-mixed-payload");
+        let sp_mix_bob = make_span(t_mixed, "bob", "bob-mixed-payload");
+
+        let spans_json = JsonValue::Array(vec![
+            sp_alice.to_json(),
+            sp_bob.to_json(),
+            sp_mix_alice.to_json(),
+            sp_mix_bob.to_json(),
+        ])
+        .to_canonical_string();
+        let (st, body) = http_req(
+            &coord.addr,
+            "POST",
+            "/api/v1/spans/batch",
+            spans_json.as_bytes(),
+            &[],
+        );
+        assert!(
+            (200..300).contains(&st),
+            "span ingest failed on shard {sid}: HTTP {st} {body}"
+        );
+
+        let mut sc_alice = make_score(t_alice, "quality", 0.2, &format!("sc_a_{sid}"));
+        sc_alice.rationale = "alice confidential rationale".into();
+        let mut sc_bob = make_score(t_bob, "quality", 0.9, &format!("sc_b_{sid}"));
+        sc_bob.rationale = "bob kept rationale".into();
+        let mut sc_mix_a = make_score(t_mixed, "quality", 0.3, &format!("sc_ma_{sid}"));
+        sc_mix_a.span_id = Some(sp_mix_alice.span_id);
+        sc_mix_a.rationale = "alice mixed span rationale".into();
+        let mut sc_mix_b = make_score(t_mixed, "quality", 0.8, &format!("sc_mb_{sid}"));
+        sc_mix_b.span_id = Some(sp_mix_bob.span_id);
+        sc_mix_b.rationale = "bob mixed span rationale".into();
+        let mut sc_mix_trace = make_score(t_mixed, "quality", 0.7, &format!("sc_mt_{sid}"));
+        sc_mix_trace.rationale = "shared trace rationale".into();
+
+        for sc in [sc_alice, sc_bob, sc_mix_a, sc_mix_b, sc_mix_trace] {
+            let payload = sc.to_json().to_canonical_string();
+            let (sst, sbody) =
+                http_req(&coord.addr, "POST", "/api/v1/scores", payload.as_bytes(), &[]);
+            assert!(
+                (200..300).contains(&sst),
+                "score ingest failed on shard {sid}: HTTP {sst} {sbody}"
+            );
+        }
+    }
+
+    // Record commit_index before DELETE USER and inject a 3.0 s leader apply delay on shard 0
+    // (exceeding the legacy 0.8 s / 1.6 s / 2.5 s attempt caps) to verify a single clean Raft
+    // commit without duplicate proposals or HTTP 503 committed_shards [].
+    let pre_commit: Vec<u64> = (0..2usize)
+        .map(|sid| {
+            shard_nodes[sid][leader_idxs[sid]]
+                .shard_status(sid as u32)
+                .unwrap()
+                .commit_index
+        })
+        .collect();
+    shard_nodes[0][leader_idxs[0]].set_test_delay_next_propose_ms(3_000);
+
+    let (del_status, del_body) = http_req(
+        &coord.addr,
+        "POST",
+        "/api/v1/query",
+        br#"{"query":"DELETE USER 'alice'"}"#,
+        &[],
+    );
+    assert_eq!(
+        del_status, 200,
+        "Multi-Raft coordinator DELETE USER must return 200 (not 503): {del_body}"
+    );
+    let del_json = json::parse(&del_body).expect("valid DELETE USER response JSON");
+    let committed_shards: Vec<i64> = del_json
+        .get("committed_shards")
+        .and_then(|v| v.as_array())
+        .expect("200 DELETE USER response must include committed_shards")
+        .iter()
+        .filter_map(|v| v.as_i64())
+        .collect();
+    assert_eq!(
+        committed_shards,
+        vec![0, 1],
+        "expected all shards in committed_shards: {del_body}"
+    );
+
+    // Verify each shard appended exactly one Raft entry for DELETE USER and wait for all 6
+    // replicas (leaders + followers) to apply through that index.
+    let mut target_indices = Vec::new();
+    for sid in 0..2usize {
+        let post = shard_nodes[sid][leader_idxs[sid]]
+            .shard_status(sid as u32)
+            .unwrap()
+            .commit_index;
+        assert_eq!(
+            post,
+            pre_commit[sid] + 1,
+            "shard {sid} DELETE USER must commit in exactly 1 Raft entry (pre={}, post={})",
+            pre_commit[sid],
+            post
+        );
+        target_indices.push(post);
+    }
+    for sid in 0..2usize {
+        let need = target_indices[sid];
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if shard_nodes[sid]
+                .iter()
+                .all(|n| n.shard_status(sid as u32).is_ok_and(|st| st.last_applied >= need))
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        for (r, node) in shard_nodes[sid].iter().enumerate() {
+            let st = node.shard_status(sid as u32).unwrap();
+            assert!(
+                st.last_applied >= need,
+                "shard {sid} replica {r} did not apply up to {need} (last_applied={})",
+                st.last_applied
+            );
+        }
+    }
+
+    // Verify per-replica span and score erasure across ALL 6 replicas (leader + 2 followers per shard).
+    for (sid, dbs) in shard_dbs.iter().enumerate() {
+        let expected_scores: HashSet<String> = [
+            format!("sc_b_{sid}"),
+            format!("sc_mb_{sid}"),
+            format!("sc_mt_{sid}"),
+        ]
+        .into_iter()
+        .collect();
+        for (r, db) in dbs.iter().enumerate() {
+            let alice_spans = db
+                .query("SELECT count() FROM spans WHERE user_id = 'alice'")
+                .unwrap();
+            assert_eq!(
+                alice_spans.rows[0][0].as_i64(),
+                Some(0),
+                "shard {sid} replica {r} still has alice spans"
+            );
+            let bob_spans = db
+                .query("SELECT count() FROM spans WHERE user_id = 'bob'")
+                .unwrap();
+            assert_eq!(
+                bob_spans.rows[0][0].as_i64(),
+                Some(2),
+                "shard {sid} replica {r} lost bob spans"
+            );
+            let scores = db
+                .query("SELECT score_id, rationale FROM scores")
+                .unwrap();
+            let got_ids: HashSet<String> = scores
+                .rows
+                .iter()
+                .filter_map(|row| row[0].as_str().map(str::to_string))
+                .collect();
+            assert_eq!(
+                got_ids, expected_scores,
+                "shard {sid} replica {r} unexpected surviving scores"
+            );
+            for row in &scores.rows {
+                let rat = row[1].as_str().unwrap_or("");
+                assert!(
+                    !rat.contains("alice"),
+                    "shard {sid} replica {r} retained erased user rationale: {rat}"
+                );
+            }
+        }
+    }
+
+    coord.stop();
+    for srv in shard_http_servers {
+        srv.stop();
+    }
+    for nodes in shard_nodes {
+        for n in nodes {
+            n.stop();
+        }
     }
     let _ = fs::remove_dir_all(&dir);
 }

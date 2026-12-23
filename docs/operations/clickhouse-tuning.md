@@ -7,7 +7,7 @@ Use representative reads and writes on a disposable copy. Record latency, memory
 | ClickHouse feature | TrajectDB custom-table behavior | What to tune |
 | --- | --- | --- |
 | `ORDER BY` | Compaction sorts rows by this key. For `ReplacingMergeTree` it also defines replacement identity. | Test common leading filters. Keep a stable unique key for replacement and choose an explicit version column. |
-| `PARTITION BY` | Metadata only. Physical ClickHouse partitions are not created. | Bound scans by time and tenant. Measure actual pruning after compaction. |
+| `PARTITION BY` | Recognized time expressions (`toYYYYMM`, `toYYYYMMDD`, `toDate`, `toStartOfMonth`, `toStartOfDay`, `toStartOfHour`, minute and second buckets, supported `toStartOfInterval` forms) split rows into separate time-partition segments on flush and on compaction. Other expressions are kept as metadata. | Bound scans by time and tenant. Measure actual pruning after compaction. |
 | Skip indexes | `ADD INDEX` and `MATERIALIZE INDEX` persist metadata. Storage uses automatic min/max zone maps. | Group similar values in the sort order and compare rows read for selective filters. |
 | Projections | Projection DDL is recorded without query rewrites. | Query an explicitly maintained summary where appropriate. Check refresh lag and reconcile against source rows. |
 | Column `CODEC` | Codec clauses do not override automatic encoding. | Measure the stored bytes of the actual data distribution. |
@@ -15,7 +15,7 @@ Use representative reads and writes on a disposable copy. Record latency, memory
 
 ## Test retention before compaction
 
-> Custom-table TTL deletes matching rows during explicit compaction. Strip tiering and rollup rules before replaying DDL. Current builds reject TO VOLUME, TO DISK, RECOMPRESS and GROUP BY rules. Older builds can treat the first interval as an unconditional delete, ignore WHERE and approximate months and years.
+> Custom-table TTL deletes matching rows during explicit compaction. Strip TTL tiering and rollup rules before replaying DDL, because current builds reject TTL rules that use TO VOLUME, TO DISK, RECOMPRESS or GROUP BY. Older builds can treat the first TTL interval as an unconditional delete, ignore the TTL DELETE WHERE condition and approximate months and years.
 
 In older code, a month could mean 30 days and a year 365 days. The [current implementation](https://github.com/future-agi/trajectdb/blob/main/src/storage/custom_tables.rs) evaluates supported comma-separated delete rules, including `DELETE WHERE` and calendar month and year intervals. There is no background TTL timer. An unsupported legacy rule may block compaction until you replace or remove it.
 

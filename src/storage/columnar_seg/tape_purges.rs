@@ -28,6 +28,37 @@ const INTEGER_USER: u8 = 3;
 const RECORD_LEN: usize = 1 + 32 + 8; // kind, digest, local purge LSN
 const FRAME_OVERHEAD: usize = 8; // 4-byte length + 4-byte CRC32C
 const MAX_RECORD_BYTES: usize = 65_536;
+// Kind and digest: the part of a plaintext record a torn frame is checked against.
+const TARGET_PREFIX_LEN: usize = 1 + 32;
+// A full-length final frame with a bad CRC counts as a torn append only when it ends in at
+// least this many zero bytes. A nonzero local purge LSN has at most 7 zero high bytes, so a
+// flipped byte in a written plaintext record never qualifies.
+const MIN_TORN_ZERO_RUN: usize = 8;
+
+/// Length of a record body written under `key_ring` now: RECORD_LEN bytes without a key
+/// ring, and RECORD_LEN bytes sealed under its current key and cipher suite with one.
+fn current_body_len(key_ring: Option<&KeyRing>) -> Result<usize> {
+    Ok(match key_ring {
+        None => RECORD_LEN,
+        Some(kr) => kr.encrypt(AAD, &[0u8; RECORD_LEN])?.len(),
+    })
+}
+
+fn trailing_zeros(bytes: &[u8]) -> usize {
+    bytes.iter().rev().take_while(|&&b| b == 0).count()
+}
+
+/// On a plaintext ledger, the body bytes a torn final frame (`tail` starts at its header) kept
+/// before its trailing zero run, at most the kind and digest. `None` with a key ring, or when
+/// no body byte survived before the zero run.
+fn torn_plaintext_prefix(tail: &[u8], key_ring: Option<&KeyRing>) -> Option<Vec<u8>> {
+    if key_ring.is_some() {
+        return None;
+    }
+    let body = tail.get(FRAME_OVERHEAD..)?;
+    let kept = body.len() - trailing_zeros(body);
+    (kept > 0).then(|| body[..kept.min(TARGET_PREFIX_LEN)].to_vec())
+}
 
 fn parse_valid_tape_frame(
     raw: &[u8],
@@ -85,8 +116,13 @@ struct Targets {
 }
 
 impl Targets {
+    /// Whether `note` would change this set: no cutoff for `digest` at or above `lsn`.
+    fn lacks(&self, digest: &[u8; 32], lsn: u64) -> bool {
+        self.cutoffs.get(digest).is_none_or(|&old| old < lsn)
+    }
+
     fn note(&mut self, digest: [u8; 32], lsn: u64) -> bool {
-        if self.cutoffs.get(&digest).is_some_and(|&old| old >= lsn) {
+        if !self.lacks(&digest, lsn) {
             return false;
         }
         self.cutoffs.insert(digest, lsn);
@@ -108,15 +144,28 @@ impl Targets {
     }
 }
 
+/// A damaged final frame that a writable `load` found and left on disk. The engine open
+/// commits the cut only when retained WAL notes a target the loaded ledger lacks (and, on a
+/// plaintext ledger, one that `torn_prefix` matches); the snapshot rewrite then drops it.
+struct PendingCut {
+    /// End of the last valid frame.
+    valid_end: usize,
+    file_len: usize,
+    /// Rule (d): the surviving kind and digest bytes of a torn plaintext frame.
+    torn_prefix: Option<Vec<u8>>,
+}
+
 #[derive(Default)]
 pub(super) struct TapePurges {
     users: Targets,
     integer_users: Targets,
     traces: Targets,
-    repaired_tail: bool,
+    // Set by a writable `load` for a damaged final frame of an allowed shape. The file is
+    // unchanged; appends, snapshots and rotations are refused until the open commits it.
+    pending_cut: Option<PendingCut>,
     // Set while the file may hold a partial frame (an append whose rollback failed) or
     // an uncertain snapshot publication. Never append behind either; a writable reopen
-    // repairs the tail. Unlike `repaired_tail`, this is never set by `load`.
+    // repairs the tail. Unlike `pending_cut`, this is never set by `load`.
     needs_repair: bool,
 }
 
@@ -146,6 +195,37 @@ impl TapePurges {
         }
     }
 
+    /// The test `Targets::note` applies, without changing anything.
+    fn ledger_lacks(&self, kind: u8, digest: &[u8; 32], lsn: u64) -> bool {
+        let targets = match kind {
+            USER => &self.users,
+            INTEGER_USER => &self.integer_users,
+            TRACE => &self.traces,
+            _ => unreachable!(),
+        };
+        targets.lacks(digest, lsn)
+    }
+
+    /// Rule (d): a torn plaintext frame's surviving bytes must be a prefix of `kind || digest`.
+    /// True for an encrypted or header-less tail, which keeps no comparable bytes.
+    fn pending_cut_matches(&self, kind: u8, digest: &[u8; 32]) -> bool {
+        let Some(cut) = &self.pending_cut else {
+            return false;
+        };
+        cut.torn_prefix.as_ref().is_none_or(|prefix| {
+            let mut target = [0u8; TARGET_PREFIX_LEN];
+            target[0] = kind;
+            target[1..].copy_from_slice(digest);
+            target.starts_with(prefix)
+        })
+    }
+
+    fn cut_covered_by(&self, kind: u8, digest: &[u8; 32], lsn: u64) -> bool {
+        self.pending_cut.is_some()
+            && self.ledger_lacks(kind, digest, lsn)
+            && self.pending_cut_matches(kind, digest)
+    }
+
     pub(super) fn load(
         dir: &Path,
         key_ring: Option<&KeyRing>,
@@ -167,8 +247,18 @@ impl TapePurges {
         let mut log = Self::default();
         let mut pos = MAGIC.len();
         let mut valid_end = pos;
+        // Body length of the last valid frame.
+        let mut prev_body_len: Option<usize> = None;
+        // Set when a writable open stops at a torn plaintext frame that kept body bytes.
+        let mut torn_prefix: Option<Vec<u8>> = None;
+        // A writable open stops (and leaves the bytes for the engine open to judge) only at a
+        // damaged tail of at most one frame with one of these shapes: a short header, an
+        // exact-length frame running past EOF, an all-zero tail, or an exact-length full frame
+        // with a bad CRC that ends in a run of at least MIN_TORN_ZERO_RUN zero bytes reaching
+        // EOF. Every other damaged tail fails closed, as does every damaged tail when read-only.
         while pos < raw.len() {
             if pos + FRAME_OVERHEAD > raw.len() {
+                // Fewer than FRAME_OVERHEAD bytes: always within the one-frame cap.
                 if repair_tail {
                     break;
                 }
@@ -181,10 +271,14 @@ impl TapePurges {
             let frame_end_opt = pos
                 .checked_add(FRAME_OVERHEAD)
                 .and_then(|v| v.checked_add(size));
-            let is_zero_tail = raw[pos..].iter().all(|&b| b == 0);
             if !(RECORD_LEN..=MAX_RECORD_BYTES).contains(&size) {
-                if repair_tail && is_zero_tail {
-                    break;
+                // An unwritten (all-zero) tail no longer than one frame under the current key
+                // or the frame before it. A longer zero run is not a single torn append.
+                if repair_tail && raw[pos..].iter().all(|&b| b == 0) {
+                    let frame = current_body_len(key_ring)?.max(prev_body_len.unwrap_or(0));
+                    if raw.len() - pos <= FRAME_OVERHEAD + frame {
+                        break;
+                    }
                 }
                 return Err(DbError::Corruption(format!(
                     "corrupted tape purge ledger frame length at byte {pos} (size={size}, file_len={})",
@@ -192,17 +286,24 @@ impl TapePurges {
                 )));
             }
             if frame_end_opt.is_none_or(|end| end > raw.len()) {
-                // Without a key ring every frame body is exactly RECORD_LEN bytes (see
-                // write_tape_record), so a final frame that declares any other in-range length
-                // is damage, not a torn append. Fail closed even on a writable open.
-                if key_ring.is_none() && size != RECORD_LEN {
+                // Every frame body has one length (see write_tape_record): RECORD_LEN bytes
+                // without a key ring, and RECORD_LEN bytes sealed under a key with one. The
+                // envelope overhead is fixed per cipher suite, and a key rotation re-seals the
+                // whole ledger under one key. The key ring's cipher suite can still change
+                // without a re-seal, so a sealed body has the length of the frame before it or
+                // the sealed length under the current key ring. A final frame that declares any
+                // other in-range length is damage, not a torn append. Fail closed even on a
+                // writable open.
+                let current = current_body_len(key_ring)?;
+                if size != current && (key_ring.is_none() || prev_body_len != Some(size)) {
                     return Err(DbError::Corruption(format!(
-                        "corrupted tape purge ledger frame length at byte {pos} (size={size}, plaintext records are {RECORD_LEN} bytes, file_len={})",
+                        "corrupted tape purge ledger frame length at byte {pos} (size={size}, records are {current} bytes under the current key, file_len={})",
                         raw.len()
                     )));
                 }
-                // Valid frame length extending past EOF is a genuine crash-truncated tail.
+                // An exact-length frame running past EOF: a torn append, shorter than one frame.
                 if repair_tail {
+                    torn_prefix = torn_plaintext_prefix(&raw[pos..], key_ring);
                     break;
                 }
                 return Err(DbError::Corruption(format!(
@@ -213,10 +314,19 @@ impl TapePurges {
             let frame_end = frame_end_opt.unwrap();
             let body = &raw[pos + FRAME_OVERHEAD..frame_end];
             if crc32c(body) != checksum {
-                // Only an all-zero unwritten tail is treated as a crash artifact; a full-length
-                // frame with a CRC mismatch (even at EOF) indicates media corruption and must fail closed.
-                if repair_tail && is_zero_tail {
-                    break;
+                // A crash after the frame's length reached disk but before all of its body did:
+                // an exact-length final frame that ends in a zero run reaching EOF. A flipped
+                // byte, a frame with bytes after it, or any other length is media damage and
+                // fails closed, even on a writable open.
+                if repair_tail
+                    && frame_end == raw.len()
+                    && trailing_zeros(&raw[pos..]) >= MIN_TORN_ZERO_RUN
+                {
+                    let current = current_body_len(key_ring)?;
+                    if size == current || (key_ring.is_some() && prev_body_len == Some(size)) {
+                        torn_prefix = torn_plaintext_prefix(&raw[pos..], key_ring);
+                        break;
+                    }
                 }
                 return Err(DbError::Corruption(format!(
                     "tape purge ledger CRC mismatch at byte {pos} (frame_end={frame_end}, file_len={})",
@@ -246,6 +356,7 @@ impl TapePurges {
             let mut lsn = [0; 8];
             lsn.copy_from_slice(&plain[33..]);
             targets.note(digest, u64::from_le_bytes(lsn));
+            prev_body_len = Some(size);
             pos = frame_end;
             valid_end = pos;
         }
@@ -259,15 +370,13 @@ impl TapePurges {
                     )));
                 }
             }
-            let truncated = (raw.len() - valid_end) as u64;
-            let f = OpenOptions::new().write(true).open(&path)?;
-            f.set_len(valid_end as u64)?;
-            f.sync_data()?;
-            log.repaired_tail = true;
-            eprintln!(
-                "[trajectdb-tape-purges] warning: repaired torn tail in {} at offset {valid_end}, truncated {truncated} bytes",
-                path.display()
-            );
+            // Never truncate here. Only the engine open can tell whether retained WAL still
+            // holds the record the damaged frame was writing; it commits the cut or refuses.
+            log.pending_cut = Some(PendingCut {
+                valid_end,
+                file_len: raw.len(),
+                torn_prefix,
+            });
         }
         Ok(Some(log))
     }
@@ -369,14 +478,69 @@ impl ColumnarStore {
         true
     }
 
-    pub(crate) fn had_repaired_tape_tail(&self) -> bool {
-        self.tape_purges.as_ref().is_some_and(|log| log.repaired_tail)
+    /// A writable open found a damaged final ledger frame and left it on disk.
+    pub(crate) fn has_pending_tape_cut(&self) -> bool {
+        self.pending_tape_cut_offset().is_some()
+    }
+
+    /// Byte offset of the last valid frame end, while a damaged final frame awaits a decision.
+    pub(crate) fn pending_tape_cut_offset(&self) -> Option<usize> {
+        self.tape_purges
+            .as_ref()
+            .and_then(|log| log.pending_cut.as_ref())
+            .map(|cut| cut.valid_end)
+    }
+
+    /// Whether a retained `DELETE USER` record covers the pending cut: the loaded ledger lacks
+    /// it, and on a plaintext ledger the torn frame's surviving bytes match it.
+    pub(crate) fn tape_cut_covered_by_user_purge(&self, user: &str, lsn: u64) -> bool {
+        self.tape_purges.as_ref().is_some_and(|log| {
+            log.cut_covered_by(user_purge_kind(user), &hash(user.as_bytes()), lsn)
+        })
+    }
+
+    /// `tape_cut_covered_by_user_purge` for a simple SQL `user_id` equality delete.
+    pub(crate) fn tape_cut_covered_by_column_delete(&self, user: &str, lsn: u64) -> bool {
+        self.tape_purges
+            .as_ref()
+            .is_some_and(|log| log.cut_covered_by(USER, &hash(user.as_bytes()), lsn))
+    }
+
+    /// `tape_cut_covered_by_user_purge` for a trace purge or a simple SQL `trace_id` delete.
+    pub(crate) fn tape_cut_covered_by_trace_purge(&self, trace: TraceId, lsn: u64) -> bool {
+        self.tape_purges
+            .as_ref()
+            .is_some_and(|log| log.cut_covered_by(TRACE, &hash(&trace.0), lsn))
+    }
+
+    /// Accept the pending cut. Nothing changes on disk here: the caller must persist a full
+    /// snapshot, which leaves the damaged bytes out, after it has re-noted the covering records.
+    /// Returns `(valid_end, damaged byte count)` of the accepted cut. The caller passes it to
+    /// `warn_tape_cut_repaired` only once that snapshot is on disk, so the log never reports a
+    /// truncation that a failed replay or snapshot left undone.
+    pub(crate) fn commit_tape_cut(&mut self) -> Option<(usize, usize)> {
+        self.tape_purges
+            .as_mut()
+            .and_then(|log| log.pending_cut.take())
+            .map(|cut| (cut.valid_end, cut.file_len - cut.valid_end))
+    }
+
+    /// Log a committed cut after the snapshot that leaves its damaged bytes out has published.
+    pub(crate) fn warn_tape_cut_repaired(&self, (valid_end, truncated): (usize, usize)) {
+        eprintln!(
+            "[trajectdb-tape-purges] warning: repaired torn tail in {} at offset {valid_end}, truncated {truncated} bytes",
+            self.dir.join(FILE).display()
+        );
     }
 
     /// Refuse a purge, tape restore or key rotation while the ledger may end in a partial
     /// frame. Callers check this before recording any WAL or index side effects.
     pub(crate) fn ensure_tape_purges_ready(&self) -> Result<()> {
-        if self.tape_purges.as_ref().is_some_and(|log| log.needs_repair) {
+        if self
+            .tape_purges
+            .as_ref()
+            .is_some_and(|log| log.needs_repair || log.pending_cut.is_some())
+        {
             return Err(DbError::Storage(
                 "tape purge ledger needs repair; reopen the database for writing".into(),
             ));
@@ -481,6 +645,10 @@ impl ColumnarStore {
 
     /// Atomic snapshots are reserved for migration, missing WAL replay records and key rotation.
     pub(crate) fn persist_tape_purges(&mut self) -> Result<()> {
+        // A snapshot would silently cut a damaged frame nobody has checked against the WAL.
+        if self.has_pending_tape_cut() {
+            return self.ensure_tape_purges_ready();
+        }
         if let Some(log) = &self.tape_purges {
             let staged = self.stage_tape_purges(log, self.key_ring.as_ref())?;
             self.publish_tape_purges(staged)?;
@@ -578,6 +746,157 @@ mod tests {
         let sealed = fs::read(&path)?;
         assert!(sealed.starts_with(MAGIC));
         assert!(is_aead_envelope(&sealed[MAGIC.len() + FRAME_OVERHEAD..]));
+        store.ensure_tape_purges_ready()?;
+        drop(store);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    // The key ring's cipher suite can change without a re-seal, so one ledger can hold sealed
+    // frames of two lengths. A torn append sealed under the current suite becomes a pending cut
+    // like any other torn append. A torn frame of any other in-range length is still refused.
+    #[test]
+    fn torn_frame_sealed_under_a_changed_cipher_suite_is_a_pending_cut() -> Result<()> {
+        use crate::crypto::aead::CipherSuite;
+
+        let name = format!("tape_suite_{}", TraceId::new_random().to_hex());
+        let dir = std::env::temp_dir().join(name);
+        fs::create_dir_all(&dir)?;
+        let ring = KeyRing::new(1, [0x34; 32]);
+        let frame = |kind: u8, id: &[u8], lsn: u64| -> Result<Vec<u8>> {
+            let mut plain = [0; RECORD_LEN];
+            plain[0] = kind;
+            plain[1..33].copy_from_slice(&hash(id));
+            plain[33..].copy_from_slice(&lsn.to_le_bytes());
+            let body = ring.encrypt(AAD, &plain)?;
+            let mut out = (body.len() as u32).to_le_bytes().to_vec();
+            out.extend_from_slice(&crc32c(&body).to_le_bytes());
+            out.extend_from_slice(&body);
+            Ok(out)
+        };
+        let mut intact = MAGIC.to_vec();
+        intact.extend(frame(USER, b"alice", 1)?);
+        ring.set_cipher_suite(CipherSuite::XChaCha20Poly1305)?;
+        let torn = frame(TRACE, &[7; 16], 2)?;
+        let first_body = intact.len() - MAGIC.len() - FRAME_OVERHEAD;
+        let torn_body = torn.len() - FRAME_OVERHEAD;
+        assert_ne!(first_body, torn_body, "the two suites seal a record to different lengths");
+        let path = dir.join(FILE);
+        let mut ledger = intact.clone();
+        ledger.extend_from_slice(&torn[..torn.len() / 2]);
+
+        // A read-only open refuses the torn tail and leaves the file unchanged.
+        fs::write(&path, &ledger)?;
+        assert!(TapePurges::load(&dir, Some(&ring), false).is_err());
+        assert_eq!(fs::read(&path)?, ledger);
+
+        // A torn frame whose length matches neither sealed length is damage, even when writable.
+        let mut raised = ledger.clone();
+        let at = intact.len();
+        let other = torn_body + 256;
+        assert_ne!(other, first_body);
+        raised[at..at + 4].copy_from_slice(&(other as u32).to_le_bytes());
+        fs::write(&path, &raised)?;
+        assert!(TapePurges::load(&dir, Some(&ring), true).is_err());
+        assert_eq!(fs::read(&path)?, raised);
+
+        // A writable load keeps the record before the torn append and leaves the cut pending:
+        // the file is unchanged until the engine open finds the record in retained WAL.
+        fs::write(&path, &ledger)?;
+        let log = TapePurges::load(&dir, Some(&ring), true)?.expect("the ledger exists");
+        let cut = log.pending_cut.as_ref().expect("the torn append is a pending cut");
+        assert_eq!(cut.valid_end, intact.len());
+        assert_eq!(cut.file_len, ledger.len());
+        assert!(cut.torn_prefix.is_none(), "a sealed frame keeps no comparable bytes");
+        assert_eq!(log.users.cutoffs.get(&hash(b"alice")), Some(&1));
+        assert_eq!(fs::read(&path)?, ledger);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    fn plain_frame(kind: u8, id: &[u8], lsn: u64) -> Vec<u8> {
+        let mut plain = [0; RECORD_LEN];
+        plain[0] = kind;
+        plain[1..33].copy_from_slice(&hash(id));
+        plain[33..].copy_from_slice(&lsn.to_le_bytes());
+        let mut out = (plain.len() as u32).to_le_bytes().to_vec();
+        out.extend_from_slice(&crc32c(&plain).to_le_bytes());
+        out.extend_from_slice(&plain);
+        out
+    }
+
+    // A plaintext frame torn after its header and part of its body keeps those bytes and zeros up
+    // to its own length. Only a target whose kind and digest start with the surviving bytes, and
+    // that the loaded ledger lacks, covers it. A pending cut refuses appends and snapshots.
+    #[test]
+    fn torn_plaintext_body_is_matched_against_its_surviving_prefix() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("tape_torn_body_{}", TraceId::new_random().to_hex()));
+        fs::create_dir_all(&dir)?;
+        let path = dir.join(FILE);
+        let mut intact = MAGIC.to_vec();
+        intact.extend(plain_frame(USER, b"alice", 1));
+        let torn_frame = plain_frame(USER, b"bob", 2);
+        let mut ledger = intact.clone();
+        ledger.extend_from_slice(&torn_frame[..FRAME_OVERHEAD + 10]);
+        ledger.resize(intact.len() + torn_frame.len(), 0);
+        fs::write(&path, &ledger)?;
+
+        // Read-only: refused, file unchanged.
+        assert!(TapePurges::load(&dir, None, false).is_err());
+        assert_eq!(fs::read(&path)?, ledger);
+
+        let log = TapePurges::load(&dir, None, true)?.expect("the ledger exists");
+        let cut = log.pending_cut.as_ref().expect("a torn body is a pending cut");
+        assert_eq!(cut.valid_end, intact.len());
+        let prefix = cut.torn_prefix.as_ref().expect("a plaintext torn body keeps its prefix");
+        assert!(!prefix.is_empty() && prefix.len() <= 10);
+        assert!(log.cut_covered_by(USER, &hash(b"bob"), 2));
+        // Another digest, another kind, or a target the ledger already holds does not cover it.
+        assert!(!log.cut_covered_by(USER, &hash(b"carol"), 2));
+        assert!(!log.cut_covered_by(TRACE, &hash(b"bob"), 2));
+        assert!(!log.cut_covered_by(USER, &hash(b"alice"), 1));
+        assert_eq!(fs::read(&path)?, ledger);
+
+        // A flipped byte instead of a zero run is media damage, even when writable.
+        let mut flipped = intact.clone();
+        flipped.extend_from_slice(&torn_frame);
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0x55;
+        fs::write(&path, &flipped)?;
+        assert!(TapePurges::load(&dir, None, true).is_err());
+        assert_eq!(fs::read(&path)?, flipped);
+
+        // An all-zero tail longer than one frame is refused; one frame of zeros is a pending cut
+        // with no prefix to compare.
+        let mut long_zero = intact.clone();
+        long_zero.resize(intact.len() + FRAME_OVERHEAD + RECORD_LEN + 1, 0);
+        fs::write(&path, &long_zero)?;
+        assert!(TapePurges::load(&dir, None, true).is_err());
+        let mut zero_frame = intact.clone();
+        zero_frame.resize(intact.len() + FRAME_OVERHEAD + RECORD_LEN, 0);
+        fs::write(&path, &zero_frame)?;
+        let log = TapePurges::load(&dir, None, true)?.expect("the ledger exists");
+        assert!(log.pending_cut.as_ref().is_some_and(|cut| cut.torn_prefix.is_none()));
+        assert_eq!(fs::read(&path)?, zero_frame);
+        fs::remove_dir_all(&dir)?;
+
+        // Through the store: appends and snapshots refuse while the cut is pending, and a
+        // committed cut is dropped by the next snapshot.
+        fs::create_dir_all(&dir)?;
+        fs::write(&path, &ledger)?;
+        let mut store = ColumnarStore::open(&dir)?;
+        assert_eq!(store.pending_tape_cut_offset(), Some(intact.len()));
+        assert!(store.tape_cut_covered_by_column_delete("bob", 2));
+        assert!(!store.tape_cut_covered_by_column_delete("carol", 2));
+        assert!(store.ensure_tape_purges_ready().is_err());
+        assert!(store.record_tape_user_purge("carol", 3).is_err());
+        assert!(store.persist_tape_purges().is_err());
+        assert_eq!(fs::read(&path)?, ledger);
+        assert_eq!(store.commit_tape_cut(), Some((intact.len(), ledger.len() - intact.len())));
+        assert!(!store.has_pending_tape_cut());
+        assert_eq!(store.commit_tape_cut(), None);
+        store.persist_tape_purges()?;
+        assert_eq!(fs::read(&path)?, intact);
         store.ensure_tape_purges_ready()?;
         drop(store);
         fs::remove_dir_all(dir)?;

@@ -1,7 +1,7 @@
 //! Exact sample storage and order statistics for the spans aggregate executor.
 use super::{JsonValue, Ordering, QueryExecutionContext, Result};
 use crate::codec::columnar::DecodedU64Col;
-use crate::eval::stats::quantile_exact_ch_rank;
+use crate::eval::stats::quantile_exact_ch_level_rank;
 
 /// Repartition only the sub-slices containing outstanding ranks. Equal ranks
 /// share the same pivot. `ranks` is sorted; the caller keeps the level order.
@@ -31,29 +31,30 @@ fn partition_ranks<T>(
 }
 
 /// ClickHouse `quantileExact` / `quantilesExact` element selection for every
-/// level in `pcts` (`[0.0, 100.0]`), at the rank `crate::eval::stats::quantile_exact_ch`
-/// picks. Works in the caller's typed buffer instead of copying it once per level:
+/// ClickHouse level in `levels` (normally `[0.0, 1.0]`, used as written), at the rank
+/// `crate::eval::stats::quantile_exact_ch_at_level` picks. Works in the caller's typed
+/// buffer instead of copying it once per level:
 /// one linear selection for a single level, one partition per distinct rank for a
 /// few levels, one sort otherwise. The buffer is permuted; its multiset is unchanged.
 pub(super) fn select_exact_elements<T>(
     values: &mut [T],
-    pcts: &[f64],
+    levels: &[f64],
     multi: bool,
     cmp: impl Fn(&T, &T) -> Ordering + Copy,
     to_json: impl Fn(&T) -> JsonValue,
 ) -> JsonValue {
     let n = values.len();
-    let index = |p: f64| quantile_exact_ch_rank(n, p);
+    let index = |level: f64| quantile_exact_ch_level_rank(n, level);
     if n > 1 {
-        if let [p] = pcts {
-            values.select_nth_unstable_by(index(*p), cmp);
-        } else if pcts.len() <= 16 && n > 32 {
+        if let [level] = levels {
+            values.select_nth_unstable_by(index(*level), cmp);
+        } else if levels.len() <= 16 && n > 32 {
             // Dashboards usually ask for 3 to 5 levels. Bound the rank scratch
             // space, and sort once for tiny groups or long lists of levels.
             let mut ranks = [0usize; 16];
-            let ranks = &mut ranks[..pcts.len()];
-            for (rank, pct) in ranks.iter_mut().zip(pcts) {
-                *rank = index(*pct);
+            let ranks = &mut ranks[..levels.len()];
+            for (rank, level) in ranks.iter_mut().zip(levels) {
+                *rank = index(*level);
             }
             ranks.sort_unstable();
             partition_ranks(values, 0, ranks, cmp);
@@ -61,11 +62,11 @@ pub(super) fn select_exact_elements<T>(
             values.sort_unstable_by(cmp);
         }
     }
-    let at = |p: &f64| values.get(index(*p)).map_or(JsonValue::Null, &to_json);
+    let at = |level: &f64| values.get(index(*level)).map_or(JsonValue::Null, &to_json);
     if multi {
-        JsonValue::Array(pcts.iter().map(at).collect())
+        JsonValue::Array(levels.iter().map(at).collect())
     } else {
-        pcts.first().map_or(JsonValue::Null, at)
+        levels.first().map_or(JsonValue::Null, at)
     }
 }
 
@@ -126,7 +127,7 @@ pub(super) fn append_integer_column(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::eval::stats::quantile_exact_ch;
+    use crate::eval::stats::quantile_exact_ch_at_level;
 
     #[test]
     fn in_place_ranks_match_the_copying_selection() {
@@ -137,20 +138,20 @@ mod tests {
             state ^= state << 17;
             state
         };
-        let pcts = [0.0, 1.0, 25.0, 50.0, 50.0, 90.0, 99.0, 99.9, 100.0];
+        let all_levels = [0.0, 0.01, 0.25, 0.5, 0.5, 0.9, 0.99, 0.999, 1.0, 0.07, 0.29, 0.57];
         // Sizes cover the single-rank, partitioned and sorted branches.
         for n in [0usize, 1, 2, 31, 32, 33, 100, 1000] {
             let ints: Vec<i64> = (0..n).map(|_| (next() % 97) as i64 - 40).collect();
             let floats: Vec<f64> = ints.iter().map(|&x| x as f64 * 0.5).collect();
-            for levels in [&pcts[3..4], &pcts[3..6], &pcts[..]] {
+            for levels in [&all_levels[3..4], &all_levels[3..6], &all_levels[..]] {
                 let expect = |values: &[f64]| -> Vec<JsonValue> {
                     levels
                         .iter()
-                        .map(|&p| {
+                        .map(|&level| {
                             if values.is_empty() {
                                 JsonValue::Null
                             } else {
-                                JsonValue::Float(quantile_exact_ch(values, p))
+                                JsonValue::Float(quantile_exact_ch_at_level(values, level))
                             }
                         })
                         .collect()

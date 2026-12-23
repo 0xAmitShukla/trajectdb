@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 import trajectdb
@@ -42,6 +43,23 @@ def child(path):
         raise AssertionError(report)
     print("ACK", flush=True)
     sys.stdin.readline()
+
+
+def _open_after_kill(path, lib):
+    """Reopen after the holder was killed.
+
+    POSIX releases the lock before the killed process is reaped, so it gets no retry.
+    Windows releases a terminated process's file locks asynchronously, so it retries
+    briefly on lock contention only. Any other error is raised at once.
+    """
+    deadline = time.monotonic() + (10 if os.name == "nt" else 0)
+    while True:
+        try:
+            return trajectdb.open(path, lib_path=lib)
+        except trajectdb.TrajectEmbeddedError as exc:
+            if "already locked" not in str(exc) or time.monotonic() >= deadline:
+                raise
+        time.sleep(0.05)
 
 
 @unittest.skipUnless(_find_lib(), "build libtrajectdb or set TRAJECTDB_LIB")
@@ -118,7 +136,40 @@ class EmbeddedCrash(unittest.TestCase):
                 finally:
                     proc.kill()
                     proc.wait(timeout=30)
-            with trajectdb.open(path, lib_path=lib) as db:
+            with _open_after_kill(path, lib) as db:
+                rows = db.query("SELECT name FROM spans")["rows"]
+                self.assertEqual(rows, [{"name": "before_exit"}])
+            self.assertEqual(list(Path(tmp).glob(".a.tdb.work.*")), [])
+
+    @unittest.skipUnless(os.name == "nt", "taskkill is the Windows tool that force-ends a process")
+    def test_unsaved_write_survives_taskkill(self):
+        """`taskkill /F` ends the holder without running its exit handlers or closing the bundle,
+        as an operator or a service manager does on Windows."""
+        lib = _find_lib()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "a.tdb")
+            with subprocess.Popen(
+                [sys.executable, __file__, "--child", path],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                text=True,
+            ) as proc:
+                try:
+                    self.assertEqual(proc.stdout.readline().strip(), "ACK")
+                    with self.assertRaisesRegex(trajectdb.TrajectEmbeddedError, "already locked"):
+                        trajectdb.open(path, lib_path=lib)
+                    subprocess.run(
+                        ["taskkill", "/F", "/PID", str(proc.pid)],
+                        check=True,
+                        capture_output=True,
+                        timeout=30,
+                    )
+                    self.assertNotEqual(proc.wait(timeout=30), 0)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                    proc.wait(timeout=30)
+            with _open_after_kill(path, lib) as db:
                 rows = db.query("SELECT name FROM spans")["rows"]
                 self.assertEqual(rows, [{"name": "before_exit"}])
             self.assertEqual(list(Path(tmp).glob(".a.tdb.work.*")), [])

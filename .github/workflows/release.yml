@@ -16,19 +16,29 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # The same Rust gate as CI (rust-gate.yml, run from this tag's commit): clippy, the full suite
+  # with live PostgreSQL 17, the pinned DuckDB/pyarrow venv and every skip switch on, doctests,
+  # the release build and the latency gate. A full rerun was chosen over checking that CI passed
+  # on the tagged commit: a tag can point at a commit that never had its own CI run, and the rerun
+  # needs no extra token permission.
   ci-gate:
-    name: Release Quality Gate (Clippy, Full Tests & Edge Tests)
+    name: Release Quality Gate
+    permissions:
+      contents: read
+    uses: ./.github/workflows/rust-gate.yml
+
+  edge-feature-tests:
+    name: Edge Feature Test Suite
     runs-on: ubuntu-latest
-    # Same test step as ci.yml (full nextest suite with live PostgreSQL), plus the
-    # edge-feature lib tests.
-    timeout-minutes: 150
+    # Only the edge-feature lib tests run here. The full nextest suite with live PostgreSQL, and
+    # its 150-minute limit, are in rust-gate.yml (the ci-gate job above).
+    timeout-minutes: 60
     permissions:
       contents: read
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
-      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - name: Free runner disk space
         run: |
@@ -36,57 +46,13 @@ jobs:
           sudo apt-get clean
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-      - name: Add swap for the test build
-        # Same as ci.yml: the runner (about 7.7 GiB RAM) runs out of memory compiling the
-        # crate in test mode without extra swap.
-        run: |
-          sudo swapoff -a || true
-          sudo fallocate -l 8G /mnt/tdb-swapfile
-          sudo chmod 600 /mnt/tdb-swapfile
-          sudo mkswap /mnt/tdb-swapfile
-          sudo swapon /mnt/tdb-swapfile
-          free -h
-          df -h /
-      - name: Install PostgreSQL 17 server & client and lld linker
-        # Same as ci.yml: the live CDC tests start their own PostgreSQL with initdb and
-        # pg_ctl, so the release gate needs the server, not only the client.
-        run: |
-          sudo apt-get update && sudo apt-get install -y postgresql-common
-          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
-          sudo apt-get install -y postgresql-17 postgresql-client-17 lld
-          sudo systemctl stop postgresql || true
-          PG_BIN=/usr/lib/postgresql/17/bin
-          echo "$PG_BIN" >> "$GITHUB_PATH"
-          echo "PG_BIN_DIR=$PG_BIN" >> "$GITHUB_ENV"
-          "$PG_BIN/postgres" --version
-          "$PG_BIN/initdb" --version
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
-      - uses: astral-sh/setup-uv@v7
-      - name: Pre-warm clickhouse-driver + lz4 + clickhouse-cityhash
-        run: uv run --with clickhouse-driver --with lz4 --with clickhouse-cityhash python3 -c "import clickhouse_driver, lz4, clickhouse_cityhash"
-      - name: Pre-warm pyarrow + protobuf (for the offline Flight SQL snapshot test)
-        run: uv run --with pyarrow --with protobuf python3 -c "import pyarrow.flight, google.protobuf"
-      - name: Clippy (-D warnings)
-        run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Full Test Suite (Unit + DST + Fuzz + E2E)
-        # Same command and environment as ci.yml, so a release passes exactly what CI passes.
-        env:
-          TDB_REQUIRE_LIVE_PG: "1"
-          CARGO_BUILD_JOBS: "2"
-        run: cargo nextest run --locked --all-targets --no-fail-fast
-      - name: Rust Doctests
-        run: cargo test --locked --doc
       - name: Edge Feature Test Suite
         run: cargo test --locked --lib --no-default-features --features edge
 
   build-binaries:
     name: Release Binaries (${{ matrix.target }})
-    needs: [ci-gate]
+    needs: [ci-gate, edge-feature-tests]
     # A cold release build took about 31 minutes on CI's runner, plus a release-mode test build.
     timeout-minutes: 120
     env:
@@ -135,7 +101,8 @@ jobs:
         # scripts/build_edge_targets.sh, imports the TypeScript SDK through a symlink it creates
         # only on Unix, and runs python3 checks, so the filtered set does not run there. The
         # Windows leg still builds, runs --version and ships both binaries, and ci.yml runs
-        # Windows clippy, unit tests and a serve smoke test on pushes and pull requests to main.
+        # Windows clippy, unit tests and a serve smoke test on pushes and pull requests to main
+        # and dev.
         if: runner.os != 'Windows'
         run: |
           cargo test --test suite_security --locked --release --target ${{ matrix.target }} -- e2e_security_durability_cli:: e2e_perf_compliance_sdk_regressions::
@@ -213,7 +180,7 @@ jobs:
 
   build-edge-wasm:
     name: Edge WebAssembly (wasm32-unknown-unknown)
-    needs: [ci-gate]
+    needs: [ci-gate, edge-feature-tests]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -254,7 +221,7 @@ jobs:
 
           cp "$WASM_SRC" trajectdb.wasm
           tar -czf "$WASM_ARCHIVE" -C "$STAGE_DIR" \
-            trajectdb.wasm trajectdb_wasm.mjs trajectdb_wasm.d.ts package.json
+            trajectdb.wasm trajectdb_wasm.mjs trajectdb_wasm.d.ts package.json README.md LICENSE
 
           sha256sum trajectdb.wasm > trajectdb.wasm.sha256
           sha256sum "$WASM_ARCHIVE" > "${WASM_ARCHIVE}.sha256"
@@ -273,6 +240,59 @@ jobs:
             trajectdb.wasm.sha256
             trajectdb-wasm-${{ github.ref_name }}.tar.gz
             trajectdb-wasm-${{ github.ref_name }}.tar.gz.sha256
+
+  build-python-sdk:
+    # The wheel and sdist are attached by github-release below, in the job that creates the
+    # Release, so they never depend on another workflow finishing first. publish-private.yml
+    # builds its own copy for the private registry and does not touch the Release.
+    # scripts/check_workflow_release_assets.py checks both (TRA-162).
+    name: Python SDK Wheel & SDist (Release Assets)
+    needs: [ci-gate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install build & twine
+        run: python3 -m pip install --upgrade pip build twine
+      - name: Build Python SDK wheel & sdist + twine metadata check
+        working-directory: sdk/python
+        run: |
+          rm -rf dist build *.egg-info
+          python3 -m build
+          twine check dist/*
+          ls -lh dist/
+      - name: Checksum Python SDK wheel & sdist
+        shell: bash
+        working-directory: sdk/python/dist
+        run: |
+          set -euo pipefail
+          # Unmatched globs stay literal, so a missing wheel or sdist fails sha256sum here.
+          for f in *.whl *.tar.gz; do
+            sha256sum "$f" > "${f}.sha256"
+          done
+          cat ./*.sha256
+      - name: Attest SLSA build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            sdk/python/dist/*.whl
+            sdk/python/dist/*.tar.gz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-python-sdk
+          if-no-files-found: error
+          path: |
+            sdk/python/dist/*.whl
+            sdk/python/dist/*.whl.sha256
+            sdk/python/dist/*.tar.gz
+            sdk/python/dist/*.tar.gz.sha256
 
   publish-container:
     name: Multi-Arch Container (GHCR + SBOM + Provenance)
@@ -345,7 +365,7 @@ jobs:
           push-to-registry: true
 
   github-release:
-    needs: [build-binaries, build-edge-wasm, publish-container]
+    needs: [build-binaries, build-edge-wasm, publish-container, build-python-sdk]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

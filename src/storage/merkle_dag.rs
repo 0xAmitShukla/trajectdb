@@ -41,7 +41,7 @@ use crate::storage::object_store::{
 };
 
 mod reclaim;
-pub(crate) use reclaim::MerkleRoots;
+pub(crate) use reclaim::{span_merkle_refs, MerkleRoots};
 
 pub const DEFAULT_MAX_RAM_INDEX_ENTRIES: usize = 262_144;
 const DEFAULT_DISK_INDEX_CACHE_BYTES: usize = 8 * 1024 * 1024;
@@ -91,6 +91,18 @@ const FASTCDC_MAX_CHUNK: usize = 65536;
 const FASTCDC_LARGE_MIN_CHUNK: usize = 16384;
 const FASTCDC_LARGE_AVG_CHUNK: usize = 65536;
 const FASTCDC_LARGE_MAX_CHUNK: usize = 262144;
+
+/// Compute the deterministic FastCDC chunk count for `data` under the standard chunking
+/// parameters without inspecting persisted chunk state.
+pub fn fastcdc_chunk_count(data: &[u8]) -> usize {
+    if data.is_empty() {
+        0
+    } else if data.len() <= FASTCDC_AVG_CHUNK {
+        1
+    } else {
+        fastcdc_split(data, FASTCDC_MIN_CHUNK, FASTCDC_AVG_CHUNK, FASTCDC_MAX_CHUNK).len()
+    }
+}
 
 /// Sentinel 32-byte header marker identifying a solid-block Zstd pack entry inside `pack_*.pak`.
 /// Combines global content-addressed BLAKE3 deduplication with multi-megabyte cross-chunk Zstd
@@ -1122,20 +1134,23 @@ pub fn prepare_spans_merkle_parallel(
         let tiles: std::sync::Mutex<std::collections::VecDeque<(usize, &mut [crate::model::span::Span])>> =
             std::sync::Mutex::new(spans.chunks_mut(tile_sz).enumerate().collect());
         let mut ordered_outs: Vec<Option<WorkerOut>> = (0..tile_count).map(|_| None).collect();
+        let apply_ctx = crate::cluster::apply_level::capture_apply_context();
         let results_vec = std::thread::scope(|scope| -> Result<Vec<Vec<(usize, WorkerOut)>>> {
             let mut handles = Vec::with_capacity(worker_count);
             for _ in 0..worker_count {
                 let tiles_ref = &tiles;
-                handles.push(scope.spawn(|| -> Result<Vec<(usize, WorkerOut)>> {
-                    let mut local = Vec::new();
-                    loop {
-                        let next = tiles_ref.lock().ok().and_then(|mut q| q.pop_front());
-                        let Some((idx, chunk)) = next else {
-                            break;
-                        };
-                        local.push((idx, process_slice(chunk)?));
-                    }
-                    Ok(local)
+                handles.push(scope.spawn(move || -> Result<Vec<(usize, WorkerOut)>> {
+                    crate::cluster::apply_level::with_apply_context(apply_ctx, || {
+                        let mut local = Vec::new();
+                        loop {
+                            let next = tiles_ref.lock().ok().and_then(|mut q| q.pop_front());
+                            let Some((idx, chunk)) = next else {
+                                break;
+                            };
+                            local.push((idx, process_slice(chunk)?));
+                        }
+                        Ok(local)
+                    })
                 }));
             }
             let mut all = Vec::with_capacity(handles.len());
@@ -1334,6 +1349,86 @@ pub(crate) fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
         i += 1;
     }
     false
+}
+
+/// `true` when a raw-byte miss of `needle_lower` in a message chunk proves that no decoded value
+/// of the chunk contains it either. The caller has already searched the raw bytes for the needle.
+///
+/// Message chunks are written by `ChatMessage::canonical_bytes`. Its string escaper
+/// (`json::write_escaped_str`) writes `"` and `\` as `\"` and `\\`; U+0008, U+000C, line feed,
+/// carriage return and tab as `\b`, `\f`, `\n`, `\r` and `\t`; other characters below U+0020 as
+/// `\u00xx`; and every other character, `/` included, as itself. The JSON parser refuses a raw
+/// control character inside a string. So in a chunk with no `\u` sequence, a value that contains an
+/// ASCII needle holds the needle's escaped form in the raw bytes, character for character; for a
+/// needle without `"`, `\` or control characters the escaped form is the needle itself. A miss of
+/// both forms is therefore definite.
+///
+/// Other JSON writers may also write `/` as `\/` and any character as `\uXXXX`. A chunk with a
+/// `\u` sequence always goes to decoding, and so does a chunk with a `\/` pair when the needle
+/// contains `/`.
+fn raw_message_miss_is_definite(chunk: &[u8], needle_lower: &[u8]) -> bool {
+    if !needle_lower.is_ascii() || chunk.windows(2).any(|w| w == b"\\u") {
+        return false;
+    }
+    if needle_lower.contains(&b'/') && chunk.windows(2).any(|w| w == b"\\/") {
+        return false;
+    }
+    if !needle_lower
+        .iter()
+        .any(|&b| b < 0x20 || matches!(b, b'"' | b'\\'))
+    {
+        return true;
+    }
+    // An ASCII needle is valid UTF-8, and its escaped form is lowercase ASCII like the needle.
+    let Ok(needle) = std::str::from_utf8(needle_lower) else {
+        return false;
+    };
+    let mut quoted = String::with_capacity(needle.len() + 16);
+    json::write_escaped_str(needle, &mut quoted);
+    let escaped = &quoted.as_bytes()[1..quoted.len() - 1];
+    !contains_ascii_ci(chunk, escaped)
+}
+
+/// `true` when one of the searchable field values of `msg` contains `needle_lower`.
+///
+/// The fields are `role`, `content`, `name`, `tool_call_id` and each tool call's `id`, `name` and
+/// `arguments`: the same set that the inline span matcher, the row projection and the `.tidx`
+/// text index search. JSON keys and `parts` are not searchable.
+pub(crate) fn chat_message_values_contain_ascii_ci(msg: &ChatMessage, needle_lower: &[u8]) -> bool {
+    let hit = |s: &str| contains_ascii_ci(s.as_bytes(), needle_lower);
+    hit(&msg.role)
+        || hit(&msg.content)
+        || msg.name.as_deref().is_some_and(hit)
+        || msg.tool_call_id.as_deref().is_some_and(hit)
+        || msg
+            .tool_calls
+            .iter()
+            .any(|tc| hit(&tc.id) || hit(&tc.name) || hit(&tc.arguments))
+}
+
+/// Value-only ASCII-case-insensitive search over one stored message chunk.
+///
+/// The raw bytes serve as a negative prefilter when `raw_message_miss_is_definite` allows it.
+/// Otherwise the chunk is decoded exactly as message hydration decodes it
+/// (`ChatMessage::from_json_owned`), so JSON keys, `parts` and escape sequences never match, and
+/// an escaped character in a value (`"`, `\`, a newline) does. A chunk that is not valid JSON keeps
+/// the raw byte match.
+pub(crate) fn message_chunk_values_contain_ascii_ci(chunk: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    let raw_hit = contains_ascii_ci(chunk, needle_lower);
+    if !raw_hit && raw_message_miss_is_definite(chunk, needle_lower) {
+        return false;
+    }
+    let decoded = std::str::from_utf8(chunk)
+        .ok()
+        .and_then(|s| json::parse(s).ok())
+        .and_then(ChatMessage::from_json_owned);
+    match decoded {
+        Some(msg) => chat_message_values_contain_ascii_ci(&msg, needle_lower),
+        None => raw_hit,
+    }
 }
 
 /// Metadata returned when storing a FastCDC-chunked multimodal blob.
@@ -2698,7 +2793,7 @@ fn parse_compaction_edges_log_bytes(
         let hdr = &data[pos..pos + COMPACTION_EDGE_HEADER_LEN];
         if &hdr[0..4] != COMPACTION_EDGE_LOG_MAGIC {
             // Only tolerate all-zero trailing preallocation padding with no subsequent frame magic.
-            if data[pos..].iter().all(|&b| b == 0) {
+            if data[pos] == 0 && data[pos..].iter().all(|&b| b == 0) {
                 break;
             }
             return Err(DbError::Corruption(format!(
@@ -2967,12 +3062,18 @@ pub struct MerkleDagSearchStats {
 struct MerkleReadIndex {
     chunks: HashMap<Hash256, ChunkLocation>,
     nodes: HashMap<Hash256, DagNode>,
+    /// Quarantined chunk hashes whose on-disk pack frame failed integrity verification during open.
+    /// Reads for these hashes fail loudly with `DbError::Corruption` instead of returning `NotFound`
+    /// or silently serving corrupt bytes, while unaffected chunks remain readable.
+    corrupted_chunks: HashMap<Hash256, String>,
     /// Unflushed solid-block staging buffer (immediately readable & deduplicatable before disk flush!).
     staged_raw: Vec<u8>,
     staged_entries: Vec<(Hash256, u32, u32)>,
     staged_index: HashMap<Hash256, (usize, usize)>,
     /// True byte- and entry-bounded LRU cache (`hash -> (payload, last_access_tick)`).
     blob_cache: HashMap<Hash256, (Vec<u8>, u64)>,
+    /// Ordered `(last_access_tick, hash)` index for O(log N) exact LRU eviction from `blob_cache`.
+    blob_cache_lru: std::collections::BTreeSet<(u64, Hash256)>,
     /// Byte-bounded LRU cache of decompressed solid Zstd blocks (`(pack_id, offset) -> (Arc<raw>, tick)`).
     #[allow(clippy::type_complexity)]
     solid_block_cache: HashMap<(u32, u64), (Arc<Vec<u8>>, u64)>,
@@ -3005,15 +3106,17 @@ impl MerkleReadIndex {
         }
         self.lru_tick = self.lru_tick.wrapping_add(1);
         let tick = self.lru_tick;
-        if let Some((old, _)) = self.blob_cache.insert(hash, (data, tick)) {
+        if let Some((old, old_tick)) = self.blob_cache.insert(hash, (data, tick)) {
+            self.blob_cache_lru.remove(&(old_tick, hash));
             self.cache_bytes = self.cache_bytes.saturating_sub(old.len());
         }
+        self.blob_cache_lru.insert((tick, hash));
         self.cache_bytes = self.cache_bytes.saturating_add(len);
         // Evict strictly the oldest (least-recently-used) entries until within both caps!
         while self.blob_cache.len() > self.max_cache_entries
             || self.cache_bytes > self.max_cache_bytes
         {
-            let Some((&victim, _)) = self.blob_cache.iter().min_by_key(|(_, (_, t))| *t) else {
+            let Some((_, victim)) = self.blob_cache_lru.pop_first() else {
                 break;
             };
             if let Some((evicted, _)) = self.blob_cache.remove(&victim) {
@@ -3416,6 +3519,21 @@ impl MerkleReadHandle {
         self.chunk_disk_idx.contains(&hash.0)
     }
 
+    /// Lock-free O(1) check whether a server Merkle DAG node hash (domain `0x01`) is already
+    /// persisted in RAM or in the on-disk node index.
+    pub fn contains_node_fast(&self, hash: &Hash256) -> Result<bool> {
+        let in_ram = self
+            .index
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+            .nodes
+            .contains_key(hash);
+        if in_ram {
+            return Ok(true);
+        }
+        self.node_disk_idx.contains(&hash.0)
+    }
+
     pub fn has_remote_store(&self) -> bool {
         self.remote_store.is_some()
     }
@@ -3466,6 +3584,7 @@ impl MerkleReadHandle {
     pub fn clear_solid_caches(&self) {
         if let Ok(mut idx) = self.index.write() {
             idx.blob_cache.clear();
+            idx.blob_cache_lru.clear();
             idx.cache_bytes = 0;
             idx.solid_block_cache.clear();
             idx.dict_meta_cache.clear();
@@ -4121,6 +4240,9 @@ impl MerkleReadHandle {
                 if let Some(bytes) = self.inline.as_ref().and_then(|dag| dag.chunks.get(&h)) {
                     results[i] = Some(bytes.clone());
                     continue;
+                }
+                if let Some(err_detail) = idx.corrupted_chunks.get(&h) {
+                    return Err(DbError::Corruption(err_detail.clone()));
                 }
                 if let Some(&(off, len)) = idx.staged_index.get(&h) {
                     results[i] = Some(idx.staged_raw[off..off + len].to_vec());
@@ -4863,6 +4985,9 @@ impl MerkleReadHandle {
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             idx.chunk_reads.fetch_add(1, Ordering::Relaxed);
+            if let Some(err_detail) = idx.corrupted_chunks.get(&hash) {
+                return Err(DbError::Corruption(err_detail.clone()));
+            }
             if let Some(&(off, len)) = idx.staged_index.get(&hash) {
                 Self::check_blob_size(len, max_bytes)?;
                 return Ok(idx.staged_raw[off..off + len].to_vec());
@@ -4875,7 +5000,10 @@ impl MerkleReadHandle {
                     w.lru_tick = w.lru_tick.wrapping_add(1);
                     let tick = w.lru_tick;
                     if let Some((_, t)) = w.blob_cache.get_mut(&hash) {
+                        let old_tick = *t;
                         *t = tick;
+                        w.blob_cache_lru.remove(&(old_tick, hash));
+                        w.blob_cache_lru.insert((tick, hash));
                     }
                 }
                 return Ok(hit);
@@ -4980,6 +5108,130 @@ impl MerkleReadHandle {
             Err(DbError::NotFound(_)) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// Lightweight metadata fingerprint of local chunk packfiles and `dag_nodes.log`
+    /// (`(filename, len, modified_ns)`) so readiness probes detect truncated, emptied, or deleted
+    /// packfiles immediately without re-scanning `.tseg` files when nothing on disk changed.
+    pub fn local_pack_fingerprint(&self) -> Vec<(String, u64, u128)> {
+        let mut out = Vec::new();
+        if let Ok(entries) = fs::read_dir(&self.dir) {
+            for entry in entries.flatten() {
+                let fname = entry.file_name();
+                let Some(name) = fname.to_str() else {
+                    continue;
+                };
+                if ((name.starts_with("pack_") && name.ends_with(".pak"))
+                    || name == "dag_nodes.log")
+                    && let Ok(meta) = entry.metadata()
+                {
+                    let mtime_ns = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    out.push((name.to_string(), meta.len(), mtime_ns));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Verify that a content-addressed chunk exists AND that its backing local `pack_*.pak`
+    /// file exists and covers the chunk's byte range (or is present in inline/staged/remote
+    /// storage). Uses `pack_len_cache` to avoid repeated `stat` syscalls per pack file.
+    pub fn verify_chunk_accessible(
+        &self,
+        hash: Hash256,
+        pack_len_cache: &mut HashMap<u32, Option<u64>>,
+    ) -> Result<Option<String>> {
+        if self
+            .inline
+            .as_ref()
+            .is_some_and(|dag| dag.chunks.contains_key(&hash))
+        {
+            return Ok(None);
+        }
+        let local_loc = {
+            let idx = self
+                .index
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if idx.staged_index.contains_key(&hash) {
+                return Ok(None);
+            }
+            idx.chunks.get(&hash).copied()
+        };
+        let local_loc = match local_loc {
+            Some(loc) => Some(loc),
+            None => self
+                .chunk_disk_idx
+                .get(&hash.0)?
+                .map(|raw| ChunkLocation::decode_fixed(&raw)),
+        };
+        if let Some(loc) = local_loc {
+            let real_pack_id = loc.pack_id & !SOLID_PACK_BIT;
+            let pack_len = *pack_len_cache.entry(real_pack_id).or_insert_with(|| {
+                fs::metadata(pack_path(&self.dir, real_pack_id))
+                    .ok()
+                    .map(|m| m.len())
+            });
+            let Some(file_len) = pack_len else {
+                return Ok(Some(format!(
+                    "chunk {} references missing pack file '{}'",
+                    hash.to_hex(),
+                    pack_path(&self.dir, real_pack_id).display()
+                )));
+            };
+            let min_end = if (loc.pack_id & SOLID_PACK_BIT) != 0 {
+                loc.offset.checked_add(44)
+            } else {
+                loc.offset
+                    .checked_add(44)
+                    .and_then(|v| v.checked_add(loc.compressed_len as u64))
+            };
+            if min_end.is_none_or(|end| end > file_len) {
+                return Ok(Some(format!(
+                    "chunk {} truncated/missing in pack file '{}' (file_len={file_len}, offset={})",
+                    hash.to_hex(),
+                    pack_path(&self.dir, real_pack_id).display(),
+                    loc.offset
+                )));
+            }
+            return Ok(None);
+        }
+        if let Some((ref store, ref prefix)) = self.remote_store {
+            let in_remote_packs = self
+                .remote_packs
+                .read()
+                .ok()
+                .is_some_and(|g| g.chunks.contains_key(&hash));
+            if in_remote_packs {
+                return Ok(None);
+            }
+            if refresh_remote_pack_dir_for_miss(
+                &self.remote_packs,
+                &self.remote_refresh_gate,
+                store.as_ref(),
+                prefix,
+                |g| g.chunks.get(&hash).copied(),
+            )
+            .is_some()
+            {
+                return Ok(None);
+            }
+            let key = format!("{prefix}/chunks/{}.blk", hash.to_hex());
+            if store.get(&key).is_ok() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(format!(
+            "missing referenced span chunk {} (not found in '{}')",
+            hash.to_hex(),
+            self.dir.display()
+        )))
     }
 
     /// Reconstruct a FastCDC multi-chunk multimodal blob from its `FM01` manifest,
@@ -5354,8 +5606,14 @@ impl MerkleReadHandle {
         if needle_lower.is_empty() {
             return Ok(true);
         }
-        let Some(bytes) = self.read_blob_optional(hash)? else {
-            return Ok(false);
+        let bytes = if crate::cluster::apply_level::replicated_node_local_halt_active() {
+            self.read_blob(hash)
+                .map_err(crate::engine::map_replicated_hydration_error)?
+        } else {
+            let Some(bytes) = self.read_blob_optional(hash)? else {
+                return Ok(false);
+            };
+            bytes
         };
         Ok(contains_ascii_ci(&bytes, needle_lower))
     }
@@ -5371,15 +5629,32 @@ impl MerkleReadHandle {
         if needle_lower.is_empty() {
             return Ok(true);
         }
-        let Some(manifest) = self.read_blob_optional(*blob_hash)? else {
-            return Ok(false);
+        let replicated = crate::cluster::apply_level::replicated_node_local_halt_active();
+        let manifest = if replicated {
+            self.read_blob(*blob_hash)
+                .map_err(crate::engine::map_replicated_hydration_error)?
+        } else {
+            let Some(manifest) = self.read_blob_optional(*blob_hash)? else {
+                return Ok(false);
+            };
+            manifest
         };
         if manifest.len() < 16 || &manifest[0..4] != FASTCDC_MANIFEST_MAGIC {
+            if replicated {
+                return Err(crate::engine::map_replicated_hydration_error(
+                    DbError::Corruption("invalid FM01 manifest header".into()),
+                ));
+            }
             return Ok(false);
         }
         let chunk_count = u32::from_le_bytes(manifest[12..16].try_into().unwrap()) as usize;
         let expected_len = chunk_count.saturating_mul(32).saturating_add(16);
         if manifest.len() != expected_len {
+            if replicated {
+                return Err(crate::engine::map_replicated_hydration_error(
+                    DbError::Corruption("invalid FM01 manifest length".into()),
+                ));
+            }
             return Ok(false);
         }
         let overlap = needle_lower.len().saturating_mul(4);
@@ -5390,8 +5665,14 @@ impl MerkleReadHandle {
             let base = 16 + i * 32;
             let mut ch = [0u8; 32];
             ch.copy_from_slice(&manifest[base..base + 32]);
-            let Some(chunk) = self.read_blob_optional(Hash256(ch))? else {
-                continue;
+            let chunk = if replicated {
+                self.read_blob(Hash256(ch))
+                    .map_err(crate::engine::map_replicated_hydration_error)?
+            } else {
+                let Some(chunk) = self.read_blob_optional(Hash256(ch))? else {
+                    continue;
+                };
+                chunk
             };
             if !tail.is_empty() && overlap > 0 {
                 boundary_buf.clear();
@@ -5419,13 +5700,72 @@ impl MerkleReadHandle {
         if needle_lower.is_empty() {
             return Ok(true);
         }
-        let chain = self.node_chain(head)?;
+        let chain = self
+            .node_chain(head)
+            .map_err(crate::engine::map_replicated_hydration_error)?;
         for node in chain {
             if self.blob_contains_ascii_ci(node.chunk_hash, needle_lower)? {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// Value-only ASCII-case-insensitive check over one stored message chunk: `true` when the
+    /// message's `role`, `content`, `name`, `tool_call_id` or a tool call's `id`, `name` or
+    /// `arguments` contains the needle. JSON keys, `parts` and escape sequences never match.
+    /// `needle_lower` MUST already be ASCII lowercase.
+    pub fn message_chunk_values_contain_ascii_ci(
+        &self,
+        chunk_hash: Hash256,
+        needle_lower: &[u8],
+    ) -> Result<bool> {
+        if needle_lower.is_empty() {
+            return Ok(true);
+        }
+        let bytes = if crate::cluster::apply_level::replicated_node_local_halt_active() {
+            self.read_blob(chunk_hash)
+                .map_err(crate::engine::map_replicated_hydration_error)?
+        } else {
+            let Some(bytes) = self.read_blob_optional(chunk_hash)? else {
+                return Ok(false);
+            };
+            bytes
+        };
+        Ok(message_chunk_values_contain_ascii_ci(&bytes, needle_lower))
+    }
+
+    /// Value-only form of [`Self::messages_contain_ascii_ci`]: `true` when any message of the
+    /// chain matches [`Self::message_chunk_values_contain_ascii_ci`]. This is the check that
+    /// `SEARCH_TEXT` uses on offloaded messages, so it agrees with the inline messages of an
+    /// unflushed span. `needle_lower` MUST already be ASCII lowercase.
+    pub fn messages_contain_values_ascii_ci(
+        &self,
+        head: Hash256,
+        needle_lower: &[u8],
+    ) -> Result<bool> {
+        if needle_lower.is_empty() {
+            return Ok(true);
+        }
+        let chain = self
+            .node_chain(head)
+            .map_err(crate::engine::map_replicated_hydration_error)?;
+        for node in chain {
+            if self.message_chunk_values_contain_ascii_ci(node.chunk_hash, needle_lower)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Value-only form of [`Self::search_dag_heads_ascii_ci`], with the same memoization.
+    /// Matches exactly the heads for which [`Self::messages_contain_values_ascii_ci`] is `true`.
+    pub fn search_dag_heads_values_ascii_ci(
+        &self,
+        heads: &[(TraceId, Hash256)],
+        needle: &[u8],
+    ) -> Result<(Vec<TraceId>, MerkleDagSearchStats)> {
+        self.search_dag_heads_with(heads, needle, true)
     }
 
     /// DAG-memoized compressed-domain ASCII-case-insensitive search across a fleet of
@@ -5443,6 +5783,17 @@ impl MerkleReadHandle {
         &self,
         heads: &[(TraceId, Hash256)],
         needle: &[u8],
+    ) -> Result<(Vec<TraceId>, MerkleDagSearchStats)> {
+        self.search_dag_heads_with(heads, needle, false)
+    }
+
+    /// Shared walk of [`Self::search_dag_heads_ascii_ci`] (raw chunk bytes) and
+    /// [`Self::search_dag_heads_values_ascii_ci`] (`values_only`: message field values).
+    fn search_dag_heads_with(
+        &self,
+        heads: &[(TraceId, Hash256)],
+        needle: &[u8],
+        values_only: bool,
     ) -> Result<(Vec<TraceId>, MerkleDagSearchStats)> {
         let mut stats = MerkleDagSearchStats::default();
         if heads.is_empty() {
@@ -5495,8 +5846,13 @@ impl MerkleReadHandle {
                 if guard > 100_000 {
                     return Err(DbError::Corruption("cycle detected in Merkle-DAG".into()));
                 }
-                let Some(node) = self.resolve_dag_node(h)? else {
-                    return Err(DbError::NotFound(format!("DAG node {}", h.to_hex())));
+                let Some(node) = self
+                    .resolve_dag_node(h)
+                    .map_err(crate::engine::map_replicated_hydration_error)?
+                else {
+                    return Err(crate::engine::map_replicated_hydration_error(
+                        DbError::NotFound(format!("DAG node {}", h.to_hex())),
+                    ));
                 };
                 curr = node.parent_hash;
                 path.push(node);
@@ -5526,7 +5882,11 @@ impl MerkleReadHandle {
                     cached
                 } else {
                     stats.unique_chunks_scanned += 1;
-                    let scanned = self.blob_contains_ascii_ci(node.chunk_hash, &needle_lower)?;
+                    let scanned = if values_only {
+                        self.message_chunk_values_contain_ascii_ci(node.chunk_hash, &needle_lower)?
+                    } else {
+                        self.blob_contains_ascii_ci(node.chunk_hash, &needle_lower)?
+                    };
                     chunk_hit.insert(node.chunk_hash, scanned);
                     scanned
                 };
@@ -5564,9 +5924,25 @@ impl MerkleReadHandle {
         head: Hash256,
         max_bytes: usize,
     ) -> Result<Option<Vec<ChatMessage>>> {
-        let chain = self.node_chain(head)?;
+        let mut chain = Vec::new();
+        let mut cur = Some(head);
         let mut total = 0usize;
-        for node in &chain {
+        let mut seen = HashSet::new();
+        while let Some(h) = cur {
+            if !seen.insert(h) {
+                return Err(DbError::Corruption("cycle detected in Merkle-DAG".into()));
+            }
+            let Some(node) = self.resolve_dag_node(h)? else {
+                return Err(DbError::NotFound(format!("DAG node {}", h.to_hex())));
+            };
+            // Every stored message chunk is a JSON object (>= 2 bytes `{}`), so if the
+            // remaining chain depth alone exceeds `max_bytes`, bail out without walking
+            // tens of thousands of ancestors.
+            if node.depth > 0
+                && total.saturating_add((node.depth as usize).saturating_mul(2)) > max_bytes
+            {
+                return Ok(None);
+            }
             let Some(rl) = self.blob_raw_len(node.chunk_hash)? else {
                 return Ok(None);
             };
@@ -5574,7 +5950,10 @@ impl MerkleReadHandle {
             if total > max_bytes {
                 return Ok(None);
             }
+            cur = node.parent_hash;
+            chain.push(node);
         }
+        chain.reverse();
         let chunk_hashes: Vec<Hash256> = chain.iter().map(|n| n.chunk_hash).collect();
         let blobs = self.read_blobs_batch(&chunk_hashes)?;
         let mut msgs = Vec::with_capacity(blobs.len());
@@ -6014,6 +6393,15 @@ impl PendingRemoteMerkleBatch {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct CorruptedPackFrame {
+    pub pack_id: u32,
+    pub offset: u64,
+    pub frame_len: u64,
+    pub detail: String,
+    pub affected_chunks: Vec<Hash256>,
+}
+
 pub struct MerkleDagStore {
     dir: PathBuf,
     reclaim: reclaim::ReclaimState,
@@ -6029,6 +6417,7 @@ pub struct MerkleDagStore {
     compaction_edges: Arc<RwLock<CompactionEdgeIndex>>,
     solid_batch_depth: usize,
     index: Arc<RwLock<MerkleReadIndex>>,
+    corrupted_frames: Vec<CorruptedPackFrame>,
     chunk_disk_idx: Arc<DiskHashIndex<CHUNK_LOC_VSIZE>>,
     node_disk_idx: Arc<DiskHashIndex<DAG_NODE_VSIZE>>,
     max_ram_index_entries: usize,
@@ -6107,6 +6496,8 @@ impl MerkleDagStore {
         )?);
 
         let mut chunks: HashMap<Hash256, ChunkLocation> = HashMap::new();
+        let mut corrupted_chunks: HashMap<Hash256, String> = HashMap::new();
+        let mut corrupted_frames: Vec<CorruptedPackFrame> = Vec::new();
         let mut stats = MerkleDagStats::default();
 
         let mut pack_ids = list_pack_ids(&dir)?;
@@ -6162,11 +6553,14 @@ impl MerkleDagStore {
                         &dir,
                         pid,
                         is_last,
+                        repair_pins,
                         start_offset,
                         &mut chunks,
                         &chunk_disk_idx,
                         max_ram,
                         &mut stats,
+                        &mut corrupted_chunks,
+                        &mut corrupted_frames,
                     )?,
                 );
             } else {
@@ -6174,11 +6568,14 @@ impl MerkleDagStore {
                     &dir,
                     pid,
                     is_last,
+                    repair_pins,
                     0,
                     &mut chunks,
                     &chunk_disk_idx,
                     max_ram,
                     &mut stats,
+                    &mut corrupted_chunks,
+                    &mut corrupted_frames,
                 )?);
             }
         }
@@ -6207,11 +6604,13 @@ impl MerkleDagStore {
             let (dag_records, dag_replayed) = load_dag_nodes_from_offset(
                 &dag_path,
                 dag_start_offset,
+                repair_pins,
                 &mut nodes,
                 &mut chunks,
                 &chunk_disk_idx,
                 &node_disk_idx,
                 max_ram,
+                &mut corrupted_frames,
             )?;
             stats.total_physical_bytes += dag_records * 109;
             replayed_log_bytes = replayed_log_bytes.saturating_add(dag_replayed);
@@ -6262,10 +6661,12 @@ impl MerkleDagStore {
             index: Arc::new(RwLock::new(MerkleReadIndex {
                 chunks,
                 nodes,
+                corrupted_chunks,
                 staged_raw: Vec::new(),
                 staged_entries: Vec::new(),
                 staged_index: HashMap::new(),
                 blob_cache: HashMap::new(),
+                blob_cache_lru: std::collections::BTreeSet::new(),
                 solid_block_cache: HashMap::new(),
                 dict_meta_cache: HashMap::new(),
                 solid_frame_cache: HashMap::new(),
@@ -6279,6 +6680,7 @@ impl MerkleDagStore {
                 solid_cache_bytes: 0,
                 max_solid_cache_bytes: SOLID_BLOCK_CACHE_MAX_BYTES,
             })),
+            corrupted_frames,
             chunk_disk_idx,
             node_disk_idx,
             max_ram_index_entries: max_ram,
@@ -6299,6 +6701,11 @@ impl MerkleDagStore {
             pending_remote_dags: Vec::new(),
             stats,
         })
+    }
+
+    /// Corrupted pack or DAG frames detected and quarantined during open (never truncated).
+    pub fn corrupted_frames(&self) -> &[CorruptedPackFrame] {
+        &self.corrupted_frames
     }
 
     /// Bytes of packfiles + `dag_nodes.log` replayed during `MerkleDagStore::open`
@@ -6330,6 +6737,14 @@ impl MerkleDagStore {
 
     pub fn max_ram_index_entries(&self) -> usize {
         self.max_ram_index_entries
+    }
+
+    /// Release cached decompressed solid blocks from RAM without affecting durable pack files.
+    pub fn clear_solid_block_cache(&self) {
+        if let Ok(mut idx) = self.index.write() {
+            idx.solid_block_cache.clear();
+            idx.solid_cache_bytes = 0;
+        }
     }
 
     /// Current number of chunk + DAG node index entries held in hot RAM.
@@ -6403,8 +6818,9 @@ impl MerkleDagStore {
         self.refresh_index_stats(ram_chunks, ram_nodes);
 
         // Atomically persist `merkle_idx/checkpoint.meta` (temp + fsync + rename + CRC32C)
-        // when all hot entries have been committed to `DiskHashIndex`!
-        if ram_chunks == 0 && ram_nodes == 0 {
+        // when all hot entries have been committed to `DiskHashIndex` and no quarantined pack
+        // corruptions exist (so future opens keep re-discovering quarantined chunks).
+        if ram_chunks == 0 && ram_nodes == 0 && self.corrupted_frames.is_empty() {
             let dag_len = self.dag_log.metadata().map(|m| m.len()).unwrap_or(0);
             write_checkpoint_meta(
                 &self.dir,
@@ -6792,6 +7208,343 @@ impl MerkleDagStore {
         );
     }
 
+    /// Bytes that [`Self::upgrade_to_tde_key_ring`] stages on disk before replacing plaintext
+    /// packfiles and index files. Zero once a master encryption key is active.
+    pub(crate) fn tde_upgrade_staging_bytes(&self) -> u64 {
+        if self.require_encryption || self.key_ring.as_ref().is_some_and(KeyRing::has_master_key) {
+            return 0;
+        }
+        let mut total = 0u64;
+        if let Ok(entries) = fs::read_dir(&self.dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                let is_pack_or_idx = name
+                    .strip_prefix("pack_")
+                    .and_then(|s| s.split_once('.'))
+                    .is_some_and(|(id, ext)| {
+                        id.parse::<u32>().is_ok() && matches!(ext, "pak" | "idx")
+                    });
+                if (is_pack_or_idx || name == "compaction_edges.log")
+                    && let Ok(meta) = entry.metadata()
+                    && meta.is_file()
+                {
+                    total = total.saturating_add(meta.len());
+                }
+            }
+        }
+        if let Ok(idx) = self.index.read() {
+            total = total.saturating_add(idx.staged_raw.len() as u64);
+        }
+        if self.chunk_disk_idx.disk_entry_count() > 0 || checkpoint_meta_path(&self.dir).exists() {
+            let chunks_idx_dir = self.dir.join("merkle_idx").join("chunks");
+            if let Ok(entries) = fs::read_dir(&chunks_idx_dir) {
+                for entry in entries.flatten() {
+                    if let Ok(meta) = entry.metadata()
+                        && meta.is_file()
+                    {
+                        total = total.saturating_add(meta.len());
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    /// Upgrade a plaintext `MerkleDagStore` to whole-DB TDE by atomically re-encrypting every
+    /// existing `chunks/pack_*.pak` record (standalone chunks, v1 solid blocks, and ZDF2 seekable
+    /// dictionary/frame blocks) under `ring`, updating `ChunkLocation`s, `.idx` sidecars,
+    /// `merkle_idx/chunks`, `checkpoint.meta`, and `compaction_edges.log`, and activating
+    /// `self.key_ring = Some(ring)` with `self.require_encryption = true`.
+    ///
+    /// All sealed replacement files are staged and fsynced in a sibling temporary directory before
+    /// any live file is replaced; any I/O or integrity error during staging removes the staging
+    /// directory and leaves all existing plaintext packfiles and in-memory state intact.
+    pub fn upgrade_to_tde_key_ring(&mut self, ring: KeyRing) -> Result<()> {
+        if !ring.has_master_key() {
+            return Err(DbError::PermissionDenied(
+                "refusing to upgrade MerkleDagStore without an active master encryption key"
+                    .into(),
+            ));
+        }
+        if self.require_encryption || self.key_ring.as_ref().is_some_and(KeyRing::has_master_key) {
+            return self.set_key_ring(Some(ring));
+        }
+        // Flush any in-memory staged solid chunks, pack writes, DAG log, and pins while still in
+        // plaintext mode so every committed chunk is durable on disk prior to staging.
+        self.flush_local_batch(true)?;
+
+        let mut pack_ids = list_pack_ids(&self.dir)?;
+        pack_ids.sort_unstable();
+        let mut non_empty_packs = Vec::new();
+        for &pid in &pack_ids {
+            let len = fs::metadata(pack_path(&self.dir, pid))?.len();
+            if len > 0 {
+                non_empty_packs.push(pid);
+            }
+        }
+        if non_empty_packs.is_empty() {
+            return self.set_key_ring(Some(ring));
+        }
+
+        let had_valid_lww_seal = reclaim::lww_epoch_seal_valid(&self.dir)?;
+        let had_disk_chunks = self.chunk_disk_idx.disk_entry_count() > 0;
+        let had_checkpoint = checkpoint_meta_path(&self.dir).exists();
+        let dag_log_len = self.dag_log.metadata().map(|m| m.len()).unwrap_or(0);
+
+        struct TempDirGuard(Option<PathBuf>);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                if let Some(ref p) = self.0 {
+                    let _ = fs::remove_dir_all(p);
+                }
+            }
+        }
+
+        static TDE_UPGRADE_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = TDE_UPGRADE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nonce = format!("{}.{seq}", std::process::id());
+        let stage_parent = self
+            .dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(&self.dir);
+        let dir_tag = self
+            .dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("chunks");
+        let stage_dir = stage_parent.join(format!(".{dir_tag}-tde-upgrade-{nonce}"));
+        fs::create_dir_all(&stage_dir)?;
+        let _stage_guard = TempDirGuard(Some(stage_dir.clone()));
+
+        let mut staged_packs: Vec<(u32, PathBuf, u64)> = Vec::with_capacity(non_empty_packs.len());
+        let mut staged_idxs: Vec<(u32, PathBuf)> = Vec::new();
+        let mut new_locations: HashMap<Hash256, ChunkLocation> = HashMap::new();
+        let mut new_total_pack_bytes = 0u64;
+        let mut new_active_pack_len = 0u64;
+
+        for &pid in &non_empty_packs {
+            let src_path = pack_path(&self.dir, pid);
+            let dst_pack = stage_dir.join(format!("pack_{pid:06}.pak"));
+            let mut pack_entries: Vec<(Hash256, ChunkLocation)> = Vec::new();
+            let out_len = reencrypt_packfile_to_staged(
+                &src_path,
+                &dst_pack,
+                pid,
+                &ring,
+                &mut new_locations,
+                &mut pack_entries,
+            )?;
+            new_total_pack_bytes = new_total_pack_bytes.saturating_add(out_len);
+            if pid == self.active_pack_id {
+                new_active_pack_len = out_len;
+            } else {
+                let idx_bytes = encode_pack_idx_v2(&mut pack_entries);
+                let dst_idx = stage_dir.join(format!("pack_{pid:06}.idx"));
+                {
+                    let mut f = File::create(&dst_idx)?;
+                    f.write_all(&idx_bytes)?;
+                    f.sync_data()?;
+                }
+                staged_idxs.push((pid, dst_idx));
+            }
+            staged_packs.push((pid, dst_pack, out_len));
+        }
+
+        // Stage sealed `compaction_edges.log` before touching any live packfile.
+        let staged_compaction_path =
+            if let Some(buf) = self.encode_compaction_edges_log_bytes(Some(&ring), true)? {
+                let dst = stage_dir.join("compaction_edges.log");
+                {
+                    let mut f = File::create(&dst)?;
+                    f.write_all(&buf)?;
+                    f.sync_data()?;
+                }
+                Some(dst)
+            } else {
+                None
+            };
+
+        // Stage rebuilt `merkle_idx/chunks` when disk-backed chunk indexing or checkpointing is active.
+        let use_disk_chunk_idx =
+            had_disk_chunks || had_checkpoint || new_locations.len() > self.max_ram_index_entries;
+        let staged_chunks_idx_dir = if use_disk_chunk_idx {
+            let idx_dir = stage_dir.join("chunks_idx");
+            let staged_idx = DiskHashIndex::<CHUNK_LOC_VSIZE>::open(
+                &idx_dir,
+                DEFAULT_DISK_INDEX_CACHE_BYTES,
+            )?;
+            let mut batch: Vec<([u8; 32], [u8; CHUNK_LOC_VSIZE])> =
+                Vec::with_capacity(new_locations.len().min(65_536));
+            for (h, loc) in &new_locations {
+                batch.push((h.0, loc.encode_fixed()));
+                if batch.len() >= 65_536 {
+                    staged_idx.insert_batch(&batch)?;
+                    batch.clear();
+                }
+            }
+            if !batch.is_empty() {
+                staged_idx.insert_batch(&batch)?;
+            }
+            drop(staged_idx);
+            Some(idx_dir)
+        } else {
+            None
+        };
+
+        // If `checkpoint.meta` was active and no quarantined corruptions exist, flush any hot
+        // DAG nodes to `node_disk_idx` (append-only, safe on rollback) and stage updated
+        // `checkpoint.meta` pointing to the re-encrypted pack offsets.
+        let mut spilled_node_keys: Vec<[u8; 32]> = Vec::new();
+        let staged_checkpoint_path = if had_checkpoint && self.corrupted_frames.is_empty() {
+            let node_batch: Vec<([u8; 32], [u8; DAG_NODE_VSIZE])> = {
+                let idx = self
+                    .index
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                idx.nodes
+                    .iter()
+                    .map(|(h, node)| (h.0, node.encode_fixed()))
+                    .collect()
+            };
+            if !node_batch.is_empty() {
+                self.node_disk_idx.insert_batch(&node_batch)?;
+                spilled_node_keys = node_batch.into_iter().map(|(k, _)| k).collect();
+            }
+            let cp_bytes = encode_checkpoint_meta_bytes(&MerkleIndexCheckpoint {
+                indexed_pack_id: self.active_pack_id,
+                indexed_pack_offset: new_active_pack_len,
+                indexed_dag_offset: dag_log_len,
+                total_physical_bytes: new_total_pack_bytes.saturating_add(dag_log_len),
+                total_logical_bytes: self.stats.total_logical_bytes,
+            });
+            let dst = stage_dir.join("checkpoint.meta");
+            {
+                let mut f = File::create(&dst)?;
+                f.write_all(&cp_bytes)?;
+                f.sync_data()?;
+            }
+            Some(dst)
+        } else {
+            None
+        };
+
+        crate::storage::kernel_io::sync_dir(&stage_dir)?;
+
+        // Commit phase: replace live packfiles, sidecar indexes, disk chunk index, checkpoint,
+        // and compaction log atomically. On Windows, close open handles before renaming over them.
+        #[cfg(windows)]
+        {
+            let null = File::open(r"\\.\NUL")?;
+            let compaction_null = null.try_clone()?;
+            self.active_pack = null;
+            if staged_compaction_path.is_some() {
+                self.compaction_log = compaction_null;
+            }
+        }
+
+        for (pid, staged_pack, _) in &staged_packs {
+            fs::rename(staged_pack, pack_path(&self.dir, *pid))?;
+        }
+        for (pid, staged_idx) in &staged_idxs {
+            fs::rename(staged_idx, pack_idx_path(&self.dir, *pid))?;
+        }
+        let active_idx = pack_idx_path(&self.dir, self.active_pack_id);
+        if active_idx.exists() {
+            let _ = fs::remove_file(&active_idx);
+        }
+
+        let new_chunk_disk_idx = if let Some(staged_idx_dir) = staged_chunks_idx_dir {
+            let idx_root = self.dir.join("merkle_idx");
+            fs::create_dir_all(&idx_root)?;
+            let live_chunks_idx = idx_root.join("chunks");
+            let old_chunks_idx = stage_dir.join("chunks_idx_old");
+            if live_chunks_idx.exists() {
+                fs::rename(&live_chunks_idx, &old_chunks_idx)?;
+            }
+            fs::rename(&staged_idx_dir, &live_chunks_idx)?;
+            let _ = crate::storage::kernel_io::sync_dir(&idx_root);
+            Some(Arc::new(DiskHashIndex::<CHUNK_LOC_VSIZE>::open(
+                &live_chunks_idx,
+                DEFAULT_DISK_INDEX_CACHE_BYTES,
+            )?))
+        } else {
+            None
+        };
+
+        if let Some(staged_cp) = staged_checkpoint_path {
+            fs::rename(&staged_cp, checkpoint_meta_path(&self.dir))?;
+            let _ = crate::storage::kernel_io::sync_dir(self.dir.join("merkle_idx"));
+        } else if had_checkpoint {
+            let _ = fs::remove_file(checkpoint_meta_path(&self.dir));
+            let _ = crate::storage::kernel_io::sync_dir(self.dir.join("merkle_idx"));
+        }
+
+        if let Some(staged_compaction) = staged_compaction_path {
+            let log_path = self.dir.join("compaction_edges.log");
+            fs::rename(&staged_compaction, &log_path)?;
+            self.compaction_log = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .append(true)
+                .open(&log_path)?;
+            self.compaction_log_dirty = false;
+        }
+
+        crate::storage::kernel_io::sync_dir(&self.dir)?;
+
+        let active_path = pack_path(&self.dir, self.active_pack_id);
+        let mut reopened_active = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&active_path)?;
+        let actual_active_len = reopened_active.seek(SeekFrom::End(0))?;
+        self.active_pack = reopened_active;
+        self.active_pack_len = actual_active_len;
+        self.pack_dirty = false;
+
+        if let Some(fresh_disk_idx) = new_chunk_disk_idx {
+            self.chunk_disk_idx = fresh_disk_idx;
+        }
+        let (ram_chunks, ram_nodes) = {
+            let mut idx_w = self
+                .index
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if use_disk_chunk_idx {
+                idx_w.chunks.clear();
+                for k in &spilled_node_keys {
+                    idx_w.nodes.remove(&Hash256(*k));
+                }
+            } else {
+                idx_w.chunks = new_locations;
+            }
+            // Clear all decoded/frame/dict/blob caches because pack offsets and encryption
+            // state changed.
+            idx_w.blob_cache.clear();
+            idx_w.cache_bytes = 0;
+            idx_w.solid_block_cache.clear();
+            idx_w.dict_meta_cache.clear();
+            idx_w.solid_frame_cache.clear();
+            idx_w.solid_cache_bytes = 0;
+            (idx_w.chunks.len(), idx_w.nodes.len())
+        };
+        self.stats.total_physical_bytes = new_total_pack_bytes.saturating_add(dag_log_len);
+        self.refresh_index_stats(ram_chunks, ram_nodes);
+        self.pending_remote_solid_blocks.clear();
+        self.pending_remote_chunks.clear();
+        self.key_ring = Some(ring);
+        self.require_encryption = true;
+
+        if had_valid_lww_seal {
+            reclaim::write_lww_epoch_seal(&self.dir)?;
+        }
+        Ok(())
+    }
+
     pub fn set_key_ring(&mut self, key_ring: Option<KeyRing>) -> Result<()> {
         let new_has_master = key_ring.as_ref().is_some_and(KeyRing::has_master_key);
         if self.require_encryption && !new_has_master {
@@ -6817,9 +7570,12 @@ impl MerkleDagStore {
         Ok(())
     }
 
-    fn rewrite_compaction_edges_log_atomic(&mut self) -> Result<()> {
+    fn encode_compaction_edges_log_bytes(
+        &self,
+        key_ring: Option<&KeyRing>,
+        require_encryption: bool,
+    ) -> Result<Option<Vec<u8>>> {
         type TraceHeadSnapshot = (String, String, [u8; 32]);
-        static COMPACTION_REWRITE_SEQ: AtomicU64 = AtomicU64::new(1);
         let log_path = self.dir.join("compaction_edges.log");
         let (edges, heads): (Vec<CompactionEdge>, Vec<TraceHeadSnapshot>) = {
             let idx = self
@@ -6842,7 +7598,7 @@ impl MerkleDagStore {
 
         let existing_len = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
         if edges.is_empty() && heads.is_empty() && existing_len == 0 {
-            return Ok(());
+            return Ok(None);
         }
 
         let mut buf = Vec::new();
@@ -6852,8 +7608,8 @@ impl MerkleDagStore {
                 COMPACTION_KIND_EDGE,
                 &edge.edge_id,
                 &raw,
-                self.key_ring.as_ref(),
-                self.require_encryption,
+                key_ring,
+                require_encryption,
             )?;
             buf.extend_from_slice(&frame);
         }
@@ -6864,11 +7620,22 @@ impl MerkleDagStore {
                 COMPACTION_KIND_TRACE_HEAD,
                 &aad_tag,
                 &raw,
-                self.key_ring.as_ref(),
-                self.require_encryption,
+                key_ring,
+                require_encryption,
             )?;
             buf.extend_from_slice(&frame);
         }
+        Ok(Some(buf))
+    }
+
+    fn rewrite_compaction_edges_log_atomic(&mut self) -> Result<()> {
+        static COMPACTION_REWRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+        let log_path = self.dir.join("compaction_edges.log");
+        let Some(buf) =
+            self.encode_compaction_edges_log_bytes(self.key_ring.as_ref(), self.require_encryption)?
+        else {
+            return Ok(());
+        };
 
         let seq = COMPACTION_REWRITE_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path = self
@@ -7244,6 +8011,43 @@ impl MerkleDagStore {
         Ok((parent, messages.len() as u32))
     }
 
+    /// Intern a single `ChatMessage` node directly on top of an already-interned `parent` node
+    /// hash (O(1) per unique node without re-walking or cloning prefix turns). Callers batching
+    /// many nodes should bracket with `begin_solid_batch` / `end_solid_batch` or call
+    /// `flush_batch(false)` afterwards.
+    pub fn intern_dag_node_for_message(
+        &mut self,
+        msg: &ChatMessage,
+        parent: Option<Hash256>,
+        depth: u32,
+    ) -> Result<Hash256> {
+        let (node, bytes) = DagNode::for_message(msg, parent, depth);
+        let chunk_hash = node.chunk_hash;
+        self.stats.total_message_refs += 1;
+        self.stats.total_logical_bytes += bytes.len() as u64;
+        if self.contains_chunk(&chunk_hash)? {
+            self.stats.deduplicated_message_refs += 1;
+        } else {
+            self.write_chunk(chunk_hash, &bytes)?;
+        }
+
+        let node_hash = node.node_hash;
+        if !self.contains_node(&node_hash)? {
+            self.append_dag_node(&node)?;
+            let (ram_chunks, ram_nodes) = {
+                let mut idx_w = self
+                    .index
+                    .write()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                idx_w.nodes.insert(node_hash, node);
+                (idx_w.chunks.len(), idx_w.nodes.len())
+            };
+            self.refresh_index_stats(ram_chunks, ram_nodes);
+            self.spill_if_needed()?;
+        }
+        Ok(node_hash)
+    }
+
     /// Reconstruct the full chronological `Vec<ChatMessage>` from a Merkle-DAG head hash.
     pub fn reconstruct_messages(&self, head: Hash256) -> Result<Vec<ChatMessage>> {
         self.read_handle().reconstruct_messages(head)
@@ -7278,6 +8082,16 @@ impl MerkleDagStore {
         needle: &[u8],
     ) -> Result<(Vec<TraceId>, MerkleDagSearchStats)> {
         self.read_handle().search_dag_heads_ascii_ci(heads, needle)
+    }
+
+    /// Value-only form of [`Self::search_dag_heads_ascii_ci`]: message field values only, never
+    /// JSON keys, `parts` or escape sequences.
+    pub fn search_dag_heads_values_ascii_ci(
+        &self,
+        heads: &[(TraceId, Hash256)],
+        needle: &[u8],
+    ) -> Result<(Vec<TraceId>, MerkleDagSearchStats)> {
+        self.read_handle().search_dag_heads_values_ascii_ci(heads, needle)
     }
 
     /// Analyze prompt-cache reuse and detect exact prefix-cache invalidations across an agent trace!
@@ -7421,7 +8235,11 @@ impl MerkleDagStore {
             self.compaction_log.sync_data()?;
             self.compaction_log_dirty = false;
         }
-        self.flush_pins()
+        self.flush_pins()?;
+        if sync {
+            self.commit_durable_erased_unmarks()?;
+        }
+        Ok(())
     }
 
     /// Fsync local packfile + `dag_nodes.log` ONLY (zero S3 network I/O; used in Phase 1 of
@@ -7867,7 +8685,13 @@ impl MerkleDagStore {
         if self.active_pack_len + entry_len > 64 * 1024 * 1024 && self.active_pack_len > 0 {
             self.active_pack.sync_data()?;
             self.pack_dirty = false;
-            write_pack_idx_from_packfile(&self.dir, self.active_pack_id)?;
+            if !self
+                .corrupted_frames
+                .iter()
+                .any(|cf| cf.pack_id == self.active_pack_id)
+            {
+                write_pack_idx_from_packfile(&self.dir, self.active_pack_id)?;
+            }
             self.active_pack_id += 1;
             let p = pack_path(&self.dir, self.active_pack_id);
             self.active_pack = OpenOptions::new()
@@ -7919,6 +8743,7 @@ impl MerkleDagStore {
                 .write()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             for &(h, inner_off, raw_len) in &pre.toc_entries {
+                idx_w.corrupted_chunks.remove(&h);
                 idx_w.chunks.entry(h).or_insert(ChunkLocation {
                     pack_id: solid_pack_id,
                     offset: block_offset,
@@ -7939,6 +8764,9 @@ impl MerkleDagStore {
             }
             (idx_w.chunks.len(), idx_w.nodes.len())
         };
+        for &(h, _, _) in &pre.toc_entries {
+            self.queue_erased_journal_unmark(&h);
+        }
         self.stats.total_physical_bytes += entry_len;
         self.refresh_index_stats(ram_chunks, ram_nodes);
         self.spill_if_needed()?;
@@ -7990,6 +8818,7 @@ impl MerkleDagStore {
                 .index
                 .write()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            idx_w.corrupted_chunks.remove(&hash);
             idx_w.chunks.insert(
                 hash,
                 ChunkLocation {
@@ -8002,6 +8831,7 @@ impl MerkleDagStore {
             idx_w.cache_insert(hash, raw.to_vec());
             (idx_w.chunks.len(), idx_w.nodes.len())
         };
+        self.queue_erased_journal_unmark(&hash);
         self.stats.total_physical_bytes += entry_len;
         self.refresh_index_stats(ram_chunks, ram_nodes);
         self.spill_if_needed()?;
@@ -8028,6 +8858,7 @@ impl MerkleDagStore {
         if self.remote_store.is_some() {
             self.pending_remote_dags.push((node.node_hash, rec));
         }
+        self.queue_erased_journal_unmark(&node.node_hash);
         self.stats.total_physical_bytes += 109;
         Ok(())
     }
@@ -8037,7 +8868,7 @@ impl Drop for MerkleDagStore {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
         self.solid_batch_depth = 0;
-        let _ = self.flush_batch(false);
+        let _ = self.flush_batch(!self.reclaim.pending_erased_unmarks.is_empty());
     }
 }
 
@@ -8184,23 +9015,7 @@ fn write_pack_idx_from_packfile(dir: &Path, pack_id: u32) -> Result<()> {
         }
         pos = end;
     }
-    entries.sort_by_key(|(h, _)| h.0);
-    let mut buf = Vec::with_capacity(12 + entries.len() * 48);
-    buf.extend_from_slice(b"TID2");
-    buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-    for (h, loc) in entries {
-        buf.extend_from_slice(&h.0);
-        let enc_off = if (loc.pack_id & SOLID_PACK_BIT) != 0 {
-            loc.offset | IDX_SOLID_OFFSET_BIT
-        } else {
-            loc.offset
-        };
-        buf.extend_from_slice(&enc_off.to_le_bytes());
-        buf.extend_from_slice(&loc.raw_len.to_le_bytes());
-        buf.extend_from_slice(&loc.compressed_len.to_le_bytes());
-    }
-    let crc = crc32c(&buf);
-    buf.extend_from_slice(&crc.to_le_bytes());
+    let buf = encode_pack_idx_v2(&mut entries);
     let tmp = dir.join(format!("pack_{pack_id:06}.idx.tmp"));
     let dst = pack_idx_path(dir, pack_id);
     {
@@ -8215,6 +9030,452 @@ fn write_pack_idx_from_packfile(dir: &Path, pack_id: u32) -> Result<()> {
     Ok(())
 }
 
+fn encode_pack_idx_v2(entries: &mut [(Hash256, ChunkLocation)]) -> Vec<u8> {
+    entries.sort_by_key(|(h, _)| h.0);
+    let mut buf = Vec::with_capacity(12 + entries.len() * 48);
+    buf.extend_from_slice(b"TID2");
+    buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for &(h, loc) in entries.iter() {
+        buf.extend_from_slice(&h.0);
+        let enc_off = if (loc.pack_id & SOLID_PACK_BIT) != 0 {
+            loc.offset | IDX_SOLID_OFFSET_BIT
+        } else {
+            loc.offset
+        };
+        buf.extend_from_slice(&enc_off.to_le_bytes());
+        buf.extend_from_slice(&loc.raw_len.to_le_bytes());
+        buf.extend_from_slice(&loc.compressed_len.to_le_bytes());
+    }
+    let crc = crc32c(&buf);
+    buf.extend_from_slice(&crc.to_le_bytes());
+    buf
+}
+
+/// Re-encrypt a plaintext legacy v1 monolithic solid block (`SOLID_BLOCK_SENTINEL`) under `ring`
+/// without decompressing its Zstd payload, preserving TOC offsets and raw chunk lengths.
+#[allow(clippy::type_complexity)]
+fn reencrypt_solid_block_v1_record(
+    label: &str,
+    raw_len: u32,
+    payload: &[u8],
+    ring: &KeyRing,
+) -> Result<(Vec<u8>, Vec<(Hash256, u32, u32)>)> {
+    if raw_len as usize > MAX_SOLID_BLOCK_RAW_BYTES {
+        return Err(DbError::Corruption(format!(
+            "{label}: solid block raw_len {raw_len} exceeds safety cap {MAX_SOLID_BLOCK_RAW_BYTES}"
+        )));
+    }
+    if payload.len() < 4 {
+        return Err(DbError::Corruption(format!(
+            "{label}: truncated solid block header"
+        )));
+    }
+    let toc_count = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+    let toc_bytes = toc_count
+        .checked_mul(40)
+        .and_then(|v| v.checked_add(4))
+        .ok_or_else(|| DbError::Corruption(format!("{label}: solid block TOC overflow")))?;
+    if toc_bytes > payload.len() {
+        return Err(DbError::Corruption(format!(
+            "{label}: truncated solid block TOC"
+        )));
+    }
+    let mut toc_entries = Vec::with_capacity(toc_count);
+    for i in 0..toc_count {
+        let base = 4 + i * 40;
+        let mut ch = [0u8; 32];
+        ch.copy_from_slice(&payload[base..base + 32]);
+        let inner_off = u32::from_le_bytes(payload[base + 32..base + 36].try_into().unwrap());
+        let chunk_raw = u32::from_le_bytes(payload[base + 36..base + 40].try_into().unwrap());
+        toc_entries.push((Hash256(ch), inner_off, chunk_raw));
+    }
+    let aad = toc_entries
+        .first()
+        .map(|(h, _, _)| h.0)
+        .unwrap_or(SOLID_BLOCK_SENTINEL);
+    let zstd_slice = &payload[toc_bytes..];
+    if crate::crypto::aead::is_aead_envelope(zstd_slice) {
+        return Err(DbError::Corruption(format!(
+            "{label}: solid block payload is already AEAD-encrypted"
+        )));
+    }
+    let enc_comp = ring.encrypt(&aad, zstd_slice)?;
+    let new_payload_len = toc_bytes
+        .checked_add(enc_comp.len())
+        .ok_or_else(|| DbError::PayloadTooLarge("solid Merkle record length overflow".into()))?;
+    let new_payload_len_u32 = u32::try_from(new_payload_len)
+        .map_err(|_| DbError::PayloadTooLarge("solid Merkle record exceeds u32::MAX".into()))?;
+
+    let mut new_payload = Vec::with_capacity(new_payload_len);
+    new_payload.extend_from_slice(&payload[0..toc_bytes]);
+    new_payload.extend_from_slice(&enc_comp);
+    let checksum = crc32c(&new_payload);
+
+    let mut record_bytes = Vec::with_capacity(44 + new_payload.len());
+    record_bytes.extend_from_slice(&SOLID_BLOCK_SENTINEL);
+    record_bytes.extend_from_slice(&raw_len.to_le_bytes());
+    record_bytes.extend_from_slice(&new_payload_len_u32.to_le_bytes());
+    record_bytes.extend_from_slice(&checksum.to_le_bytes());
+    record_bytes.extend_from_slice(&new_payload);
+    Ok((record_bytes, toc_entries))
+}
+
+/// Re-encrypt a plaintext `ZDF2` seekable trained-dictionary solid block
+/// (`SOLID_DICT_BLOCK_SENTINEL`) under `ring` without decompressing its dictionary or frames,
+/// sealing both the dictionary (bound to `aad_hash`) and every seekable frame (bound to
+/// `zdf2_frame_aad(&aad_hash, frame_idx)`), and recomputing frame/header/record checksums.
+#[allow(clippy::type_complexity)]
+fn reencrypt_zdf2_block_record(
+    label: &str,
+    raw_len: u32,
+    payload: &[u8],
+    ring: &KeyRing,
+) -> Result<(Vec<u8>, Vec<(Hash256, u32, u32)>)> {
+    if raw_len as usize > MAX_SOLID_BLOCK_RAW_BYTES {
+        return Err(DbError::Corruption(format!(
+            "{label}: ZDF2 block_raw_len {raw_len} exceeds safety cap"
+        )));
+    }
+    if payload.len() < ZDF2_HEADER_LEN || &payload[0..4] != ZDF2_MAGIC {
+        return Err(DbError::Corruption(format!(
+            "{label}: invalid or truncated ZDF2 header"
+        )));
+    }
+    let toc_rel_off = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
+    let frames_rel_off = u32::from_le_bytes(payload[8..12].try_into().unwrap()) as usize;
+    let dict_raw_len = u32::from_le_bytes(payload[12..16].try_into().unwrap());
+    let dict_comp_len = u32::from_le_bytes(payload[16..20].try_into().unwrap()) as usize;
+    let frame_count = u32::from_le_bytes(payload[20..24].try_into().unwrap()) as usize;
+    let mut aad_hash = [0u8; 32];
+    aad_hash.copy_from_slice(&payload[24..56]);
+    let stored_meta_crc = u32::from_le_bytes(payload[56..60].try_into().unwrap());
+
+    if frame_count == 0 || frame_count > MAX_SEEKABLE_FRAMES {
+        return Err(DbError::Corruption(format!(
+            "{label}: ZDF2 frame_count {frame_count} out of safe bounds"
+        )));
+    }
+    if dict_raw_len as usize > MAX_DICT_RAW_BYTES {
+        return Err(DbError::Corruption(format!(
+            "{label}: ZDF2 dict_raw_len {dict_raw_len} exceeds cap {MAX_DICT_RAW_BYTES}"
+        )));
+    }
+    let table_bytes = frame_count
+        .checked_mul(ZDF2_FRAME_ENTRY_LEN)
+        .ok_or_else(|| DbError::Corruption(format!("{label}: ZDF2 frame table overflow")))?;
+    let expected_frames_off = ZDF2_HEADER_LEN
+        .checked_add(table_bytes)
+        .and_then(|v| v.checked_add(dict_comp_len))
+        .ok_or_else(|| DbError::Corruption(format!("{label}: ZDF2 frames_rel_off overflow")))?;
+    if frames_rel_off != expected_frames_off || toc_rel_off < frames_rel_off || toc_rel_off > payload.len() {
+        return Err(DbError::Corruption(format!(
+            "{label}: ZDF2 header offsets inconsistent"
+        )));
+    }
+    let calc_meta_crc = crc32c_append(
+        crc32c(&payload[0..56]),
+        &payload[ZDF2_HEADER_LEN..frames_rel_off],
+    );
+    if calc_meta_crc != stored_meta_crc {
+        return Err(DbError::Corruption(format!(
+            "{label}: ZDF2 metadata CRC32C mismatch"
+        )));
+    }
+
+    let toc_entries = parse_seekable_dict_block_toc(payload)?;
+    let toc_slice = &payload[toc_rel_off..];
+
+    let dict_start = ZDF2_HEADER_LEN + table_bytes;
+    let dict_plain = &payload[dict_start..frames_rel_off];
+    let new_dict_stored = if dict_raw_len > 0 {
+        if dict_plain.is_empty() {
+            return Err(DbError::Corruption(format!(
+                "{label}: ZDF2 dict_raw_len={dict_raw_len} but dict_comp_len=0"
+            )));
+        }
+        if crate::crypto::aead::is_aead_envelope(dict_plain) {
+            return Err(DbError::Corruption(format!(
+                "{label}: ZDF2 dictionary is already AEAD-encrypted"
+            )));
+        }
+        ring.encrypt(&aad_hash, dict_plain)?
+    } else {
+        if !dict_plain.is_empty() {
+            return Err(DbError::Corruption(format!(
+                "{label}: ZDF2 dict_raw_len=0 but dict_comp_len={}",
+                dict_plain.len()
+            )));
+        }
+        Vec::new()
+    };
+
+    let frames_body_len = toc_rel_off - frames_rel_off;
+    let mut new_frame_entries: Vec<SeekableFrameEntry> = Vec::with_capacity(frame_count);
+    let mut new_frames_body: Vec<u8> = Vec::with_capacity(frames_body_len + frame_count * 48);
+    let mut expected_raw_start = 0u32;
+
+    for fi in 0..frame_count {
+        let base = ZDF2_HEADER_LEN + fi * ZDF2_FRAME_ENTRY_LEN;
+        let raw_start = u32::from_le_bytes(payload[base..base + 4].try_into().unwrap());
+        let f_raw_len = u32::from_le_bytes(payload[base + 4..base + 8].try_into().unwrap());
+        let comp_off = u32::from_le_bytes(payload[base + 8..base + 12].try_into().unwrap()) as usize;
+        let f_comp_len = u32::from_le_bytes(payload[base + 12..base + 16].try_into().unwrap()) as usize;
+        let f_crc = u32::from_le_bytes(payload[base + 16..base + 20].try_into().unwrap());
+
+        if raw_start != expected_raw_start {
+            return Err(DbError::Corruption(format!(
+                "{label}: ZDF2 frame {fi} non-contiguous raw_start {raw_start} != {expected_raw_start}"
+            )));
+        }
+        expected_raw_start = expected_raw_start
+            .checked_add(f_raw_len)
+            .ok_or_else(|| DbError::Corruption(format!("{label}: ZDF2 raw_len overflow")))?;
+        let comp_end = comp_off
+            .checked_add(f_comp_len)
+            .ok_or_else(|| DbError::Corruption(format!("{label}: ZDF2 frame range overflow")))?;
+        if comp_end > frames_body_len {
+            return Err(DbError::Corruption(format!(
+                "{label}: ZDF2 frame {fi} exceeds frames_body_len"
+            )));
+        }
+        let fplain = &payload[frames_rel_off + comp_off..frames_rel_off + comp_end];
+        if crc32c(fplain) != f_crc {
+            return Err(DbError::Corruption(format!(
+                "{label}: ZDF2 frame {fi} CRC32C mismatch"
+            )));
+        }
+        if crate::crypto::aead::is_aead_envelope(fplain) {
+            return Err(DbError::Corruption(format!(
+                "{label}: ZDF2 frame {fi} is already AEAD-encrypted"
+            )));
+        }
+        let faad = zdf2_frame_aad(&aad_hash, fi);
+        let fenc = ring.encrypt(&faad, fplain)?;
+        let new_comp_off = u32::try_from(new_frames_body.len())
+            .map_err(|_| DbError::PayloadTooLarge("ZDF2 frames_body exceeds u32::MAX".into()))?;
+        let new_comp_len = u32::try_from(fenc.len())
+            .map_err(|_| DbError::PayloadTooLarge("ZDF2 frame exceeds u32::MAX".into()))?;
+        let new_frame_crc = crc32c(&fenc);
+        new_frames_body.extend_from_slice(&fenc);
+        new_frame_entries.push(SeekableFrameEntry {
+            raw_start,
+            raw_len: f_raw_len,
+            comp_off: new_comp_off,
+            comp_len: new_comp_len,
+            frame_crc32c: new_frame_crc,
+        });
+    }
+    if expected_raw_start != raw_len {
+        return Err(DbError::Corruption(format!(
+            "{label}: ZDF2 frame raw total {expected_raw_start} != block_raw_len {raw_len}"
+        )));
+    }
+
+    let new_frames_rel_off = ZDF2_HEADER_LEN
+        .checked_add(table_bytes)
+        .and_then(|v| v.checked_add(new_dict_stored.len()))
+        .ok_or_else(|| DbError::PayloadTooLarge("ZDF2 frames_rel_off overflow".into()))?;
+    let new_toc_rel_off = new_frames_rel_off
+        .checked_add(new_frames_body.len())
+        .ok_or_else(|| DbError::PayloadTooLarge("ZDF2 toc_rel_off overflow".into()))?;
+    let new_payload_len = new_toc_rel_off
+        .checked_add(toc_slice.len())
+        .ok_or_else(|| DbError::PayloadTooLarge("ZDF2 payload length overflow".into()))?;
+    let new_payload_len_u32 = u32::try_from(new_payload_len)
+        .map_err(|_| DbError::PayloadTooLarge("ZDF2 payload exceeds u32::MAX".into()))?;
+    let new_dict_comp_len_u32 = u32::try_from(new_dict_stored.len())
+        .map_err(|_| DbError::PayloadTooLarge("ZDF2 dict exceeds u32::MAX".into()))?;
+
+    let mut new_payload = Vec::with_capacity(new_payload_len);
+    new_payload.extend_from_slice(ZDF2_MAGIC);
+    new_payload.extend_from_slice(&(new_toc_rel_off as u32).to_le_bytes());
+    new_payload.extend_from_slice(&(new_frames_rel_off as u32).to_le_bytes());
+    new_payload.extend_from_slice(&dict_raw_len.to_le_bytes());
+    new_payload.extend_from_slice(&new_dict_comp_len_u32.to_le_bytes());
+    new_payload.extend_from_slice(&(new_frame_entries.len() as u32).to_le_bytes());
+    new_payload.extend_from_slice(&aad_hash);
+    new_payload.extend_from_slice(&0u32.to_le_bytes());
+    for f in &new_frame_entries {
+        new_payload.extend_from_slice(&f.raw_start.to_le_bytes());
+        new_payload.extend_from_slice(&f.raw_len.to_le_bytes());
+        new_payload.extend_from_slice(&f.comp_off.to_le_bytes());
+        new_payload.extend_from_slice(&f.comp_len.to_le_bytes());
+        new_payload.extend_from_slice(&f.frame_crc32c.to_le_bytes());
+    }
+    new_payload.extend_from_slice(&new_dict_stored);
+    let new_meta_crc = crc32c_append(
+        crc32c(&new_payload[0..56]),
+        &new_payload[ZDF2_HEADER_LEN..new_frames_rel_off],
+    );
+    new_payload[56..60].copy_from_slice(&new_meta_crc.to_le_bytes());
+    new_payload.extend_from_slice(&new_frames_body);
+    new_payload.extend_from_slice(toc_slice);
+    debug_assert_eq!(new_payload.len(), new_payload_len);
+    let checksum = crc32c(&new_payload);
+
+    let mut record_bytes = Vec::with_capacity(44 + new_payload.len());
+    record_bytes.extend_from_slice(&SOLID_DICT_BLOCK_SENTINEL);
+    record_bytes.extend_from_slice(&raw_len.to_le_bytes());
+    record_bytes.extend_from_slice(&new_payload_len_u32.to_le_bytes());
+    record_bytes.extend_from_slice(&checksum.to_le_bytes());
+    record_bytes.extend_from_slice(&new_payload);
+    Ok((record_bytes, toc_entries))
+}
+
+/// Validate and re-encrypt every record in a plaintext `pack_NNNNNN.pak` into `dst_path` under
+/// `ring`, recording updated `ChunkLocation`s into `new_locations` and `pack_entries`, and
+/// fsyncing `dst_path` before returning its exact byte length.
+fn reencrypt_packfile_to_staged(
+    src_path: &Path,
+    dst_path: &Path,
+    pack_id: u32,
+    ring: &KeyRing,
+    new_locations: &mut HashMap<Hash256, ChunkLocation>,
+    pack_entries: &mut Vec<(Hash256, ChunkLocation)>,
+) -> Result<u64> {
+    let data = fs::read(src_path)?;
+    let pack_name = format!("pack_{pack_id:06}.pak");
+    let mut out_writer = std::io::BufWriter::new(File::create(dst_path)?);
+    let mut pos = 0usize;
+    let mut out_offset = 0u64;
+
+    while pos < data.len() {
+        if pos + 44 > data.len() {
+            return Err(DbError::Corruption(format!(
+                "{pack_name}: truncated frame header at offset {pos}"
+            )));
+        }
+        let mut h = [0u8; 32];
+        h.copy_from_slice(&data[pos..pos + 32]);
+        let raw_len = u32::from_le_bytes(data[pos + 32..pos + 36].try_into().unwrap());
+        let comp_len = u32::from_le_bytes(data[pos + 36..pos + 40].try_into().unwrap());
+        let expected_crc = u32::from_le_bytes(data[pos + 40..pos + 44].try_into().unwrap());
+        let end = pos
+            .checked_add(44)
+            .and_then(|v| v.checked_add(comp_len as usize))
+            .ok_or_else(|| {
+                DbError::Corruption(format!("{pack_name}: frame length overflow at offset {pos}"))
+            })?;
+        if end > data.len() {
+            return Err(DbError::Corruption(format!(
+                "{pack_name}: truncated frame payload at offset {pos} (comp_len={comp_len})"
+            )));
+        }
+        let payload = &data[pos + 44..end];
+        if crc32c(payload) != expected_crc {
+            return Err(DbError::Corruption(format!(
+                "{pack_name}: frame CRC32C mismatch at offset {pos}"
+            )));
+        }
+        let label = format!("{pack_name}@{pos}");
+        if h == SOLID_BLOCK_SENTINEL {
+            let (record_bytes, toc_entries) =
+                reencrypt_solid_block_v1_record(&label, raw_len, payload, ring)?;
+            out_writer.write_all(&record_bytes)?;
+            let solid_pid = pack_id | SOLID_PACK_BIT;
+            for (ch, inner_off, chunk_raw) in toc_entries {
+                let loc = ChunkLocation {
+                    pack_id: solid_pid,
+                    offset: out_offset,
+                    compressed_len: inner_off,
+                    raw_len: chunk_raw,
+                };
+                pack_entries.push((ch, loc));
+                new_locations.insert(ch, loc);
+            }
+            out_offset = out_offset
+                .checked_add(record_bytes.len() as u64)
+                .ok_or_else(|| DbError::PayloadTooLarge("packfile offset overflow".into()))?;
+        } else if h == SOLID_DICT_BLOCK_SENTINEL {
+            let (record_bytes, toc_entries) =
+                reencrypt_zdf2_block_record(&label, raw_len, payload, ring)?;
+            out_writer.write_all(&record_bytes)?;
+            let solid_pid = pack_id | SOLID_PACK_BIT;
+            for (ch, inner_off, chunk_raw) in toc_entries {
+                let loc = ChunkLocation {
+                    pack_id: solid_pid,
+                    offset: out_offset,
+                    compressed_len: inner_off,
+                    raw_len: chunk_raw,
+                };
+                pack_entries.push((ch, loc));
+                new_locations.insert(ch, loc);
+            }
+            out_offset = out_offset
+                .checked_add(record_bytes.len() as u64)
+                .ok_or_else(|| DbError::PayloadTooLarge("packfile offset overflow".into()))?;
+        } else {
+            if crate::crypto::aead::is_aead_envelope(payload) {
+                return Err(DbError::Corruption(format!(
+                    "{label}: chunk {} is already AEAD-encrypted",
+                    Hash256(h).to_hex()
+                )));
+            }
+            let enc = ring.encrypt(&h, payload)?;
+            let new_comp_len = u32::try_from(enc.len())
+                .map_err(|_| DbError::PayloadTooLarge("encrypted chunk exceeds u32::MAX".into()))?;
+            let new_crc = crc32c(&enc);
+            let mut hdr = [0u8; 44];
+            hdr[0..32].copy_from_slice(&h);
+            hdr[32..36].copy_from_slice(&raw_len.to_le_bytes());
+            hdr[36..40].copy_from_slice(&new_comp_len.to_le_bytes());
+            hdr[40..44].copy_from_slice(&new_crc.to_le_bytes());
+            out_writer.write_all(&hdr)?;
+            out_writer.write_all(&enc)?;
+            let ch = Hash256(h);
+            let loc = ChunkLocation {
+                pack_id,
+                offset: out_offset,
+                compressed_len: new_comp_len,
+                raw_len,
+            };
+            pack_entries.push((ch, loc));
+            new_locations.insert(ch, loc);
+            out_offset = out_offset
+                .checked_add(44u64.saturating_add(enc.len() as u64))
+                .ok_or_else(|| DbError::PayloadTooLarge("packfile offset overflow".into()))?;
+        }
+        pos = end;
+    }
+
+    let out_file = out_writer.into_inner().map_err(|e| e.into_error())?;
+    out_file.sync_data()?;
+    Ok(out_offset)
+}
+
+fn verify_pack_frame_crc_at(path: &Path, offset: u64) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let Ok(file_len) = f.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    if offset.saturating_add(44) > file_len {
+        return false;
+    }
+    if f.seek(SeekFrom::Start(offset)).is_err() {
+        return false;
+    }
+    let mut hdr = [0u8; 44];
+    if f.read_exact(&mut hdr).is_err() {
+        return false;
+    }
+    let comp_len = u32::from_le_bytes(hdr[36..40].try_into().unwrap()) as usize;
+    let expected_crc = u32::from_le_bytes(hdr[40..44].try_into().unwrap());
+    let Some(end) = offset.checked_add(44).and_then(|v| v.checked_add(comp_len as u64)) else {
+        return false;
+    };
+    if end > file_len {
+        return false;
+    }
+    let mut payload = vec![0u8; comp_len];
+    if f.read_exact(&mut payload).is_err() {
+        return false;
+    }
+    crc32c(&payload) == expected_crc
+}
+
+#[allow(clippy::too_many_arguments)]
 fn try_load_pack_idx(
     dir: &Path,
     pack_id: u32,
@@ -8222,6 +9483,7 @@ fn try_load_pack_idx(
     chunk_disk_idx: &DiskHashIndex<CHUNK_LOC_VSIZE>,
     max_ram: usize,
     stats: &mut MerkleDagStats,
+    corrupted_chunks: &mut HashMap<Hash256, String>,
 ) -> Result<bool> {
     let p = pack_idx_path(dir, pack_id);
     let Ok(data) = fs::read(&p) else {
@@ -8245,6 +9507,8 @@ fn try_load_pack_idx(
     if expected_len != data.len() {
         return Ok(false);
     }
+    let pak_path = pack_path(dir, pack_id);
+    let mut verified_offsets: HashMap<u64, bool> = HashMap::new();
     for i in 0..count {
         let base = 8 + i * 48;
         let mut h = [0u8; 32];
@@ -8257,9 +9521,27 @@ fn try_load_pack_idx(
         };
         let raw_len = u32::from_le_bytes(data[base + 40..base + 44].try_into().unwrap());
         let compressed_len = u32::from_le_bytes(data[base + 44..base + 48].try_into().unwrap());
-        if !chunk_disk_idx.contains(&h)? {
+        let h256 = Hash256(h);
+        let is_quarantined = corrupted_chunks.contains_key(&h256);
+        let cleared_quarantine = if is_quarantined {
+            let healthy = *verified_offsets
+                .entry(offset)
+                .or_insert_with(|| verify_pack_frame_crc_at(&pak_path, offset));
+            if healthy {
+                corrupted_chunks.remove(&h256);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if is_quarantined && !cleared_quarantine {
+            continue;
+        }
+        if cleared_quarantine || !chunk_disk_idx.contains(&h)? {
             chunks.insert(
-                Hash256(h),
+                h256,
                 ChunkLocation {
                     pack_id: eff_pack_id,
                     offset,
@@ -8950,9 +10232,7 @@ fn checkpoint_meta_path(dir: &Path) -> PathBuf {
     dir.join("merkle_idx").join("checkpoint.meta")
 }
 
-fn write_checkpoint_meta(dir: &Path, cp: &MerkleIndexCheckpoint) -> Result<()> {
-    let idx_dir = dir.join("merkle_idx");
-    fs::create_dir_all(&idx_dir)?;
+fn encode_checkpoint_meta_bytes(cp: &MerkleIndexCheckpoint) -> [u8; CHECKPOINT_META_LEN] {
     let mut buf = [0u8; CHECKPOINT_META_LEN];
     buf[0..4].copy_from_slice(CHECKPOINT_META_MAGIC);
     buf[4..8].copy_from_slice(&CHECKPOINT_META_VERSION.to_le_bytes());
@@ -8963,6 +10243,13 @@ fn write_checkpoint_meta(dir: &Path, cp: &MerkleIndexCheckpoint) -> Result<()> {
     buf[36..44].copy_from_slice(&cp.total_logical_bytes.to_le_bytes());
     let crc = crc32c(&buf[0..44]);
     buf[44..48].copy_from_slice(&crc.to_le_bytes());
+    buf
+}
+
+fn write_checkpoint_meta(dir: &Path, cp: &MerkleIndexCheckpoint) -> Result<()> {
+    let idx_dir = dir.join("merkle_idx");
+    fs::create_dir_all(&idx_dir)?;
+    let buf = encode_checkpoint_meta_bytes(cp);
 
     let tmp_path = idx_dir.join("checkpoint.meta.tmp");
     let final_path = checkpoint_meta_path(dir);
@@ -8998,21 +10285,382 @@ fn read_checkpoint_meta(dir: &Path) -> Option<MerkleIndexCheckpoint> {
     })
 }
 
+/// Linear-time prefix-CRC index for resynchronizing past a mid-pack corrupted frame header
+/// without quadratic hashing even on repetitive payloads.
+struct PackTailCrcIndex {
+    prefixes: Vec<u32>,
+    shifts: [[u32; 32]; 32],
+}
+
+impl PackTailCrcIndex {
+    const BLOCK: usize = 256;
+
+    fn apply(matrix: &[u32; 32], mut crc: u32) -> u32 {
+        let mut out = 0;
+        while crc != 0 {
+            out ^= matrix[crc.trailing_zeros() as usize];
+            crc &= crc - 1;
+        }
+        out
+    }
+
+    fn new(raw: &[u8]) -> Self {
+        let mut prefixes = Vec::with_capacity(raw.len() / Self::BLOCK + 1);
+        let mut crc = 0u32;
+        prefixes.push(crc);
+        for block in raw.as_chunks::<{ Self::BLOCK }>().0 {
+            crc = crc32c_append(crc, block);
+            prefixes.push(crc);
+        }
+        let mut shifts = [[0u32; 32]; 32];
+        let zero = crc32c(&[0]);
+        shifts[0] = std::array::from_fn(|bit| crc32c_append(1 << bit, &[0]) ^ zero);
+        for i in 1..shifts.len() {
+            let prev = &shifts[i - 1];
+            shifts[i] = std::array::from_fn(|bit| Self::apply(prev, prev[bit]));
+        }
+        Self { prefixes, shifts }
+    }
+
+    fn range(&self, raw: &[u8], start: usize, end: usize) -> u32 {
+        let prefix = |offset: usize| {
+            let block = offset / Self::BLOCK;
+            crc32c_append(self.prefixes[block], &raw[block * Self::BLOCK..offset])
+        };
+        let mut lhs = prefix(start);
+        let mut len = end - start;
+        while len != 0 {
+            lhs = Self::apply(&self.shifts[len.trailing_zeros() as usize], lhs);
+            len &= len - 1;
+        }
+        prefix(end) ^ lhs
+    }
+}
+
+/// Check whether `data[pos..]` starts with a structurally valid, CRC32C-verified pack frame,
+/// returning `Some(frame_end)` if valid.
+pub(crate) fn is_valid_pack_frame_at(data: &[u8], pos: usize) -> Option<usize> {
+    if pos + 44 > data.len() {
+        return None;
+    }
+    let comp_len = u32::from_le_bytes(data[pos + 36..pos + 40].try_into().ok()?) as usize;
+    let end = pos.checked_add(44)?.checked_add(comp_len)?;
+    if end > data.len() {
+        return None;
+    }
+    let mut h = [0u8; 32];
+    h.copy_from_slice(&data[pos..pos + 32]);
+    let raw_len = u32::from_le_bytes(data[pos + 32..pos + 36].try_into().ok()?) as usize;
+    let payload = &data[pos + 44..end];
+    if h == SOLID_BLOCK_SENTINEL {
+        if raw_len > MAX_SOLID_BLOCK_RAW_BYTES || payload.len() < 4 {
+            return None;
+        }
+        let toc_count = u32::from_le_bytes(payload[0..4].try_into().ok()?) as usize;
+        if toc_count.saturating_mul(40).saturating_add(4) > payload.len() {
+            return None;
+        }
+    } else if h == SOLID_DICT_BLOCK_SENTINEL {
+        if raw_len > MAX_SOLID_BLOCK_RAW_BYTES
+            || payload.len() < ZDF2_HEADER_LEN
+            || &payload[0..4] != ZDF2_MAGIC
+        {
+            return None;
+        }
+    } else if comp_len == 0 {
+        return None;
+    }
+    let expected_crc = u32::from_le_bytes(data[pos + 40..pos + 44].try_into().ok()?);
+    if crc32c(payload) != expected_crc {
+        return None;
+    }
+    if h == SOLID_DICT_BLOCK_SENTINEL && parse_seekable_dict_block_toc(payload).is_err() {
+        return None;
+    }
+    Some(end)
+}
+
+/// Search `data[search_from..]` for the next valid pack frame after a corrupted frame header or
+/// payload. Requires either a chained valid next frame (`2^-64` false-positive rate) or an
+/// EOF-aligned structurally/content-verified frame.
+pub(crate) fn find_next_valid_pack_frame(data: &[u8], search_from: usize) -> Option<usize> {
+    if search_from + 44 > data.len() {
+        return None;
+    }
+    let mut checksum_budget = data.len().saturating_sub(search_from).saturating_mul(2);
+    let mut index: Option<PackTailCrcIndex> = None;
+    let limit = data.len().saturating_sub(44);
+    for cand in search_from..=limit {
+        let comp_len = u32::from_le_bytes(data[cand + 36..cand + 40].try_into().unwrap()) as usize;
+        if comp_len == 0 {
+            continue;
+        }
+        let Some(end) = cand.checked_add(44).and_then(|v| v.checked_add(comp_len)) else {
+            continue;
+        };
+        if end > data.len() {
+            continue;
+        }
+        let mut h = [0u8; 32];
+        h.copy_from_slice(&data[cand..cand + 32]);
+        let raw_len = u32::from_le_bytes(data[cand + 32..cand + 36].try_into().unwrap()) as usize;
+        let payload = &data[cand + 44..end];
+        if h == SOLID_BLOCK_SENTINEL {
+            if raw_len > MAX_SOLID_BLOCK_RAW_BYTES || payload.len() < 4 {
+                continue;
+            }
+            let toc_count = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+            if toc_count.saturating_mul(40).saturating_add(4) > payload.len() {
+                continue;
+            }
+        } else if h == SOLID_DICT_BLOCK_SENTINEL
+            && (raw_len > MAX_SOLID_BLOCK_RAW_BYTES
+                || payload.len() < ZDF2_HEADER_LEN
+                || &payload[0..4] != ZDF2_MAGIC)
+        {
+            continue;
+        }
+        let expected_crc = u32::from_le_bytes(data[cand + 40..cand + 44].try_into().unwrap());
+        let actual_crc = if comp_len <= PackTailCrcIndex::BLOCK || comp_len <= checksum_budget {
+            checksum_budget = checksum_budget.saturating_sub(comp_len);
+            crc32c(payload)
+        } else {
+            let tail = &data[search_from..];
+            let idx = index.get_or_insert_with(|| PackTailCrcIndex::new(tail));
+            idx.range(tail, cand + 44 - search_from, end - search_from)
+        };
+        if actual_crc != expected_crc {
+            continue;
+        }
+        if h == SOLID_DICT_BLOCK_SENTINEL && parse_seekable_dict_block_toc(payload).is_err() {
+            continue;
+        }
+        if end < data.len() {
+            if is_valid_pack_frame_at(data, end).is_some() {
+                return Some(cand);
+            }
+        } else {
+            // Reaches exact EOF: confirm sentinel, AEAD envelope, or content-hash match.
+            if h == SOLID_BLOCK_SENTINEL
+                || h == SOLID_DICT_BLOCK_SENTINEL
+                || crate::crypto::aead::is_aead_envelope(payload)
+            {
+                return Some(cand);
+            }
+            if let Ok(raw) = decode_chunk_payload(payload, raw_len) {
+                let mut bh = Blake3Hasher::new();
+                bh.update(&[0x00]);
+                bh.update(&raw);
+                if bh.finalize() == h
+                    || (raw.len() >= 16 && &raw[..4] == FASTCDC_MANIFEST_MAGIC)
+                    || (raw.len() >= 4
+                        && (&raw[..4] == b"TI01" || &raw[..4] == IMAGE_DELTA_ENVELOPE_MAGIC))
+                {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Inspect a `ZDF2` seekable solid block whose outer CRC32C failed: if the ZDF2 metadata header
+/// and TOC are still intact, verify each 64 KiB frame's independent `frame_crc32c` so unaffected
+/// chunks remain readable while ONLY chunks inside corrupted frame(s) are quarantined!
+#[allow(clippy::type_complexity)]
+fn inspect_corrupted_zdf2_block(
+    payload: &[u8],
+    block_raw_len: u32,
+) -> (Vec<(Hash256, u32, u32)>, Vec<Hash256>) {
+    let Ok(toc_entries) = parse_seekable_dict_block_toc(payload) else {
+        return (Vec::new(), Vec::new());
+    };
+    let all_hashes = || toc_entries.iter().map(|(h, _, _)| *h).collect::<Vec<_>>();
+    if block_raw_len as usize > MAX_SOLID_BLOCK_RAW_BYTES
+        || payload.len() < ZDF2_HEADER_LEN
+        || &payload[0..4] != ZDF2_MAGIC
+    {
+        return (Vec::new(), all_hashes());
+    }
+    let toc_rel_off = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
+    let frames_rel_off = u32::from_le_bytes(payload[8..12].try_into().unwrap()) as usize;
+    let dict_comp_len = u32::from_le_bytes(payload[16..20].try_into().unwrap()) as usize;
+    let frame_count = u32::from_le_bytes(payload[20..24].try_into().unwrap()) as usize;
+    let stored_meta_crc = u32::from_le_bytes(payload[56..60].try_into().unwrap());
+    if frame_count == 0 || frame_count > MAX_SEEKABLE_FRAMES {
+        return (Vec::new(), all_hashes());
+    }
+    let Some(table_bytes) = frame_count.checked_mul(ZDF2_FRAME_ENTRY_LEN) else {
+        return (Vec::new(), all_hashes());
+    };
+    let Some(expected_frames_off) = ZDF2_HEADER_LEN
+        .checked_add(table_bytes)
+        .and_then(|v| v.checked_add(dict_comp_len))
+    else {
+        return (Vec::new(), all_hashes());
+    };
+    if frames_rel_off != expected_frames_off
+        || toc_rel_off < frames_rel_off
+        || toc_rel_off > payload.len()
+    {
+        return (Vec::new(), all_hashes());
+    }
+    let calc_meta_crc = crc32c_append(
+        crc32c(&payload[0..56]),
+        &payload[ZDF2_HEADER_LEN..frames_rel_off],
+    );
+    if calc_meta_crc != stored_meta_crc {
+        return (Vec::new(), all_hashes());
+    }
+
+    let frames_body = &payload[frames_rel_off..toc_rel_off];
+    let mut frame_ranges: Vec<(u32, u32, bool)> = Vec::with_capacity(frame_count);
+    let mut expected_raw_start = 0u32;
+    for fi in 0..frame_count {
+        let base = ZDF2_HEADER_LEN + fi * ZDF2_FRAME_ENTRY_LEN;
+        let raw_start = u32::from_le_bytes(payload[base..base + 4].try_into().unwrap());
+        let raw_len = u32::from_le_bytes(payload[base + 4..base + 8].try_into().unwrap());
+        let comp_off = u32::from_le_bytes(payload[base + 8..base + 12].try_into().unwrap()) as usize;
+        let comp_len = u32::from_le_bytes(payload[base + 12..base + 16].try_into().unwrap()) as usize;
+        let frame_crc = u32::from_le_bytes(payload[base + 16..base + 20].try_into().unwrap());
+        if raw_start != expected_raw_start {
+            return (Vec::new(), all_hashes());
+        }
+        let Some(raw_end) = expected_raw_start.checked_add(raw_len) else {
+            return (Vec::new(), all_hashes());
+        };
+        expected_raw_start = raw_end;
+        let frame_ok = comp_off
+            .checked_add(comp_len)
+            .filter(|&e| e <= frames_body.len())
+            .is_some_and(|e| crc32c(&frames_body[comp_off..e]) == frame_crc);
+        frame_ranges.push((raw_start, raw_end, frame_ok));
+    }
+    if expected_raw_start != block_raw_len {
+        return (Vec::new(), all_hashes());
+    }
+
+    let mut healthy = Vec::with_capacity(toc_entries.len());
+    let mut bad = Vec::new();
+    for (ch, inner_off, chunk_raw) in toc_entries {
+        if chunk_raw == 0 || ch.0 == [0u8; 32] {
+            if ch.0 != [0u8; 32] {
+                bad.push(ch);
+            }
+            continue;
+        }
+        let Some(chunk_end) = inner_off.checked_add(chunk_raw) else {
+            bad.push(ch);
+            continue;
+        };
+        if chunk_end > block_raw_len {
+            bad.push(ch);
+            continue;
+        }
+        let fi = frame_ranges.partition_point(|&(_, fend, _)| fend <= inner_off);
+        let ok = frame_ranges
+            .get(fi)
+            .is_some_and(|&(fstart, fend, fok)| fok && inner_off >= fstart && chunk_end <= fend);
+        if ok {
+            healthy.push((ch, inner_off, chunk_raw));
+        } else {
+            bad.push(ch);
+        }
+    }
+    (healthy, bad)
+}
+
+/// Return `true` when the byte suffix starting at `start` matches the EOF crash-tail heuristic:
+/// - truncated header (`t + 44 > data.len()`) or frame length past EOF (`next > data.len()`),
+/// - trailing all-zero bytes, OR
+/// - a length-complete final frame (`next == data.len()`) whose CRC-failing payload ends in `>= 16`
+///   trailing zero bytes (or all zeros). For `ZDF2` solid blocks (`SOLID_DICT_BLOCK_SENTINEL`),
+///   where the unchecksummed TOC lives at the tail of `payload`, a `>= 16`-byte trailing zero run
+///   reaching EOF into the TOC (or an unparseable/zeroed TOC) is treated as a torn crash tail;
+///   only a `ZDF2` block whose TOC is intact and untouched before the zero run with intact
+///   interior frames returns `false` so per-frame quarantine is preserved.
+fn tail_ends_incomplete_pack(data: &[u8], start: usize) -> bool {
+    let mut t = start;
+    while t < data.len() {
+        if data[t] == 0 && data[t..].iter().all(|&b| b == 0) {
+            return true;
+        }
+        if t + 44 > data.len() {
+            return true;
+        }
+        let clen = u32::from_le_bytes(data[t + 36..t + 40].try_into().unwrap()) as usize;
+        let Some(next) = t.checked_add(44).and_then(|v| v.checked_add(clen)) else {
+            return true;
+        };
+        if next > data.len() {
+            return true;
+        }
+        if next == data.len() {
+            let payload = &data[t + 44..next];
+            let trailing_zeros = payload.iter().rev().take_while(|&&b| b == 0).count();
+            let has_unwritten_zero_suffix =
+                !payload.is_empty() && (trailing_zeros == payload.len() || trailing_zeros >= 16);
+            if has_unwritten_zero_suffix {
+                let mut h = [0u8; 32];
+                h.copy_from_slice(&data[t..t + 32]);
+                if h == SOLID_DICT_BLOCK_SENTINEL {
+                    let toc_intact_before_zeros = parse_seekable_dict_block_toc(payload)
+                        .ok()
+                        .filter(|entries| !entries.is_empty())
+                        .is_some_and(|entries| {
+                            let toc_rel_off =
+                                u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
+                            let toc_end = toc_rel_off
+                                .saturating_add(4)
+                                .saturating_add(entries.len().saturating_mul(40));
+                            let zero_start = payload.len().saturating_sub(trailing_zeros);
+                            toc_end <= zero_start
+                                && entries.iter().all(|(ch, _, chunk_raw)| {
+                                    *chunk_raw > 0 && ch.0 != [0u8; 32]
+                                })
+                        });
+                    if toc_intact_before_zeros {
+                        let raw_len = u32::from_le_bytes(data[t + 32..t + 36].try_into().unwrap());
+                        if !inspect_corrupted_zdf2_block(payload, raw_len).0.is_empty() {
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            }
+            return false;
+        }
+        t = next;
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scan_packfile_from_offset(
     dir: &Path,
     pack_id: u32,
     is_active: bool,
+    repair_tail: bool,
     start_offset: u64,
     chunks: &mut HashMap<Hash256, ChunkLocation>,
     chunk_disk_idx: &DiskHashIndex<CHUNK_LOC_VSIZE>,
     max_ram: usize,
     stats: &mut MerkleDagStats,
+    corrupted_chunks: &mut HashMap<Hash256, String>,
+    corrupted_frames: &mut Vec<CorruptedPackFrame>,
 ) -> Result<u64> {
     // Fast O(entries) sidecar `.idx` path for sealed historical packs when starting from offset 0.
     if start_offset == 0
         && !is_active
-        && try_load_pack_idx(dir, pack_id, chunks, chunk_disk_idx, max_ram, stats)?
+        && try_load_pack_idx(
+            dir,
+            pack_id,
+            chunks,
+            chunk_disk_idx,
+            max_ram,
+            stats,
+            corrupted_chunks,
+        )?
     {
         let idx_len = fs::metadata(pack_idx_path(dir, pack_id))
             .map(|m| m.len())
@@ -9029,37 +10677,263 @@ fn scan_packfile_from_offset(
     let mut data = Vec::new();
     f.read_to_end(&mut data)?;
     let replayed = data.len() as u64;
+    let pack_name = format!("pack_{pack_id:06}.pak");
     let mut pos = 0usize;
-    let mut valid_end = 0usize;
+    let mut torn_tail_rel: Option<usize> = None;
 
-    while pos + 44 <= data.len() {
+    let spill_chunks_if_needed = |chunks: &mut HashMap<Hash256, ChunkLocation>| -> Result<()> {
+        if chunks.len() > max_ram {
+            let batch: Vec<([u8; 32], [u8; CHUNK_LOC_VSIZE])> = chunks
+                .iter()
+                .map(|(k, loc)| (k.0, loc.encode_fixed()))
+                .collect();
+            chunk_disk_idx.insert_batch(&batch)?;
+            chunks.clear();
+            chunks.shrink_to(max_ram.min(4_096));
+        }
+        Ok(())
+    };
+
+    while pos < data.len() {
+        let abs_pos = start_offset.saturating_add(pos as u64);
+        if data[pos] == 0 && data[pos..].iter().all(|&b| b == 0) {
+            if is_active && repair_tail {
+                torn_tail_rel = Some(pos);
+            } else {
+                corrupted_frames.push(CorruptedPackFrame {
+                    pack_id,
+                    offset: abs_pos,
+                    frame_len: (data.len() - pos) as u64,
+                    detail: format!(
+                        "{pack_name}: {} unexpected trailing zero bytes at offset {abs_pos}",
+                        data.len() - pos
+                    ),
+                    affected_chunks: Vec::new(),
+                });
+            }
+            break;
+        }
+        if pos + 44 > data.len() {
+            if is_active && repair_tail {
+                torn_tail_rel = Some(pos);
+            } else {
+                corrupted_frames.push(CorruptedPackFrame {
+                    pack_id,
+                    offset: abs_pos,
+                    frame_len: (data.len() - pos) as u64,
+                    detail: format!(
+                        "{pack_name}: truncated frame header ({} trailing bytes) at offset {abs_pos}",
+                        data.len() - pos
+                    ),
+                    affected_chunks: Vec::new(),
+                });
+            }
+            break;
+        }
+
         let mut h = [0u8; 32];
         h.copy_from_slice(&data[pos..pos + 32]);
         let raw_len = u32::from_le_bytes(data[pos + 32..pos + 36].try_into().unwrap());
         let comp_len = u32::from_le_bytes(data[pos + 36..pos + 40].try_into().unwrap());
         let expected_crc = u32::from_le_bytes(data[pos + 40..pos + 44].try_into().unwrap());
-        let Some(end) = pos
+        let end_opt = pos
             .checked_add(44)
-            .and_then(|v| v.checked_add(comp_len as usize))
-        else {
-            break;
-        };
-        if end > data.len() {
+            .and_then(|v| v.checked_add(comp_len as usize));
+
+        if end_opt.is_none_or(|e| e > data.len()) {
+            // Distinguish a mid-pack corrupted `comp_len` (followed by valid frames) from a
+            // genuine power-loss torn final frame at EOF.
+            if let Some(next_pos) = find_next_valid_pack_frame(&data, pos + 1) {
+                let resync_abs = start_offset.saturating_add(next_pos as u64);
+                let detail = format!(
+                    "{pack_name}: corrupt frame length (comp_len={comp_len}) at offset {abs_pos} (resynced at offset {resync_abs})"
+                );
+                let mut affected = Vec::new();
+                if h == SOLID_BLOCK_SENTINEL {
+                    if next_pos > pos + 44 {
+                        let recovered_payload = &data[pos + 44..next_pos];
+                        if recovered_payload.len() >= 4 {
+                            let toc_count = u32::from_le_bytes(
+                                recovered_payload[0..4].try_into().unwrap(),
+                            ) as usize;
+                            let toc_bytes = toc_count.saturating_mul(40).saturating_add(4);
+                            if toc_bytes <= recovered_payload.len() {
+                                for i in 0..toc_count {
+                                    let base = 4 + i * 40;
+                                    let mut ch = [0u8; 32];
+                                    ch.copy_from_slice(&recovered_payload[base..base + 32]);
+                                    let h256 = Hash256(ch);
+                                    corrupted_chunks.insert(
+                                        h256,
+                                        format!("{detail} (corrupted chunk {})", h256.to_hex()),
+                                    );
+                                    affected.push(h256);
+                                }
+                            }
+                        }
+                    }
+                } else if h == SOLID_DICT_BLOCK_SENTINEL {
+                    if next_pos > pos + 44
+                        && let Ok(toc_entries) =
+                            parse_seekable_dict_block_toc(&data[pos + 44..next_pos])
+                    {
+                        for (ch, _, _) in toc_entries {
+                            corrupted_chunks.insert(
+                                ch,
+                                format!("{detail} (corrupted chunk {})", ch.to_hex()),
+                            );
+                            affected.push(ch);
+                        }
+                    }
+                } else {
+                    let h256 = Hash256(h);
+                    corrupted_chunks.insert(h256, detail.clone());
+                    affected.push(h256);
+                }
+                corrupted_frames.push(CorruptedPackFrame {
+                    pack_id,
+                    offset: abs_pos,
+                    frame_len: (next_pos - pos) as u64,
+                    detail,
+                    affected_chunks: affected,
+                });
+                pos = next_pos;
+                continue;
+            }
+            if is_active && repair_tail {
+                torn_tail_rel = Some(pos);
+            } else {
+                corrupted_frames.push(CorruptedPackFrame {
+                    pack_id,
+                    offset: abs_pos,
+                    frame_len: (data.len() - pos) as u64,
+                    detail: format!(
+                        "{pack_name}: truncated chunk frame (comp_len={comp_len}) at offset {abs_pos}"
+                    ),
+                    affected_chunks: Vec::new(),
+                });
+            }
             break;
         }
-        if crc32c(&data[pos + 44..end]) != expected_crc {
-            break;
-        }
-        let block_abs_offset = start_offset.saturating_add(pos as u64);
-        if h == SOLID_BLOCK_SENTINEL {
-            let payload = &data[pos + 44..end];
-            if payload.len() < 4 {
+
+        let end = end_opt.unwrap();
+        let payload = &data[pos + 44..end];
+        if crc32c(payload) != expected_crc {
+            // Check whether `data[pos..]` matches an EOF crash tail on the active pack: zero valid
+            // frames follow `pos` AND `tail_ends_incomplete_pack` sees an incomplete frame,
+            // all-zero tail, or a length-complete final frame ending in `>= 16` trailing zero bytes
+            // (including a `ZDF2` block whose trailing TOC is unparseable or overlapped by that
+            // zero suffix). Otherwise keep the pack length intact, quarantine affected chunks, and
+            // report corruption loudly.
+            let has_valid_after = (end < data.len() && is_valid_pack_frame_at(&data, end).is_some())
+                || find_next_valid_pack_frame(&data, pos + 1).is_some();
+            if is_active
+                && repair_tail
+                && !has_valid_after
+                && tail_ends_incomplete_pack(&data, pos)
+            {
+                torn_tail_rel = Some(pos);
                 break;
+            }
+            let frame_len = (end - pos) as u64;
+            let detail = format!(
+                "{pack_name}: chunk CRC32C mismatch at offset {abs_pos} (frame_len={frame_len})"
+            );
+            let mut affected = Vec::new();
+            if h == SOLID_DICT_BLOCK_SENTINEL {
+                let (healthy, bad) = inspect_corrupted_zdf2_block(payload, raw_len);
+                let solid_pid = pack_id | SOLID_PACK_BIT;
+                for (ch, inner_off, chunk_raw) in healthy {
+                    corrupted_chunks.remove(&ch);
+                    if !chunk_disk_idx.contains(&ch.0)? {
+                        chunks.insert(
+                            ch,
+                            ChunkLocation {
+                                pack_id: solid_pid,
+                                offset: abs_pos,
+                                compressed_len: inner_off,
+                                raw_len: chunk_raw,
+                            },
+                        );
+                        spill_chunks_if_needed(chunks)?;
+                    }
+                }
+                for ch in bad {
+                    corrupted_chunks.insert(
+                        ch,
+                        format!("{detail} (corrupted chunk {})", ch.to_hex()),
+                    );
+                    affected.push(ch);
+                }
+            } else if h == SOLID_BLOCK_SENTINEL {
+                if payload.len() >= 4 {
+                    let toc_count = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+                    let toc_bytes = toc_count.saturating_mul(40).saturating_add(4);
+                    if toc_bytes <= payload.len() {
+                        for i in 0..toc_count {
+                            let base = 4 + i * 40;
+                            let mut ch = [0u8; 32];
+                            ch.copy_from_slice(&payload[base..base + 32]);
+                            let h256 = Hash256(ch);
+                            corrupted_chunks.insert(
+                                h256,
+                                format!("{detail} (corrupted chunk {})", h256.to_hex()),
+                            );
+                            affected.push(h256);
+                        }
+                    }
+                }
+            } else {
+                let h256 = Hash256(h);
+                corrupted_chunks.insert(
+                    h256,
+                    format!("{detail} (corrupted chunk {})", h256.to_hex()),
+                );
+                affected.push(h256);
+            }
+            corrupted_frames.push(CorruptedPackFrame {
+                pack_id,
+                offset: abs_pos,
+                frame_len,
+                detail,
+                affected_chunks: affected,
+            });
+            if end == data.len() || is_valid_pack_frame_at(&data, end).is_some() {
+                pos = end;
+                continue;
+            }
+            if let Some(next_pos) = find_next_valid_pack_frame(&data, pos + 1) {
+                pos = next_pos;
+                continue;
+            }
+            break;
+        }
+
+        let block_abs_offset = abs_pos;
+        if h == SOLID_BLOCK_SENTINEL {
+            if payload.len() < 4 {
+                corrupted_frames.push(CorruptedPackFrame {
+                    pack_id,
+                    offset: abs_pos,
+                    frame_len: (end - pos) as u64,
+                    detail: format!("{pack_name}: corrupt solid block header at offset {abs_pos}"),
+                    affected_chunks: Vec::new(),
+                });
+                pos = end;
+                continue;
             }
             let toc_count = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
             let toc_bytes = toc_count.saturating_mul(40).saturating_add(4);
             if toc_bytes > payload.len() {
-                break;
+                corrupted_frames.push(CorruptedPackFrame {
+                    pack_id,
+                    offset: abs_pos,
+                    frame_len: (end - pos) as u64,
+                    detail: format!("{pack_name}: truncated solid block TOC at offset {abs_pos}"),
+                    affected_chunks: Vec::new(),
+                });
+                pos = end;
+                continue;
             }
             let solid_pid = pack_id | SOLID_PACK_BIT;
             for i in 0..toc_count {
@@ -9070,9 +10944,11 @@ fn scan_packfile_from_offset(
                     u32::from_le_bytes(payload[base + 32..base + 36].try_into().unwrap());
                 let chunk_raw =
                     u32::from_le_bytes(payload[base + 36..base + 40].try_into().unwrap());
-                if !chunk_disk_idx.contains(&ch)? {
+                let h256 = Hash256(ch);
+                let cleared = corrupted_chunks.remove(&h256).is_some();
+                if cleared || !chunk_disk_idx.contains(&ch)? {
                     chunks.insert(
-                        Hash256(ch),
+                        h256,
                         ChunkLocation {
                             pack_id: solid_pid,
                             offset: block_abs_offset,
@@ -9080,25 +10956,25 @@ fn scan_packfile_from_offset(
                             raw_len: chunk_raw,
                         },
                     );
-                    if chunks.len() > max_ram {
-                        let batch: Vec<([u8; 32], [u8; CHUNK_LOC_VSIZE])> = chunks
-                            .iter()
-                            .map(|(k, loc)| (k.0, loc.encode_fixed()))
-                            .collect();
-                        chunk_disk_idx.insert_batch(&batch)?;
-                        chunks.clear();
-                        chunks.shrink_to(max_ram.min(4_096));
-                    }
+                    spill_chunks_if_needed(chunks)?;
                 }
             }
         } else if h == SOLID_DICT_BLOCK_SENTINEL {
-            let payload = &data[pos + 44..end];
             let Ok(toc_entries) = parse_seekable_dict_block_toc(payload) else {
-                break;
+                corrupted_frames.push(CorruptedPackFrame {
+                    pack_id,
+                    offset: abs_pos,
+                    frame_len: (end - pos) as u64,
+                    detail: format!("{pack_name}: corrupt ZDF2 TOC at offset {abs_pos}"),
+                    affected_chunks: Vec::new(),
+                });
+                pos = end;
+                continue;
             };
             let solid_pid = pack_id | SOLID_PACK_BIT;
             for (ch, inner_off, chunk_raw) in toc_entries {
-                if !chunk_disk_idx.contains(&ch.0)? {
+                let cleared = corrupted_chunks.remove(&ch).is_some();
+                if cleared || !chunk_disk_idx.contains(&ch.0)? {
                     chunks.insert(
                         ch,
                         ChunkLocation {
@@ -9108,68 +10984,82 @@ fn scan_packfile_from_offset(
                             raw_len: chunk_raw,
                         },
                     );
-                    if chunks.len() > max_ram {
-                        let batch: Vec<([u8; 32], [u8; CHUNK_LOC_VSIZE])> = chunks
-                            .iter()
-                            .map(|(k, loc)| (k.0, loc.encode_fixed()))
-                            .collect();
-                        chunk_disk_idx.insert_batch(&batch)?;
-                        chunks.clear();
-                        chunks.shrink_to(max_ram.min(4_096));
-                    }
+                    spill_chunks_if_needed(chunks)?;
                 }
             }
-        } else if !chunk_disk_idx.contains(&h)? {
-            chunks.insert(
-                Hash256(h),
-                ChunkLocation {
-                    pack_id,
-                    offset: block_abs_offset,
-                    compressed_len: comp_len,
-                    raw_len,
-                },
-            );
-            if chunks.len() > max_ram {
-                let batch: Vec<([u8; 32], [u8; CHUNK_LOC_VSIZE])> = chunks
-                    .iter()
-                    .map(|(k, loc)| (k.0, loc.encode_fixed()))
-                    .collect();
-                chunk_disk_idx.insert_batch(&batch)?;
-                chunks.clear();
-                chunks.shrink_to(max_ram.min(4_096));
+        } else {
+            let h256 = Hash256(h);
+            let cleared = corrupted_chunks.remove(&h256).is_some();
+            if cleared || !chunk_disk_idx.contains(&h)? {
+                chunks.insert(
+                    h256,
+                    ChunkLocation {
+                        pack_id,
+                        offset: block_abs_offset,
+                        compressed_len: comp_len,
+                        raw_len,
+                    },
+                );
+                spill_chunks_if_needed(chunks)?;
             }
         }
         stats.total_physical_bytes += (44 + comp_len) as u64;
         stats.total_logical_bytes += raw_len as u64;
         pos = end;
-        valid_end = pos;
     }
 
-    if valid_end < data.len() {
-        let abs_valid_end = start_offset.saturating_add(valid_end as u64);
-        if is_active {
-            // Safely truncate torn tail chunk on active packfile only
-            let f = OpenOptions::new().write(true).open(&path)?;
-            f.set_len(abs_valid_end)?;
-            f.sync_data()?;
-        } else {
-            return Err(DbError::Corruption(format!(
-                "corrupted historical packfile {:?} at offset {abs_valid_end}",
-                path
-            )));
-        }
+    if let Some(rel) = torn_tail_rel {
+        let abs_valid_end = start_offset.saturating_add(rel as u64);
+        // Truncate the detected EOF crash tail (single- or multi-frame) on the active packfile.
+        let f = OpenOptions::new().write(true).open(&path)?;
+        f.set_len(abs_valid_end)?;
+        f.sync_data()?;
     }
     Ok(replayed)
 }
 
+fn is_valid_dag_record_at(data: &[u8], pos: usize) -> bool {
+    if pos + 109 > data.len() {
+        return false;
+    }
+    let rec = &data[pos..pos + 109];
+    if rec[32] > 1 {
+        return false;
+    }
+    let expected = u32::from_le_bytes(rec[105..109].try_into().unwrap());
+    if crc32c(&rec[0..105]) != expected {
+        return false;
+    }
+    let mut bh = Blake3Hasher::new();
+    bh.update(&[0x01]);
+    if rec[32] != 0 {
+        bh.update(&rec[33..65]);
+    } else {
+        bh.update(&[0u8; 32]);
+    }
+    bh.update(&rec[65..97]);
+    bh.finalize() == rec[0..32]
+}
+
+fn find_next_valid_dag_record(data: &[u8], search_from: usize) -> Option<usize> {
+    if search_from + 109 > data.len() {
+        return None;
+    }
+    let limit = data.len() - 109;
+    (search_from..=limit).find(|&cand| is_valid_dag_record_at(data, cand))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn load_dag_nodes_from_offset(
     path: &Path,
     start_offset: u64,
+    repair_tail: bool,
     nodes: &mut HashMap<Hash256, DagNode>,
     chunks: &mut HashMap<Hash256, ChunkLocation>,
     chunk_disk_idx: &DiskHashIndex<CHUNK_LOC_VSIZE>,
     node_disk_idx: &DiskHashIndex<DAG_NODE_VSIZE>,
     max_ram: usize,
+    corrupted_frames: &mut Vec<CorruptedPackFrame>,
 ) -> Result<(u64, u64)> {
     let mut f = File::open(path)?;
     let file_len = f.metadata()?.len();
@@ -9181,12 +11071,94 @@ fn load_dag_nodes_from_offset(
     f.read_to_end(&mut data)?;
     let replayed = data.len() as u64;
     let mut pos = 0usize;
-    let mut valid_end = 0usize;
     let mut record_count = 0u64;
-    while pos + 109 <= data.len() {
+    let mut torn_tail_rel: Option<usize> = None;
+    while pos < data.len() {
+        let abs_pos = start_offset.saturating_add(pos as u64);
+        if data[pos] == 0 && data[pos..].iter().all(|&b| b == 0) {
+            if repair_tail {
+                torn_tail_rel = Some(pos);
+            } else {
+                corrupted_frames.push(CorruptedPackFrame {
+                    pack_id: 0,
+                    offset: abs_pos,
+                    frame_len: (data.len() - pos) as u64,
+                    detail: format!(
+                        "dag_nodes.log: {} unexpected trailing zero bytes at offset {abs_pos}",
+                        data.len() - pos
+                    ),
+                    affected_chunks: Vec::new(),
+                });
+            }
+            break;
+        }
+        if pos + 109 > data.len() {
+            // Always trim a genuine partial final record at EOF on writer open (even if an earlier
+            // mid-log record was quarantined) so future 109-byte appends never land misaligned!
+            if repair_tail {
+                torn_tail_rel = Some(pos);
+            } else {
+                corrupted_frames.push(CorruptedPackFrame {
+                    pack_id: 0,
+                    offset: abs_pos,
+                    frame_len: (data.len() - pos) as u64,
+                    detail: format!(
+                        "dag_nodes.log: {} unexpected trailing bytes at offset {abs_pos}",
+                        data.len() - pos
+                    ),
+                    affected_chunks: Vec::new(),
+                });
+            }
+            break;
+        }
         let rec = &data[pos..pos + 109];
         let expected = u32::from_le_bytes(rec[105..109].try_into().unwrap());
         if crc32c(&rec[0..105]) != expected {
+            // Resync to the next valid CRC32C + BLAKE3-verified 109-byte DAG record (fast O(1)
+            // check at `pos + 109` for aligned bit-flips, falling back to byte-granularity scan).
+            let next_valid = if is_valid_dag_record_at(&data, pos + 109) {
+                Some(pos + 109)
+            } else {
+                find_next_valid_dag_record(&data, pos + 1)
+            };
+            if let Some(next_pos) = next_valid {
+                corrupted_frames.push(CorruptedPackFrame {
+                    pack_id: 0,
+                    offset: abs_pos,
+                    frame_len: (next_pos - pos) as u64,
+                    detail: format!("dag_nodes.log: CRC32C error at offset {abs_pos}"),
+                    affected_chunks: Vec::new(),
+                });
+                pos = next_pos;
+                continue;
+            }
+            // No valid records follow `pos`:
+            // - If the tail ends in a partial record (`!rem_len.is_multiple_of(109)`) or an
+            //   unwritten zeroed tail (`>= 16` trailing zero bytes in the final 109-byte record,
+            //   which covers CRC + metadata + part of the BLAKE3 hash), treat it as an EOF crash
+            //   tail and truncate cleanly back to `pos` on writer open so new appends land aligned.
+            // - Otherwise (complete 109-byte record(s) at EOF without a `>= 16`-byte trailing zero
+            //   suffix whose CRC failed), keep the log length intact and report corruption loudly.
+            let rem_len = data.len() - pos;
+            let final_rec_zero_tail = rem_len >= 109
+                && data[data.len() - 109..]
+                    .iter()
+                    .rev()
+                    .take_while(|&&b| b == 0)
+                    .count()
+                    >= 16;
+            let ends_with_partial_or_zeros = !rem_len.is_multiple_of(109) || final_rec_zero_tail;
+            if repair_tail && ends_with_partial_or_zeros {
+                torn_tail_rel = Some(pos);
+            } else {
+                corrupted_frames.push(CorruptedPackFrame {
+                    pack_id: 0,
+                    offset: abs_pos,
+                    frame_len: rem_len as u64,
+                    detail: format!("dag_nodes.log: CRC32C error at offset {abs_pos}"),
+                    affected_chunks: Vec::new(),
+                });
+            }
             break;
         }
         let mut nh = [0u8; 32];
@@ -9219,10 +11191,9 @@ fn load_dag_nodes_from_offset(
         }
         record_count += 1;
         pos += 109;
-        valid_end = pos;
     }
-    if valid_end < data.len() {
-        let abs_valid_end = start_offset.saturating_add(valid_end as u64);
+    if let Some(rel) = torn_tail_rel {
+        let abs_valid_end = start_offset.saturating_add(rel as u64);
         let f = OpenOptions::new().write(true).open(path)?;
         f.set_len(abs_valid_end)?;
         f.sync_data()?;
@@ -9739,6 +11710,270 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    fn values_hit(msg: &ChatMessage, needle: &[u8]) -> bool {
+        message_chunk_values_contain_ascii_ci(&msg.canonical_bytes(), needle)
+    }
+
+    #[test]
+    fn message_values_search_ignores_keys_and_parts_and_decodes_escapes() {
+        use crate::model::span::ToolCall;
+
+        // JSON keys are in every stored chunk but are not searchable values.
+        let plain = ChatMessage::new("user", "hello there");
+        let raw = plain.canonical_bytes();
+        let keys: [&[u8]; 2] = [b"role", b"content"];
+        for key in keys {
+            assert!(contains_ascii_ci(&raw, key), "fixture: raw chunk holds the key");
+            assert!(!values_hit(&plain, key), "key {:?} must not match", String::from_utf8_lossy(key));
+        }
+        assert!(values_hit(&plain, b"user"));
+        assert!(values_hit(&plain, b"hello there"));
+        assert!(values_hit(&plain, b""), "an empty needle matches like the raw scan");
+
+        let mut call = ChatMessage::new("assistant", "calling");
+        call.name = Some("AgentSmith".into());
+        call.tool_call_id = Some("call_zz9".into());
+        call.tool_calls = vec![ToolCall {
+            id: "c1".into(),
+            name: "Lookup".into(),
+            arguments: r#"{"q":"kiwi"}"#.into(),
+        }];
+        let call_keys: [&[u8]; 3] = [b"tool_calls", b"arguments", b"tool_call_id"];
+        for key in call_keys {
+            assert!(!values_hit(&call, key), "key {:?} must not match", String::from_utf8_lossy(key));
+        }
+        let call_values: [&[u8]; 5] = [b"agentsmith", b"call_zz9", b"c1", b"lookup", b"kiwi"];
+        for value in call_values {
+            assert!(values_hit(&call, value), "value {:?} must match", String::from_utf8_lossy(value));
+        }
+        // The arguments value holds `"q"`; the stored chunk holds it escaped as `\"q\"`.
+        assert!(!contains_ascii_ci(&call.canonical_bytes(), b"\"q\""));
+        assert!(values_hit(&call, b"\"q\""), "an escaped quote in a value must match");
+
+        let quoted = ChatMessage::new("user", "a\"b");
+        assert!(!contains_ascii_ci(&quoted.canonical_bytes(), b"a\"b"));
+        assert!(values_hit(&quoted, b"a\"b"));
+        let lines = ChatMessage::new("user", "line1\nline2\tend");
+        assert!(values_hit(&lines, b"1\nl"));
+        assert!(values_hit(&lines, b"2\te"));
+        assert!(!values_hit(&lines, b"1\\nl"), "the escape sequence itself is not a value");
+        let path = ChatMessage::new("user", "C:\\temp\\kiwi");
+        assert!(values_hit(&path, b"c:\\temp\\kiwi"));
+        assert!(!values_hit(&path, b"\\\\temp"), "a doubled escape backslash is not a value");
+        let unicode = ChatMessage::new("user", "Zürich KIWI");
+        assert!(values_hit(&unicode, b"rich kiwi"));
+        // A control character is stored as `\u0001`; the escape text never matches.
+        let control = ChatMessage::new("user", "x\u{1}y");
+        assert!(contains_ascii_ci(&control.canonical_bytes(), b"u0001"));
+        assert!(!values_hit(&control, b"u0001"));
+        assert!(values_hit(&control, b"x\x01y"));
+
+        // `parts` are not searchable (inline, row and `.tidx` paths skip them too).
+        let with_parts = ChatMessage::from_json(
+            &json::parse(
+                r#"{"role":"user","content":"plain","parts":[{"type":"text","content":"partsonlyword"}]}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let parts_raw = with_parts.canonical_bytes();
+        assert!(contains_ascii_ci(&parts_raw, b"partsonlyword"));
+        assert!(!values_hit(&with_parts, b"partsonlyword"));
+        assert!(!values_hit(&with_parts, b"parts"));
+        assert!(values_hit(&with_parts, b"plain"));
+
+        // A chunk that is not JSON keeps the raw byte match.
+        assert!(message_chunk_values_contain_ascii_ci(b"not json kiwi", b"kiwi"));
+        assert!(!message_chunk_values_contain_ascii_ci(b"not json kiwi", b"zzz"));
+    }
+
+    /// A raw-byte miss skips decoding for needles with `/`, `"`, `\` or control characters too,
+    /// unless the chunk may spell a matching value another way (`\/` or a `\u` escape).
+    #[test]
+    fn raw_miss_is_definite_unless_the_chunk_can_spell_the_needle_another_way() {
+        // `/` is stored as itself, so a path needle needs no decoding when the chunk has no `\/`.
+        let url = ChatMessage::new("user", "GET /api/v2/items");
+        let raw = url.canonical_bytes();
+        assert!(raw_message_miss_is_definite(&raw, b"api/v1"));
+        assert!(!values_hit(&url, b"api/v1"));
+        assert!(values_hit(&url, b"api/v2"));
+        // Another writer's `\/` decodes to `/`, so that chunk is decoded.
+        let escaped_slash: &[u8] = br#"{"content":"GET \/api\/v1\/items","role":"user"}"#;
+        assert!(!raw_message_miss_is_definite(escaped_slash, b"api/v1"));
+        assert!(message_chunk_values_contain_ascii_ci(escaped_slash, b"api/v1"));
+        assert!(raw_message_miss_is_definite(escaped_slash, b"zzz"), "no `/` in the needle");
+
+        // `"`, `\` and control characters are looked up in their escaped form.
+        let quoted = ChatMessage::new("user", "say \"hi\" to C:\\temp\nnow");
+        let raw = quoted.canonical_bytes();
+        assert!(raw_message_miss_is_definite(&raw, b"\"bye\""));
+        assert!(!values_hit(&quoted, b"\"bye\""));
+        assert!(!raw_message_miss_is_definite(&raw, b"\"hi\""));
+        assert!(values_hit(&quoted, b"\"hi\""));
+        assert!(!raw_message_miss_is_definite(&raw, b"c:\\temp\nnow"));
+        assert!(values_hit(&quoted, b"c:\\temp\nnow"));
+        assert!(raw_message_miss_is_definite(&raw, b"temp\nlater"));
+        assert!(!values_hit(&quoted, b"temp\nlater"));
+        // A `\u` escape (here `\u0022` for `"`) always sends the chunk to decoding.
+        let unicode_quote: &[u8] = br#"{"content":"say \u0022hi\u0022","role":"user"}"#;
+        assert!(!raw_message_miss_is_definite(unicode_quote, b"\"hi\""));
+        assert!(message_chunk_values_contain_ascii_ci(unicode_quote, b"\"hi\""));
+    }
+
+    /// Seeded property test: over 10,000 random messages (escapes, non-ASCII text, JSON-key words
+    /// inside values, tool calls and `parts`), the value-only search of the stored chunks equals a
+    /// direct check of the message fields, per chunk, per chain and through the fleet search.
+    #[test]
+    fn message_values_search_matches_message_fields_on_random_messages() {
+        use crate::model::span::ToolCall;
+
+        struct XorShift(u64);
+        impl XorShift {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+            fn below(&mut self, n: usize) -> usize {
+                (self.next() % n as u64) as usize
+            }
+        }
+        const WORDS: [&str; 22] = [
+            "role", "content", "name", "tool_calls", "arguments", "parts", "id", "kiwi",
+            "Lookup", "alpha", "BETA", "x\"y", "back\\slash", "line\nbreak", "tab\there",
+            "Zürich", "naïve", "path/to", "\u{1}ctl", "emoji\u{1F600}", "{\"q\":1}", "Role_Admin",
+        ];
+        const ROLES: [&str; 5] = ["user", "assistant", "system", "tool", "Role_Admin"];
+        let needles: [&[u8]; 17] = [
+            b"role", b"content", b"name", b"tool_calls", b"arguments", b"parts", b"type", b"kiwi",
+            b"lookup", b"x\"y", b"\\slash", b"e\nb", b"b\th", b"rich", b"path/to", b"ctl",
+            b"\"q\":",
+        ];
+        fn text(rng: &mut XorShift) -> String {
+            let n = rng.below(5);
+            let mut out = String::new();
+            for i in 0..n {
+                if i > 0 {
+                    out.push_str([" ", "_", ""][rng.below(3)]);
+                }
+                out.push_str(WORDS[rng.below(WORDS.len())]);
+            }
+            out
+        }
+        fn field_hit(s: &str, needle: &[u8]) -> bool {
+            s.to_lowercase().contains(std::str::from_utf8(needle).unwrap())
+        }
+        fn oracle(m: &ChatMessage, needle: &[u8]) -> bool {
+            field_hit(&m.role, needle)
+                || field_hit(&m.content, needle)
+                || m.name.as_deref().is_some_and(|s| field_hit(s, needle))
+                || m.tool_call_id.as_deref().is_some_and(|s| field_hit(s, needle))
+                || m.tool_calls.iter().any(|tc| {
+                    field_hit(&tc.id, needle) || field_hit(&tc.name, needle) || field_hit(&tc.arguments, needle)
+                })
+        }
+
+        let mut rng = XorShift(0x5EED_7A33_6000_0001);
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_merkle_values_search_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = MerkleDagStore::open(&dir).unwrap();
+        store.begin_solid_batch();
+        let mut conversations: Vec<(TraceId, Hash256, Vec<ChatMessage>)> = Vec::new();
+        let mut total = 0usize;
+        while total < 10_000 {
+            let len = 1 + rng.below(4);
+            let mut msgs = Vec::with_capacity(len);
+            for _ in 0..len {
+                let mut m = ChatMessage::new(ROLES[rng.below(ROLES.len())], text(&mut rng));
+                if rng.below(4) == 0 {
+                    m.name = Some(text(&mut rng));
+                }
+                if rng.below(4) == 0 {
+                    m.tool_call_id = Some(text(&mut rng));
+                }
+                for _ in 0..rng.below(3) {
+                    m.tool_calls.push(ToolCall {
+                        id: text(&mut rng),
+                        name: text(&mut rng),
+                        arguments: text(&mut rng),
+                    });
+                }
+                if rng.below(5) == 0 {
+                    let mut part = BTreeMap::new();
+                    part.insert("type".to_string(), JsonValue::String("text".into()));
+                    part.insert("content".to_string(), JsonValue::String(text(&mut rng)));
+                    m.parts = Some(Arc::from(vec![JsonValue::Object(part)]));
+                }
+                // Per chunk: the stored form decodes to the same message, and the value-only
+                // search of its bytes equals the direct field check.
+                let bytes = m.canonical_bytes();
+                let decoded =
+                    ChatMessage::from_json_owned(json::parse(std::str::from_utf8(&bytes).unwrap()).unwrap())
+                        .unwrap();
+                assert_eq!(decoded, m, "canonical chunk must round-trip");
+                for needle in needles {
+                    assert_eq!(
+                        message_chunk_values_contain_ascii_ci(&bytes, needle),
+                        oracle(&m, needle),
+                        "chunk {:?} needle {:?}",
+                        String::from_utf8_lossy(&bytes),
+                        String::from_utf8_lossy(needle)
+                    );
+                }
+                msgs.push(m);
+            }
+            total += len;
+            let (head, _) = store.intern_messages(&msgs).unwrap();
+            conversations.push((TraceId::new_random(), head.unwrap(), msgs));
+        }
+        store.end_solid_batch().unwrap();
+        store.sync_local_only().unwrap();
+        let handle = store.read_handle();
+        let heads: Vec<(TraceId, Hash256)> = conversations.iter().map(|(t, h, _)| (*t, *h)).collect();
+
+        for needle in needles {
+            let mut expected = Vec::new();
+            for (tid, head, msgs) in &conversations {
+                let want = msgs.iter().any(|m| oracle(m, needle));
+                assert_eq!(
+                    handle.messages_contain_values_ascii_ci(*head, needle).unwrap(),
+                    want,
+                    "chain needle {:?}",
+                    String::from_utf8_lossy(needle)
+                );
+                if want && !expected.contains(tid) {
+                    expected.push(*tid);
+                }
+            }
+            let (got, stats) = handle.search_dag_heads_values_ascii_ci(&heads, needle).unwrap();
+            assert_eq!(got, expected, "fleet needle {:?}", String::from_utf8_lossy(needle));
+            assert_eq!(
+                stats.nodes_visited,
+                stats.unique_chunks_scanned + stats.duplicate_chunks_skipped
+            );
+        }
+        // The key-name needles match only where a value holds the word: never on every chain.
+        let key_needles: [&[u8]; 4] = [b"role", b"content", b"tool_calls", b"arguments"];
+        for needle in key_needles {
+            let (got, _) = handle.search_dag_heads_values_ascii_ci(&heads, needle).unwrap();
+            assert!(
+                got.len() < heads.len(),
+                "{:?} must not match every chain",
+                String::from_utf8_lossy(needle)
+            );
+        }
+        let (got, _) = handle.search_dag_heads_values_ascii_ci(&heads, b"type").unwrap();
+        assert!(got.is_empty(), "`type` occurs only as a `parts` key");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     struct CountingDelayedRemoteStore {
         inner: crate::storage::object_store::InMemoryObjectStore,
         list_calls: AtomicUsize,
@@ -10103,5 +12338,203 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir_plain);
         let _ = fs::remove_dir_all(&dir_kms);
+    }
+
+    #[test]
+    fn test_upgrade_to_tde_key_ring_reencrypts_all_record_types_and_indexes() {
+        let root = std::env::temp_dir().join(format!(
+            "tdb_merkle_tde_upgrade_all_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let chunks_dir = root.join("chunks");
+        let _ = fs::remove_dir_all(&root);
+
+        let raw_marker = b"MERKLE_UNIT_STANDALONE_PNG_MARKER_001";
+        let v1_marker = b"MERKLE_UNIT_SOLID_V1_MARKER_002";
+        let zdf2_marker = b"MERKLE_UNIT_ZDF2_DICT_MARKER_003";
+        let edge_trace = "merkle-unit-compaction-trace-004";
+
+        let mut store = MerkleDagStore::open_with_max_ram_index_entries(&chunks_dir, None, 16).unwrap();
+
+        // 1. Standalone raw-passthrough chunk (PNG header skips solid packing).
+        let mut png_bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_bytes.extend_from_slice(raw_marker);
+        png_bytes.extend_from_slice(&[0x33u8; 2048]);
+        let png_hash = store.intern_blob(&png_bytes).unwrap();
+
+        // 2. Explicit v1 monolithic solid block (`SOLID_BLOCK_SENTINEL`).
+        let mut v1_chunks: Vec<(Hash256, Vec<u8>)> = Vec::new();
+        for i in 0..4u32 {
+            let mut body = Vec::new();
+            body.extend_from_slice(v1_marker);
+            body.extend_from_slice(format!("_item_{i}_").as_bytes());
+            body.extend_from_slice(&vec![b'V'; 4096]);
+            let mut h = Blake3Hasher::new();
+            h.update(&[0x00]);
+            h.update(&body);
+            v1_chunks.push((Hash256(h.finalize()), body));
+        }
+        let v1_block = build_precompressed_solid_block_v1(&v1_chunks, 3, None).unwrap();
+        assert_eq!(&v1_block.record_bytes[0..32], &SOLID_BLOCK_SENTINEL);
+        store
+            .commit_precompressed_solid_blocks(vec![v1_block], 0, 0, 0)
+            .unwrap();
+
+        // 3. ZDF2 seekable trained-dictionary solid block (`SOLID_DICT_BLOCK_SENTINEL`, >= 128 KiB, >= 2 frames, non-empty dict).
+        let mut zdf2_chunks: Vec<(Hash256, Vec<u8>)> = Vec::new();
+        for i in 0..64u32 {
+            let mut body = Vec::new();
+            body.extend_from_slice(b"{\"role\":\"assistant\",\"prefix\":\"shared_dictionary_context_");
+            body.extend_from_slice(zdf2_marker);
+            body.extend_from_slice(format!("\",\"turn\":{i},\"text\":\"").as_bytes());
+            for j in 0..260u32 {
+                body.extend_from_slice(
+                    format!("token_{}_{} ", i, j.wrapping_mul(13) % 97).as_bytes(),
+                );
+            }
+            body.extend_from_slice(b"\"}");
+            let mut h = Blake3Hasher::new();
+            h.update(&[0x00]);
+            h.update(&body);
+            zdf2_chunks.push((Hash256(h.finalize()), body));
+        }
+        let zdf2_block = build_precompressed_solid_block(&zdf2_chunks, 3, None).unwrap();
+        assert_eq!(&zdf2_block.record_bytes[0..32], &SOLID_DICT_BLOCK_SENTINEL);
+        let zdf2_dict_raw_len =
+            u32::from_le_bytes(zdf2_block.record_bytes[44 + 12..44 + 16].try_into().unwrap());
+        assert!(zdf2_dict_raw_len > 0, "precondition: ZDF2 block carries a trained dictionary");
+        store
+            .commit_precompressed_solid_blocks(vec![zdf2_block], 0, 0, 0)
+            .unwrap();
+
+        // 4. Record a plaintext compaction edge and spill to `merkle_idx` + `checkpoint.meta`.
+        let mut edge_head = [0u8; 32];
+        edge_head[0] = 0x7E;
+        let edge = CompactionEdge::new(
+            edge_trace,
+            "tenant-upgrade",
+            1,
+            edge_head,
+            vec![edge_head],
+            [0x8Au8; 32],
+            None,
+            1200,
+            200,
+            1_700_000_000_000,
+            "summary",
+            BTreeMap::new(),
+        );
+        store.record_compaction_edge(edge).unwrap();
+        store.spill_ram_index_to_disk().unwrap();
+        assert!(checkpoint_meta_path(&chunks_dir).exists());
+
+        // Precondition: plaintext PNG marker is present in packfile prior to upgrade.
+        let before_pack = fs::read(pack_path(&chunks_dir, 1)).unwrap();
+        assert!(
+            before_pack
+                .windows(raw_marker.len())
+                .any(|w| w == raw_marker)
+        );
+        assert!(store.tde_upgrade_staging_bytes() >= before_pack.len() as u64);
+
+        // Upgrade in place to master TDE KeyRing.
+        let kr = KeyRing::new(1, [0x6Bu8; 32]);
+        store.upgrade_to_tde_key_ring(kr.clone()).unwrap();
+        assert_eq!(store.tde_upgrade_staging_bytes(), 0);
+
+        let verify_reads = |s: &MerkleDagStore| {
+            assert_eq!(s.read_blob(png_hash).unwrap(), png_bytes);
+            for (h, expected) in &v1_chunks {
+                assert_eq!(s.read_blob(*h).unwrap(), *expected);
+            }
+            for (h, expected) in &zdf2_chunks {
+                assert_eq!(s.read_blob(*h).unwrap(), *expected);
+            }
+            let edges = s
+                .compaction_edges_for_trace(edge_trace, "tenant-upgrade")
+                .unwrap();
+            assert_eq!(edges.len(), 1);
+            assert_eq!(edges[0].strategy, "summary");
+        };
+
+        // Immediate reads (with caches cleared by upgrade) must decrypt all 3 formats cleanly.
+        verify_reads(&store);
+
+        // Zero plaintext markers remain in packfiles or compaction_edges.log on disk.
+        let after_pack = fs::read(pack_path(&chunks_dir, 1)).unwrap();
+        for marker in [raw_marker.as_slice(), v1_marker.as_slice(), zdf2_marker.as_slice()] {
+            assert!(
+                !after_pack.windows(marker.len()).any(|w| w == marker),
+                "plaintext marker remained in re-encrypted packfile"
+            );
+        }
+        let after_compaction = fs::read(chunks_dir.join("compaction_edges.log")).unwrap();
+        assert!(
+            !after_compaction
+                .windows(edge_trace.len())
+                .any(|w| w == edge_trace.as_bytes())
+        );
+        drop(store);
+
+        // Reopen with KeyRing: fast boot via updated `checkpoint.meta` and full decryption.
+        let reopened = MerkleDagStore::open_with_max_ram_index_entries(
+            &chunks_dir,
+            Some(kr),
+            16,
+        )
+        .unwrap();
+        assert_eq!(
+            reopened.replayed_log_bytes(),
+            after_compaction.len() as u64,
+            "updated checkpoint.meta must skip replaying packfiles on reopen"
+        );
+        verify_reads(&reopened);
+        drop(reopened);
+
+        // Reopen without KeyRing must refuse encrypted compaction log / chunks.
+        assert!(MerkleDagStore::open(&chunks_dir).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_upgrade_to_tde_key_ring_rollback_on_corrupt_pack_leaves_existing_packs_readable() {
+        let root = std::env::temp_dir().join(format!(
+            "tdb_merkle_tde_rollback_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let chunks_dir = root.join("chunks");
+        let _ = fs::remove_dir_all(&root);
+
+        let mut store = MerkleDagStore::open(&chunks_dir).unwrap();
+        let mut png_bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_bytes.extend_from_slice(b"ROLLBACK_PLAINTEXT_BLOB_MARKER");
+        let h1 = store.intern_blob(&png_bytes).unwrap();
+        store.sync().unwrap();
+        let pack1_before = fs::read(pack_path(&chunks_dir, 1)).unwrap();
+
+        // Plant a corrupt second packfile so staging fails mid-upgrade after pack 1 succeeds.
+        fs::write(pack_path(&chunks_dir, 2), b"truncated_corrupt_pack_header").unwrap();
+
+        let kr = KeyRing::new(1, [0x7Cu8; 32]);
+        let err = store.upgrade_to_tde_key_ring(kr).unwrap_err();
+        assert!(matches!(err, DbError::Corruption(_)), "{err:?}");
+
+        // Existing pack 1 and live store state remain untouched and readable in plaintext.
+        assert!(store.key_ring.is_none());
+        assert!(!store.require_encryption);
+        assert_eq!(fs::read(pack_path(&chunks_dir, 1)).unwrap(), pack1_before);
+        store.read_handle().clear_solid_caches();
+        assert_eq!(store.read_blob(h1).unwrap(), png_bytes);
+
+        // No leftover staging directory in parent root.
+        let leftover: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("tde-upgrade"))
+            .collect();
+        assert!(leftover.is_empty(), "staging dir was not cleaned up: {leftover:?}");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

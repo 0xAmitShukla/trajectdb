@@ -321,6 +321,7 @@ fn query_latency_during_onboarding() {
     let mut next = 0;
     let mut total_builds = 0;
     let mut worst = Vec::new();
+    let mut worst_p99 = Vec::new();
     for threshold in thresholds {
         while next < threshold {
             resolve(&db, next);
@@ -328,6 +329,7 @@ fn query_latency_during_onboarding() {
         }
         let gate = Barrier::new(2);
         let done = std::sync::atomic::AtomicBool::new(false);
+        let queries = std::sync::atomic::AtomicUsize::new(0);
         reset_counts();
         let mut samples = thread::scope(|scope| {
             let worker = scope.spawn(|| {
@@ -338,6 +340,7 @@ fn query_latency_during_onboarding() {
                     let start = Instant::now();
                     db.query("SELECT 1").unwrap();
                     elapsed.push(start.elapsed().as_micros());
+                    queries.fetch_add(1, Ordering::Release);
                     if done.load(Ordering::Acquire) {
                         break;
                     }
@@ -345,29 +348,49 @@ fn query_latency_during_onboarding() {
                 elapsed
             });
             gate.wait();
+            // Wait for a new query before each sign-in and after the last one, so every sign-in
+            // is bracketed by queries. A finished (panicked) worker ends the wait, and join below
+            // reports its panic.
+            let wait_for_query = |seen: usize| {
+                while queries.load(Ordering::Acquire) == seen && !worker.is_finished() {
+                    thread::yield_now();
+                }
+                queries.load(Ordering::Acquire)
+            };
+            let mut seen = wait_for_query(0);
             for _ in 0..count {
                 resolve(&db, next);
                 next += 1;
+                seen = wait_for_query(seen);
             }
             done.store(true, Ordering::Release);
             worker.join().unwrap()
         });
         samples.sort();
+        assert!(
+            samples.len() >= count,
+            "only {} queries ran during {count} sign-ins at {threshold} tenants",
+            samples.len()
+        );
         let max = *samples.last().unwrap();
+        let p99 = samples[(samples.len() * 99 / 100).min(samples.len() - 1)];
         eprintln!(
             "at {threshold}, {count} new tenants: {} queries; p95={}us max={max}us; builds={}",
             samples.len(),
             samples[samples.len() * 95 / 100],
             BUILDS.get()
         );
+        eprintln!("at {threshold}: p99={p99}us");
         worst.push(max);
+        worst_p99.push(p99);
         total_builds += BUILDS.get();
     }
     assert_eq!(total_builds, 0);
     // Check 2: the worst query latency while new tenants sign in must not grow with the tenants
     // already known (no first sign-in holds a lock for work proportional to them). Timing is
     // diagnostic on shared debug builders; optimized runs enforce the bound. The 2 ms floor
-    // absorbs scheduler noise in microsecond-scale maxima.
+    // absorbs scheduler noise in microsecond-scale maxima. The p99 bound sits beside the max
+    // bound; it does not replace it.
     if !cfg!(debug_assertions) {
         let base = worst[0].max(2_000);
         assert!(
@@ -375,6 +398,13 @@ fn query_latency_during_onboarding() {
             "worst query latency grew from {}us to {}us",
             worst[0],
             worst[1]
+        );
+        let base_p99 = worst_p99[0].max(2_000);
+        assert!(
+            worst_p99[1] <= base_p99 * 4,
+            "p99 query latency grew from {}us to {}us",
+            worst_p99[0],
+            worst_p99[1]
         );
     }
 }

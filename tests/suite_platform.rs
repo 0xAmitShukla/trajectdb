@@ -1,17 +1,41 @@
 //! Consolidated integration test harness: HTTP, gRPC, OTLP, Flight, SDK, CLI, and platform suites.
 
+#[path = "support/ports.rs"]
+mod ports;
 #[path = "support/postgres.rs"]
 mod postgres_fixture;
+#[path = "support/require.rs"]
+mod require;
 
 #[path = "adversarial_fuzz.rs"]
 mod adversarial_fuzz;
+#[path = "ci_required_gate.rs"]
+mod ci_required_gate;
 #[path = "concurrency_stress.rs"]
 mod concurrency_stress;
+#[path = "e2e_alerts_cdc_atql_pgwire_pricing.rs"]
+mod e2e_alerts_cdc_atql_pgwire_pricing;
+#[path = "e2e_edge_sql_recall_and_sync_blobs.rs"]
+mod e2e_edge_sql_recall_and_sync_blobs;
 #[cfg(unix)]
 #[path = "e2e_http_scale_admission.rs"]
 mod e2e_http_scale_admission;
+#[path = "e2e_stateless_reader_sql_insert_promote_and_ui.rs"]
+mod e2e_stateless_reader_sql_insert_promote_and_ui;
 #[path = "e2e_branch_writes_lake_refresh_retention.rs"]
 mod e2e_branch_writes_lake_refresh_retention;
+#[path = "e2e_mcap_robotics_pgwire_experiments_geo.rs"]
+mod e2e_mcap_robotics_pgwire_experiments_geo;
+#[cfg(feature = "full")]
+#[path = "e2e_wire_flight_otlp_sdk_compat.rs"]
+mod e2e_wire_flight_otlp_sdk_compat;
+#[path = "e2e_streaming_kafka_compressed_and_nats_checkpoints.rs"]
+mod e2e_streaming_kafka_compressed_and_nats_checkpoints;
+#[path = "e2e_sdk_idempotency_routes.rs"]
+mod e2e_sdk_idempotency_routes;
+#[cfg(unix)]
+#[path = "e2e_tra01_soak_vm_isolation.rs"]
+mod e2e_tra01_soak_vm_isolation;
 #[path = "e2e_tra04_stream_consumers.rs"]
 mod e2e_tra04_stream_consumers;
 #[path = "e2e_tra111_health_listener_concurrency.rs"]
@@ -26,12 +50,17 @@ mod e2e_tra151_count_distinct_exact;
 mod e2e_tra152_video_store_docs;
 #[path = "e2e_tra163_native_tcp_variant_utf8_cast.rs"]
 mod e2e_tra163_native_tcp_variant_utf8_cast;
+#[path = "e2e_tra166_rustsec_claims_docs.rs"]
+mod e2e_tra166_rustsec_claims_docs;
 #[path = "e2e_tra167_tidx_binding_and_fuzzy_suggest.rs"]
 mod e2e_tra167_tidx_binding_and_fuzzy_suggest;
 #[path = "e2e_tra169_wire_hardening.rs"]
 mod e2e_tra169_wire_hardening;
 #[path = "e2e_tra16_named_key_persistence.rs"]
 mod e2e_tra16_named_key_persistence;
+#[cfg(unix)]
+#[path = "e2e_tra170_wasm_opt_rejected_candidate.rs"]
+mod e2e_tra170_wasm_opt_rejected_candidate;
 #[cfg(feature = "full")]
 #[path = "e2e_tra171_172_doc_runners.rs"]
 mod e2e_tra171_172_doc_runners;
@@ -160,6 +189,8 @@ mod e2e_tra52_origin_host_cors;
 mod e2e_tra54_oidc_no_local_role_escalation;
 #[path = "e2e_tra55_otlp_retry_status.rs"]
 mod e2e_tra55_otlp_retry_status;
+#[path = "e2e_otlp_drain_idempotency_and_enospc_metrics.rs"]
+mod e2e_otlp_drain_idempotency_and_enospc_metrics;
 #[path = "e2e_tra56_pcm16_lossless.rs"]
 mod e2e_tra56_pcm16_lossless;
 #[path = "e2e_tra57_percentile_disc.rs"]
@@ -190,6 +221,8 @@ mod e2e_tra87_interval_aggregates;
 mod e2e_tra95_live_pg_v2_suite;
 #[path = "e2e_tra_datasets.rs"]
 mod e2e_tra_datasets;
+#[path = "e2e_tpch_stats_scripts.rs"]
+mod e2e_tpch_stats_scripts;
 #[path = "e2e_v05_papers.rs"]
 mod e2e_v05_papers;
 #[path = "e2e_v09_http_tcp_custom_tables.rs"]
@@ -251,6 +284,8 @@ mod e2e_v127_wave3a_urgent_remediation;
 mod e2e_v128_wave3b1_urgent_remediation;
 #[path = "e2e_v130_24of24_dominance.rs"]
 mod e2e_v130_24of24_dominance;
+#[path = "e2e_iceberg_rest_catalog_and_deflate.rs"]
+mod e2e_iceberg_rest_catalog_and_deflate;
 #[path = "e2e_v140_simd_cbo_rlvr_iceberg.rs"]
 mod e2e_v140_simd_cbo_rlvr_iceberg;
 #[path = "e2e_v170_analytics_engine.rs"]
@@ -275,16 +310,29 @@ mod e2e_v190_post_quantum_proofs;
 mod e2e_v190_robotics_voice_mcap;
 #[path = "e2e_v190_streaming_alerts.rs"]
 mod e2e_v190_streaming_alerts;
+#[path = "e2e_zoned_datetime64_sql_native_parity.rs"]
+mod e2e_zoned_datetime64_sql_native_parity;
 #[path = "merkle_dedup.rs"]
 mod merkle_dedup;
+#[path = "no_silent_skip_lint.rs"]
+mod no_silent_skip_lint;
 #[path = "oidc_settings.rs"]
 mod oidc_settings;
 #[path = "otlp_ingest.rs"]
 mod otlp_ingest;
 #[path = "otlp_semantics.rs"]
 mod otlp_semantics;
+#[path = "regex_crate_differential.rs"]
+mod regex_crate_differential;
+#[path = "release_artifacts_manifest.rs"]
+mod release_artifacts_manifest;
 #[path = "rl_memory_robotics.rs"]
 mod rl_memory_robotics;
+#[path = "searchbench_v3_build_note.rs"]
+mod searchbench_v3_build_note;
+#[cfg(unix)]
+#[path = "soak_script_guard.rs"]
+mod soak_script_guard;
 #[path = "table_write_grants.rs"]
 mod table_write_grants;
 #[path = "tra103_live_pg_gate.rs"]
@@ -305,6 +353,8 @@ mod tra153_kdf_hardening;
 mod tra157_crypto_hardening;
 #[path = "tra160_media_size_caps.rs"]
 mod tra160_media_size_caps;
+#[path = "tra162_release_assets_lint.rs"]
+mod tra162_release_assets_lint;
 #[path = "tra178_412_bench_table_checks.rs"]
 mod tra178_412_bench_table_checks;
 #[path = "tra191_typed_rows.rs"]
@@ -335,5 +385,11 @@ mod tra77_report;
 mod tra99_named_catalog;
 #[path = "voice_and_multimodal_streams.rs"]
 mod voice_and_multimodal_streams;
+#[path = "e2e_wire_exports_shutdown_tidx_webui_otlp.rs"]
+mod e2e_wire_exports_shutdown_tidx_webui_otlp;
+#[path = "e2e_wire_native_params_int128_pgwire_types_and_414.rs"]
+mod e2e_wire_native_params_int128_pgwire_types_and_414;
+#[path = "e2e_mcp_ch_http_csv_params_and_correlated_subqueries.rs"]
+mod e2e_mcp_ch_http_csv_params_and_correlated_subqueries;
 #[path = "wide_attrs_and_multilevel.rs"]
 mod wide_attrs_and_multilevel;

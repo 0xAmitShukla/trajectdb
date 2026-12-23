@@ -853,3 +853,217 @@ fn test_tra11_media_before_span_orphan_docs_and_rls_scope_consistency() {
         );
     }
 }
+
+/// A voice turn and a media asset that name span IDs with no stored span are scored under those
+/// span IDs by `search_fulltext` whether the in-memory index answers (complete index) or the
+/// exact scan answers (after a reopen, the persisted `.tidx` sends every query to the scan).
+/// Both paths see the same corpus, so they must return the same span IDs with the same BM25
+/// scores, and `search_hybrid` must keep the dangling span ID in its BM25 leg.
+#[test]
+fn dangling_span_id_linked_text_same_on_index_and_exact_scan() {
+    let tmp = TempDir::new("dangling_linked");
+    let db_dir = tmp.0.join("db");
+    let base_ns = 1_700_000_000_000_000_000u64;
+    let tid = TraceId::new_random();
+    let host_sid = SpanId::new_random();
+    let other_sid = SpanId::new_random();
+    let missing_voice_sid = SpanId::new_random();
+    let missing_media_sid = SpanId::new_random();
+    let terms = ["danglingzebra", "sharedword", "linkedword"];
+
+    let fulltext_hits = |db: &TrajectDb, term: &str| -> Vec<(SpanId, f64)> {
+        let mut hits: Vec<(SpanId, f64)> = db
+            .search_fulltext(term, 10)
+            .unwrap()
+            .into_iter()
+            .map(|h| (h.doc_ref.span_id, h.score))
+            .collect();
+        hits.sort_by_key(|h| h.0.0);
+        hits
+    };
+
+    let complete_hits: Vec<Vec<(SpanId, f64)>> = {
+        let db = TrajectDb::open(DbConfig::new(&db_dir)).unwrap();
+        let mut host = make_span(tid, host_sid, "host_span", base_ns);
+        host.output_text = "hostword sharedword".to_string();
+        let mut other = make_span(tid, other_sid, "other_span", base_ns + 1);
+        other.output_text = "sharedword plainbody".to_string();
+        db.ingest_spans(vec![host, other]).unwrap();
+
+        // Linked to a stored span: its text joins that span's document.
+        db.put_voice_turn(VoiceTurn {
+            turn_id: "vt_linked".into(),
+            session_id: "sess_dangling".into(),
+            trace_id: tid,
+            span_id: Some(host_sid),
+            user_id: "u1".into(),
+            turn_index: 1,
+            speaker: VoiceSpeaker::User,
+            speech_start_ns: base_ns + 10,
+            speech_end_ns: base_ns + 20,
+            spoken_text: "linkedword".into(),
+            ..VoiceTurn::default()
+        })
+        .unwrap();
+        // Linked to span IDs that were never stored.
+        db.put_voice_turn(VoiceTurn {
+            turn_id: "vt_dangling".into(),
+            session_id: "sess_dangling".into(),
+            trace_id: tid,
+            span_id: Some(missing_voice_sid),
+            user_id: "u1".into(),
+            turn_index: 2,
+            speaker: VoiceSpeaker::User,
+            speech_start_ns: base_ns + 30,
+            speech_end_ns: base_ns + 40,
+            spoken_text: "danglingzebra sharedword".into(),
+            ..VoiceTurn::default()
+        })
+        .unwrap();
+        db.put_media_blob(
+            b"dangling-png-bytes",
+            MediaAsset {
+                asset_id: "asset_dangling".into(),
+                trace_id: tid,
+                span_id: Some(missing_media_sid),
+                user_id: "u1".into(),
+                step_index: 3,
+                timestamp_ns: base_ns + 50,
+                modality: MediaModality::Screenshot,
+                mime_type: "image/png".into(),
+                blob_hash: Hash256::ZERO,
+                byte_len: 0,
+                width: Some(10),
+                height: Some(10),
+                duration_ms: None,
+                sample_rate_hz: None,
+                fps: None,
+                codec: "png".into(),
+                transcript: "danglingzebra".into(),
+                caption: String::new(),
+                storage_tier: "HOT".into(),
+                attributes: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+        db.flush().unwrap();
+
+        let dz = fulltext_hits(&db, "danglingzebra");
+        let dz_ids: Vec<SpanId> = dz.iter().map(|h| h.0).collect();
+        assert!(
+            dz_ids.contains(&missing_voice_sid) && dz_ids.contains(&missing_media_sid),
+            "complete index: dangling linked text must match under the named span IDs: {dz:?}"
+        );
+        terms.into_iter().map(|t| fulltext_hits(&db, t)).collect()
+    };
+
+    // Reopen: the persisted `.tidx` is not trusted as complete, so these queries scan.
+    let db = TrajectDb::open(DbConfig::new(&db_dir)).unwrap();
+    for (term, expected) in terms.into_iter().zip(complete_hits.iter()) {
+        let got = fulltext_hits(&db, term);
+        let got_ids: Vec<SpanId> = got.iter().map(|h| h.0).collect();
+        let exp_ids: Vec<SpanId> = expected.iter().map(|h| h.0).collect();
+        assert_eq!(
+            got_ids, exp_ids,
+            "search_fulltext('{term}'): exact scan and complete index returned different span IDs"
+        );
+        for ((sid, got_score), (_, exp_score)) in got.iter().zip(expected.iter()) {
+            assert!(
+                (got_score - exp_score).abs() <= 1e-9 * exp_score.abs().max(1.0),
+                "search_fulltext('{term}'): span {sid:?} scored {got_score} on the exact scan and {exp_score} on the complete index"
+            );
+        }
+    }
+    let hybrid = db.search_hybrid("danglingzebra", 10).unwrap();
+    assert!(
+        hybrid
+            .iter()
+            .any(|h| h.span_id == missing_voice_sid && h.bm25_rank.is_some()),
+        "search_hybrid: the BM25 leg must keep the dangling span ID on the exact scan"
+    );
+}
+
+/// `WHERE MATCHES` on `traces` matches a trace through voice-turn text that names a span ID
+/// with no stored span, or no span ID at all, while the in-memory index covers every span. The
+/// exact scan (after a span the index cuts, and after a reopen) must return the same rows, and
+/// span rows never match through that text on either path.
+#[test]
+fn matches_on_traces_same_on_index_and_exact_scan_for_text_without_stored_span() {
+    let tmp = TempDir::new("matches_unlinked");
+    let db_dir = tmp.0.join("db");
+    let base_ns = 1_700_000_000_000_000_000u64;
+    let tid = TraceId::new_random();
+    let other_tid = TraceId::new_random();
+    let long_tid = TraceId::new_random();
+    let missing_sid = SpanId::new_random();
+    let queries = [
+        ("danglingzebra", "a span ID with no stored span"),
+        ("orphanokapi", "no span ID"),
+    ];
+    let trace_rows = |db: &TrajectDb, term: &str| -> Vec<Vec<JsonValue>> {
+        db.query(&format!("SELECT trace_id FROM traces WHERE MATCHES '{term}'"))
+            .unwrap()
+            .rows
+    };
+    let span_rows = |db: &TrajectDb, term: &str| -> usize {
+        db.query(&format!("SELECT span_id FROM spans WHERE MATCHES '{term}'"))
+            .unwrap()
+            .rows
+            .len()
+    };
+    let expected = vec![vec![JsonValue::String(tid.to_hex())]];
+    let check = |db: &TrajectDb, stage: &str| {
+        for (term, what) in queries {
+            assert_eq!(
+                trace_rows(db, term),
+                expected,
+                "{stage}: MATCHES '{term}' on traces must return the trace of the voice turn with {what}"
+            );
+            assert_eq!(
+                span_rows(db, term),
+                0,
+                "{stage}: no span row may match '{term}' through text of another record"
+            );
+        }
+    };
+
+    {
+        let db = TrajectDb::open(DbConfig::new(&db_dir)).unwrap();
+        let mut host = make_span(tid, SpanId::new_random(), "host_span", base_ns);
+        host.output_text = "hostword".to_string();
+        let mut other = make_span(other_tid, SpanId::new_random(), "other_span", base_ns + 1);
+        other.output_text = "otherword".to_string();
+        db.ingest_spans(vec![host, other]).unwrap();
+        for (turn_id, span_id, text, turn_index) in [
+            ("vt_dangling", Some(missing_sid), "danglingzebra", 1),
+            ("vt_orphan", None, "orphanokapi", 2),
+        ] {
+            db.put_voice_turn(VoiceTurn {
+                turn_id: turn_id.into(),
+                session_id: "sess_unlinked".into(),
+                trace_id: tid,
+                span_id,
+                user_id: "u1".into(),
+                turn_index,
+                speaker: VoiceSpeaker::User,
+                speech_start_ns: base_ns + 10 * turn_index as u64,
+                speech_end_ns: base_ns + 10 * turn_index as u64 + 5,
+                spoken_text: text.into(),
+                ..VoiceTurn::default()
+            })
+            .unwrap();
+        }
+        db.flush().unwrap();
+        check(&db, "complete index");
+
+        // A text field over the in-memory limit makes the index incomplete: MATCHES scans.
+        let mut long = make_span(long_tid, SpanId::new_random(), "long_span", base_ns + 2);
+        long.output_text = "padding ".repeat(500);
+        db.ingest_span(long).unwrap();
+        db.flush().unwrap();
+        check(&db, "exact scan");
+    }
+
+    let db = TrajectDb::open(DbConfig::new(&db_dir)).unwrap();
+    check(&db, "exact scan after reopen");
+}

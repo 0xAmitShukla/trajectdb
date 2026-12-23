@@ -1,3 +1,5 @@
+pub mod apply_level;
+pub mod apply_results;
 pub mod coordinator;
 pub mod ddsketch;
 pub mod geo_replication;
@@ -6,5 +8,7 @@ pub mod multi_raft;
 pub mod raft;
 pub mod raft_net;
 pub mod rebalancer;
+pub mod route_classes;
 pub mod sharding;
 pub mod shuffle;
+pub mod wan_outbound_log;

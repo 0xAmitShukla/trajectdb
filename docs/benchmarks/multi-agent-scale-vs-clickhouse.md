@@ -164,9 +164,9 @@ TrajectDB accepts ingestion directly into its storage engine, without a separate
 
 ---
 
-## 8. Runs Without a Committed Report {#not-archived}
+## 8. Earlier Runs Not Cited on This Page {#not-archived}
 
-Earlier revisions of this page reported a larger multi-agent run of about ten million spans, an object-store run of one billion spans, concurrency stress results, cost projections and component microbenchmarks. No raw report for those runs is committed under `benchmarks/`, so their figures were removed. Re-run the workload and commit its JSON report before citing them again. The runs, and how to repeat them, were:
+Earlier revisions of this page reported a larger multi-agent run of about ten million spans, an object-store run of one billion spans, concurrency stress results, cost projections and component microbenchmarks. Their figures were removed from this page, whose figures all come from the report above. Except for the one-billion-span run, no raw report for those runs is committed under `benchmarks/`; re-run the workload and commit its JSON report before citing them again. The one-billion-span run's raw report is `benchmarks/raw/agy/report_1b_cold_gcs.json`. Its throughput field, `build_spans_per_sec`, is an offline segment-build rate, not an ingest rate: `examples/bench_1b_spans.rs` generates the spans in process, writes each `.tseg` with `ColumnarSegment::write_without_fst` and uploads it straight to object storage, so no ingest endpoint or WAL is in the timed loop. This page therefore reports no figure from it. The runs, and how to repeat them, were:
 
 | Earlier section | What it measured | How to re-run |
 | --- | --- | --- |
@@ -196,9 +196,13 @@ For committed results across suites, see the [results summary](results-summary.m
 2. Load ClickHouse from the same files with `clickhouse_200x_setup.py`.
 3. Convert the same files with `trajectdb bulk-convert`, keep its JSON report and start TrajectDB on the converted data.
 4. Run `bench_200x_vs_clickhouse.py`. Pass `--traject-bulk-report` and `--ch-load-stats` so the report records stored sizes and load times for both engines.
-5. Commit the JSON report under `benchmarks/prod_200x_suite/` and link it from this page.
+5. Commit the JSON report, with its load-stats and bulk-convert inputs, under `benchmarks/prod_200x_suite/results/<YYYYMMDD>/<machine>/` and link it from this page. `scripts/check_docs_site.py` checks every JSON file there against `benchmarks/schema/bench_result_v2.json`, and reports any JSON file under `results/` that is neither a report nor a known input, so the per-target `target_*.json` files the harness also writes are not committed.
 
 Each script lists its options with `--help`. The harness clears caches only for the object-store (`*_cold`) targets, and drops the OS page cache only when `--drop-os-caches` is set. The report does not record the `bulk-convert` compression profile; the commands below use the profile from earlier revisions.
+
+For the object-store targets, pass `--cold-restart-cmd traject_cold=<command>` and `--cold-restart-cmd ch_cold=<command>` together with `--drop-os-caches`. The harness then restarts each engine and drops the OS page cache before every cold query, and records the restart-to-ready time apart from the query time. `--public-report` is refused unless both engines of each tier recorded the same cache protocol, every cold target used that restart-and-drop protocol, every result-cache counter (the TrajectDB coordinator and shard counters, and ClickHouse `QueryCacheHits` in `system.events`) was read and shows no hits, and all targets ran from one host with no more than an hour between one target's end and the next one's start. A restart counts only when every engine process then reports an `uptime()` shorter than the time since its restart command started. The harness drops its own host's page cache, so that drop and the one-host check count only when every engine endpoint is a loopback address (for TrajectDB, every shard endpoint in the topology and every `--traject-extra-metrics-urls` entry); for an engine on another host the drop is recorded as unknown and the session is not published. `report_200x.json` records these checks as `public_report_blockers`, and a report whose list is not empty fails the results schema and is refused by `scripts/generate_brand_assets.py`. Pass `--traject-binary` and `--traject-build-profile` so the report's `provenance` block records the binary's sha256 and build profile. `clickhouse_200x_setup.py` waits after `OPTIMIZE ... FINAL` until the merged-away parts are removed (`old_parts_lifetime`) before it takes the final byte counts, and records the counts from before the wait as `storage_before_cleanup`.
+
+The harness runs all requested targets in one session, one tier at a time: the hot tier, then the object-store tier. Within a tier the TrajectDB and ClickHouse targets take turns query by query: TrajectDB runs a query (its first try and warm tries, after its restart and cache drops for a cold target), then ClickHouse runs the same query, then TrajectDB runs the next one. Each target's concurrent stress run follows once both engines of its tier have run every query. The tiers are not mixed, because ClickHouse serves both tiers from one server: a cold query's server restart, cache-drop statements and host-wide page-cache drop would reset the hot tier's caches and the result-cache counter read around its sweep. The report records the executed `[target, query]` order as `run_sequence`, the order the targets started as `target_run_order`, and `targets_interleaved`, which is true only when every target ran in this invocation, each tier present has both engines, and the two engines alternated on the same queries. `--public-report` is also refused when `targets_interleaved` is not true, so targets merged with `--merge-target-jsons` from separate runs are not published.
 
 <!-- illustrative -->
 ```bash
@@ -281,7 +285,7 @@ Earlier revisions quoted DLPack feeder rates and ratios from runs in which the r
 - This is one run on one virtual machine, with local-SSD targets only. There are no object-store, cold-cache or concurrency results.
 - The report does not record either engine version.
 - TrajectDB memory use was not sampled.
-- The target label in the report reads `8-Shard`, while `dataset_meta` records 4 shards. The harness hard-coded that label; it now records the live coordinator shard count as `traject_shard_count` and builds the label from it.
+- The harness that produced this report hard-coded an `8-Shard` target label and an `8-shard` scaling-curve note and did not record the coordinator's shard count, so the committed report now names no shard count in its labels or scaling-curve note. `dataset_meta.shards` (4) is the generator's target shard count, not a measured topology. The harness now records the live coordinator shard count as `traject_shard_count` and builds the label and the note from it.
 
 ## Not supported {#not-supported}
 

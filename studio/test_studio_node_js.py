@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Run Studio's Node-only JavaScript regression tests with the other studio unittests (TRA-353).
 
-Hosted CI runs only `python3 -m unittest discover -s studio -p 'test_*.py'` for Studio, so a
-studio/tests_js/*.mjs file runs there only when a test like this one starts it. The scripts listed
-here need just the `node` binary: no browser and no npm packages. Browser tests such as
-test_studio_json_bigint.mjs need Chrome and are not listed.
+The sdk-e2e job in hosted CI runs Studio's Python tests with
+`python3 -m unittest discover -s studio -p 'test_*.py'`. That command does not run
+studio/tests_js/*.mjs files, so one runs there only when a test like this one starts it.
+The scripts listed here need just the `node` binary: no browser and no npm packages. Browser
+tests such as test_studio_json_bigint.mjs need Chrome and are not listed; the studio-browser job in
+.github/workflows/ci.yml runs that one.
 
 Without `node` the test fails when the CI environment variable is set and is skipped otherwise.
 """

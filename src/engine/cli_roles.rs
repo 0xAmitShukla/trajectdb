@@ -139,6 +139,45 @@ fn binding_conflict(name: &str) -> DbError {
     DbError::InvalidArgument(format!("API key is already bound to another role '{name}'"))
 }
 
+/// Refusal for a keys-file role whose name matches a role that the keys file does not own.
+/// The message names the other role's origin and the remedy for that origin. The keys file never
+/// takes over such a role, and nothing is changed when this is returned.
+fn cli_role_origin_conflict(name: &str, origin: RoleOrigin) -> DbError {
+    let (owner, remedy) = match origin {
+        RoleOrigin::OidcScoped => (
+            "an OIDC-scoped role of the same name".to_string(),
+            "rename the role on that line of --api-keys-file, then restart".to_string(),
+        ),
+        _ => (
+            "a role of the same name created by SQL".to_string(),
+            format!(
+                "rename the role on that line of --api-keys-file, or run DROP ROLE {name} as an admin, then restart"
+            ),
+        ),
+    };
+    DbError::InvalidArgument(format!(
+        "CLI role '{name}' conflicts with a separately managed role: --api-keys-file lists '{name}', which is {owner}; no roles were changed. Fix: {remedy}"
+    ))
+}
+
+/// What reconciling the startup API-key roles (`--api-keys-file` and `TRAJECTDB_API_KEYS`) would
+/// change at the next start, computed without changing anything. Returned by
+/// [`TrajectDb::preview_cli_api_key_roles`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CliRolePreview {
+    /// Keys-file roles whose stored record would be created or rewritten: a new role, a new key
+    /// binding or changed privilege flags. Roles that stay unchanged are not listed.
+    pub binds: Vec<String>,
+    /// Keys-file roles that would be removed because the key list no longer names them.
+    pub drops: Vec<String>,
+    /// Messages the start logs as `[SECURITY WARNING]`: a key binding that moves to another role,
+    /// and pre-upgrade keyed roles that are kept because their origin is unknown.
+    pub warnings: Vec<String>,
+    /// Changes to an existing role's `can_admin` or `is_superuser` flag, which the start logs as
+    /// `[SECURITY WARNING] CLI role reconciliation changed ...`.
+    pub privilege_changes: Vec<String>,
+}
+
 impl Plan {
     fn build(
         configured: &[GrantedRole],
@@ -190,9 +229,7 @@ impl Plan {
                 RoleOrigin::SqlManaged | RoleOrigin::OidcScoped => false,
             };
             if !managed && listed {
-                return Err(DbError::InvalidArgument(format!(
-                    "CLI role '{name}' conflicts with a separately managed role"
-                )));
+                return Err(cli_role_origin_conflict(name, *origin));
             }
             if managed && !listed {
                 plan.batch.drops.push(name.clone());
@@ -328,6 +365,40 @@ impl TrajectDb {
         );
     }
 
+    /// Compute what [`Self::sync_cli_api_key_roles`] would change for `api_keys` without changing
+    /// anything: no role, WAL record, `cli_auth_latched` file or audit record is written. Returns
+    /// the error that call would return, for example when a keys-file role has the name of a role
+    /// created by SQL or of an OIDC-scoped role. Fails when eval SSTs that can hold roles are
+    /// stored in an object store this handle has not attached, because the role catalog read here
+    /// would then be incomplete.
+    pub fn preview_cli_api_key_roles(
+        &self,
+        api_keys: &[(Option<String>, String)],
+    ) -> Result<CliRolePreview> {
+        let configured = configured_roles(api_keys)?;
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if db.eval_lsm.has_pending_remote_ssts() {
+            return Err(DbError::InvalidArgument(
+                "the role catalog includes eval SSTs in an object store that is not attached, so the roles cannot be checked from this data directory alone".into(),
+            ));
+        }
+        let plan = Plan::build(&configured, &db, &db.eval_lsm, self.read_only)?;
+        Ok(CliRolePreview {
+            binds: plan
+                .batch
+                .puts
+                .iter()
+                .map(|role| role.role_name.clone())
+                .collect(),
+            drops: plan.batch.drops,
+            warnings: plan.warnings,
+            privilege_changes: plan.admin_changes,
+        })
+    }
+
     /// Validate the full CLI mapping before updating any role. Grant defaults
     /// apply on first creation only. Readers publish an in-memory overlay.
     pub fn sync_cli_api_key_roles(&self, api_keys: &[(Option<String>, String)]) -> Result<()> {
@@ -445,5 +516,61 @@ mod tests {
         assert_eq!(db.resolve_api_key_role(Some("K1")), None);
         assert_eq!(db.resolve_api_key_role(Some("K9")), None);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn keys_file_conflict_with_oidc_scoped_role_names_its_origin_and_remedy() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb-tra342-oidc-conflict-{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        {
+            let mut inner = db.inner.write().unwrap();
+            let role = GrantedRole::from(RoleDef {
+                role_name: "tenant_acme".into(),
+                is_superuser: false,
+                can_write: false,
+                can_admin: false,
+                allowed_tables: HashSet::from(["*".to_string()]),
+                api_key: None,
+                created_ns: 1,
+            });
+            inner
+                .ephemeral_roles
+                .insert("tenant_acme".into(), (role, RoleOrigin::OidcScoped));
+        }
+        let start = db.wal_last_lsn();
+        let err = db
+            .sync_cli_api_key_roles(&[(Some("tenant_acme".into()), "K1".into())])
+            .expect_err("a keys-file line must never take over an OIDC-scoped role");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("CLI role 'tenant_acme' conflicts with a separately managed role"),
+            "{msg}"
+        );
+        assert!(msg.contains("OIDC-scoped"), "{msg}");
+        assert!(msg.contains("no roles were changed"), "{msg}");
+        assert!(msg.contains("rename the role"), "{msg}");
+        assert!(
+            !msg.contains("DROP ROLE"),
+            "DROP ROLE is not the remedy for an OIDC-scoped role: {msg}"
+        );
+        assert_eq!(db.wal_last_lsn(), start);
+        assert_eq!(db.resolve_api_key_role(Some("K1")), None);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn keys_file_conflict_message_depends_on_role_origin() {
+        let sql = cli_role_origin_conflict("independent", RoleOrigin::SqlManaged).to_string();
+        assert!(sql.contains("created by SQL"), "{sql}");
+        assert!(sql.contains("DROP ROLE independent"), "{sql}");
+        assert!(sql.contains("no roles were changed"), "{sql}");
+        let oidc = cli_role_origin_conflict("tenant_acme", RoleOrigin::OidcScoped).to_string();
+        assert!(oidc.contains("OIDC-scoped"), "{oidc}");
+        assert!(!oidc.contains("DROP ROLE"), "{oidc}");
+        assert!(!oidc.contains("created by SQL"), "{oidc}");
     }
 }

@@ -166,6 +166,159 @@ pub struct ShardWatermark {
     pub manifest_epoch: Option<u64>,
     pub published_objects: usize,
     pub integrity_ok: bool,
+    /// On-disk bytes of this shard by component. Reported by [`BulkConvertReport::to_json`]
+    /// only; `cutoff_manifest.json` does not carry it.
+    pub storage_breakdown: StorageBreakdown,
+}
+
+/// On-disk bytes of a converted shard (or the sum over shards), split by component.
+///
+/// Every file in the shard directory counts in exactly one component, so the components always
+/// sum to [`StorageBreakdown::total`], the shard's `compressed_bytes`. A file is classified by its
+/// top-level directory (`chunks/` and `merkle_idx/` are the Merkle-DAG, `wal/` the write-ahead
+/// log, `eval_lsm/` the eval score LSM) and otherwise by its extension; `.didx` disk-index runs
+/// have their own component wherever they are. The header, footer directory and trailer of each
+/// `.tseg` and `.ctseg` file count in `segment_frames`, the rest of the file in its own
+/// component.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StorageBreakdown {
+    /// Span columnar segments (`.tseg`), without their frames.
+    pub column_segments: u64,
+    /// Headers, footer directories and trailers of `.tseg` and `.ctseg` files: a fixed cost
+    /// per segment plus one footer entry per section or column.
+    pub segment_frames: u64,
+    /// Companion and custom table segments (`.ctseg`), without their frames.
+    pub table_segments: u64,
+    /// Sorted-string tables (`.tsst`, `.sst`).
+    pub table_sstables: u64,
+    /// Full-text index files (`.tidx`, `.ctidx`, for example `segments/*.tidx` and
+    /// `indexes/fulltext.tidx`), except Merkle-DAG pack directories (`pack_*.tidx`).
+    pub text_index: u64,
+    /// Vector index files for embeddings (`.tivf`, `.thnsw`).
+    pub vector_index: u64,
+    /// Merkle-DAG packfiles and their indexes other than `.didx` runs (`chunks/`, `merkle_idx/`,
+    /// `.pak`, `.tpak`, `pack_*.tidx`).
+    pub merkle_dag: u64,
+    /// Disk hash index runs (`.didx`), for example the Merkle-DAG chunk and node location
+    /// indexes under `chunks/merkle_idx/`.
+    pub disk_index: u64,
+    /// Eval score LSM files (`eval_lsm/`).
+    pub eval_lsm: u64,
+    /// Write-ahead log files left after the final flush (`wal/`, `.wal`).
+    pub wal: u64,
+    /// Deletion vectors (`.tdv`).
+    pub deletion_vectors: u64,
+    /// Every other file: manifests, metadata and any file type not listed above.
+    pub other: u64,
+}
+
+impl StorageBreakdown {
+    /// Sum of all components.
+    pub fn total(&self) -> u64 {
+        self.components()
+            .iter()
+            .fold(0u64, |acc, &(_, v)| acc.saturating_add(v))
+    }
+
+    /// `(json_key, bytes)` for every component, in a fixed order.
+    pub fn components(&self) -> [(&'static str, u64); 12] {
+        [
+            ("column_segments_bytes", self.column_segments),
+            ("segment_frames_bytes", self.segment_frames),
+            ("table_segments_bytes", self.table_segments),
+            ("table_sstables_bytes", self.table_sstables),
+            ("text_index_bytes", self.text_index),
+            ("vector_index_bytes", self.vector_index),
+            ("merkle_dag_bytes", self.merkle_dag),
+            ("disk_index_bytes", self.disk_index),
+            ("eval_lsm_bytes", self.eval_lsm),
+            ("wal_bytes", self.wal),
+            ("deletion_vectors_bytes", self.deletion_vectors),
+            ("other_bytes", self.other),
+        ]
+    }
+
+    /// Add `len` bytes of the file at `rel`, a path relative to the shard directory.
+    pub fn add_file(&mut self, rel: &Path, len: u64) {
+        self.add_file_with_frame(rel, len, 0);
+    }
+
+    /// Add `len` bytes of the file at `rel`, a path relative to the shard directory. For a
+    /// `.tseg` or `.ctseg` file, `frame_bytes` of them (at most `len`) are its header, footer
+    /// directory and trailer and count in `segment_frames`; for any other file `frame_bytes` is
+    /// ignored.
+    pub fn add_file_with_frame(&mut self, rel: &Path, len: u64, frame_bytes: u64) {
+        let (slot, is_segment) = self.slot_for(rel);
+        let frame = if is_segment { frame_bytes.min(len) } else { 0 };
+        *slot = slot.saturating_add(len - frame);
+        self.segment_frames = self.segment_frames.saturating_add(frame);
+    }
+
+    /// The component a file at `rel` counts in, and whether it is a `.tseg` or `.ctseg` file.
+    fn slot_for(&mut self, rel: &Path) -> (&mut u64, bool) {
+        let top = rel
+            .components()
+            .next()
+            .and_then(|c| c.as_os_str().to_str())
+            .unwrap_or("");
+        let is_nested = rel.components().nth(1).is_some();
+        let ext = rel.extension().and_then(|e| e.to_str()).unwrap_or("");
+        // Merkle-DAG pack directories are `pack_*.tidx`; every other `.tidx` is a text index.
+        let is_pack_index = rel
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("pack_"));
+        // `.didx` runs come before the directory rules: the Merkle-DAG keeps them under
+        // `chunks/merkle_idx/`.
+        match (is_nested, top, ext) {
+            (_, _, "didx") => (&mut self.disk_index, false),
+            (true, "chunks" | "merkle_idx", _) => (&mut self.merkle_dag, false),
+            (true, "wal", _) => (&mut self.wal, false),
+            (true, "eval_lsm", _) => (&mut self.eval_lsm, false),
+            (_, _, "tidx") if is_pack_index => (&mut self.merkle_dag, false),
+            (_, _, "tseg") => (&mut self.column_segments, true),
+            (_, _, "ctseg") => (&mut self.table_segments, true),
+            (_, _, "tsst" | "sst") => (&mut self.table_sstables, false),
+            (_, _, "tidx" | "ctidx") => (&mut self.text_index, false),
+            (_, _, "tivf" | "thnsw") => (&mut self.vector_index, false),
+            (_, _, "pak" | "tpak") => (&mut self.merkle_dag, false),
+            (_, _, "wal") => (&mut self.wal, false),
+            (_, _, "tdv") => (&mut self.deletion_vectors, false),
+            _ => (&mut self.other, false),
+        }
+    }
+
+    /// Add every component of `other` to this breakdown.
+    pub fn add(&mut self, other: &StorageBreakdown) {
+        self.column_segments = self.column_segments.saturating_add(other.column_segments);
+        self.segment_frames = self.segment_frames.saturating_add(other.segment_frames);
+        self.table_segments = self.table_segments.saturating_add(other.table_segments);
+        self.table_sstables = self.table_sstables.saturating_add(other.table_sstables);
+        self.text_index = self.text_index.saturating_add(other.text_index);
+        self.vector_index = self.vector_index.saturating_add(other.vector_index);
+        self.merkle_dag = self.merkle_dag.saturating_add(other.merkle_dag);
+        self.disk_index = self.disk_index.saturating_add(other.disk_index);
+        self.eval_lsm = self.eval_lsm.saturating_add(other.eval_lsm);
+        self.wal = self.wal.saturating_add(other.wal);
+        self.deletion_vectors = self.deletion_vectors.saturating_add(other.deletion_vectors);
+        self.other = self.other.saturating_add(other.other);
+    }
+
+    /// JSON object with every component, `total_bytes`, and `excluding_text_index_bytes` (the
+    /// total without the text index, for comparisons with engines that store no text index).
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        for (key, bytes) in self.components() {
+            m.insert(key.to_string(), JsonValue::Int(bytes as i64));
+        }
+        let total = self.total();
+        m.insert("total_bytes".into(), JsonValue::Int(total as i64));
+        m.insert(
+            "excluding_text_index_bytes".into(),
+            JsonValue::Int(total.saturating_sub(self.text_index) as i64),
+        );
+        JsonValue::Object(m)
+    }
 }
 
 /// Structured conversion summary returned by [`bulk_convert`] and emitted as JSON by the CLI.
@@ -191,6 +344,8 @@ pub struct BulkConvertReport {
     pub shards: Vec<ShardWatermark>,
     pub cutoff_manifest_path: Option<PathBuf>,
     pub cutoff_manifest_object_key: Option<String>,
+    /// On-disk bytes of all shards by component; its total equals `compressed_bytes`.
+    pub storage_breakdown: StorageBreakdown,
 }
 
 impl BulkConvertReport {
@@ -285,6 +440,22 @@ impl BulkConvertReport {
             companion_stats_map_to_json(&self.companion_tables),
         );
         m.insert("shards".into(), shards_to_json(&self.shards));
+        m.insert("storage_breakdown".into(), self.storage_breakdown.to_json());
+        m.insert(
+            "shard_storage_breakdown".into(),
+            JsonValue::Array(
+                self.shards
+                    .iter()
+                    .map(|sw| {
+                        let mut j = sw.storage_breakdown.to_json();
+                        if let JsonValue::Object(ref mut o) = j {
+                            o.insert("shard_id".into(), JsonValue::Int(sw.shard_id as i64));
+                        }
+                        j
+                    })
+                    .collect(),
+            ),
+        );
         if let Some(ref p) = self.cutoff_manifest_path {
             m.insert(
                 "cutoff_manifest_path".into(),
@@ -900,6 +1071,7 @@ struct ShardWorkerResult {
     columnar_segments: usize,
     compressed_bytes: u64,
     integrity_ok: bool,
+    storage_breakdown: StorageBreakdown,
 }
 
 #[derive(Default)]
@@ -1246,7 +1418,9 @@ fn run_bulk_convert_inner(
                 } else {
                     true
                 };
-                let compressed_bytes = compute_dir_bytes(&shard_dir)?;
+                // One walk gives both the total and its split by component.
+                let storage_breakdown = compute_dir_breakdown(&shard_dir)?;
+                let compressed_bytes = storage_breakdown.total();
                 Ok(ShardWorkerResult {
                     shard_id,
                     shard_dir,
@@ -1254,6 +1428,7 @@ fn run_bulk_convert_inner(
                     columnar_segments: stats.columnar_segments,
                     compressed_bytes,
                     integrity_ok,
+                    storage_breakdown,
                 })
             })
             .map_err(|e| DbError::Io(std::io::Error::other(format!("spawn shard worker: {e}"))))?;
@@ -1657,6 +1832,7 @@ fn run_bulk_convert_inner(
 
     // ── Phase 4: Build structured report & persist `cutoff_manifest.json` ───────────────────────
     let mut total_compressed_bytes = 0u64;
+    let mut total_storage_breakdown = StorageBreakdown::default();
     let mut per_shard_counts = Vec::with_capacity(num_shards);
     let mut shards = Vec::with_capacity(num_shards);
 
@@ -1664,6 +1840,7 @@ fn run_bulk_convert_inner(
         let sid = wr.shard_id;
         let acc = &shard_accum[sid];
         total_compressed_bytes = total_compressed_bytes.saturating_add(wr.compressed_bytes);
+        total_storage_breakdown.add(&wr.storage_breakdown);
         per_shard_counts.push(acc.spans_kept);
         let (obj_prefix, manifest_epoch, published_objects) = published_meta[sid].clone();
         let local_dir_str = if cfg.out_dir.is_some() {
@@ -1688,6 +1865,7 @@ fn run_bulk_convert_inner(
             manifest_epoch,
             published_objects,
             integrity_ok: wr.integrity_ok,
+            storage_breakdown: wr.storage_breakdown,
         });
     }
 
@@ -1733,6 +1911,7 @@ fn run_bulk_convert_inner(
         shards,
         cutoff_manifest_path: None,
         cutoff_manifest_object_key: None,
+        storage_breakdown: total_storage_breakdown,
     };
 
     let manifest_bytes = format!("{}\n", report.cutoff_manifest_json().to_canonical_string())
@@ -2621,23 +2800,91 @@ fn open_jsonl_reader(path: &Path) -> Result<Box<dyn BufRead>> {
     }
 }
 
-fn compute_dir_bytes(dir: &Path) -> Result<u64> {
-    let mut total = 0u64;
-    if !dir.exists() {
-        return Ok(0);
+/// On-disk bytes of every file under `dir` (the `.trajectdb.lock` file excepted), split by
+/// component. Its total is the directory's byte size.
+fn compute_dir_breakdown(dir: &Path) -> Result<StorageBreakdown> {
+    let mut out = StorageBreakdown::default();
+    if dir.exists() {
+        add_dir_breakdown(dir, Path::new(""), &mut out)?;
     }
+    Ok(out)
+}
+
+fn add_dir_breakdown(dir: &Path, rel: &Path, out: &mut StorageBreakdown) -> Result<()> {
     for entry in fs::read_dir(dir)? {
-        let p = entry?.path();
+        let entry = entry?;
+        let p = entry.path();
+        let rel_p = rel.join(entry.file_name());
         if p.is_dir() {
-            total = total.saturating_add(compute_dir_bytes(&p)?);
+            add_dir_breakdown(&p, &rel_p, out)?;
         } else if p.is_file() {
             if p.file_name().and_then(|s| s.to_str()) == Some(".trajectdb.lock") {
                 continue;
             }
-            total = total.saturating_add(p.metadata()?.len());
+            let len = p.metadata()?.len();
+            out.add_file_with_frame(&rel_p, len, segment_frame_bytes(&p, len));
         }
     }
-    Ok(total)
+    Ok(())
+}
+
+/// Bytes of the `.tseg` or `.ctseg` file at `path` (`len` bytes long) that are its header,
+/// footer directory and trailer, read from the file's own framing:
+/// - `.tseg`: an 8-byte header (`TSEG` and the version), a footer directory of `footer_len`
+///   bytes, and a 20-byte trailer (`footer_offset` u64, `footer_len` u32, CRC32C u32, `TSEG`);
+/// - `.ctseg`: a 64-byte header whose bytes 56..60 hold `dir_len` (u32), a column directory of
+///   `dir_len` bytes, and an 8-byte footer (CRC32C u32, `CTSG`).
+///
+/// Returns 0 for any other file, and for a segment file that is too short, cannot be read or
+/// lacks the expected magic, so all of its bytes count as segment data. Never exceeds `len`.
+fn segment_frame_bytes(path: &Path, len: u64) -> u64 {
+    use std::io::{Read, Seek, SeekFrom};
+
+    const TSEG_MAGIC: &[u8; 4] = b"TSEG";
+    const TSEG_HEADER_LEN: u64 = 8;
+    const TSEG_TRAILER_LEN: u64 = 20;
+    const CTSEG_MAGIC: &[u8; 4] = b"CTSG";
+    const CTSEG_HEADER_LEN: u64 = 64;
+    const CTSEG_FOOTER_LEN: u64 = 8;
+
+    let is_tseg = match path.extension().and_then(|e| e.to_str()) {
+        Some("tseg") => true,
+        Some("ctseg") => false,
+        _ => return 0,
+    };
+    let (head_len, tail_len) = if is_tseg {
+        (TSEG_HEADER_LEN, TSEG_TRAILER_LEN)
+    } else {
+        (CTSEG_HEADER_LEN, CTSEG_FOOTER_LEN)
+    };
+    if len < head_len + tail_len {
+        return 0;
+    }
+    let Ok(mut f) = File::open(path) else {
+        return 0;
+    };
+    let mut head = vec![0u8; head_len as usize];
+    let mut tail = vec![0u8; tail_len as usize];
+    let read_ok = f.read_exact(&mut head).is_ok()
+        && f.seek(SeekFrom::Start(len - tail_len)).is_ok()
+        && f.read_exact(&mut tail).is_ok();
+    if !read_ok {
+        return 0;
+    }
+    let frame = if is_tseg {
+        if &head[0..4] != TSEG_MAGIC || &tail[16..20] != TSEG_MAGIC {
+            return 0;
+        }
+        let footer_len = u32::from_le_bytes([tail[8], tail[9], tail[10], tail[11]]);
+        TSEG_HEADER_LEN + u64::from(footer_len) + TSEG_TRAILER_LEN
+    } else {
+        if &head[0..4] != CTSEG_MAGIC || &tail[4..8] != CTSEG_MAGIC {
+            return 0;
+        }
+        let dir_len = u32::from_le_bytes([head[56], head[57], head[58], head[59]]);
+        CTSEG_HEADER_LEN + u64::from(dir_len) + CTSEG_FOOTER_LEN
+    };
+    frame.min(len)
 }
 
 fn round2(v: f64) -> f64 {
@@ -2677,5 +2924,158 @@ mod tests {
         let ns = parse_cutoff_ts(&iso.to_string()).unwrap();
         assert_eq!(iso, ns);
         assert!(parse_cutoff_ts("not-a-timestamp").is_err());
+    }
+
+    #[test]
+    fn storage_breakdown_classifies_every_file_and_sums_to_dir_bytes() {
+        let root = std::env::temp_dir().join(format!(
+            "tdb_bulk_breakdown_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let files: [(&str, usize); 17] = [
+            ("segments/seg_00000001.tseg", 1000),
+            ("segments/seg_00000001.tidx", 300),
+            ("segments/seg_00000001.tdv", 4),
+            ("chunks/merkle_idx/chunks/part_00_00000001.didx", 12),
+            ("indexes/fulltext.tidx", 20),
+            ("tables/traces/seg_1.ctseg", 200),
+            ("tables/traces/seg_1.c8.ctidx", 40),
+            ("tables/traces/l1_0001.tsst", 70),
+            ("indexes/vectors.tivf", 60),
+            ("indexes/vectors.thnsw", 5),
+            ("chunks/pack_1.pak", 90),
+            ("chunks/pack_1.tidx", 11),
+            ("remote_stage/pack_2.tidx", 6),
+            ("merkle_idx/0001.idx", 9),
+            ("eval_lsm/0001.sst", 33),
+            ("wal/0001.log", 3),
+            ("MANIFEST", 7),
+        ];
+        for (rel, len) in files {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, vec![0u8; len]).unwrap();
+        }
+        fs::write(root.join(".trajectdb.lock"), b"lock").unwrap();
+
+        let b = compute_dir_breakdown(&root).unwrap();
+        let _ = fs::remove_dir_all(&root);
+
+        // Zero-filled segment files carry no segment magic, so they have no frame bytes.
+        assert_eq!(b.column_segments, 1000);
+        assert_eq!(b.table_segments, 200);
+        assert_eq!(b.segment_frames, 0);
+        assert_eq!(b.table_sstables, 70);
+        assert_eq!(b.text_index, 300 + 20 + 40);
+        assert_eq!(b.vector_index, 60 + 5);
+        // Files under chunks/ and merkle_idx/ are Merkle-DAG bytes whatever their extension,
+        // and so is a `pack_*.tidx` pack directory anywhere else; `.didx` runs, which the
+        // Merkle-DAG keeps under chunks/merkle_idx/, have their own component.
+        assert_eq!(b.merkle_dag, 90 + 11 + 6 + 9);
+        assert_eq!(b.disk_index, 12);
+        // Files under eval_lsm/ count there, not as generic SSTables.
+        assert_eq!(b.eval_lsm, 33);
+        assert_eq!(b.wal, 3);
+        assert_eq!(b.deletion_vectors, 4);
+        assert_eq!(b.other, 7);
+
+        // Every file except the lock file counts exactly once.
+        let total: u64 = files.iter().map(|&(_, len)| len as u64).sum();
+        assert_eq!(b.total(), total);
+        let component_sum: u64 = b.components().iter().map(|&(_, v)| v).sum();
+        assert_eq!(component_sum, total);
+
+        let j = b.to_json();
+        assert_eq!(j.get("total_bytes").and_then(JsonValue::as_u64), Some(total));
+        assert_eq!(
+            j.get("excluding_text_index_bytes").and_then(JsonValue::as_u64),
+            Some(total - 360)
+        );
+        assert_eq!(j.get("text_index_bytes").and_then(JsonValue::as_u64), Some(360));
+
+        assert_eq!(j.get("disk_index_bytes").and_then(JsonValue::as_u64), Some(12));
+        assert_eq!(j.get("deletion_vectors_bytes").and_then(JsonValue::as_u64), Some(4));
+        assert_eq!(j.get("segment_frames_bytes").and_then(JsonValue::as_u64), Some(0));
+
+        let mut sum = StorageBreakdown::default();
+        sum.add(&b);
+        sum.add(&b);
+        assert_eq!(sum.total(), 2 * total);
+        assert_eq!(sum.text_index, 720);
+        assert_eq!(sum.disk_index, 24);
+        assert_eq!(sum.deletion_vectors, 8);
+
+        // A directory that does not exist has no bytes.
+        assert_eq!(compute_dir_breakdown(&root).unwrap(), StorageBreakdown::default());
+    }
+
+    /// A `.tseg` file laid out as the columnar writer frames it: `TSEG` + version, `body`
+    /// section bytes, a `footer`-byte footer directory, then the 20-byte trailer.
+    fn framed_tseg(body: usize, footer: usize, footer_len_field: u32) -> Vec<u8> {
+        let mut f = b"TSEG".to_vec();
+        f.extend_from_slice(&2u32.to_le_bytes());
+        f.extend(std::iter::repeat_n(7u8, body + footer));
+        f.extend_from_slice(&((8 + body) as u64).to_le_bytes());
+        f.extend_from_slice(&footer_len_field.to_le_bytes());
+        f.extend_from_slice(&0u32.to_le_bytes());
+        f.extend_from_slice(b"TSEG");
+        f
+    }
+
+    /// A `.ctseg` file laid out as the table writer frames it: a 64-byte header with `dir_len`
+    /// at bytes 56..60, the directory, `blocks` column bytes, then CRC32C + `CTSG`.
+    fn framed_ctseg(dir_len: usize, blocks: usize) -> Vec<u8> {
+        let mut f = b"CTSG".to_vec();
+        f.extend_from_slice(&2u32.to_le_bytes());
+        f.extend(std::iter::repeat_n(0u8, 48));
+        f.extend_from_slice(&(dir_len as u32).to_le_bytes());
+        f.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(f.len(), 64);
+        f.extend(std::iter::repeat_n(3u8, dir_len + blocks));
+        f.extend_from_slice(&0u32.to_le_bytes());
+        f.extend_from_slice(b"CTSG");
+        f
+    }
+
+    #[test]
+    fn storage_breakdown_splits_segment_headers_and_footers() {
+        let root = std::env::temp_dir().join(format!(
+            "tdb_bulk_breakdown_frames_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let files: [(&str, Vec<u8>); 5] = [
+            // 8 header + 30 footer + 20 trailer = 58 frame bytes around 500 body bytes.
+            ("segments/seg_00000001.tseg", framed_tseg(500, 30, 30)),
+            // 64 header + 40 directory + 8 footer = 112 frame bytes around 300 block bytes.
+            ("tables/traces/seg_1.ctseg", framed_ctseg(40, 300)),
+            // No magic: every byte is segment data.
+            ("segments/seg_00000002.tseg", vec![0u8; 100]),
+            // Shorter than a `.ctseg` header and footer: every byte is segment data.
+            ("tables/traces/seg_2.ctseg", b"CTSG".to_vec()),
+            // A footer length past the end of the file is capped at the file length.
+            ("segments/seg_00000003.tseg", framed_tseg(10, 0, u32::MAX)),
+        ];
+        for (rel, bytes) in &files {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, bytes).unwrap();
+        }
+
+        let b = compute_dir_breakdown(&root).unwrap();
+        let _ = fs::remove_dir_all(&root);
+
+        let capped: u64 = 8 + 10 + 20;
+        assert_eq!(b.segment_frames, 58 + 112 + capped);
+        assert_eq!(b.column_segments, 500 + 100);
+        assert_eq!(b.table_segments, 300 + 4);
+        let total: u64 = files.iter().map(|(_, bytes)| bytes.len() as u64).sum();
+        assert_eq!(b.total(), total);
+
+        // Frame bytes passed for a file that is not a segment are ignored.
+        let mut other = StorageBreakdown::default();
+        other.add_file_with_frame(Path::new("MANIFEST"), 10, 4);
+        assert_eq!((other.other, other.segment_frames), (10, 0));
     }
 }

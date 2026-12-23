@@ -1,6 +1,6 @@
-//! Bi-Temporal 4-Tier Cognitive Agent Memory & Knowledge Graph Engine.
+//! Bi-Temporal Six-Tier Cognitive Agent Memory & Knowledge Graph Engine.
 //!
-//! Combines Working / Episodic / Semantic / Procedural / WorldModel memory tiers with
+//! Combines Working / Episodic / Semantic / Procedural / WorldModel / Skill memory tiers with
 //! Zep/Graphiti-style bi-temporal validity (`valid_from_ns`, `valid_until_ns`, `recorded_ns`,
 //! `superseded_by`) and typed entity-relation edges linked directly to telemetry provenance.
 

@@ -37,7 +37,7 @@ flowchart LR
 
 ## 2. Migration File Naming, Ordering & Checksums
 
-`discover_migrations(dir)` scans all `*.sql` files in the target directory:
+`discover_migrations(dir)` scans forward `*.sql` files in the target directory while ignoring rollback `*.down.sql` files (case-insensitive):
 
 1. **Naming Convention:** Use zero-padded numeric prefixes followed by a descriptive snake_case name, e.g. `001_create_databases.sql`, `002_spans_v2.sql`, `028_trajectory_items.sql`.
 2. **Duplicate Prefix Handling:** Many real-world ClickHouse repositories accumulate parallel PRs that share a numeric prefix (for example, `021_dashboard_attr_rollup.sql` and `021_session_and_user_projections.sql`). TrajectDB uses the **full filename stem** (e.g., `021_dashboard_attr_rollup` and `021_session_and_user_projections`) as the unique `version` key and orders files lexicographically, so duplicate numeric prefixes never collide or silently overwrite each other.
@@ -71,32 +71,28 @@ The `trajectdb migrate` subcommand supports two execution modes:
 
 ### Online Mode Examples (Live Server / Cluster)
 
-Supply the raw `TRAJECTDB_API_KEY` (the key only, without a `role:` prefix) via a secret manager, or pass `--api-key-file` instead of `--api-key`.
+Supply the raw `TRAJECTDB_API_KEY` (the key only, without a `role:` prefix) via a secret manager. The CLI reads the admin key from `TRAJECTDB_API_KEY` (or a file given with `--api-key-file`), so it does not appear in the process list or shell history. If `TRAJECTDB_API_KEYS_FILE` is set, it takes precedence over `TRAJECTDB_API_KEY`, and the CLI sends that file's admin entry, or its first entry when it has none.
 
 <!-- illustrative -->
 ```bash
 # 1. Inspect pending migrations and check for checksum drift (read-only dry run)
 trajectdb migrate plan \
   --dir ./migrations \
-  --url https://trajectdb.internal:4318 \
-  --api-key "${TRAJECTDB_API_KEY}"
+  --url https://trajectdb.internal:4318
 
 # 2. Apply all pending migrations in lexicographic order
 trajectdb migrate up \
   --dir ./migrations \
-  --url https://trajectdb.internal:4318 \
-  --api-key "${TRAJECTDB_API_KEY}"
+  --url https://trajectdb.internal:4318
 
 # 3. Verify applied status and checksum integrity
 trajectdb migrate status \
   --dir ./migrations \
-  --url https://trajectdb.internal:4318 \
-  --api-key "${TRAJECTDB_API_KEY}"
+  --url https://trajectdb.internal:4318
 
 trajectdb migrate validate \
   --dir ./migrations \
-  --url https://trajectdb.internal:4318 \
-  --api-key "${TRAJECTDB_API_KEY}"
+  --url https://trajectdb.internal:4318
 ```
 
 ### Offline Mode Examples (Init Container / Cold Bootstrap)
@@ -215,6 +211,13 @@ All `ALTER TABLE` mutations acquire the table metadata lock briefly, increment `
 
 <!-- illustrative -->
 ```sql
+CREATE TABLE IF NOT EXISTS trace_sessions (
+    session_id String,
+    legacy_org String,
+    deprecated_debug_blob String,
+    created_at DateTime64(9)
+) ENGINE = MergeTree() ORDER BY session_id;
+
 -- Comma-separated multi-action schema evolution in a single atomic DDL statement
 ALTER TABLE trace_sessions
     ADD COLUMN IF NOT EXISTS billing_tier LowCardinality(String) DEFAULT 'standard' CODEC(ZSTD(1)) COMMENT 'Customer plan tier',
@@ -277,8 +280,16 @@ Verify any migrated table's reconstructed runnable DDL at any time:
 
 <!-- illustrative -->
 ```sql
+CREATE TABLE IF NOT EXISTS trace_sessions (session_id String, organization_id String) ENGINE = MergeTree() ORDER BY session_id;
+CREATE OR REPLACE DICTIONARY trace_dict (session_id String, organization_id String DEFAULT '')
+PRIMARY KEY session_id
+SOURCE(CLICKHOUSE(TABLE 'trace_sessions'))
+LIFETIME(MIN 60 MAX 300)
+LAYOUT(HASHED());
 SHOW CREATE TABLE trace_sessions;
 SHOW CREATE DICTIONARY trace_dict;
+DROP DICTIONARY IF EXISTS trace_dict;
+DROP TABLE IF EXISTS trace_sessions;
 ```
 
 ---
@@ -372,9 +383,22 @@ When `--url` points to a coordinator, the CLI compares the migration files with 
 - `migrate plan` and `migrate validate` exit non-zero if histories disagree. Files that are pending everywhere are safe to plan.
 - `status`, `plan`, `validate` and `up` exit non-zero when the coordinator cannot read a replica's history, naming that replica. The coordinator also sets `drift_detected` for that shard, because the replica cannot be shown to match.
 - `migrate up` stops before issuing DDL on a checksum mismatch or missing applied file. For a partially applied version with matching checksums, the coordinator broadcasts the migration again. Nodes that already recorded the same checksum skip it. A node that previously stopped between executing a statement and recording the migration may require manual repair. Use idempotent statements where possible.
-- Each node runs a migration's statements in order, in autocommit mode. When a statement fails, the node rolls back an open explicit transaction, tries to drop every table, view, materialized view and dictionary that this run created, and records nothing. Other statements that completed before the failure stay applied, including `INSERT`, `ALTER`, `UPDATE`, `DELETE` and `DROP`. Rerunning `up` executes the whole migration again on that node, so a backfill such as `INSERT INTO t (id, label) VALUES (1, 'a'), (2, 'b')` inserts its rows a second time. Keep backfills in a separate migration from DDL that can fail, or make them safe to repeat.
-- When any node fails, the coordinator compensates the others. A node that applied the migration and whose only changes were new tables, views, materialized views or dictionaries has those objects dropped and its record removed. A node whose run changed anything else keeps its record. A node that already recorded the version before the run is not rolled back.
+- Each node runs a migration's statements in order, in autocommit mode. When a statement fails, the node rolls back an open explicit transaction, tries to drop every table, view, materialized view and dictionary that this run created, and does not record the migration. Other statements that completed before the failure stay applied, including `INSERT`, `ALTER`, `UPDATE`, `DELETE` and `DROP`, except the column and table renames and added columns described in the next item and the statements whose `down` statement runs (below). The node records the statements that stand in a node-local file, `schema_migration_progress.json` in its data directory, which is not copied to object storage. It writes the file after each statement that finishes while no explicit transaction is open and before the run has completed any statement that a failure undoes: one that created a new table, view, materialized view or dictionary, one with an automatic inverse (next item) or one with a `down` statement (below). The record therefore also holds when the process stops between statements. When a statement fails, the record ends at the first statement of the run that the failure undoes, or at the statement that opened an explicit transaction the failure rolled back, a failed `COMMIT` included. A retry of the same version on that node skips the recorded statements and starts after them, so a backfill such as `INSERT INTO t (id, label) VALUES (1, 'a'), (2, 'b')` is not inserted a second time and an `ALTER TABLE` that stayed applied is not run again. A migration applied from a local migrations directory (`trajectdb migrate up` without `--url`) drops nothing when a statement fails, so there every statement that finished outside an open explicit transaction is recorded, in the same file. If one of the recorded statements is sent with different text, the node refuses the migration with HTTP 409 and names the statement. To make the next run of that version start at statement 1 on that node, send `POST /api/v1/admin/migrations/rollback` with the body `{"version": "<version>", "clear_progress": true}` to that node's own address, not to a coordinator: it clears only that node's progress for the version, and runs no inverse statement and removes no applied record. With the node stopped, deleting its `schema_migration_progress.json` has the same effect for every unrecorded version. A rollback without `clear_progress`, such as the coordinator's compensation, leaves the progress in place. If `schema_migration_progress.json` cannot be parsed, the node refuses to open and the error names the file; deleting it lets the next run of each unrecorded version start at statement 1. A retry still runs these statements again: the first statement of the run that the failure undoes and every statement after it, even those that changed only existing objects (in `CREATE TABLE new_t ...; INSERT INTO existing_u ...;` followed by a failing statement, the `INSERT` runs again, and in `ALTER TABLE t ADD COLUMN c String; INSERT INTO t ...;` on a custom table `t` followed by a failing statement, the column is dropped and the `INSERT` runs again); statements inside an explicit transaction that the failure rolled back; the last statement that finished before the process stopped, when it stopped before recording it; every statement on a stateless pod that restarted; and every statement on a Multi-Raft shard, where each statement is applied from the Raft log and resume progress waits for a cluster-version gate. In those cases keep backfills in a separate migration from DDL that can fail, or make them safe to repeat.
+- Without a `down` statement (below), a node also undoes three schema changes when a later statement of the same migration fails. `ALTER TABLE t ADD COLUMN c` of a column that `t` did not have is undone with `ALTER TABLE t DROP COLUMN IF EXISTS c`, which also drops the values written to `c`. `ALTER TABLE t RENAME COLUMN a TO b` without `IF EXISTS`, where `t` had `a` and no `b`, and an unqualified `RENAME TABLE a TO b` to a name no table used, are undone with the reverse rename. Column names are compared without regard to case, so `ADD COLUMN IF NOT EXISTS` over an existing column gets no inverse. This covers custom tables and `ALTER` statements with one action; every other `ALTER` stays irreversible. The node lists these inverses in `created_inverses`, and a migration of only such statements reports `has_irreversible: false`. When the coordinator compensates other nodes (next item), it still treats every `ALTER` and `RENAME TABLE` as irreversible, so those nodes keep their records. Multi-Raft replicas do not derive these inverses in this release.
+- When any node fails, the coordinator compensates the others. A node that applied the migration and whose only changes were new tables, views, materialized views or dictionaries has those objects dropped and its record removed. A node whose run changed anything else keeps its record. A node that already recorded the version before the run is not rolled back. A view or legacy materialized view (`CREATE MATERIALIZED VIEW ... AS` without `ENGINE`) that a migration creates under a name a ClickHouse materialized view (`CREATE MATERIALIZED VIEW ... ENGINE`) already uses is never dropped by a failure or a rollback, because `DROP VIEW` and `DROP MATERIALIZED VIEW` would drop the ClickHouse view of that name first; such a statement also counts as a change a rollback cannot undo. On a Multi-Raft shard this holds for a database-qualified name only (for example `default.v`); for an unqualified name a shard keeps the earlier behaviour, so every replica applies the log the same way until a cluster-version gate can change it on all replicas at once.
+- Over HTTP (`POST /api/v1/admin/migrations/record`), a migration can supply its own inverses in a `down` array: one SQL string per statement, in statement order, with an empty string for a statement that has none, for example `"statements": ["INSERT INTO t VALUES (7)"], "down": ["ALTER TABLE t DELETE WHERE id = 7"]`. When a statement fails, the node runs the `down` statements of the completed statements and the drops of the objects they created, in reverse order. A `down` statement is not run for a statement that changed nothing on that node, such as `CREATE TABLE IF NOT EXISTS` over an existing table or a read. A statement with a `down` statement counts as reversible, so the coordinator compensation above also runs them on nodes where the migration succeeded. The `migrate` CLI does not send `down`. Multi-Raft shards and coordinators refuse a migration with `down` statements with `400` in this release, because replicas would not run them.
+- With Multi-Raft, a migration statement or rollback inverse that fails the same way on every replica, such as one that calls an unknown function, is recorded as the result of its log entry on every replica, at every apply level in this release. Each replica drops the objects the migration created as described above, the caller gets the statement's error, and the shard keeps applying later entries. A failure caused by the replica itself, such as an I/O, storage, decode or lock error, a locked key ring, a read-only replica, or an object the replica could not drop, still halts apply at that entry on that replica (`/readyz` returns 503 and `trajectdb_multi_raft_apply_halted` is 1). A replica whose result differs from the leader's is reported (`trajectdb_multi_raft_apply_results_mismatch_total` and `apply_results_mismatch_peers` in the leader's `GET /raft/status`, see [failure model](../architecture/failure-model.md)) but not repaired automatically. A replica on an earlier release halts at such an entry until it is upgraded; see [upgrades](upgrades.md#order). The coordinator answers `503` before any shard applies the migration while the replicas of a shard report different server versions. See [upgrades](upgrades.md#order).
 - Multi-Raft acknowledges quorum commits by shard. After a coordinator write, the CLI checks that every reported replica recorded the expected checksum before sending the next migration. It waits up to 5 seconds and never resends the migration on its own. If a replica is unreachable or still behind, inspect its status and rerun `up` after it recovers.
+- Without Multi-Raft, the coordinator sends the migration to every endpoint of every shard separately, and each node runs it under its own build's rules. The broadcast is not atomic, and nodes on different releases can apply the same migration differently, for example when one release rejects a statement that another stores. Run `up` only after every node runs the same release. See *Migrations on shards without Multi-Raft* in [upgrades](upgrades.md#order).
+
+How failed-migration rollback on one node compares with two common migration tools:
+
+| Statement | TrajectDB, no `down` | Liquibase automatic rollback | Flyway |
+| --- | --- | --- | --- |
+| `CREATE TABLE`, `CREATE VIEW`, materialized view, dictionary | Dropped | Supported for `createTable` | No automatic inverse; undo migrations (`U` scripts) are written by hand |
+| `ALTER TABLE ... ADD COLUMN` | Dropped (custom tables, one action) | Supported for `addColumn` | Written by hand |
+| `RENAME TABLE`, `ALTER TABLE ... RENAME COLUMN` | Renamed back (custom tables, one action) | Supported for `renameTable` and `renameColumn` | Written by hand |
+| `INSERT`, `UPDATE`, `DELETE`, other SQL | Stays applied unless a `down` statement is given | Needs a user-written rollback | Written by hand |
 
 ---
 

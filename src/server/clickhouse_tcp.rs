@@ -38,7 +38,7 @@ use crate::codec::lz4 as traject_lz4;
 use crate::crypto::tls::ensure_tls_provider;
 use crate::engine::{AuthenticatedPrincipal, HttpAuthFailure, TrajectDb};
 use crate::error::DbError;
-use crate::model::ids::is_internal_raw_id_attr;
+use crate::model::ids::{is_hidden_span_attr, is_internal_raw_id_attr};
 use crate::model::span::Span;
 use crate::query::executor::QueryResult;
 
@@ -116,13 +116,24 @@ pub const CH_ERR_SYNTAX_ERROR: i32 = 62;
 pub const CH_ERR_UNKNOWN_DATABASE: i32 = 81;
 pub const CH_ERR_UNEXPECTED_PACKET: i32 = 102;
 pub const CH_ERR_TIMEOUT_EXCEEDED: i32 = 159;
+/// `READONLY`: query or setting modification refused because `readonly` mode is active.
+pub const CH_ERR_READONLY: i32 = 164;
+pub const CH_ERR_SIZES_OF_ARRAYS_DONT_MATCH: i32 = 190;
 pub const CH_ERR_TOO_MANY_SIMULTANEOUS_QUERIES: i32 = 202;
 pub const CH_ERR_MEMORY_LIMIT_EXCEEDED: i32 = 241;
+/// `NOT_ENOUGH_SPACE`: the volume is full or the disk quota is exhausted.
+pub const CH_ERR_NOT_ENOUGH_SPACE: i32 = 243;
 pub const CH_ERR_CORRUPTED_DATA: i32 = 271;
 pub const CH_ERR_QUERY_WAS_CANCELLED: i32 = 394;
 pub const CH_ERR_QUERY_PARAMETER_MISSING: i32 = 456;
 pub const CH_ERR_ACCESS_DENIED: i32 = 497;
 pub const CH_ERR_AUTHENTICATION_FAILED: i32 = 516;
+/// `UNKNOWN_EXCEPTION`, sent when a login's audit record cannot be written (SQLSTATE 58030).
+pub const CH_ERR_AUDIT_WRITE_FAILED: i32 = 1002;
+/// `UNKNOWN_EXCEPTION`, sent for a node that cannot serve the query now (`Unavailable`) and for
+/// a write whose outcome is unknown. Unlike `SYNTAX_ERROR` (62) it does not tell the client the
+/// query itself is wrong.
+pub const CH_ERR_UNKNOWN_EXCEPTION: i32 = 1002;
 
 // Streaming & DoS protection limits
 const SELECT_BLOCK_CHUNK_ROWS: usize = 65_536;
@@ -218,13 +229,16 @@ pub trait ClickHouseTcpHandler: Send + Sync + 'static {
         supplied_key: Option<&str>,
     ) -> std::result::Result<AuthenticatedPrincipal, HttpAuthFailure>;
 
-    /// Log a successful API-key authentication event without ever recording raw credentials.
+    /// Log a successful API-key or OIDC JWT authentication event without ever recording raw
+    /// credentials. `Err(message)` refuses the login because the record could not be written
+    /// under `--audit-on-failure fail-operation`.
     fn audit_auth_success(
         &self,
         _principal: &AuthenticatedPrincipal,
         _database: &str,
         _negotiated_rev: u64,
-    ) {
+    ) -> std::result::Result<(), String> {
+        Ok(())
     }
 
     /// Execute a SQL query (`SELECT`, `SHOW`, `DESCRIBE`, `EXPLAIN`, DDL, inline DML) under `principal`.
@@ -266,6 +280,19 @@ pub trait ClickHouseTcpHandler: Send + Sync + 'static {
         _database: &str,
     ) -> crate::error::Result<QueryResult> {
         self.execute_query_in_session(sql, principal, session_id)
+    }
+
+    /// Cooperative cancellation variant of [`Self::execute_query_in_database`] used when watching
+    /// for ClickHouse Native TCP `Client::Cancel` packets during active query execution.
+    fn execute_query_in_database_cancellable(
+        &self,
+        sql: &str,
+        principal: &AuthenticatedPrincipal,
+        session_id: &str,
+        database: &str,
+        _cancel: Arc<AtomicBool>,
+    ) -> crate::error::Result<QueryResult> {
+        self.execute_query_in_database(sql, principal, session_id, database)
     }
 
     /// Return schema-aware ClickHouse column type hints for 0-row SELECT header blocks.
@@ -362,17 +389,25 @@ impl ClickHouseTcpHandler for LocalDbClickHouseHandler {
         p: &AuthenticatedPrincipal,
         database: &str,
         negotiated_rev: u64,
-    ) {
-        if p.auth_method == "api_key" {
-            let role_label = p.resolved_role.as_deref().unwrap_or(&p.actor);
-            let _ = self.db.audit_logger().log_event(
-                &p.actor,
-                p.resolved_role.as_deref().unwrap_or("admin"),
-                p.tenant_label(),
+    ) -> std::result::Result<(), String> {
+        if p.auth_method != "api_key" && p.auth_method != "oidc_jwt" {
+            return Ok(());
+        }
+        let role_label = p.resolved_role.as_deref().unwrap_or(&p.actor);
+        match self.db.audit_logger().log_event(
+            &p.actor,
+            p.resolved_role.as_deref().unwrap_or("admin"),
+            p.tenant_label(),
+            "auth.clickhouse_tcp.success",
+            format!("role={role_label} db={database} rev={negotiated_rev}"),
+            "allow",
+        ) {
+            Ok(_) => Ok(()),
+            Err(err) => crate::engine::audit::login_audit_failure(
+                &self.db,
                 "auth.clickhouse_tcp.success",
-                format!("role={role_label} db={database} rev={negotiated_rev}"),
-                "allow",
-            );
+                &err,
+            ),
         }
     }
 
@@ -430,6 +465,48 @@ impl ClickHouseTcpHandler for LocalDbClickHouseHandler {
             principal.resolved_role.as_deref(),
             session_id,
             (!database.eq_ignore_ascii_case("default")).then_some(database),
+        )
+    }
+
+    fn execute_query_in_database_cancellable(
+        &self,
+        sql: &str,
+        principal: &AuthenticatedPrincipal,
+        session_id: &str,
+        database: &str,
+        cancel: Arc<AtomicBool>,
+    ) -> crate::error::Result<QueryResult> {
+        let gov: &crate::server::QueryConcurrencyGovernor = match self.governor.as_deref() {
+            Some(g) => g,
+            None => crate::server::global_query_governor(),
+        };
+        let Some(_permit) =
+            gov.acquire_for_sql_timeout_with_cancel(sql, self.governor_timeout, Some(&cancel))
+        else {
+            if cancel.load(Ordering::Acquire) {
+                return Err(DbError::QueryCancelled("Query was cancelled".into()));
+            }
+            return Err(DbError::ResourceExhausted(
+                "too many simultaneous queries; retry shortly".into(),
+            ));
+        };
+        if cancel.load(Ordering::Acquire) {
+            return Err(DbError::QueryCancelled("Query was cancelled".into()));
+        }
+        if self.db.is_multi_raft_replica_guard()
+            && !crate::query::executor::is_read_only_sql_allow_parse_err(sql)
+        {
+            return Err(DbError::PermissionDenied(
+                "multi-raft replica rejects direct external writes; route writes through the coordinator / Raft leader".into(),
+            ));
+        }
+        let _audit = crate::engine::audit::AuditRequest::enter(principal);
+        self.db.query_in_clickhouse_database_cancellable(
+            sql,
+            principal.resolved_role.as_deref(),
+            session_id,
+            (!database.eq_ignore_ascii_case("default")).then_some(database),
+            cancel,
         )
     }
 
@@ -665,7 +742,13 @@ pub fn spawn_clickhouse_tcp_server_with_handler(
     }
 
     let join = thread::spawn(move || {
+        let mut fd_paused = false;
         while !sd.load(Ordering::Acquire) && !dr.load(Ordering::Acquire) {
+            // With the process descriptor budget used up, leave new clients in the kernel
+            // backlog instead of accepting them.
+            let Some(fd_admission) = super::fd_admission_before_accept(&mut fd_paused) else {
+                continue;
+            };
             match listener.accept() {
                 Ok((stream, _peer)) => {
                     if sd.load(Ordering::Acquire) || dr.load(Ordering::Acquire) {
@@ -678,7 +761,11 @@ pub fn spawn_clickhouse_tcp_server_with_handler(
                     // Create RAII guard IMMEDIATELY so connection slot is ALWAYS released
                     // even if max_connections is exceeded OR `thread::Builder::spawn` fails!
                     let guard = ConnGuard(active_for_loop.clone());
-                    if current >= cfg.max_connections {
+                    let (fd_permit, over_fd_budget) = match fd_admission {
+                        super::FdAdmission::Serve(permit) => (permit, false),
+                        super::FdAdmission::Refuse(permit) => (permit, true),
+                    };
+                    if current >= cfg.max_connections || over_fd_budget {
                         if cfg.tls_config.is_none() {
                             let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                             let mut w = io::BufWriter::new(stream);
@@ -702,6 +789,10 @@ pub fn spawn_clickhouse_tcp_server_with_handler(
                         .name("ch-tcp-conn".into())
                         .spawn(move || {
                             let _guard = guard;
+                            let _fd_permit = fd_permit;
+                            // One thread per connection: a query waiting for a permit blocks
+                            // only this client, so it queues up to the governor timeout.
+                            super::set_thread_wait_class(super::WaitClass::PerConnection);
                             if let Err(payload) = std::panic::catch_unwind(
                                 std::panic::AssertUnwindSafe(move || {
                                     let _ = handle_connection(stream, handler_c, cfg_c, sd_c);
@@ -782,6 +873,15 @@ impl TcpTransport {
             TcpTransport::Tls(t) => t.get_ref().set_write_timeout(dur),
         }
     }
+
+    #[cfg(unix)]
+    fn raw_fd(&self) -> i32 {
+        use std::os::fd::AsRawFd;
+        match self {
+            TcpTransport::Plain(s) => s.as_raw_fd(),
+            TcpTransport::Tls(t) => t.get_ref().as_raw_fd(),
+        }
+    }
 }
 
 impl Read for TcpTransport {
@@ -836,6 +936,180 @@ impl BufferedTransport {
 
     fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         self.inner.set_write_timeout(dur)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancelPoll {
+    Pending,
+    Cancelled,
+    Disconnected,
+    OtherBytes,
+    Unsupported,
+}
+
+trait ClickHouseTransport: Read + Write {
+    fn supports_cancel_poll(&self) -> bool {
+        false
+    }
+
+    #[cfg(unix)]
+    fn cancel_poll_raw_fd(&self) -> Option<i32> {
+        None
+    }
+
+    #[cfg(unix)]
+    fn has_buffered_input(&self) -> bool {
+        false
+    }
+
+    fn poll_client_cancel(&mut self, _timeout: Duration) -> CancelPoll {
+        CancelPoll::Unsupported
+    }
+
+    fn restore_read_timeout(&self, _timeout: Option<Duration>) {}
+}
+
+#[cfg(unix)]
+mod unix_cancel_wake {
+    use std::ffi::c_void;
+
+    use crate::server::http::poll_sys::{POLLERR, POLLHUP, POLLIN, PollFd, poll_fds};
+
+    unsafe extern "C" {
+        fn pipe(fds: *mut i32) -> i32;
+        fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
+        fn close(fd: i32) -> i32;
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum PollOutcome {
+        Done,
+        SocketReadable,
+        Timeout,
+    }
+
+    pub(super) struct WakePipe {
+        read_fd: i32,
+        write_fd: i32,
+    }
+
+    impl WakePipe {
+        pub(super) fn new() -> Option<Self> {
+            let mut fds = [-1i32; 2];
+            // SAFETY: `fds` is a valid 2-element array for POSIX `pipe(2)`.
+            if unsafe { pipe(fds.as_mut_ptr()) } == 0 {
+                Some(Self {
+                    read_fd: fds[0],
+                    write_fd: fds[1],
+                })
+            } else {
+                None
+            }
+        }
+
+        pub(super) fn write_fd(&self) -> i32 {
+            self.write_fd
+        }
+
+        pub(super) fn wait_ready(&self, sock_fd: i32, timeout_ms: i32) -> PollOutcome {
+            let mut fds = [
+                PollFd {
+                    fd: sock_fd,
+                    events: POLLIN,
+                    revents: 0,
+                },
+                PollFd {
+                    fd: self.read_fd,
+                    events: POLLIN,
+                    revents: 0,
+                },
+            ];
+            let Ok(ready) = poll_fds(&mut fds, timeout_ms) else {
+                return PollOutcome::Timeout;
+            };
+            if ready == 0 {
+                return PollOutcome::Timeout;
+            }
+            if (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0 {
+                return PollOutcome::Done;
+            }
+            if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0 {
+                return PollOutcome::SocketReadable;
+            }
+            PollOutcome::Timeout
+        }
+    }
+
+    impl Drop for WakePipe {
+        fn drop(&mut self) {
+            // SAFETY: `read_fd` and `write_fd` are owned exclusively by this `WakePipe`, which is
+            // dropped strictly after the scoped query worker thread has joined.
+            unsafe {
+                let _ = close(self.read_fd);
+                let _ = close(self.write_fd);
+            }
+        }
+    }
+
+    pub(super) fn signal_fd(write_fd: i32) {
+        let byte = [1u8];
+        // SAFETY: `write_fd` stays open until `WakePipe::drop` after the worker thread joins.
+        unsafe {
+            let _ = write(write_fd, byte.as_ptr().cast::<c_void>(), 1);
+        }
+    }
+}
+
+impl ClickHouseTransport for BufferedTransport {
+    fn supports_cancel_poll(&self) -> bool {
+        true
+    }
+
+    #[cfg(unix)]
+    fn cancel_poll_raw_fd(&self) -> Option<i32> {
+        Some(self.inner.raw_fd())
+    }
+
+    #[cfg(unix)]
+    fn has_buffered_input(&self) -> bool {
+        self.read_pos < self.read_len
+    }
+
+    fn poll_client_cancel(&mut self, timeout: Duration) -> CancelPoll {
+        if self.read_pos < self.read_len {
+            if self.read_buf[self.read_pos] == CLIENT_CANCEL as u8 {
+                self.read_pos += 1;
+                return CancelPoll::Cancelled;
+            }
+            return CancelPoll::OtherBytes;
+        }
+        let _ = self.inner.set_read_timeout(Some(timeout));
+        match self.inner.read(&mut self.read_buf) {
+            Ok(0) => CancelPoll::Disconnected,
+            Ok(n) => {
+                self.read_pos = 0;
+                self.read_len = n;
+                if self.read_buf[0] == CLIENT_CANCEL as u8 {
+                    self.read_pos = 1;
+                    CancelPoll::Cancelled
+                } else {
+                    CancelPoll::OtherBytes
+                }
+            }
+            Err(ref e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::TimedOut
+                    || e.kind() == io::ErrorKind::Interrupted =>
+            {
+                CancelPoll::Pending
+            }
+            Err(_) => CancelPoll::Disconnected,
+        }
+    }
+
+    fn restore_read_timeout(&self, timeout: Option<Duration>) {
+        let _ = self.inner.set_read_timeout(timeout);
     }
 }
 
@@ -1741,13 +2015,30 @@ fn write_profile_info<W: Write>(
     Ok(())
 }
 
+/// Column header of a `Server::ProfileEvents` block (upstream `ProfileEvents::getSampleBlock`).
+/// `clickhouse-client` checks every ProfileEvents block against this header, even with 0 rows,
+/// and fails the query with code 102 when the block has no columns.
+fn profile_events_header() -> [(String, ChType); 6] {
+    [
+        ("host_name".to_string(), ChType::String),
+        ("current_time".to_string(), ChType::DateTime),
+        ("thread_id".to_string(), ChType::UInt64),
+        (
+            "type".to_string(),
+            ChType::Enum8(vec![("increment".into(), 1), ("gauge".into(), 2)]),
+        ),
+        ("name".to_string(), ChType::String),
+        ("value".to_string(), ChType::Int64),
+    ]
+}
+
 fn write_empty_profile_events<W: Write>(w: &mut W, rev: u64) -> io::Result<()> {
     write_varint(w, SERVER_PROFILE_EVENTS)?;
     if rev >= REV_TEMPORARY_TABLES {
         write_ch_string(w, "")?;
     }
-    // ProfileEvents blocks are ALWAYS uncompressed on the wire!
-    write_block_uncompressed(w, rev, &[], &[])
+    // ProfileEvents blocks are ALWAYS uncompressed on the wire.
+    write_block_uncompressed(w, rev, &profile_events_header(), &[])
 }
 
 fn write_end_of_stream<W: Write>(w: &mut W) -> io::Result<()> {
@@ -1796,6 +2087,8 @@ struct SessionState {
     /// Stored per connection ONLY for live re-authorization on every query (never logged!).
     supplied_key: Option<String>,
     principal: AuthenticatedPrincipal,
+    /// Per-connection ClickHouse `readonly` mode latched via `SET readonly = 1|2`.
+    readonly: crate::server::ch_http_format::ClickHouseReadOnlyMode,
 }
 
 struct ChSessionCleanupGuard {
@@ -1906,7 +2199,11 @@ fn handle_connection(
 
     let principal = match handler.authenticate(supplied_key.as_deref()) {
         Ok(p) => {
-            handler.audit_auth_success(&p, &database, negotiated_rev);
+            if let Err(msg) = handler.audit_auth_success(&p, &database, negotiated_rev) {
+                let _ = write_exception(&mut io, CH_ERR_AUDIT_WRITE_FAILED, &msg);
+                let _ = io.flush();
+                return Ok(());
+            }
             p
         }
         Err(HttpAuthFailure::Unauthorized(msg))
@@ -1998,6 +2295,7 @@ fn handle_connection(
         quota_key,
         supplied_key,
         principal,
+        readonly: crate::server::ch_http_format::ClickHouseReadOnlyMode::Off,
     };
 
     let _ = io.set_write_timeout(Some(cfg.write_timeout));
@@ -2093,7 +2391,13 @@ fn handle_connection(
                 io.flush()?;
                 Ok(false)
             }
-            CLIENT_QUERY => handle_query_packet(&mut io, handler.as_ref(), &mut session, &cfg),
+            CLIENT_QUERY => handle_query_packet_with_shutdown(
+                &mut io,
+                handler.as_ref(),
+                &mut session,
+                &cfg,
+                Some(&shutdown),
+            ),
             other => {
                 write_exception(
                     &mut io,
@@ -2150,7 +2454,6 @@ fn send_io_error_exception<W: Write>(w: &mut W, err: &io::Error) {
 struct ParsedQueryPacket {
     #[allow(dead_code)]
     query_id: String,
-    #[allow(dead_code)]
     settings: BTreeMap<String, String>,
     compression: bool,
     query: String,
@@ -2330,11 +2633,23 @@ fn drain_external_tables<R: Read>(
 }
 
 /// Returns `Ok(true)` to keep the connection open, `Ok(false)` to close cleanly (e.g. auth revoked).
-fn handle_query_packet<RW: Read + Write>(
+#[cfg(test)]
+fn handle_query_packet<RW: ClickHouseTransport>(
     io: &mut RW,
     handler: &dyn ClickHouseTcpHandler,
     session: &mut SessionState,
     cfg: &ClickHouseTcpConfig,
+) -> io::Result<bool> {
+    handle_query_packet_with_shutdown(io, handler, session, cfg, None)
+}
+
+/// Returns `Ok(true)` to keep the connection open, `Ok(false)` to close cleanly (e.g. auth revoked).
+fn handle_query_packet_with_shutdown<RW: ClickHouseTransport>(
+    io: &mut RW,
+    handler: &dyn ClickHouseTcpHandler,
+    session: &mut SessionState,
+    cfg: &ClickHouseTcpConfig,
+    shutdown: Option<&AtomicBool>,
 ) -> io::Result<bool> {
     let start = Instant::now();
     let parsed = read_query_packet(io, session.rev, cfg)?;
@@ -2387,9 +2702,81 @@ fn handle_query_packet<RW: Read + Write>(
         return Ok(true);
     }
 
+    // A superuser span write's `lww_scope` is honoured over HTTP only. Every handler, single
+    // node and coordinator alike, dispatches through here, so refuse a query that sets it instead
+    // of storing its rows without the scope.
+    if query_sets_lww_scope(&parsed.settings, raw_sql) {
+        write_exception(io, CH_ERR_BAD_ARGUMENTS, LWW_SCOPE_NATIVE_TCP_REFUSAL)?;
+        io.flush()?;
+        return Ok(true);
+    }
+
+    // Enforce ClickHouse `readonly=1` / `readonly=2` from connection session state, Query packet
+    // settings, and inline `SETTINGS` clauses.
+    use crate::server::ch_http_format::{
+        apply_inline_settings_readonly, check_clickhouse_readonly_sql,
+        parse_clickhouse_set_statement, ClickHouseReadOnlyMode, ParsedClickHouseSet,
+    };
+    let mut query_ro = ClickHouseReadOnlyMode::Off;
+    let mut explicit_query_ro = false;
+    for (k, v) in &parsed.settings {
+        if k.trim().eq_ignore_ascii_case("readonly") {
+            let parsed_mode = match ClickHouseReadOnlyMode::parse_value(v) {
+                Ok(m) => m,
+                Err(msg) => {
+                    write_exception(io, CH_ERR_BAD_ARGUMENTS, &msg)?;
+                    io.flush()?;
+                    return Ok(true);
+                }
+            };
+            query_ro = query_ro.strictest(parsed_mode);
+            explicit_query_ro = true;
+        }
+    }
+    if session.readonly.is_active() && explicit_query_ro && query_ro != session.readonly {
+        write_exception(
+            io,
+            CH_ERR_READONLY,
+            "Cannot modify 'readonly' setting in read-only mode (READONLY)",
+        )?;
+        io.flush()?;
+        return Ok(true);
+    }
+    let mut effective_ro = session.readonly.strictest(query_ro);
+
+    let (_, _, trailing_settings) =
+        crate::server::routes::strip_trailing_clickhouse_format_and_settings(raw_sql);
+    effective_ro = match apply_inline_settings_readonly(effective_ro, &trailing_settings) {
+        Ok(m) => m,
+        Err((_, code, msg)) => {
+            write_exception(io, code, &msg)?;
+            io.flush()?;
+            return Ok(true);
+        }
+    };
+
     // Check streaming `INSERT INTO <table> [(cols)] VALUES | FORMAT <name>` BEFORE param
     // substitution. The client sends the rows as Native blocks whatever the format name is.
     if let Some(insert_spec) = parse_streaming_insert(raw_sql) {
+        if let Some(inline_ro_raw) = query_inline_readonly_setting(raw_sql) {
+            match ClickHouseReadOnlyMode::parse_value(&inline_ro_raw) {
+                Ok(m) => effective_ro = effective_ro.strictest(m),
+                Err(msg) => {
+                    write_exception(io, CH_ERR_BAD_ARGUMENTS, &msg)?;
+                    io.flush()?;
+                    return Ok(true);
+                }
+            }
+        }
+        if effective_ro.is_active() {
+            write_exception(
+                io,
+                CH_ERR_READONLY,
+                "Cannot execute INSERT query in read-only mode (READONLY)",
+            )?;
+            io.flush()?;
+            return Ok(true);
+        }
         return handle_streaming_insert(
             io,
             handler,
@@ -2404,6 +2791,15 @@ fn handle_query_packet<RW: Read + Write>(
     // Inline text after `FORMAT <name>` is not decoded on this protocol. Say so instead of
     // letting the SQL parser report a misleading "expected VALUES" syntax error.
     if let Some(format) = inline_insert_format(raw_sql) {
+        if effective_ro.is_active() {
+            write_exception(
+                io,
+                CH_ERR_READONLY,
+                "Cannot execute INSERT query in read-only mode (READONLY)",
+            )?;
+            io.flush()?;
+            return Ok(true);
+        }
         write_exception(
             io,
             CH_ERR_BAD_ARGUMENTS,
@@ -2418,8 +2814,12 @@ fn handle_query_packet<RW: Read + Write>(
         return Ok(true);
     }
 
-    // Strip optional trailing `FORMAT <fmt>` and safely substitute ClickHouse query parameters.
-    let stripped_sql = strip_trailing_format(raw_sql);
+    // Strip optional trailing `FORMAT <fmt>` / `SETTINGS ...` and safely substitute ClickHouse query parameters.
+    let stripped_sql = if !trailing_settings.is_empty() {
+        crate::server::routes::strip_trailing_clickhouse_format(raw_sql).0
+    } else {
+        strip_trailing_format(raw_sql)
+    };
     let sql = if !parsed.parameters.is_empty() {
         match substitute_clickhouse_params(&stripped_sql, &parsed.parameters) {
             Ok(s) => s,
@@ -2432,6 +2832,83 @@ fn handle_query_packet<RW: Read + Write>(
     } else {
         stripped_sql
     };
+
+    match parse_clickhouse_set_statement(&sql) {
+        ParsedClickHouseSet::NotSet => {}
+        ParsedClickHouseSet::TrajectDbSet | ParsedClickHouseSet::MalformedOrMulti => {
+            if effective_ro.is_active() {
+                write_exception(
+                    io,
+                    CH_ERR_READONLY,
+                    "Cannot modify settings in read-only mode (READONLY)",
+                )?;
+                io.flush()?;
+                return Ok(true);
+            }
+        }
+        ParsedClickHouseSet::Settings(assignments) => {
+            match effective_ro {
+                ClickHouseReadOnlyMode::Strict => {
+                    write_exception(
+                        io,
+                        CH_ERR_READONLY,
+                        "Cannot modify settings in read-only mode (READONLY)",
+                    )?;
+                    io.flush()?;
+                    return Ok(true);
+                }
+                ClickHouseReadOnlyMode::AllowSettings => {
+                    if assignments
+                        .iter()
+                        .any(|a| a.key.eq_ignore_ascii_case("readonly"))
+                    {
+                        write_exception(
+                            io,
+                            CH_ERR_READONLY,
+                            "Cannot modify 'readonly' setting in read-only mode (READONLY)",
+                        )?;
+                        io.flush()?;
+                        return Ok(true);
+                    }
+                    write_end_of_stream(io)?;
+                    io.flush()?;
+                    return Ok(true);
+                }
+                ClickHouseReadOnlyMode::Off => {
+                    if assignments
+                        .iter()
+                        .any(|a| a.key.eq_ignore_ascii_case("readonly"))
+                    {
+                        for a in &assignments {
+                            if a.key.eq_ignore_ascii_case("readonly") {
+                                match ClickHouseReadOnlyMode::parse_value(&a.value) {
+                                    Ok(m) => {
+                                        session.readonly = session.readonly.strictest(m);
+                                    }
+                                    Err(msg) => {
+                                        write_exception(io, CH_ERR_BAD_ARGUMENTS, &msg)?;
+                                        io.flush()?;
+                                        return Ok(true);
+                                    }
+                                }
+                            }
+                        }
+                        write_end_of_stream(io)?;
+                        io.flush()?;
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+
+    if effective_ro.is_active()
+        && let Err(msg) = check_clickhouse_readonly_sql(&sql)
+    {
+        write_exception(io, CH_ERR_READONLY, msg)?;
+        io.flush()?;
+        return Ok(true);
+    }
 
     // Handle lightweight ClickHouse client handshake/metadata probe queries cleanly.
     if let Some(res) = try_clickhouse_compat_query(&sql, session) {
@@ -2448,16 +2925,184 @@ fn handle_query_packet<RW: Read + Write>(
         return Ok(true);
     }
 
-    // Execute query via backend handler with real RBAC/RLS role enforcement and per-connection session isolation.
-    let res = match handler.execute_query_in_database(
-        &sql, &session.principal, &session.session_id, &session.database,
-    ) {
-        Ok(r) => {
-            crate::server::http::record_query_duration(start.elapsed());
-            r
+    // Execute query via backend handler with real RBAC/RLS role enforcement, per-connection
+    // session isolation, and concurrent Client::Cancel packet monitoring!
+    let mut client_disconnected = false;
+    let exec_res = if io.supports_cancel_poll() {
+        #[cfg(unix)]
+        let wake_pipe = unix_cancel_wake::WakePipe::new();
+        #[cfg(unix)]
+        let wake_write_fd = wake_pipe
+            .as_ref()
+            .map(unix_cancel_wake::WakePipe::write_fd);
+
+        struct NotifyDoneOnDrop {
+            signal: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+            #[cfg(unix)]
+            wake_fd: Option<i32>,
         }
+        impl Drop for NotifyDoneOnDrop {
+            fn drop(&mut self) {
+                let (lock, cv) = &*self.signal;
+                if let Ok(mut done) = lock.lock() {
+                    *done = true;
+                }
+                cv.notify_all();
+                #[cfg(unix)]
+                if let Some(fd) = self.wake_fd {
+                    unix_cancel_wake::signal_fd(fd);
+                }
+            }
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let done_signal = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let cancel_w = Arc::clone(&cancel);
+        let done_w = Arc::clone(&done_signal);
+        let sql_ref = sql.as_str();
+        let principal_ref = &session.principal;
+        let session_id_ref = session.session_id.as_str();
+        let database_ref = session.database.as_str();
+        std::thread::scope(|scope| {
+            let worker = match thread::Builder::new()
+                .name("trajectdb-chtcp-exec".into())
+                .stack_size(8 * 1024 * 1024)
+                .spawn_scoped(scope, move || {
+                    let _done_guard = NotifyDoneOnDrop {
+                        signal: done_w,
+                        #[cfg(unix)]
+                        wake_fd: wake_write_fd,
+                    };
+                    crate::server::set_thread_wait_class(crate::server::WaitClass::PerConnection);
+                    handler.execute_query_in_database_cancellable(
+                        sql_ref,
+                        principal_ref,
+                        session_id_ref,
+                        database_ref,
+                        cancel_w,
+                    )
+                }) {
+                Ok(h) => h,
+                Err(err) => {
+                    return Err(DbError::Io(err));
+                }
+            };
+            let is_done = |wait: Duration| -> bool {
+                let (lock, cv) = &*done_signal;
+                let Ok(guard) = lock.lock() else {
+                    return true;
+                };
+                if *guard {
+                    return true;
+                }
+                if wait.is_zero() {
+                    return false;
+                }
+                let Ok((g, _)) = cv.wait_timeout(guard, wait) else {
+                    return true;
+                };
+                *g
+            };
+            let mut stop_polling = false;
+            let mut touched_timeout = false;
+
+            #[cfg(unix)]
+            let used_event_poll = if let (Some(sock_fd), Some(pipe)) =
+                (io.cancel_poll_raw_fd(), wake_pipe.as_ref())
+            {
+                while !is_done(Duration::ZERO) {
+                    if shutdown.is_some_and(|sd| sd.load(Ordering::Acquire)) {
+                        cancel.store(true, Ordering::Release);
+                        let _ = is_done(Duration::from_millis(50));
+                        continue;
+                    }
+                    if stop_polling {
+                        let _ = is_done(Duration::from_millis(50));
+                        continue;
+                    }
+                    if !io.has_buffered_input() {
+                        match pipe.wait_ready(sock_fd, 50) {
+                            unix_cancel_wake::PollOutcome::Done => break,
+                            unix_cancel_wake::PollOutcome::Timeout => continue,
+                            unix_cancel_wake::PollOutcome::SocketReadable => {}
+                        }
+                    }
+                    touched_timeout = true;
+                    match io.poll_client_cancel(Duration::from_millis(2)) {
+                        CancelPoll::Pending => {}
+                        CancelPoll::Cancelled => {
+                            cancel.store(true, Ordering::Release);
+                            stop_polling = true;
+                        }
+                        CancelPoll::Disconnected => {
+                            client_disconnected = true;
+                            cancel.store(true, Ordering::Release);
+                            stop_polling = true;
+                        }
+                        CancelPoll::OtherBytes | CancelPoll::Unsupported => {
+                            stop_polling = true;
+                        }
+                    }
+                }
+                true
+            } else {
+                false
+            };
+
+            #[cfg(not(unix))]
+            let used_event_poll = false;
+
+            if !used_event_poll && !is_done(Duration::from_millis(5)) {
+                while !is_done(Duration::ZERO) {
+                    if shutdown.is_some_and(|sd| sd.load(Ordering::Acquire)) {
+                        cancel.store(true, Ordering::Release);
+                        let _ = is_done(Duration::from_millis(10));
+                        continue;
+                    }
+                    if stop_polling {
+                        let _ = is_done(Duration::from_millis(10));
+                        continue;
+                    }
+                    touched_timeout = true;
+                    match io.poll_client_cancel(Duration::from_millis(10)) {
+                        CancelPoll::Pending => {}
+                        CancelPoll::Cancelled => {
+                            cancel.store(true, Ordering::Release);
+                            stop_polling = true;
+                        }
+                        CancelPoll::Disconnected => {
+                            client_disconnected = true;
+                            cancel.store(true, Ordering::Release);
+                            stop_polling = true;
+                        }
+                        CancelPoll::OtherBytes | CancelPoll::Unsupported => {
+                            stop_polling = true;
+                        }
+                    }
+                }
+            }
+            if touched_timeout {
+                io.restore_read_timeout(Some(cfg.read_timeout));
+            }
+            match worker.join() {
+                Ok(r) => r,
+                Err(_) => Err(DbError::QueryExec("query worker thread panicked".into())),
+            }
+        })
+    } else {
+        handler.execute_query_in_database(
+            &sql,
+            &session.principal,
+            &session.session_id,
+            &session.database,
+        )
+    };
+    crate::server::http::record_query_duration(start.elapsed());
+    if client_disconnected {
+        return Ok(false);
+    }
+    let res = match exec_res {
+        Ok(r) => r,
         Err(e) => {
-            crate::server::http::record_query_duration(start.elapsed());
             let code = map_db_error_to_clickhouse_code(&e);
             write_exception(io, code, &e.to_string())?;
             io.flush()?;
@@ -2793,6 +3438,75 @@ fn inline_insert_format(sql: &str) -> Option<String> {
     Some(fmt.text.to_string())
 }
 
+/// Error message for a Native TCP query that sets `lww_scope` (see [`query_sets_lww_scope`]).
+const LWW_SCOPE_NATIVE_TCP_REFUSAL: &str =
+    "lww_scope is not supported over ClickHouse Native TCP; send the span write over HTTP with \
+     lww_scope";
+
+/// `true` when a Native TCP query sets `lww_scope`: in the Query packet's settings, or as a key
+/// of a top-level `SETTINGS` clause of its SQL text (a quoted key included). Native TCP does not
+/// stamp rows with that scope, so the caller refuses the query instead of running it without it.
+fn query_sets_lww_scope(settings: &BTreeMap<String, String>, sql: &str) -> bool {
+    const LWW_SCOPE: &str = "lww_scope";
+    if settings.keys().any(|k| k.trim().eq_ignore_ascii_case(LWW_SCOPE)) {
+        return true;
+    }
+    let toks = scan_top_level_sql_tokens(sql);
+    toks.iter().enumerate().any(|(s_idx, t)| {
+        if t.is_quoted || !t.text.eq_ignore_ascii_case("SETTINGS") {
+            return false;
+        }
+        // Walk `key = value [, key = value ...]` after this `SETTINGS`.
+        let mut idx = s_idx + 1;
+        while let (Some(key), Some(eq)) = (toks.get(idx), toks.get(idx + 1)) {
+            if eq.is_quoted || eq.text != "=" {
+                return false;
+            }
+            if key
+                .text
+                .trim_matches(['\'', '"', '`'])
+                .eq_ignore_ascii_case(LWW_SCOPE)
+            {
+                return true;
+            }
+            match toks.get(idx + 3) {
+                Some(sep) if !sep.is_quoted && sep.text == "," => idx += 4,
+                _ => return false,
+            }
+        }
+        false
+    })
+}
+
+fn query_inline_readonly_setting(sql: &str) -> Option<String> {
+    let toks = scan_top_level_sql_tokens(sql);
+    for (s_idx, t) in toks.iter().enumerate() {
+        if t.is_quoted || !t.text.eq_ignore_ascii_case("SETTINGS") {
+            continue;
+        }
+        let mut idx = s_idx + 1;
+        while let (Some(key), Some(eq), Some(val)) =
+            (toks.get(idx), toks.get(idx + 1), toks.get(idx + 2))
+        {
+            if eq.is_quoted || eq.text != "=" {
+                break;
+            }
+            if key
+                .text
+                .trim_matches(['\'', '"', '`'])
+                .eq_ignore_ascii_case("readonly")
+            {
+                return Some(val.text.trim_matches(['\'', '"']).to_string());
+            }
+            match toks.get(idx + 3) {
+                Some(sep) if !sep.is_quoted && sep.text == "," => idx += 4,
+                _ => break,
+            }
+        }
+    }
+    None
+}
+
 /// Parses `<table> [(col1, col2, ...)] [SETTINGS k = v, ...]`, the INSERT target before
 /// `VALUES` / `FORMAT`. Anything else (for example `t SELECT ...` or `t VALUES (1, 'a')`)
 /// returns `None` so the statement stays on the SQL path.
@@ -2924,10 +3638,24 @@ fn custom_col_type_to_ch_type(ty: &crate::storage::custom_tables::CustomColType)
         CustomColType::Date => ChType::Date,
         CustomColType::Date32 => ChType::Date32,
         CustomColType::DateTime(None) => ChType::DateTime,
-        CustomColType::DateTime(Some(zone)) => ChType::DateTimeTz(zone.clone()),
+        CustomColType::DateTime(Some(zone)) => {
+            if zone.eq_ignore_ascii_case("UTC") {
+                ChType::DateTimeTz(zone.clone())
+            } else {
+                // Zone names are metadata; calendar operations use UTC. Do not advertise an
+                // unapplied non-UTC zone on the Native wire, or clients shift naive datetimes
+                // away from SQL/HTTP/PGwire.
+                ChType::DateTime
+            }
+        }
         CustomColType::DateTime64(p) => ChType::DateTime64(u32::from(*p).min(9)),
         CustomColType::DateTime64Tz(p, zone) => {
-            ChType::DateTime64Tz(u32::from(*p).min(9), zone.clone())
+            let scale = u32::from(*p).min(9);
+            if zone.eq_ignore_ascii_case("UTC") {
+                ChType::DateTime64Tz(scale, zone.clone())
+            } else {
+                ChType::DateTime64(scale)
+            }
         }
         CustomColType::IPv4 => ChType::IPv4,
         CustomColType::IPv6 => ChType::IPv6,
@@ -3010,27 +3738,129 @@ fn resolve_column_ch_type(
         };
     }
     if let Some(parsed_hint) = hint_str.and_then(parse_ch_schema_hint_type) {
-        let has_null = !rows.is_empty()
-            && rows
-                .iter()
-                .any(|r| matches!(r.get(col_idx), None | Some(JsonValue::Null)));
-        if has_null {
-            return match parsed_hint {
-                ChType::Nullable(_) | ChType::Array(_) | ChType::Map(_, _) | ChType::Tuple(_) => {
-                    parsed_hint
-                }
-                ChType::LowCardinality(ref inner) if matches!(inner.as_ref(), ChType::Nullable(_)) => {
-                    parsed_hint
-                }
-                ChType::LowCardinality(inner) => {
-                    ChType::LowCardinality(Box::new(ChType::Nullable(inner)))
-                }
-                other => ChType::Nullable(Box::new(other)),
-            };
+        if !rows.is_empty() {
+            return promote_ch_type_for_column(parsed_hint, rows, col_idx);
         }
         return parsed_hint;
     }
     infer_clickhouse_type(name, rows, col_idx)
+}
+
+fn promote_ch_type_for_column(ty: ChType, rows: &[Vec<JsonValue>], col_idx: usize) -> ChType {
+    match ty {
+        ChType::Nullable(_) | ChType::Map(_, _) => ty,
+        ChType::LowCardinality(inner) => {
+            if matches!(inner.as_ref(), ChType::Nullable(_)) {
+                return ChType::LowCardinality(inner);
+            }
+            let has_null = rows
+                .iter()
+                .any(|r| matches!(r.get(col_idx), None | Some(JsonValue::Null)));
+            if has_null {
+                ChType::LowCardinality(Box::new(ChType::Nullable(inner)))
+            } else {
+                ChType::LowCardinality(inner)
+            }
+        }
+        ChType::Array(_) | ChType::Tuple(_) => {
+            let col_vals: Vec<&JsonValue> = rows
+                .iter()
+                .map(|r| r.get(col_idx).unwrap_or(&JsonValue::Null))
+                .collect();
+            promote_ch_type_for_values(ty, &col_vals, 0)
+        }
+        other => {
+            let has_null = rows
+                .iter()
+                .any(|r| matches!(r.get(col_idx), None | Some(JsonValue::Null)));
+            if has_null {
+                ChType::Nullable(Box::new(other))
+            } else {
+                other
+            }
+        }
+    }
+}
+
+fn promote_ch_type_for_values(ty: ChType, vals: &[&JsonValue], depth: usize) -> ChType {
+    if vals.is_empty() || depth >= MAX_TYPE_NESTING_DEPTH {
+        return ty;
+    }
+    match ty {
+        ChType::Nullable(_) | ChType::Map(_, _) => ty,
+        ChType::LowCardinality(inner) => {
+            if matches!(inner.as_ref(), ChType::Nullable(_)) {
+                return ChType::LowCardinality(inner);
+            }
+            if vals.iter().copied().any(|v| matches!(v, JsonValue::Null)) {
+                ChType::LowCardinality(Box::new(ChType::Nullable(inner)))
+            } else {
+                ChType::LowCardinality(inner)
+            }
+        }
+        ChType::Array(inner) => {
+            if matches!(inner.as_ref(), ChType::Nullable(_))
+                || matches!(
+                    inner.as_ref(),
+                    ChType::LowCardinality(u) if matches!(u.as_ref(), ChType::Nullable(_))
+                )
+            {
+                return ChType::Array(inner);
+            }
+            let mut elem_refs: Vec<&JsonValue> = Vec::new();
+            for &v in vals {
+                if let JsonValue::Array(arr) = v {
+                    elem_refs.extend(arr.iter());
+                }
+            }
+            if elem_refs.is_empty() {
+                ChType::Array(inner)
+            } else {
+                ChType::Array(Box::new(promote_ch_type_for_values(
+                    *inner,
+                    &elem_refs,
+                    depth + 1,
+                )))
+            }
+        }
+        ChType::Tuple(elems) => {
+            let promoted = elems
+                .into_iter()
+                .enumerate()
+                .map(|(fi, elem_ty)| {
+                    if matches!(elem_ty, ChType::Nullable(_))
+                        || matches!(
+                            &elem_ty,
+                            ChType::LowCardinality(u) if matches!(u.as_ref(), ChType::Nullable(_))
+                        )
+                    {
+                        return elem_ty;
+                    }
+                    let mut field_refs: Vec<&JsonValue> = Vec::new();
+                    for &v in vals {
+                        if let JsonValue::Array(tup) = v
+                            && let Some(ev) = tup.get(fi)
+                        {
+                            field_refs.push(ev);
+                        }
+                    }
+                    if field_refs.is_empty() {
+                        elem_ty
+                    } else {
+                        promote_ch_type_for_values(elem_ty, &field_refs, depth + 1)
+                    }
+                })
+                .collect();
+            ChType::Tuple(promoted)
+        }
+        other => {
+            if vals.iter().copied().any(|v| matches!(v, JsonValue::Null)) {
+                ChType::Nullable(Box::new(other))
+            } else {
+                other
+            }
+        }
+    }
 }
 
 fn parse_ch_schema_hint_type(spec: &str) -> Option<ChType> {
@@ -3064,6 +3894,21 @@ fn parse_ch_schema_hint_type_depth(spec: &str, depth: usize) -> Option<ChType> {
         let v_ty = parse_ch_schema_hint_type_depth(v_s, depth + 1)?;
         return Some(ChType::Map(Box::new(k_ty), Box::new(v_ty)));
     }
+    if let Some(inner) = strip_wrapper(s, "Tuple") {
+        let parts = split_top_level_commas(inner);
+        if parts.is_empty() || parts.len() > 64 {
+            return None;
+        }
+        let mut elems = Vec::with_capacity(parts.len());
+        for p in parts {
+            let elem_ty = parse_ch_schema_hint_type_depth(p, depth + 1).or_else(|| {
+                strip_named_tuple_element_prefix(p)
+                    .and_then(|ty_part| parse_ch_schema_hint_type_depth(ty_part, depth + 1))
+            })?;
+            elems.push(elem_ty);
+        }
+        return Some(ChType::Tuple(elems));
+    }
     if strip_wrapper(s, "Vector").is_some() {
         return Some(ChType::Array(Box::new(ChType::Float32)));
     }
@@ -3075,7 +3920,7 @@ fn parse_ch_schema_hint_type_depth(spec: &str, depth: usize) -> Option<ChType> {
     if is_semistructured_ch_type_hint(s) {
         return Some(ChType::String);
     }
-    ChType::parse(s).ok()
+    ChType::parse_with_depth(s, depth).ok()
 }
 
 /// Public helper for Coordinator/custom handlers to build ClickHouse sample-block schemas
@@ -3394,16 +4239,21 @@ fn is_valid_sql_ident(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-fn principal_caller_tenant(principal: &AuthenticatedPrincipal) -> Option<&str> {
-    principal.tenant_scopes.iter().find_map(|s| {
-        if s == "*" || s.starts_with("scope:") {
-            None
-        } else if let Some((_, v)) = s.split_once('=') {
-            Some(v)
-        } else {
-            Some(s.as_str())
-        }
-    })
+fn principal_caller_tenant_for_db(
+    db: &TrajectDb,
+    principal: &AuthenticatedPrincipal,
+) -> Option<String> {
+    db.effective_media_scopes(principal)
+        .into_iter()
+        .find_map(|s| {
+            if s == "*" || s.starts_with("scope:") {
+                None
+            } else if let Some((_, v)) = s.split_once('=') {
+                Some(v.to_string())
+            } else {
+                Some(s)
+            }
+        })
 }
 
 fn resolve_local_insert_target(
@@ -3549,8 +4399,9 @@ fn resolve_local_insert_target(
     if let Ok(Some(dict_def)) = db.dictionaries().get_dictionary(table) {
         // Enforce write grants and ownership before exposing dictionary column schema.
         db.validate_row_write_scope(table, &mut [], role, Some(&dict_def))?;
-        let caller_tenant = principal_caller_tenant(principal);
-        dict_def.check_owner_access(role, principal.is_admin, caller_tenant)?;
+        let caller_tenant = principal_caller_tenant_for_db(db, principal);
+        let unscoped_admin = db.principal_is_unscoped_admin(principal)?;
+        dict_def.check_owner_access(role, unscoped_admin, caller_tenant.as_deref())?;
         let mut schema_map: BTreeMap<String, ChType> = BTreeMap::new();
         let mut all_cols = Vec::new();
         let pk_default_ty = match dict_def.layout {
@@ -3583,24 +4434,30 @@ fn resolve_local_insert_target(
         return Ok((InsertTargetKind::Dictionary, typed));
     }
 
-    // Check generic legacy user table via stateless DESCRIBE so uncommitted DDL on `__default__`
-    // cannot leak into or block ClickHouse Native TCP streaming inserts (`TRA-23`).
+    // Check generic legacy user table directly without stateless DESCRIBE fallback so missing
+    // tables return NotFound (ClickHouse exception code 60) before sending a sample header block.
     if !db.role_can_write(role, &[table]) {
         return Err(DbError::PermissionDenied(format!("missing WRITE on '{table}'")));
     }
-    let desc = db.query_stateless_as_role(&format!("DESCRIBE {table}"), role)?;
-    if desc.rows.is_empty() {
-        return Err(DbError::NotFound(format!("Table {table} does not exist")));
+    let Some(user_cols) = db.describe_user_table_stateless(table) else {
+        return Err(DbError::NotFound(format!(
+            "Table {database}.{table} does not exist"
+        )));
+    };
+    if user_cols.is_empty() {
+        return Err(DbError::NotFound(format!(
+            "Table {database}.{table} does not exist"
+        )));
     }
     let mut schema_map: BTreeMap<String, ChType> = BTreeMap::new();
-    let mut all_cols = Vec::new();
-    for row in &desc.rows {
-        if let Some(cname) = row.first().and_then(|v| v.as_str()) {
-            let ctype_str = row.get(1).and_then(|v| v.as_str()).unwrap_or("TEXT");
-            let ch_ty = parse_sql_type_to_ch(ctype_str);
-            schema_map.insert(cname.to_string(), ch_ty);
-            all_cols.push(cname.to_string());
-        }
+    let mut all_cols = Vec::with_capacity(user_cols.len());
+    for (cname, ctype_str) in user_cols {
+        let normalized = crate::storage::custom_tables::CustomColType::parse_ch_type(&ctype_str)
+            .map(|ct| ct.to_ch_type_str())
+            .unwrap_or_else(|_| ctype_str.clone());
+        let ch_ty = parse_sql_type_to_ch(&normalized);
+        schema_map.insert(cname.clone(), ch_ty);
+        all_cols.push(cname);
     }
     let cols = if requested_cols.is_empty() {
         all_cols
@@ -3664,14 +4521,14 @@ fn apply_span_builtin_extensions(
         let is_declared_ext = exts.iter().any(|e| e.name.eq_ignore_ascii_case(k));
         if !is_declared_ext
             && !is_known_span_top_level_key(k)
-            && !is_internal_raw_id_attr(k)
+            && !is_hidden_span_attr(k)
             && !matches!(val, JsonValue::Null)
             && !sp.attributes.contains_key(k)
         {
             sp.attributes.insert(k.clone(), val.clone());
         }
     }
-    // 3. Defense-in-depth anti-spoofing: remove any `__trajectdb_raw_*` keys smuggled via
+    // 3. Defense-in-depth reserved-key enforcement: remove any internal span keys supplied via
     //    JSON-stringified `metadata`/`resource_attrs`/`attributes_extra` when the corresponding
     //    top-level ID was NOT provided by the client!
     let has_non_empty = |keys: &[&str]| {
@@ -3685,7 +4542,7 @@ fn apply_span_builtin_extensions(
     let has_span_id = has_non_empty(&["span_id", "id"]);
     let has_parent_id = has_non_empty(&["parent_span_id", "parent_id"]);
     sp.attributes.retain(|k, _| {
-        if !is_internal_raw_id_attr(k) {
+        if !is_hidden_span_attr(k) {
             return true;
         }
         match k.as_str() {
@@ -3719,6 +4576,7 @@ fn execute_local_insert_in_session(
                 spans.push(sp);
             }
             if !principal.is_superuser {
+                db.validate_span_json_write_scope(&rows_json, &mut spans, role)?;
                 db.ingest_spans_lww_as_role(spans, role)?;
             } else {
                 db.ingest_spans_lww(spans)?;
@@ -3763,8 +4621,9 @@ fn execute_local_insert_in_session(
             let dict_def = db.dictionaries().get_dictionary(table)?.ok_or_else(|| {
                 DbError::NotFound(format!("dictionary '{table}' not found"))
             })?;
-            let caller_tenant = principal_caller_tenant(principal);
-            dict_def.check_owner_access(role, principal.is_admin, caller_tenant)?;
+            let caller_tenant = principal_caller_tenant_for_db(db, principal);
+            let unscoped_admin = db.principal_is_unscoped_admin(principal)?;
+            dict_def.check_owner_access(role, unscoped_admin, caller_tenant.as_deref())?;
             if rows_json.is_empty() {
                 return Ok(0);
             }
@@ -3775,7 +4634,7 @@ fn execute_local_insert_in_session(
                     check_rows.push(map.clone());
                 }
             }
-            if !principal.is_admin {
+            if !unscoped_admin {
                 db.validate_row_write_scope(table, &mut check_rows, role, Some(&dict_def))?;
             }
             use crate::storage::dictionaries::DictValue;
@@ -3812,10 +4671,15 @@ fn execute_local_insert_in_session(
                 }
                 value_tuples.push(format!("({})", vals.join(", ")));
             }
+            let quoted_table = format!("`{}`", table.replace('`', "``"));
+            let quoted_cols: Vec<String> = col_names
+                .iter()
+                .map(|c| format!("`{}`", c.replace('`', "``")))
+                .collect();
             let sql = format!(
                 "INSERT INTO {} ({}) VALUES {}",
-                table,
-                col_names.join(", "),
+                quoted_table,
+                quoted_cols.join(", "),
                 value_tuples.join(", ")
             );
             db.query_in_session(&sql, role, session_id)?;
@@ -3896,19 +4760,43 @@ fn handle_streaming_insert<RW: Read + Write>(
     // 4. Read incoming Client::Data blocks until empty terminal block (0 cols / 0 rows)
     let mut rows_json: Vec<JsonValue> = Vec::new();
     let mut total_bytes_in = 0u64;
+    // First value error (non-UTF-8 `String` / `FixedString(N)`) in a block that was read to its
+    // end. The remaining blocks are then read and discarded up to the empty terminal block, the
+    // INSERT stores nothing, and the session is kept, as ClickHouse does when it skips the data
+    // of a failed INSERT from a packet boundary. Read and framing errors stay fatal.
+    let mut rejected: Option<String> = None;
 
     loop {
         let pkt = read_varint(io)?;
         match pkt {
             CLIENT_DATA => {
                 // Enforce cumulative query-wide element AND byte caps across ALL blocks!
-                let block = read_client_data_packet(io, session.rev, compression, true, cfg, budget)?;
+                // The caps keep applying while a rejected INSERT is drained.
+                let block =
+                    match read_client_data_packet(io, session.rev, compression, true, cfg, budget) {
+                        Ok(block) => Some(block),
+                        Err(e) if is_block_value_error(&e) => {
+                            if rejected.is_none() {
+                                rejected = Some(e.to_string());
+                            }
+                            rows_json = Vec::new();
+                            None
+                        }
+                        Err(e) => return Err(e),
+                    };
                 if session.rev >= REV_PROFILE_EVENTS_IN_INSERT {
                     write_empty_profile_events(io, session.rev)?;
                     io.flush()?;
                 }
+                let Some(block) = block else {
+                    continue;
+                };
                 if block.num_columns == 0 && block.num_rows == 0 {
                     break;
+                }
+                if rejected.is_some() {
+                    // Discard the remaining data of a rejected INSERT.
+                    continue;
                 }
                 if rows_json.len().saturating_add(block.num_rows) > cfg.max_block_rows {
                     write_exception(
@@ -3961,6 +4849,12 @@ fn handle_streaming_insert<RW: Read + Write>(
                 return Ok(false);
             }
         }
+    }
+
+    if let Some(msg) = rejected {
+        write_exception(io, CH_ERR_CORRUPTED_DATA, &msg)?;
+        io.flush()?;
+        return Ok(true);
     }
 
     let inserted_rows = rows_json.len() as u64;
@@ -4073,8 +4967,13 @@ fn json_value_to_sql_literal(v: &JsonValue) -> String {
         JsonValue::Null => "NULL".into(),
         JsonValue::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
         JsonValue::Int(i) => i.to_string(),
-        JsonValue::Float(f) if f.is_finite() => format!("{f}"),
-        JsonValue::Float(_) => "NULL".into(),
+        JsonValue::Float(f) => {
+            if f.is_nan() && f.is_sign_negative() {
+                "-nan".into()
+            } else {
+                crate::codec::json::format_f64_shortest(*f)
+            }
+        }
         JsonValue::String(s) => format!("'{}'", s.replace('\'', "''")),
         other => format!("'{}'", other.to_canonical_string().replace('\'', "''")),
     }
@@ -4099,6 +4998,7 @@ pub enum ChType {
     Float32,
     Float64,
     Bool,
+    Nothing,
     String,
     FixedString(usize),
     DateTime,
@@ -4137,6 +5037,7 @@ impl ChType {
             ChType::Float32 => "Float32".into(),
             ChType::Float64 => "Float64".into(),
             ChType::Bool => "Bool".into(),
+            ChType::Nothing => "Nothing".into(),
             ChType::String => "String".into(),
             ChType::FixedString(n) => format!("FixedString({n})"),
             ChType::DateTime => "DateTime".into(),
@@ -4233,8 +5134,8 @@ impl ChType {
                 let elem_ty = match Self::parse_with_depth(p, depth + 1) {
                     Ok(t) => t,
                     Err(_) => {
-                        if let Some((_, ty_part)) = p.split_once(char::is_whitespace) {
-                            Self::parse_with_depth(ty_part.trim(), depth + 1)?
+                        if let Some(ty_part) = strip_named_tuple_element_prefix(p) {
+                            Self::parse_with_depth(ty_part, depth + 1)?
                         } else {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
@@ -4329,6 +5230,7 @@ impl ChType {
             "Float32" => Ok(ChType::Float32),
             "Float64" => Ok(ChType::Float64),
             "Bool" | "Boolean" => Ok(ChType::Bool),
+            "Nothing" => Ok(ChType::Nothing),
             "String" => Ok(ChType::String),
             "Date" => Ok(ChType::Date),
             "Date32" => Ok(ChType::Date32),
@@ -4346,27 +5248,27 @@ impl ChType {
 fn split_top_level_commas(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut depth = 0usize;
-    let mut in_single = false;
+    let mut quote: Option<u8> = None;
     let mut start = 0usize;
     let bytes = s.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
-        if in_single {
+        if let Some(q) = quote {
             if b == b'\\' && i + 1 < bytes.len() {
                 i += 2;
                 continue;
             }
-            if b == b'\'' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+            if b == q {
+                if i + 1 < bytes.len() && bytes[i + 1] == q {
                     i += 2;
                     continue;
                 }
-                in_single = false;
+                quote = None;
             }
         } else {
             match b {
-                b'\'' => in_single = true,
+                b'\'' | b'"' | b'`' => quote = Some(b),
                 b'(' => depth += 1,
                 b')' => depth = depth.saturating_sub(1),
                 b',' if depth == 0 => {
@@ -4386,6 +5288,50 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
         out.push(tail);
     }
     out
+}
+
+fn strip_named_tuple_element_prefix(elem: &str) -> Option<&str> {
+    let s = elem.trim();
+    let bytes = s.as_bytes();
+    if let Some(&first) = bytes.first()
+        && (first == b'`' || first == b'"')
+    {
+        let mut i = 1usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == first {
+                if i + 1 < bytes.len() && bytes[i + 1] == first {
+                    i += 2;
+                    continue;
+                }
+                let rest = s[i + 1..].trim();
+                if !rest.is_empty() && !rest.starts_with('(') && !rest.starts_with('=') {
+                    return Some(rest);
+                }
+                return None;
+            }
+            i += 1;
+        }
+        return None;
+    }
+    let (lead, rest) = s.split_once(char::is_whitespace)?;
+    let rest = rest.trim();
+    if !lead.is_empty()
+        && !lead.contains('(')
+        && !lead.contains(')')
+        && !lead.contains('\'')
+        && !lead.contains(',')
+        && !rest.is_empty()
+        && !rest.starts_with('(')
+        && !rest.starts_with('=')
+    {
+        Some(rest)
+    } else {
+        None
+    }
 }
 
 fn parse_enum_entry(part: &str) -> io::Result<(String, i64)> {
@@ -4452,19 +5398,78 @@ fn parse_enum_entries_i16(inner: &str) -> io::Result<Vec<(String, i16)>> {
 
 fn strip_wrapper<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     let rest = s.strip_prefix(prefix)?;
-    let rest = rest.strip_prefix('(')?;
-    rest.strip_suffix(')')
+    if !rest.starts_with('(') || !rest.ends_with(')') {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                if i + 1 < bytes.len() && bytes[i + 1] == q {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+        } else {
+            match b {
+                b'\'' | b'"' | b'`' => quote = Some(b),
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && i != bytes.len() - 1 {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if depth == 0 && quote.is_none() {
+        Some(&rest[1..rest.len() - 1])
+    } else {
+        None
+    }
 }
 
 fn split_top_level_comma(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
     let mut depth = 0usize;
-    for (idx, ch) in s.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => return Some((s[..idx].trim(), s[idx + 1..].trim())),
-            _ => {}
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                if i + 1 < bytes.len() && bytes[i + 1] == q {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+        } else {
+            match b {
+                b'\'' | b'"' | b'`' => quote = Some(b),
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => return Some((s[..i].trim(), s[i + 1..].trim())),
+                _ => {}
+            }
         }
+        i += 1;
     }
     None
 }
@@ -4473,7 +5478,7 @@ fn parse_sql_type_to_ch(t: &str) -> ChType {
     match t.trim().to_ascii_uppercase().as_str() {
         "INT" | "INTEGER" | "BIGINT" | "INT64" => ChType::Int64,
         "UINT64" => ChType::UInt64,
-        "FLOAT" | "DOUBLE" | "REAL" | "FLOAT64" => ChType::Float64,
+        "FLOAT" | "DOUBLE" | "DOUBLE PRECISION" | "REAL" | "FLOAT64" => ChType::Float64,
         "BOOL" | "BOOLEAN" => ChType::Bool,
         "TIMESTAMP" => ChType::DateTime64(9),
         _ => ChType::String,
@@ -4500,6 +5505,9 @@ fn infer_clickhouse_type(col_name: &str, rows: &[Vec<JsonValue>], col_idx: usize
                 if *i < 0 {
                     has_neg_int = true;
                 }
+            }
+            Some(JsonValue::UInt(_)) => {
+                has_int = true;
             }
             Some(JsonValue::Float(_)) => has_float = true,
             Some(JsonValue::Bool(_)) => has_bool = true,
@@ -4614,6 +5622,10 @@ struct DecodeBudget {
     total_decoded_bytes: usize,
     block_elements_cap: usize,
     remaining_block_elements: usize,
+    /// First non-UTF-8 `String` / `FixedString(N)` value seen in the block being read.
+    /// `read_block_inner` reads the block to its end and then returns it as a
+    /// [`BlockValueError`], so the stream stays at a packet boundary.
+    invalid_utf8: Option<String>,
 }
 
 impl DecodeBudget {
@@ -4623,6 +5635,14 @@ impl DecodeBudget {
             total_decoded_bytes: 0,
             block_elements_cap: max_block_elements,
             remaining_block_elements: max_block_elements,
+            invalid_utf8: None,
+        }
+    }
+
+    /// Record the first invalid UTF-8 value of the current block and keep reading.
+    fn note_invalid_utf8(&mut self, msg: impl FnOnce() -> String) {
+        if self.invalid_utf8.is_none() {
+            self.invalid_utf8 = Some(msg());
         }
     }
 
@@ -4654,6 +5674,25 @@ impl DecodeBudget {
         self.remaining_block_elements -= count;
         Ok(())
     }
+}
+
+/// A block that was read to its end but holds a value TrajectDB does not store (non-UTF-8
+/// `String` / `FixedString(N)` bytes). Unlike framing and read errors, the stream is at a packet
+/// boundary, so a Native TCP INSERT can drain the remaining blocks and keep the session. Every
+/// other caller treats it like any other decode error.
+#[derive(Debug)]
+struct BlockValueError(String);
+
+impl std::fmt::Display for BlockValueError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BlockValueError {}
+
+fn is_block_value_error(err: &io::Error) -> bool {
+    err.get_ref().is_some_and(|inner| inner.is::<BlockValueError>())
 }
 
 struct DecodedBlock {
@@ -4756,6 +5795,7 @@ fn read_block_inner<R: Read>(
     cfg: &ClickHouseTcpConfig,
     budget: &mut DecodeBudget,
 ) -> io::Result<DecodedBlock> {
+    budget.invalid_utf8 = None;
     if rev >= REV_BLOCK_INFO {
         read_block_info(r)?;
     }
@@ -4841,6 +5881,15 @@ fn read_block_inner<R: Read>(
         columns.push((col_name, vals));
     }
 
+    // UTF-8 is checked per value while decoding, but reported only once the whole block has
+    // been read, so the caller is at a packet boundary when it sees the error.
+    if let Some(msg) = budget.invalid_utf8.take() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            BlockValueError(msg),
+        ));
+    }
+
     let approx_bytes = budget.total_decoded_bytes.saturating_sub(bytes_before);
 
     Ok(DecodedBlock {
@@ -4909,15 +5958,78 @@ fn write_block_uncompressed<W: Write>(
 /// Encode `(cols, rows)` as a ClickHouse HTTP `FORMAT Native` (`rev = 0`, no BlockInfo /
 /// custom-serialization header) binary columnar block for `clickhouse-connect` & `dbt-clickhouse`.
 pub fn encode_http_native_block(cols: &[String], rows: &[RowMap]) -> Vec<u8> {
-    encode_http_native_block_with_hints(cols, rows, &[])
+    encode_http_native_block_with_hints_and_rev(cols, rows, &[], 0)
+}
+
+/// Resolve ClickHouse Native wire column specs once for a positional row set so multi-block
+/// chunked streaming encodes every block with identical wire types.
+pub(crate) fn resolve_http_native_col_specs(
+    cols: &[String],
+    rows: &[Vec<JsonValue>],
+    type_hints: &[String],
+) -> Vec<(String, ChType)> {
+    cols.iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let hint = type_hints.get(i).map(String::as_str);
+            (
+                name.clone(),
+                resolve_column_ch_type(name, hint, rows, i, false),
+            )
+        })
+        .collect()
+}
+
+/// Encode a single positional-row slice as a ClickHouse HTTP `FORMAT Native` (`rev = 0`) block
+/// using pre-resolved `col_specs`.
+pub(crate) fn encode_http_native_chunk(
+    col_specs: &[(String, ChType)],
+    rows: &[Vec<JsonValue>],
+) -> Vec<u8> {
+    let cap = rows
+        .len()
+        .saturating_mul(col_specs.len())
+        .saturating_mul(16)
+        .min(4 * 1024 * 1024)
+        .saturating_add(64);
+    let mut out = Vec::with_capacity(cap);
+    let _ = write_block_uncompressed(&mut out, 0, col_specs, rows);
+    out
+}
+
+pub(crate) fn encode_http_native_block_rows_with_hints_and_rev(
+    cols: &[String],
+    rows: &[Vec<JsonValue>],
+    type_hints: &[String],
+    rev: u64,
+) -> Vec<u8> {
+    let col_specs = resolve_http_native_col_specs(cols, rows, type_hints);
+    if rev == 0 {
+        return encode_http_native_chunk(&col_specs, rows);
+    }
+    let mut out = Vec::with_capacity(rows.len().saturating_mul(cols.len()).saturating_mul(16) + 64);
+    let _ = write_block_uncompressed(&mut out, rev, &col_specs, rows);
+    out
 }
 
 /// Schema-aware ClickHouse HTTP `FORMAT Native` encoder using declared column type hints when
-/// available (`TRA-36`), matching Native TCP `:9000` wire types identically.
+/// available (`rev = 0`), matching Native TCP `:9000` wire types identically.
 pub fn encode_http_native_block_with_hints(
     cols: &[String],
     rows: &[RowMap],
     type_hints: &[String],
+) -> Vec<u8> {
+    encode_http_native_block_with_hints_and_rev(cols, rows, type_hints, 0)
+}
+
+/// Schema-aware ClickHouse HTTP `FORMAT Native` encoder respecting a client-negotiated
+/// `?client_protocol_version=<rev>` parameter (`BlockInfo` for `rev >= REV_BLOCK_INFO`,
+/// custom-serialization flag byte for `rev >= REV_CUSTOM_SERIALIZATION`).
+pub fn encode_http_native_block_with_hints_and_rev(
+    cols: &[String],
+    rows: &[RowMap],
+    type_hints: &[String],
+    rev: u64,
 ) -> Vec<u8> {
     let row_vecs: Vec<Vec<JsonValue>> = rows
         .iter()
@@ -4927,19 +6039,26 @@ pub fn encode_http_native_block_with_hints(
                 .collect()
         })
         .collect();
-    let col_specs: Vec<(String, ChType)> = cols
-        .iter()
-        .enumerate()
-        .map(|(i, name)| {
-            let hint = type_hints.get(i).map(String::as_str);
-            (
-                name.clone(),
-                resolve_column_ch_type(name, hint, &row_vecs, i, false),
-            )
-        })
-        .collect();
-    let mut out = Vec::with_capacity(rows.len().saturating_mul(cols.len()).saturating_mul(16) + 64);
-    let _ = write_block_uncompressed(&mut out, 0, &col_specs, &row_vecs);
+    encode_http_native_block_rows_with_hints_and_rev(cols, &row_vecs, type_hints, rev)
+}
+
+/// Wrap raw ClickHouse HTTP `FORMAT Native` bytes in ClickHouse compressed block frames
+/// (`CityHash128` + LZ4 or ZSTD) when the client requests `?compress=1`.
+pub fn encode_http_native_compressed_frames(raw: &[u8], method: &str) -> Vec<u8> {
+    const CHUNK_BYTES: usize = 1024 * 1024;
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let use_zstd = method.eq_ignore_ascii_case("zstd");
+    let mut out = Vec::with_capacity(raw.len() + 32);
+    for chunk in raw.chunks(CHUNK_BYTES) {
+        let frame = if use_zstd {
+            encode_clickhouse_zstd_frame(chunk)
+        } else {
+            encode_clickhouse_lz4_frame(chunk)
+        };
+        out.extend_from_slice(&frame);
+    }
     out
 }
 
@@ -5166,12 +6285,25 @@ fn read_column_data<R: Read>(
             let buf = read_exact_incremental(r, n_rows)?;
             Ok(buf.into_iter().map(|b| JsonValue::Bool(b != 0)).collect())
         }
+        ChType::Nothing => {
+            budget.consume_bytes(n_rows)?;
+            let _ = read_exact_incremental(r, n_rows)?;
+            Ok(vec![JsonValue::Null; n_rows])
+        }
         ChType::String | ChType::AggregateFunction(_) => {
             let mut out = Vec::with_capacity(cap);
             for _ in 0..n_rows {
-                let s = read_ch_string(r, budget.remaining_bytes)?;
-                budget.consume_bytes(s.len().saturating_add(8))?;
-                out.push(JsonValue::String(s));
+                // Length and byte errors stay fatal. A non-UTF-8 value is recorded and the
+                // column is read to its end; `read_block_inner` then rejects the block.
+                let bytes = read_ch_bytes(r, budget.remaining_bytes)?;
+                budget.consume_bytes(bytes.len().saturating_add(8))?;
+                match String::from_utf8(bytes) {
+                    Ok(s) => out.push(JsonValue::String(s)),
+                    Err(e) => {
+                        budget.note_invalid_utf8(|| format!("invalid UTF-8: {e}"));
+                        out.push(JsonValue::String(String::new()));
+                    }
+                }
             }
             Ok(out)
         }
@@ -5192,16 +6324,21 @@ fn read_column_data<R: Read>(
             let mut out = Vec::with_capacity(cap);
             for chunk in buf.chunks_exact(*width) {
                 // Fail closed on non-UTF-8 bytes in `FixedString(N)` instead of silently
-                // substituting U+FFFD (`TRA-7`). Both ClickHouse Native TCP (:9000) and HTTP
+                // substituting U+FFFD. Both ClickHouse Native TCP (:9000) and HTTP
                 // `FORMAT Native` share this decoder; TrajectDB stores UTF-8 strings only.
-                let s_full = std::str::from_utf8(chunk).map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("invalid UTF-8 in FixedString({width}): {e}"),
-                    )
-                })?;
-                let trimmed = s_full.trim_end_matches('\0');
-                out.push(JsonValue::String(trimmed.to_owned()));
+                // The value is recorded and the column is read to its end; `read_block_inner`
+                // then rejects the whole block.
+                match std::str::from_utf8(chunk) {
+                    Ok(s_full) => {
+                        out.push(JsonValue::String(s_full.trim_end_matches('\0').to_owned()));
+                    }
+                    Err(e) => {
+                        budget.note_invalid_utf8(|| {
+                            format!("invalid UTF-8 in FixedString({width}): {e}")
+                        });
+                        out.push(JsonValue::String(String::new()));
+                    }
+                }
             }
             Ok(out)
         }
@@ -5569,6 +6706,7 @@ fn write_column_data<W: Write>(w: &mut W, ty: &ChType, vals: &[&JsonValue]) -> i
             for v in vals {
                 let u: u128 = match v {
                     JsonValue::Int(i) if *i >= 0 => *i as u128,
+                    JsonValue::Float(f) if f.is_finite() && *f >= 0.0 => *f as u128,
                     JsonValue::String(s) => s.trim().parse::<u128>().unwrap_or(0),
                     _ => 0,
                 };
@@ -5604,6 +6742,7 @@ fn write_column_data<W: Write>(w: &mut W, ty: &ChType, vals: &[&JsonValue]) -> i
             for v in vals {
                 let i: i128 = match v {
                     JsonValue::Int(x) => *x as i128,
+                    JsonValue::Float(f) if f.is_finite() => *f as i128,
                     JsonValue::String(s) => s.trim().parse::<i128>().unwrap_or(0),
                     _ => 0,
                 };
@@ -5632,6 +6771,17 @@ fn write_column_data<W: Write>(w: &mut W, ty: &ChType, vals: &[&JsonValue]) -> i
                     _ => false,
                 };
                 w.write_all(&[u8::from(b)])?;
+            }
+            Ok(())
+        }
+        ChType::Nothing => {
+            // ClickHouse `SerializationNothing::serializeBinaryBulk` writes one `'0'` byte per row.
+            const ZEROS: [u8; 1024] = [b'0'; 1024];
+            let mut remaining = vals.len();
+            while remaining > 0 {
+                let chunk = remaining.min(ZEROS.len());
+                w.write_all(&ZEROS[..chunk])?;
+                remaining -= chunk;
             }
             Ok(())
         }
@@ -6111,6 +7261,180 @@ fn json_to_timestamp_ns(v: &JsonValue) -> i64 {
     }
 }
 
+/// ClickHouse HTTP text for an integer cell in a column declared `Date` or `Date32` (also inside
+/// any number of `Nullable(...)` / `LowCardinality(...)` wrappers): the `YYYY-MM-DD` calendar date,
+/// as ClickHouse prints it. The day number follows the same rule as the Native `Date` / `Date32`
+/// encoders in `write_column_data`, so the text and Native wire paths agree. Returns `None` for
+/// any other declared type and for any value that is not `JsonValue::Int` (strings, nulls, floats
+/// and booleans keep their existing rendering).
+pub(crate) fn ch_date_text_cell(v: &JsonValue, col_type: &str) -> Option<String> {
+    let JsonValue::Int(i) = v else {
+        return None;
+    };
+    let mut ty = col_type.trim();
+    while let Some(inner) = strip_ascii_ci_wrapper(ty, "Nullable(")
+        .or_else(|| strip_ascii_ci_wrapper(ty, "LowCardinality("))
+    {
+        ty = inner.trim();
+    }
+    let days: i64 = if ty.eq_ignore_ascii_case("Date") {
+        if (0..=u16::MAX as i64).contains(i) {
+            *i
+        } else {
+            (json_to_timestamp_ns(v) / 86_400_000_000_000).clamp(0, u16::MAX as i64)
+        }
+    } else if ty.eq_ignore_ascii_case("Date32") {
+        if i.unsigned_abs() < 10_000_000 {
+            *i
+        } else {
+            json_to_timestamp_ns(v)
+                .div_euclid(86_400_000_000_000)
+                .clamp(i32::MIN as i64, i32::MAX as i64)
+        }
+    } else {
+        return None;
+    };
+    let (y, m, d) = ch_civil_from_days(days);
+    Some(format!("{y:04}-{m:02}-{d:02}"))
+}
+
+/// Format an integer epoch value stored in a custom-table `DateTime` / `DateTime64(p)` column
+/// into canonical UTC `YYYY-MM-DD HH:MM:SS[.frac]` text using the column's declared precision.
+/// Leaves direct `DateTime64(9)` columns as integer nanoseconds unless `allow_p9` is set.
+pub(crate) fn ch_datetime_text_cell(
+    v: &JsonValue,
+    ct: &crate::storage::custom_tables::CustomColType,
+) -> Option<String> {
+    ch_datetime_text_cell_inner(v, ct, false)
+}
+
+pub(crate) fn ch_datetime_text_cell_allow_p9(
+    v: &JsonValue,
+    ct: &crate::storage::custom_tables::CustomColType,
+) -> Option<String> {
+    ch_datetime_text_cell_inner(v, ct, true)
+}
+
+fn ch_datetime_text_cell_inner(
+    v: &JsonValue,
+    ct: &crate::storage::custom_tables::CustomColType,
+    allow_p9: bool,
+) -> Option<String> {
+    use crate::storage::custom_tables::{CtTemporalKind, CustomColType};
+    let JsonValue::Int(i) = v else {
+        return None;
+    };
+    let mut base = ct;
+    while let CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) = base {
+        base = inner;
+    }
+    let prec = match base {
+        CustomColType::DateTime(_) => 0u8,
+        CustomColType::DateTime64(p) | CustomColType::DateTime64Tz(p, _)
+            if *p < 9 || allow_p9 =>
+        {
+            (*p).min(9)
+        }
+        _ => return None,
+    };
+    let ns = CtTemporalKind::DateTimePrec(prec).i64_to_ns_signed(*i)?;
+    let unix_secs = ns.div_euclid(1_000_000_000);
+    let rem_ns = ns.rem_euclid(1_000_000_000);
+    let (y, m, d) = ch_civil_from_days(unix_secs.div_euclid(86_400));
+    let sod = unix_secs.rem_euclid(86_400);
+    let hh = sod / 3600;
+    let mm = (sod % 3600) / 60;
+    let ss = sod % 60;
+    if rem_ns == 0 || prec == 0 {
+        Some(format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}"))
+    } else {
+        let frac = format!("{rem_ns:09}");
+        let width = usize::from(prec).clamp(1, 9);
+        Some(format!(
+            "{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}.{}",
+            &frac[..width]
+        ))
+    }
+}
+
+/// `prefix` (ASCII case-insensitive, ending in `(`) ... `)` around `s`: the text between them.
+fn strip_ascii_ci_wrapper<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    if !head.eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    s[prefix.len()..].strip_suffix(')')
+}
+
+/// Howard Hinnant's `civil_from_days`: Unix epoch days -> `(year, month, day)` in UTC.
+fn ch_civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = (z as i128) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i128) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + if m <= 2 { 1 } else { 0 };
+    (y.clamp(i64::MIN as i128, i64::MAX as i128) as i64, m as u32, d as u32)
+}
+
+/// Format UTC epoch nanoseconds as `YYYY-MM-DD HH:MM:SS` (scale 0) or
+/// `YYYY-MM-DD HH:MM:SS.<frac>` (scale 1..=9), matching SQL text representation.
+pub(crate) fn format_ch_datetime_ns(ns: i64, scale: u32) -> String {
+    let scale = scale.min(9);
+    let secs = ns.div_euclid(1_000_000_000);
+    let subsec_ns = ns.rem_euclid(1_000_000_000) as u64;
+    let days = secs.div_euclid(86_400);
+    let secs_of_day = secs.rem_euclid(86_400) as u32;
+    let (y, m, d) = ch_civil_from_days(days);
+    let hh = secs_of_day / 3_600;
+    let mm = (secs_of_day % 3_600) / 60;
+    let ss = secs_of_day % 60;
+    if scale == 0 {
+        format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}")
+    } else {
+        let div = 10u64.pow(9 - scale);
+        let frac = subsec_ns / div;
+        let width = scale as usize;
+        format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}.{frac:0width$}")
+    }
+}
+
+/// ClickHouse HTTP `JSONEachRow` / `JSON` text for an integer cell in a column declared
+/// `DateTime`, `DateTime('tz')`, `DateTime64(P)`, or `DateTime64(P, 'tz')` with `P < 9` (also
+/// inside any number of `Nullable(...)` / `LowCardinality(...)` wrappers): UTC
+/// `YYYY-MM-DD HH:MM:SS[.frac]`, matching SQL string literal inserts without changing the stored
+/// `Int64` nanosecond representation.
+///
+/// Leaves `DateTime64(9)` as integer nanoseconds and leaves non-`Int` cells (strings, nulls,
+/// floats, booleans) untouched.
+pub(crate) fn ch_datetime_json_text_cell(v: &JsonValue, col_type: &str) -> Option<String> {
+    let JsonValue::Int(ns) = *v else {
+        return None;
+    };
+    let mut ty = col_type.trim();
+    while let Some(inner) = strip_ascii_ci_wrapper(ty, "Nullable(")
+        .or_else(|| strip_ascii_ci_wrapper(ty, "LowCardinality("))
+    {
+        ty = inner.trim();
+    }
+    let parsed = crate::storage::custom_tables::CustomColType::parse_ch_type(ty).ok()?;
+    let scale = match parsed {
+        crate::storage::custom_tables::CustomColType::DateTime(_) => 0u32,
+        crate::storage::custom_tables::CustomColType::DateTime64(p)
+        | crate::storage::custom_tables::CustomColType::DateTime64Tz(p, _)
+            if p < 9 =>
+        {
+            u32::from(p)
+        }
+        _ => return None,
+    };
+    Some(format_ch_datetime_ns(ns, scale))
+}
+
 fn ticks_to_nanos(ticks: i64, scale: u32) -> i64 {
     if scale >= 9 {
         ticks
@@ -6150,7 +7474,7 @@ fn parse_iso8601_to_ns(s: &str) -> Option<i64> {
         let doy = (153 * mp + 2) / 5 + day - 1;
         let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
         let days = era * 146_097 + doe - 719_468;
-        return Some(days.saturating_mul(86_400_000_000_000));
+        return i64::try_from((days as i128) * 86_400_000_000_000).ok();
     }
     if t.len() < 19 || !t.as_bytes()[..19].is_ascii() {
         return None;
@@ -6192,8 +7516,9 @@ fn parse_iso8601_to_ns(s: &str) -> Option<i64> {
     let doy = (153 * mp + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
-    let secs = days * 86_400 + hour * 3600 + min * 60 + sec;
-    Some(secs.saturating_mul(1_000_000_000).saturating_add(frac_ns))
+    let secs = (days as i128) * 86_400 + (hour * 3600 + min * 60 + sec) as i128;
+    let total_ns = secs.checked_mul(1_000_000_000)?.checked_add(frac_ns as i128)?;
+    i64::try_from(total_ns).ok()
 }
 
 fn format_uuid_bytes(b: &[u8; 16]) -> String {
@@ -6435,41 +7760,83 @@ pub fn strip_trailing_format(sql: &str) -> String {
     }
 }
 
-/// Unwrap ClickHouse server-side Field-dump quoting (e.g. `'42'` -> `42`, `'hello'` -> `hello`,
-/// `'\'hello\''` -> `hello`) so `{name:Type}` and `%(name)s` substitution works cleanly for
-/// both raw parameter strings and `clickhouse_driver` `server_side_params=True`.
-fn unwrap_ch_param_raw(raw: &str) -> String {
-    let mut cur = raw.trim().to_string();
-    // ClickHouse server-side params double-quote strings (`'\'foo\''` -> `'foo'` -> `foo`)
-    for _ in 0..2 {
-        if cur.len() >= 2 && cur.starts_with('\'') && cur.ends_with('\'') {
-            let inner = &cur[1..cur.len() - 1];
-            let mut unescaped = String::with_capacity(inner.len());
-            let mut chars = inner.chars();
-            while let Some(c) = chars.next() {
-                if c == '\\' {
-                    match chars.next() {
-                        Some('\'') => unescaped.push('\''),
-                        Some('\\') => unescaped.push('\\'),
-                        Some('n') => unescaped.push('\n'),
-                        Some('r') => unescaped.push('\r'),
-                        Some('t') => unescaped.push('\t'),
-                        Some(other) => {
-                            unescaped.push('\\');
-                            unescaped.push(other);
-                        }
-                        None => unescaped.push('\\'),
-                    }
-                } else {
-                    unescaped.push(c);
-                }
+/// Decode one level of ClickHouse backslash escaping (`\'`, `\\`, `\n`, `\t`, `\r`, `\0`, `\b`,
+/// `\f`, `\a`, `\v`, `\e`). Unknown sequences keep their backslash.
+fn ch_unescape_once(inner: &str) -> String {
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('\'') => out.push('\''),
+            Some('"') => out.push('"'),
+            Some('`') => out.push('`'),
+            Some('\\') => out.push('\\'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('0') => out.push('\0'),
+            Some('b') => out.push('\u{08}'),
+            Some('f') => out.push('\u{0C}'),
+            Some('a') => out.push('\u{07}'),
+            Some('v') => out.push('\u{0B}'),
+            Some('e') => out.push('\u{1B}'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
             }
-            cur = unescaped;
-        } else {
-            break;
+            None => out.push('\\'),
         }
     }
-    cur
+    out
+}
+
+fn ch_strip_single_quotes(s: &str) -> Option<&str> {
+    if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        Some(&s[1..s.len() - 1])
+    } else {
+        None
+    }
+}
+
+/// Unwrap a single ClickHouse `Field`-dump quote layer (`'...'` with one backslash unescape
+/// pass). Used for `Nullable` null checks and `Array(...)` containers so inner element quoting
+/// stays intact for the array parser.
+fn unwrap_ch_field_once(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match ch_strip_single_quotes(trimmed) {
+        Some(field_inner) => ch_unescape_once(field_inner),
+        None => trimmed.to_string(),
+    }
+}
+
+/// Unwrap ClickHouse server-side parameter encoding so `{name:Type}` and `%(name)s` substitution
+/// sees the exact value the client bound.
+///
+/// Native TCP parameters travel as custom settings whose value is a quoted `Field` dump of the
+/// parameter's escaped-text form, so a string is escaped twice: `clickhouse_driver` with
+/// `server_side_params=True` sends `it's` as `'it\\\'s'`. ClickHouse decodes the quoted `Field`
+/// level first and then the escaped-text level; both are decoded here, so `it's`, `back\slash`,
+/// a TAB, a newline and `x' OR '1'='1` all arrive byte-for-byte. Legacy nested quoting
+/// (`'\'foo\''` -> `'foo'` -> `foo`) is still accepted, and unquoted raw values pass through
+/// untouched. The result is always re-quoted by `sql_quote_string_literal` (or validated by the
+/// typed binder), so decoding never weakens injection safety.
+fn unwrap_ch_param_raw(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some(field_inner) = ch_strip_single_quotes(trimmed) else {
+        return trimmed.to_string();
+    };
+    // Level 1: the quoted `Field` dump.
+    let text = ch_unescape_once(field_inner);
+    // Legacy clients wrap the escaped-text level in its own quotes.
+    if let Some(nested) = ch_strip_single_quotes(&text) {
+        return ch_unescape_once(nested);
+    }
+    // Level 2: the escaped-text form of the value.
+    ch_unescape_once(&text)
 }
 
 fn sql_quote_string_literal(s: &str) -> String {
@@ -6670,15 +8037,15 @@ fn split_ch_array_elements(inner: &str) -> std::result::Result<Vec<(String, bool
 fn format_clickhouse_param_value(
     raw: &str,
     ch_type: &str,
-    inside_parens: bool,
+    array_ctx: crate::server::routes::ArrayParamContext,
 ) -> std::result::Result<String, String> {
-    format_clickhouse_param_value_depth(raw, ch_type, inside_parens, false, 0)
+    format_clickhouse_param_value_depth(raw, ch_type, array_ctx, false, 0)
 }
 
 fn format_clickhouse_param_value_depth(
     raw: &str,
     ch_type: &str,
-    inside_parens: bool,
+    array_ctx: crate::server::routes::ArrayParamContext,
     already_unquoted: bool,
     depth: usize,
 ) -> std::result::Result<String, String> {
@@ -6689,24 +8056,22 @@ fn format_clickhouse_param_value_depth(
     }
     let t = ch_type.trim();
     let t_low = t.to_ascii_lowercase();
-    let val = if already_unquoted {
-        raw.to_string()
-    } else {
-        unwrap_ch_param_raw(raw)
-    };
 
     if let Some(inner) = t
         .strip_prefix("Nullable(")
         .or_else(|| t.strip_prefix("nullable("))
         .and_then(|s| s.strip_suffix(')'))
     {
-        if !already_unquoted && (val == "\\N" || val.eq_ignore_ascii_case("null")) {
-            return Ok("NULL".into());
+        if !already_unquoted {
+            let field_text = unwrap_ch_field_once(raw);
+            if field_text == "\\N" || field_text.eq_ignore_ascii_case("null") {
+                return Ok("NULL".into());
+            }
         }
         return format_clickhouse_param_value_depth(
-            &val,
+            raw,
             inner,
-            inside_parens,
+            array_ctx,
             already_unquoted,
             depth + 1,
         );
@@ -6717,9 +8082,9 @@ fn format_clickhouse_param_value_depth(
         .and_then(|s| s.strip_suffix(')'))
     {
         return format_clickhouse_param_value_depth(
-            &val,
+            raw,
             inner,
-            inside_parens,
+            array_ctx,
             already_unquoted,
             depth + 1,
         );
@@ -6729,6 +8094,11 @@ fn format_clickhouse_param_value_depth(
         .or_else(|| t.strip_prefix("array("))
         .and_then(|s| s.strip_suffix(')'))
     {
+        let val = if already_unquoted {
+            raw.to_string()
+        } else {
+            unwrap_ch_field_once(raw)
+        };
         let trimmed = val.trim();
         let elems: Vec<String> = if trimmed.starts_with('[') {
             if !trimmed.ends_with(']') {
@@ -6750,7 +8120,7 @@ fn format_clickhouse_param_value_depth(
                     out.push(format_clickhouse_param_value_depth(
                         &s,
                         inner,
-                        false,
+                        crate::server::routes::ArrayParamContext::ArrayLiteral,
                         unq,
                         depth + 1,
                     )?);
@@ -6764,7 +8134,7 @@ fn format_clickhouse_param_value_depth(
                     out.push(format_clickhouse_param_value_depth(
                         &elem,
                         inner,
-                        false,
+                        crate::server::routes::ArrayParamContext::ArrayLiteral,
                         was_quoted,
                         depth + 1,
                     )?);
@@ -6780,7 +8150,7 @@ fn format_clickhouse_param_value_depth(
                 out.push(format_clickhouse_param_value_depth(
                     &elem,
                     inner,
-                    false,
+                    crate::server::routes::ArrayParamContext::ArrayLiteral,
                     was_quoted,
                     depth + 1,
                 )?);
@@ -6788,12 +8158,18 @@ fn format_clickhouse_param_value_depth(
             out
         };
         let body = elems.join(", ");
-        return Ok(if inside_parens {
-            body
-        } else {
-            format!("({body})")
+        return Ok(match array_ctx {
+            crate::server::routes::ArrayParamContext::InListParens => body,
+            crate::server::routes::ArrayParamContext::InListTuple => format!("({body})"),
+            crate::server::routes::ArrayParamContext::ArrayLiteral => format!("[{body}]"),
         });
     }
+
+    let val = if already_unquoted {
+        raw.to_string()
+    } else {
+        unwrap_ch_param_raw(raw)
+    };
 
     if t_low == "decimal"
         || t_low.starts_with("decimal(")
@@ -6810,20 +8186,33 @@ fn format_clickhouse_param_value_depth(
     }
 
     match t_low.as_str() {
-        "int8" | "int16" | "int32" | "int64" | "int128" | "int256" | "int" | "integer"
-        | "bigint" => {
+        "int8" | "int16" | "int32" | "int64" | "int" | "integer" | "bigint" => {
             let v = val
                 .trim()
                 .parse::<i64>()
                 .map_err(|_| format!("invalid integer parameter '{val}' for {ch_type}"))?;
             Ok(v.to_string())
         }
-        "uint8" | "uint16" | "uint32" | "uint64" | "uint128" | "uint256" => {
+        "int128" | "int256" => {
+            let v = val
+                .trim()
+                .parse::<i128>()
+                .map_err(|_| format!("invalid integer parameter '{val}' for {ch_type}"))?;
+            Ok(crate::server::routes::wide_int_param_literal(v))
+        }
+        "uint8" | "uint16" | "uint32" | "uint64" => {
             let v = val
                 .trim()
                 .parse::<u64>()
                 .map_err(|_| format!("invalid unsigned integer '{val}' for {ch_type}"))?;
             Ok(v.to_string())
+        }
+        "uint128" | "uint256" => {
+            let v = val
+                .trim()
+                .parse::<u128>()
+                .map_err(|_| format!("invalid unsigned integer '{val}' for {ch_type}"))?;
+            Ok(crate::server::routes::wide_uint_param_literal(v))
         }
         "float32" | "float64" | "float" | "double" => {
             let v = val
@@ -6859,7 +8248,11 @@ const MAX_EXPANDED_SQL_BYTES: usize = 16 * 1024 * 1024;
 fn json_value_approx_bytes(v: &JsonValue) -> usize {
     const BASE: usize = std::mem::size_of::<JsonValue>();
     match v {
-        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::Float(_) => BASE,
+        JsonValue::Null
+        | JsonValue::Bool(_)
+        | JsonValue::Int(_)
+        | JsonValue::UInt(_)
+        | JsonValue::Float(_) => BASE,
         JsonValue::String(s) => BASE.saturating_add(s.len()),
         JsonValue::Array(arr) => arr
             .iter()
@@ -6996,9 +8389,9 @@ pub fn substitute_clickhouse_params(
                         let raw = params
                             .get(pname)
                             .ok_or_else(|| format!("Query parameter '{pname}' was not set"))?;
-                        let prev_is_lparen = out.trim_end().ends_with('(');
-                        let formatted =
-                            format_clickhouse_param_value(raw, ch_type, prev_is_lparen)?;
+                        let array_ctx =
+                            crate::server::routes::detect_array_param_context(&out, &sql[k + 1..]);
+                        let formatted = format_clickhouse_param_value(raw, ch_type, array_ctx)?;
                         push_ch_sql_bounded(&mut out, &formatted)?;
                         i = k + 1;
                         continue;
@@ -7038,12 +8431,42 @@ pub fn substitute_clickhouse_params(
     Ok(out)
 }
 
+/// `true` for a Multi-Raft write whose outcome is unknown: the router's own error, or the
+/// coordinator's `{"error":"SQLSTATE 40003: ..."}` reply relayed as a message, also when it is
+/// nested (escaped) in a multi-shard body. Its text may quote a leader's "does not exist", which
+/// must not be reported as `UNKNOWN_TABLE`.
+pub(crate) fn is_outcome_unknown_message(msg: &str) -> bool {
+    use crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_PREFIX;
+    msg.starts_with(PROPOSE_OUTCOME_UNKNOWN_PREFIX)
+        || msg.contains(&format!("\"{PROPOSE_OUTCOME_UNKNOWN_PREFIX}"))
+}
+
+/// The retryable code for a node fault that the coordinator relays as a message: a shard or
+/// Multi-Raft reply for a node that cannot serve the statement now, a write whose outcome is
+/// unknown, or a full volume. The reply is decoded as the PostgreSQL front end decodes it, so both
+/// front ends report the same class.
+fn relayed_node_fault_code(msg: &str) -> Option<i32> {
+    match crate::server::pgwire::pg_shard_sqlstate(msg)? {
+        "57P03" | "40003" => Some(CH_ERR_UNKNOWN_EXCEPTION),
+        "53100" => Some(CH_ERR_NOT_ENOUGH_SPACE),
+        _ => None,
+    }
+}
+
 fn map_db_error_to_clickhouse_code(err: &DbError) -> i32 {
     match err {
         DbError::PermissionDenied(_) => CH_ERR_ACCESS_DENIED,
         DbError::NotFound(_) => CH_ERR_UNKNOWN_TABLE,
         DbError::QueryParse(_) => CH_ERR_SYNTAX_ERROR,
+        DbError::InvalidArgument(msg) | DbError::QueryExec(msg)
+            if is_outcome_unknown_message(msg) =>
+        {
+            CH_ERR_UNKNOWN_EXCEPTION
+        }
         DbError::InvalidArgument(msg) | DbError::QueryExec(msg) => {
+            if let Some(code) = relayed_node_fault_code(msg) {
+                return code;
+            }
             let low = msg.to_ascii_lowercase();
             if low.contains("unknown table")
                 || low.contains("does not exist")
@@ -7055,11 +8478,21 @@ fn map_db_error_to_clickhouse_code(err: &DbError) -> i32 {
             } else if low.contains("denied") || low.contains("forbidden") || low.contains("permission")
             {
                 CH_ERR_ACCESS_DENIED
+            } else if low.contains("different array size")
+                || low.contains("sizes_of_arrays_dont_match")
+            {
+                CH_ERR_SIZES_OF_ARRAYS_DONT_MATCH
             } else {
                 CH_ERR_BAD_ARGUMENTS
             }
         }
+        DbError::Timeout(_)
+            if crate::cluster::multi_raft::ShardLeaderRouter::is_propose_outcome_unknown(err) =>
+        {
+            CH_ERR_UNKNOWN_EXCEPTION
+        }
         DbError::Timeout(_) => CH_ERR_TIMEOUT_EXCEEDED,
+        DbError::QueryCancelled(_) => CH_ERR_QUERY_WAS_CANCELLED,
         DbError::ResourceExhausted(msg) => {
             let low = msg.to_ascii_lowercase();
             if low.contains("simultaneous") || low.contains("concurren") {
@@ -7070,6 +8503,12 @@ fn map_db_error_to_clickhouse_code(err: &DbError) -> i32 {
         }
         DbError::PayloadTooLarge(_) => CH_ERR_MEMORY_LIMIT_EXCEEDED,
         DbError::Corruption(_) | DbError::Codec(_) => CH_ERR_CORRUPTED_DATA,
+        DbError::StorageFull(_) => CH_ERR_NOT_ENOUGH_SPACE,
+        DbError::Io(e) if crate::error::is_storage_full_io(e) => CH_ERR_NOT_ENOUGH_SPACE,
+        // A node fault or storage error the client should not treat as a syntax error.
+        DbError::Unavailable { .. } | DbError::Storage(_) | DbError::Io(_) => {
+            CH_ERR_UNKNOWN_EXCEPTION
+        }
         _ => CH_ERR_SYNTAX_ERROR,
     }
 }
@@ -7082,6 +8521,220 @@ fn map_db_error_to_clickhouse_code(err: &DbError) -> i32 {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    // HTTP text formats print a declared `Date` / `Date32` integer cell as the same calendar day
+    // the Native encoder writes for it.
+    #[test]
+    fn ch_date_text_cell_matches_native_date_day_numbers() {
+        const DAY_NS: i64 = 86_400_000_000_000;
+        let native_days = |ty: &ChType, v: &JsonValue| -> i64 {
+            let mut buf = Vec::new();
+            write_column_data(&mut buf, ty, &[v]).unwrap();
+            match ty {
+                ChType::Date => i64::from(u16::from_le_bytes([buf[0], buf[1]])),
+                _ => i64::from(i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]])),
+            }
+        };
+        let cases = [
+            ("Date", ChType::Date, 0),
+            ("Date", ChType::Date, 19_723),
+            ("Date", ChType::Date, 19_723 * DAY_NS),
+            ("Date", ChType::Date, 70_000 * DAY_NS),
+            ("Nullable(Date)", ChType::Date, 0),
+            ("Nullable(Date)", ChType::Date, 19_723),
+            ("Nullable(Date)", ChType::Date, 19_723 * DAY_NS),
+            ("Nullable(Date)", ChType::Date, 70_000 * DAY_NS),
+            ("Date32", ChType::Date32, -1),
+        ];
+        for (type_name, native_ty, i) in cases {
+            let v = JsonValue::Int(i);
+            let (y, m, d) = ch_civil_from_days(native_days(&native_ty, &v));
+            assert_eq!(
+                ch_date_text_cell(&v, type_name),
+                Some(format!("{y:04}-{m:02}-{d:02}")),
+                "{type_name} cell {i}"
+            );
+        }
+
+        let text = |i: i64, ty: &str| ch_date_text_cell(&JsonValue::Int(i), ty);
+        assert_eq!(text(0, "Date").as_deref(), Some("1970-01-01"));
+        assert_eq!(text(19_723, "Date").as_deref(), Some("2024-01-01"));
+        assert_eq!(text(19_723 * DAY_NS, "Nullable(Date)").as_deref(), Some("2024-01-01"));
+        assert_eq!(
+            text(20_045 * DAY_NS, "LowCardinality(Nullable(Date))").as_deref(),
+            Some("2024-11-18")
+        );
+        assert_eq!(text(19_723 * DAY_NS, "nullable(date)").as_deref(), Some("2024-01-01"));
+        // Date stops at day 65535 (2149-06-06), as the Native UInt16 day number does.
+        assert_eq!(text(70_000 * DAY_NS, "Date").as_deref(), Some("2149-06-06"));
+        assert_eq!(text(-1, "Date32").as_deref(), Some("1969-12-31"));
+        assert_eq!(text(19_723 * DAY_NS, "Date32").as_deref(), Some("2024-01-01"));
+
+        // Other declared types and non-integer cells keep their existing rendering.
+        assert_eq!(text(19_723 * DAY_NS, "DateTime64(9)"), None);
+        assert_eq!(text(19_723 * DAY_NS, "DateTime"), None);
+        assert_eq!(text(19_723, "Int64"), None);
+        assert_eq!(text(19_723, "Array(Date)"), None);
+        assert_eq!(ch_date_text_cell(&JsonValue::String("2024-01-01".into()), "Date"), None);
+        assert_eq!(ch_date_text_cell(&JsonValue::Null, "Nullable(Date)"), None);
+        assert_eq!(ch_date_text_cell(&JsonValue::Float(19_723.0), "Date"), None);
+        assert_eq!(ch_date_text_cell(&JsonValue::Bool(true), "Date"), None);
+    }
+
+    // A node fault and a full volume are not reported as a query to fix (SYNTAX_ERROR), and a
+    // write whose outcome is unknown is not reported as a missing table.
+    #[test]
+    fn node_faults_and_unknown_outcomes_map_to_retryable_codes() {
+        let unavailable = DbError::unavailable("sketch_input_unavailable", 1_000, false, "x");
+        assert_eq!(map_db_error_to_clickhouse_code(&unavailable), CH_ERR_UNKNOWN_EXCEPTION);
+        let ambiguous = DbError::unavailable("wal_sync_failed", 10_000, true, "fsync failed");
+        assert_eq!(map_db_error_to_clickhouse_code(&ambiguous), CH_ERR_UNKNOWN_EXCEPTION);
+        let full = DbError::StorageFull("ENOSPC".into());
+        assert_eq!(map_db_error_to_clickhouse_code(&full), CH_ERR_NOT_ENOUGH_SPACE);
+        let full_io = DbError::Io(std::io::Error::from(std::io::ErrorKind::StorageFull));
+        assert_eq!(map_db_error_to_clickhouse_code(&full_io), CH_ERR_NOT_ENOUGH_SPACE);
+        let local = DbError::QueryExec(format!(
+            "{}the leader now reports: table 'x' does not exist",
+            crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_PREFIX
+        ));
+        assert_eq!(map_db_error_to_clickhouse_code(&local), CH_ERR_UNKNOWN_EXCEPTION);
+        let relayed = DbError::InvalidArgument(
+            r#"{"error":"SQLSTATE 40003: the outcome of an earlier attempt on shard 0 is unknown and it may have committed; the leader now reports: table 'x' does not exist","retryable":false}"#
+                .into(),
+        );
+        assert_eq!(map_db_error_to_clickhouse_code(&relayed), CH_ERR_UNKNOWN_EXCEPTION);
+        let nested = DbError::InvalidArgument(
+            r#"{"committed_shards":[],"error":"shard_insert_failure","failed_shards":[{"error":"HTTP 500: {\"error\":\"SQLSTATE 40003: the leader now reports: table 'x' does not exist\",\"retryable\":false}","shard_id":0}]}"#
+                .into(),
+        );
+        assert_eq!(map_db_error_to_clickhouse_code(&nested), CH_ERR_UNKNOWN_EXCEPTION);
+        // Node faults that the coordinator relays as a shard or Multi-Raft reply body keep their
+        // retryable codes instead of BAD_ARGUMENTS, as on PGwire.
+        let relayed_unavailable = DbError::InvalidArgument(
+            DbError::unavailable("x", 1_000, false, "x")
+                .to_json()
+                .to_canonical_string(),
+        );
+        assert_eq!(
+            map_db_error_to_clickhouse_code(&relayed_unavailable),
+            CH_ERR_UNKNOWN_EXCEPTION
+        );
+        let relayed_unknown = DbError::InvalidArgument(
+            r#"{"ambiguous":true,"error":"Multi-Raft quorum write failed for shard 2: Unavailable: WAL fsync failed","reason":"wal_sync_failed","retry_after_ms":10000,"retryable":true}"#
+                .into(),
+        );
+        assert_eq!(map_db_error_to_clickhouse_code(&relayed_unknown), CH_ERR_UNKNOWN_EXCEPTION);
+        let relayed_full = DbError::InvalidArgument(
+            r#"shard query HTTP 507: {"error":"Storage full: x"}"#.into(),
+        );
+        assert_eq!(map_db_error_to_clickhouse_code(&relayed_full), CH_ERR_NOT_ENOUGH_SPACE);
+        let multiraft_full = DbError::InvalidArgument(
+            r#"{"error":"Multi-Raft quorum write failed for shard 2: Storage full: x"}"#.into(),
+        );
+        assert_eq!(map_db_error_to_clickhouse_code(&multiraft_full), CH_ERR_NOT_ENOUGH_SPACE);
+        let multiraft_full_text = DbError::InvalidArgument(
+            "Multi-Raft quorum write failed for shard 2: Storage full: x".into(),
+        );
+        assert_eq!(map_db_error_to_clickhouse_code(&multiraft_full_text), CH_ERR_NOT_ENOUGH_SPACE);
+        // Positive control: a plain missing table keeps UNKNOWN_TABLE.
+        let missing = DbError::InvalidArgument("table 'x' does not exist".into());
+        assert_eq!(map_db_error_to_clickhouse_code(&missing), CH_ERR_UNKNOWN_TABLE);
+    }
+
+    // In stateless S3 mode a native TCP insert into a custom table that no view reads is
+    // acknowledged only after a published catalog bundle holds its rows, so a replacement node
+    // opened on the same prefix with an empty disk, after the first is dropped with no FLUSH,
+    // holds them. This calls the insert handler, not the TCP listener.
+    #[test]
+    fn stateless_native_insert_into_a_custom_table_survives_node_replacement() {
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+        use crate::storage::stateless_ingest::StatelessS3Config;
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let base = std::env::temp_dir().join(format!(
+            "chtcp_stateless_ct_{}",
+            crate::model::ids::now_unix_nanos()
+        ));
+        let open = |dir: &str| {
+            TrajectDb::open_stateless_s3(
+                Arc::clone(&store),
+                StatelessS3Config::new("chtcp-ct", base.join(dir)).with_manifest_poll_ttl_ms(0),
+                None,
+            )
+            .expect("open stateless node")
+        };
+        let principal = AuthenticatedPrincipal {
+            actor: "default".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "test",
+            forwarding_credential: None,
+        };
+        {
+            let db = open("first");
+            db.query("CREATE TABLE events (id Int64) ENGINE = MergeTree ORDER BY id")
+                .expect("create table");
+            let rows = (1..=3)
+                .map(|id| JsonValue::Object(BTreeMap::from([("id".to_string(), JsonValue::Int(id))])))
+                .collect();
+            let inserted = execute_local_insert_in_session(
+                &db,
+                "events",
+                InsertTargetKind::CustomTable,
+                &[],
+                rows,
+                &principal,
+                "chtcp-test",
+            )
+            .expect("native insert");
+            assert_eq!(inserted, 3);
+            // Dropped with no FLUSH, as when a pod is replaced.
+        }
+        let db = open("next");
+        let count = db.query("SELECT count() FROM events").expect("count");
+        assert_eq!(count.rows[0][0].as_i64(), Some(3));
+        drop(db);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A native-protocol login is refused with SQLSTATE 58030 when its
+    /// `auth.clickhouse_tcp.success` record cannot be written (fail-operation, the default),
+    /// and accepted under continue, the same rule as HTTP requests.
+    #[test]
+    fn login_audit_failure_refuses_native_login_in_fail_operation_mode() {
+        use crate::security::enterprise::{AuditFailurePolicy, audit_anchor_paths};
+        const KEY: &str = "ch-tcp-audit-gate-admin-key";
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_ch_tcp_audit_gate_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let mut cfg = crate::DbConfig::new(&dir);
+        cfg.api_keys = vec![KEY.into()];
+        let db = TrajectDb::open(cfg).unwrap();
+        let handler = LocalDbClickHouseHandler::new(db.clone());
+        let principal = handler.authenticate(Some(KEY)).unwrap();
+        assert!(handler.audit_auth_success(&principal, "default", 54460).is_ok());
+
+        let fault = audit_anchor_paths(&db.audit_logger().path())
+            .1
+            .with_extension("json.tmp");
+        std::fs::create_dir_all(&fault).unwrap();
+        let refused = handler
+            .audit_auth_success(&principal, "default", 54460)
+            .expect_err("fail-operation refuses the login");
+        assert!(refused.contains("58030"), "{refused}");
+
+        db.audit_logger()
+            .set_failure_policy(AuditFailurePolicy::Continue);
+        assert!(handler.audit_auth_success(&principal, "default", 54460).is_ok());
+        std::fs::remove_dir(&fault).unwrap();
+        drop(handler);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn test_cityhash128_matches_clickhouse_v102_vectors() {
@@ -7198,6 +8851,456 @@ mod tests {
             }
             assert_eq!(read_varint(&mut cur).unwrap(), SERVER_END_OF_STREAM, "rev {rev}");
             assert_eq!(cur.position() as usize, buf.len(), "rev {rev}");
+        }
+    }
+
+    #[test]
+    fn test_profile_events_block_carries_the_clickhouse_client_sample_header() {
+        // TRA-172: clickhouse-client compares every ProfileEvents block with
+        // ProfileEvents::getSampleBlock, even with 0 rows. A block with no columns made the
+        // documented `clickhouse-client ... INSERT ... FORMAT JSONEachRow < file` exit 102
+        // after the rows were stored.
+        let expected = [
+            ("host_name", "String"),
+            ("current_time", "DateTime"),
+            ("thread_id", "UInt64"),
+            ("type", "Enum8('increment' = 1, 'gauge' = 2)"),
+            ("name", "String"),
+            ("value", "Int64"),
+        ];
+        for rev in [REV_PROFILE_EVENTS_IN_INSERT, SERVER_TCP_PROTOCOL_VERSION] {
+            let mut buf = Vec::new();
+            write_empty_profile_events(&mut buf, rev).unwrap();
+            let mut cur = Cursor::new(buf.as_slice());
+            assert_eq!(read_varint(&mut cur).unwrap(), SERVER_PROFILE_EVENTS, "rev {rev}");
+            assert_eq!(read_ch_string(&mut cur, 1024).unwrap(), "", "table name, rev {rev}");
+            read_block_info(&mut cur).unwrap();
+            assert_eq!(
+                read_varint(&mut cur).unwrap(),
+                expected.len() as u64,
+                "column count, rev {rev}"
+            );
+            assert_eq!(read_varint(&mut cur).unwrap(), 0, "row count, rev {rev}");
+            for (name, ty) in expected {
+                assert_eq!(read_ch_string(&mut cur, 1024).unwrap(), name, "rev {rev}");
+                let wire_ty = read_ch_string(&mut cur, 1024).unwrap();
+                assert_eq!(wire_ty, ty, "type of column {name}, rev {rev}");
+                assert_eq!(
+                    read_u8(&mut cur).unwrap(),
+                    0,
+                    "custom serialization flag of column {name}, rev {rev}"
+                );
+            }
+            // 0 rows: no column data follows the header.
+            assert_eq!(cur.position() as usize, buf.len(), "rev {rev}");
+        }
+    }
+
+    const UTF8_TEST_REV: u64 = 54460;
+
+    /// One Native block body. `with_rev_fields` adds the BlockInfo and per-column
+    /// custom-serialization byte that a client at `UTF8_TEST_REV` sends.
+    fn utf8_test_block(cols: &[(&str, &str, Vec<u8>)], rows: u64, with_rev_fields: bool) -> Vec<u8> {
+        let mut b = Vec::new();
+        if with_rev_fields {
+            write_block_info(&mut b).unwrap();
+        }
+        write_varint(&mut b, cols.len() as u64).unwrap();
+        write_varint(&mut b, rows).unwrap();
+        for (name, ty, data) in cols {
+            write_ch_string(&mut b, name).unwrap();
+            write_ch_string(&mut b, ty).unwrap();
+            if with_rev_fields {
+                b.push(0);
+            }
+            b.extend_from_slice(data);
+        }
+        b
+    }
+
+    fn utf8_test_string_col(values: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for v in values {
+            write_varint(&mut out, v.len() as u64).unwrap();
+            out.extend_from_slice(v);
+        }
+        out
+    }
+
+    /// Block with a non-UTF-8 `String` value in row 0 of column `s` and a valid `FixedString(2)`
+    /// column after it.
+    fn utf8_bad_string_block(with_rev_fields: bool) -> Vec<u8> {
+        utf8_test_block(
+            &[
+                ("s", "String", utf8_test_string_col(&[b"\xff\xfe", b"ok"])),
+                ("f", "FixedString(2)", b"abcd".to_vec()),
+            ],
+            2,
+            with_rev_fields,
+        )
+    }
+
+    /// Block with valid columns `s` and `f`.
+    fn utf8_good_block(with_rev_fields: bool) -> Vec<u8> {
+        utf8_test_block(
+            &[
+                ("s", "String", utf8_test_string_col(&[b"hi", b"ok"])),
+                ("f", "FixedString(2)", b"ab\0\0".to_vec()),
+            ],
+            2,
+            with_rev_fields,
+        )
+    }
+
+    /// `Client::Data` packet body after the packet id: temporary table name, then the block,
+    /// LZ4-framed when `compress` is set.
+    fn utf8_test_packet(block: &[u8], compress: bool) -> Vec<u8> {
+        let mut p = Vec::new();
+        write_ch_string(&mut p, "").unwrap();
+        if compress {
+            p.extend_from_slice(&encode_clickhouse_lz4_frame(block));
+        } else {
+            p.extend_from_slice(block);
+        }
+        p
+    }
+
+    fn utf8_test_budget() -> DecodeBudget {
+        DecodeBudget::new(1 << 20, MAX_ELEMENTS_PER_BLOCK)
+    }
+
+    #[test]
+    fn test_invalid_utf8_is_reported_after_the_whole_block_at_a_packet_boundary() {
+        let cfg = ClickHouseTcpConfig::new("127.0.0.1:0");
+        for compress in [false, true] {
+            // A bad `String` block, a bad `FixedString` block, then a valid block, back to back.
+            let bad_string = utf8_test_packet(&utf8_bad_string_block(true), compress);
+            let bad_fixed = utf8_test_packet(
+                &utf8_test_block(
+                    &[
+                        ("s", "String", utf8_test_string_col(&[b"hi"])),
+                        ("f", "FixedString(4)", b"\xff\xfeA\x00".to_vec()),
+                    ],
+                    1,
+                    true,
+                ),
+                compress,
+            );
+            let good = utf8_test_packet(&utf8_good_block(true), compress);
+            let stream = [bad_string.clone(), bad_fixed.clone(), good].concat();
+            let mut cur = Cursor::new(stream.as_slice());
+            let mut budget = utf8_test_budget();
+
+            let err = read_client_data_packet(&mut cur, UTF8_TEST_REV, compress, true, &cfg, &mut budget)
+                .err()
+                .expect("non-UTF-8 String must be rejected");
+            assert!(is_block_value_error(&err), "compress={compress}: {err}");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(err.to_string().starts_with("invalid UTF-8: "), "{err}");
+            assert_eq!(cur.position() as usize, bad_string.len(), "compress={compress}");
+            assert!(budget.invalid_utf8.is_none());
+
+            let err = read_client_data_packet(&mut cur, UTF8_TEST_REV, compress, true, &cfg, &mut budget)
+                .err()
+                .expect("non-UTF-8 FixedString must be rejected");
+            assert!(is_block_value_error(&err), "compress={compress}: {err}");
+            assert!(err.to_string().starts_with("invalid UTF-8 in FixedString(4): "), "{err}");
+            assert_eq!(
+                cur.position() as usize,
+                bad_string.len() + bad_fixed.len(),
+                "compress={compress}"
+            );
+
+            // The next packet decodes normally with the same query budget.
+            let block = read_client_data_packet(&mut cur, UTF8_TEST_REV, compress, true, &cfg, &mut budget)
+                .expect("valid block after a rejected block");
+            assert_eq!(cur.position() as usize, stream.len());
+            assert_eq!((block.num_columns, block.num_rows), (2, 2));
+            assert_eq!(
+                block.columns[0].1,
+                vec![JsonValue::String("hi".into()), JsonValue::String("ok".into())]
+            );
+            assert_eq!(
+                block.columns[1].1,
+                vec![JsonValue::String("ab".into()), JsonValue::String(String::new())]
+            );
+        }
+    }
+
+    #[test]
+    fn test_invalid_utf8_then_framing_error_stays_fatal() {
+        let cfg = ClickHouseTcpConfig::new("127.0.0.1:0");
+        // A framing error later in the same block wins over the recorded UTF-8 error.
+        let bad_then_unknown_type = utf8_test_packet(
+            &utf8_test_block(
+                &[
+                    ("s", "String", utf8_test_string_col(&[b"\xff"])),
+                    ("x", "NotAClickHouseType", vec![0u8; 8]),
+                ],
+                1,
+                true,
+            ),
+            false,
+        );
+        let mut budget = utf8_test_budget();
+        let err = read_client_data_packet(
+            &mut Cursor::new(bad_then_unknown_type.as_slice()),
+            UTF8_TEST_REV,
+            false,
+            true,
+            &cfg,
+            &mut budget,
+        )
+        .err()
+        .expect("unknown column type must fail");
+        assert!(!is_block_value_error(&err), "{err}");
+
+        // A truncated block after a bad value is a read error, not a value error.
+        for compress in [false, true] {
+            let mut truncated = utf8_bad_string_block(true);
+            truncated.pop();
+            let packet = utf8_test_packet(&truncated, compress);
+            let mut budget = utf8_test_budget();
+            let err = read_client_data_packet(
+                &mut Cursor::new(packet.as_slice()),
+                UTF8_TEST_REV,
+                compress,
+                true,
+                &cfg,
+                &mut budget,
+            )
+            .err()
+            .expect("truncated block must fail");
+            assert!(!is_block_value_error(&err), "compress={compress}: {err}");
+        }
+
+        // A corrupted LZ4 frame stays a checksum error.
+        let mut packet = utf8_test_packet(&utf8_bad_string_block(true), true);
+        let last = packet.len() - 1;
+        packet[last] ^= 0x55;
+        let mut budget = utf8_test_budget();
+        let err = read_client_data_packet(
+            &mut Cursor::new(packet.as_slice()),
+            UTF8_TEST_REV,
+            true,
+            true,
+            &cfg,
+            &mut budget,
+        )
+        .err()
+        .expect("corrupted frame must fail");
+        assert!(!is_block_value_error(&err), "{err}");
+    }
+
+    #[test]
+    fn test_invalid_utf8_http_native_still_fails_closed() {
+        // HTTP `FORMAT Native` rejects the whole body, including the valid block after it.
+        let body = [utf8_good_block(false), utf8_bad_string_block(false), utf8_good_block(false)].concat();
+        let Err(err) = decode_http_native_blocks(&body) else {
+            panic!("HTTP FORMAT Native with a non-UTF-8 block must be rejected");
+        };
+        assert!(err.to_string().contains("invalid UTF-8: "), "{err}");
+        let Ok((cols, rows)) = decode_http_native_blocks(&utf8_good_block(false)) else {
+            panic!("valid HTTP FORMAT Native block must decode");
+        };
+        assert_eq!(cols, vec!["s".to_string(), "f".to_string()]);
+        assert_eq!(rows.len(), 2);
+        // The fuzz entry point reports the same error.
+        let packet = utf8_test_packet(&utf8_bad_string_block(true), false);
+        let Err(err) = decode_raw_client_block_for_fuzz(&packet, UTF8_TEST_REV, false, 1 << 20)
+        else {
+            panic!("raw client block with a non-UTF-8 value must be rejected");
+        };
+        assert!(err.to_string().starts_with("invalid UTF-8: "), "{err}");
+    }
+
+    #[test]
+    fn test_invalid_utf8_block_corruption_never_panics() {
+        let cfg = ClickHouseTcpConfig::new("127.0.0.1:0");
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for compress in [false, true] {
+            let base = utf8_good_block(true);
+            for _ in 0..2_000 {
+                let mut block = base.clone();
+                for _ in 0..(1 + next() % 3) {
+                    let i = (next() % block.len() as u64) as usize;
+                    block[i] = next() as u8;
+                }
+                let packet = utf8_test_packet(&block, compress);
+                let mut cur = Cursor::new(packet.as_slice());
+                let mut budget = utf8_test_budget();
+                // Every outcome is a decoded block, a value error raised after the block was
+                // read to its end (the recorded error is consumed), or a fatal error. None panics.
+                match read_client_data_packet(&mut cur, UTF8_TEST_REV, compress, true, &cfg, &mut budget) {
+                    Ok(_) => {}
+                    Err(e) if is_block_value_error(&e) => {
+                        assert!(e.to_string().contains("invalid UTF-8"), "{e}");
+                        assert!(budget.invalid_utf8.is_none());
+                    }
+                    Err(e) => assert!(!e.to_string().is_empty()),
+                }
+            }
+        }
+    }
+
+    /// The property the Native TCP INSERT drain depends on: after a value error the stream sits
+    /// at the next packet, so the following data packet and then the empty terminal packet decode
+    /// on the same stream with the same budget. Any other outcome either keeps decoding packets
+    /// that each consume bytes or ends in a fatal error, so draining never loops forever.
+    #[test]
+    fn test_invalid_utf8_block_corruption_keeps_the_stream_in_step() {
+        fn assert_good_then_empty(
+            cur: &mut Cursor<&[u8]>,
+            budget: &mut DecodeBudget,
+            cfg: &ClickHouseTcpConfig,
+            compress: bool,
+            ctx: &str,
+        ) {
+            let block = read_client_data_packet(&mut *cur, UTF8_TEST_REV, compress, true, cfg, budget)
+                .unwrap_or_else(|e| panic!("{ctx}: valid block after the first block: {e}"));
+            assert_eq!((block.num_columns, block.num_rows), (2, 2), "{ctx}");
+            assert_eq!(
+                block.columns[0].1,
+                vec![JsonValue::String("hi".into()), JsonValue::String("ok".into())],
+                "{ctx}"
+            );
+            let end = read_client_data_packet(&mut *cur, UTF8_TEST_REV, compress, true, cfg, budget)
+                .unwrap_or_else(|e| panic!("{ctx}: empty terminal block: {e}"));
+            assert_eq!((end.num_columns, end.num_rows), (0, 0), "{ctx}");
+            assert_eq!(cur.position() as usize, cur.get_ref().len(), "{ctx}");
+        }
+
+        let cfg = ClickHouseTcpConfig::new("127.0.0.1:0");
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut any_byte_checked = [0usize; 2];
+        let mut value_byte_errors = [0usize; 2];
+        for (ci, compress) in [false, true].into_iter().enumerate() {
+            let good = utf8_test_packet(&utf8_good_block(true), compress);
+            let empty = utf8_test_packet(&utf8_test_block(&[], 0, true), compress);
+
+            // 1. Any byte of the first block may change.
+            let base = utf8_good_block(true);
+            for _ in 0..2_000 {
+                let mut block = base.clone();
+                for _ in 0..(1 + next() % 3) {
+                    let i = (next() % block.len() as u64) as usize;
+                    block[i] = next() as u8;
+                }
+                let packet = utf8_test_packet(&block, compress);
+                let stream = [packet.clone(), good.clone(), empty.clone()].concat();
+                let mut cur = Cursor::new(stream.as_slice());
+                let mut budget = utf8_test_budget();
+                let ctx = format!("compress={compress} any-byte");
+                let mut result =
+                    read_client_data_packet(&mut cur, UTF8_TEST_REV, compress, true, &cfg, &mut budget);
+                if let Err(e) = &result
+                    && is_block_value_error(e)
+                    && cur.position() as usize == packet.len()
+                {
+                    any_byte_checked[ci] += 1;
+                    assert_good_then_empty(&mut cur, &mut budget, &cfg, compress, &ctx);
+                    continue;
+                }
+                // A changed length can end the first block before or after the packet boundary.
+                // Read on, as the INSERT loop does, until the terminal block or a fatal error.
+                let mut reads = 1usize;
+                loop {
+                    match &result {
+                        Ok(b) if b.num_columns == 0 && b.num_rows == 0 => break,
+                        Err(e) if !is_block_value_error(e) => break,
+                        _ => {}
+                    }
+                    let before = cur.position();
+                    result =
+                        read_client_data_packet(&mut cur, UTF8_TEST_REV, compress, true, &cfg, &mut budget);
+                    reads += 1;
+                    if result.is_ok() {
+                        assert!(cur.position() > before, "{ctx}: a decoded packet must consume bytes");
+                    }
+                    assert!(reads <= stream.len() + 1, "{ctx}: reading on must end");
+                }
+            }
+
+            // 2. Only value bytes change, to bytes of 0x80 and above, so the framing is intact:
+            //    the first block decodes or is a value error, never a fatal error, and the stream
+            //    continues at the next packet either way.
+            for _ in 0..500 {
+                let mut s0 = *b"hi";
+                let mut s1 = *b"ok";
+                let mut f = *b"ab\0\0";
+                for _ in 0..(1 + next() % 2) {
+                    let v = 0x80 | next() as u8;
+                    match next() % 3 {
+                        0 => s0[(next() % 2) as usize] = v,
+                        1 => s1[(next() % 2) as usize] = v,
+                        _ => f[(next() % 4) as usize] = v,
+                    }
+                }
+                let block = utf8_test_block(
+                    &[
+                        ("s", "String", utf8_test_string_col(&[&s0[..], &s1[..]])),
+                        ("f", "FixedString(2)", f.to_vec()),
+                    ],
+                    2,
+                    true,
+                );
+                let packet = utf8_test_packet(&block, compress);
+                let stream = [packet.clone(), good.clone(), empty.clone()].concat();
+                let mut cur = Cursor::new(stream.as_slice());
+                let mut budget = utf8_test_budget();
+                let ctx = format!("compress={compress} value-bytes s={s0:?},{s1:?} f={f:?}");
+                match read_client_data_packet(&mut cur, UTF8_TEST_REV, compress, true, &cfg, &mut budget) {
+                    Ok(_) => {}
+                    Err(e) if is_block_value_error(&e) => value_byte_errors[ci] += 1,
+                    Err(e) => panic!("{ctx}: a non-UTF-8 value must not be a fatal error: {e}"),
+                }
+                assert_eq!(cur.position() as usize, packet.len(), "{ctx}");
+                assert_good_then_empty(&mut cur, &mut budget, &cfg, compress, &ctx);
+            }
+        }
+        assert!(any_byte_checked.iter().all(|&n| n > 0), "{any_byte_checked:?}");
+        assert!(value_byte_errors.iter().all(|&n| n > 0), "{value_byte_errors:?}");
+    }
+
+    /// A non-UTF-8 `String` value inside `Array(String)` or `Nullable(String)` is a value error
+    /// raised after the whole block, like a top-level `String` value, so the stream stays at the
+    /// next packet.
+    #[test]
+    fn test_invalid_utf8_in_nested_string_is_a_value_error() {
+        let cfg = ClickHouseTcpConfig::new("127.0.0.1:0");
+        let mut array_col = 1u64.to_le_bytes().to_vec();
+        array_col.extend_from_slice(&utf8_test_string_col(&[b"\xff"]));
+        let mut nullable_col = vec![0u8];
+        nullable_col.extend_from_slice(&utf8_test_string_col(&[b"\xff"]));
+        for (ty, col) in [("Array(String)", array_col), ("Nullable(String)", nullable_col)] {
+            for compress in [false, true] {
+                let bad = utf8_test_packet(&utf8_test_block(&[("n", ty, col.clone())], 1, true), compress);
+                let good = utf8_test_packet(&utf8_good_block(true), compress);
+                let stream = [bad.clone(), good].concat();
+                let mut cur = Cursor::new(stream.as_slice());
+                let mut budget = utf8_test_budget();
+                let err = read_client_data_packet(&mut cur, UTF8_TEST_REV, compress, true, &cfg, &mut budget)
+                    .err()
+                    .expect("a nested non-UTF-8 value must be rejected");
+                assert!(is_block_value_error(&err), "{ty} compress={compress}: {err}");
+                assert!(err.to_string().starts_with("invalid UTF-8: "), "{ty}: {err}");
+                assert_eq!(cur.position() as usize, bad.len(), "{ty} compress={compress}");
+                let block = read_client_data_packet(&mut cur, UTF8_TEST_REV, compress, true, &cfg, &mut budget)
+                    .expect("valid block after a rejected nested value");
+                assert_eq!((block.num_columns, block.num_rows), (2, 2), "{ty} compress={compress}");
+            }
         }
     }
 
@@ -7418,5 +9521,440 @@ mod tests {
             out,
             "SELECT name FROM spans WHERE agent_name = '''O''''Brien'' OR 1=1' AND input_tokens >= 100 AND note != '{agent:String}'"
         );
+    }
+
+    #[test]
+    fn test_lww_scope_is_detected_in_query_settings_and_settings_clauses() {
+        let none = BTreeMap::new();
+        for sql in [
+            "INSERT INTO spans SETTINGS lww_scope = 'user_id=A' VALUES",
+            "INSERT INTO spans SETTINGS async_insert = 1, LWW_SCOPE = 'user_id=A' FORMAT CSV",
+            "INSERT INTO spans FORMAT JSONEachRow SETTINGS lww_scope='user_id=A'",
+            "INSERT INTO spans SETTINGS lww_scope = 'user_id=A' VALUES ('t', 's')",
+            "INSERT INTO spans SETTINGS `lww_scope` = 'user_id=A' VALUES",
+        ] {
+            assert!(query_sets_lww_scope(&none, sql), "{sql}");
+        }
+        for sql in [
+            "INSERT INTO spans VALUES",
+            "INSERT INTO spans SETTINGS async_insert = 1 FORMAT JSONEachRow",
+            "INSERT INTO spans VALUES ('lww_scope = 1')",
+            "SELECT lww_scope FROM t WHERE lww_scope = 'x'",
+            "SELECT 'SETTINGS lww_scope = 1'",
+        ] {
+            assert!(!query_sets_lww_scope(&none, sql), "{sql}");
+        }
+        let packet = BTreeMap::from([("lww_scope".to_string(), "user_id=A".to_string())]);
+        assert!(query_sets_lww_scope(&packet, "INSERT INTO spans VALUES"));
+        let other = BTreeMap::from([("max_threads".to_string(), "1".to_string())]);
+        assert!(!query_sets_lww_scope(&other, "INSERT INTO spans VALUES"));
+    }
+
+    /// In-memory connection: reads the client's bytes, collects the server's.
+    struct Duplex {
+        input: Cursor<Vec<u8>>,
+        output: Vec<u8>,
+    }
+
+    impl Read for Duplex {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+
+    impl Write for Duplex {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.output.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl ClickHouseTransport for Duplex {}
+
+    /// Authenticates every caller as a superuser and counts the queries and inserts that reach it,
+    /// answering each with an error.
+    #[derive(Default)]
+    struct CountingHandler {
+        reached: AtomicUsize,
+    }
+
+    impl ClickHouseTcpHandler for CountingHandler {
+        fn authenticate(
+            &self,
+            _supplied_key: Option<&str>,
+        ) -> std::result::Result<AuthenticatedPrincipal, HttpAuthFailure> {
+            Ok(AuthenticatedPrincipal {
+                actor: "admin".into(),
+                resolved_role: None,
+                is_admin: true,
+                is_superuser: true,
+                can_write: true,
+                tenant_scopes: Vec::new(),
+                unscoped_single_tenant: true,
+                auth_method: "test",
+                forwarding_credential: None,
+            })
+        }
+
+        fn execute_query(
+            &self,
+            _sql: &str,
+            _principal: &AuthenticatedPrincipal,
+        ) -> crate::error::Result<QueryResult> {
+            self.reached.fetch_add(1, Ordering::SeqCst);
+            Err(DbError::QueryExec("this test handler runs no queries".into()))
+        }
+
+        fn describe_insert_target(
+            &self,
+            _table: &str,
+            _requested_cols: &[String],
+            _principal: &AuthenticatedPrincipal,
+        ) -> crate::error::Result<Vec<(String, ChType)>> {
+            self.reached.fetch_add(1, Ordering::SeqCst);
+            Err(DbError::NotFound("this test handler has no tables".into()))
+        }
+
+        fn execute_insert(
+            &self,
+            _table: &str,
+            _rows: Vec<JsonValue>,
+            _principal: &AuthenticatedPrincipal,
+        ) -> crate::error::Result<usize> {
+            self.reached.fetch_add(1, Ordering::SeqCst);
+            Err(DbError::NotFound("this test handler has no tables".into()))
+        }
+    }
+
+    /// The bytes after the `Client::Query` packet type at revision `REV_SETTINGS_AS_STRINGS`
+    /// (no client info, string settings, no interserver secret, no parameters), followed by the
+    /// empty external tables block.
+    fn query_packet_bytes(settings: &[(&str, &str)], sql: &str) -> Vec<u8> {
+        let mut buf = Vec::new();
+        write_ch_string(&mut buf, "q-lww-scope").unwrap();
+        buf.push(0); // query kind: no client info
+        for (name, value) in settings {
+            write_ch_string(&mut buf, name).unwrap();
+            write_varint(&mut buf, 0).unwrap(); // setting flags
+            write_ch_string(&mut buf, value).unwrap();
+        }
+        write_ch_string(&mut buf, "").unwrap(); // end of settings
+        write_varint(&mut buf, 2).unwrap(); // stage: complete
+        write_varint(&mut buf, 0).unwrap(); // no compression
+        write_ch_string(&mut buf, sql).unwrap();
+        write_varint(&mut buf, CLIENT_DATA).unwrap();
+        write_ch_string(&mut buf, "").unwrap(); // external table name
+        write_varint(&mut buf, 0).unwrap(); // end of block info
+        write_varint(&mut buf, 0).unwrap(); // columns
+        write_varint(&mut buf, 0).unwrap(); // rows
+        buf
+    }
+
+    /// Native TCP refuses a query that sets `lww_scope`, in the Query packet's settings or in a
+    /// `SETTINGS` clause, before the handler sees it. The single-node and coordinator handlers
+    /// both dispatch through `handle_query_packet`, so the refusal covers both. The same insert
+    /// without the setting reaches the handler.
+    #[test]
+    fn test_native_tcp_refuses_lww_scope_before_the_handler() {
+        let cfg = ClickHouseTcpConfig::new("127.0.0.1:0");
+        let run = |settings: &[(&str, &str)], sql: &str| -> (usize, Vec<u8>) {
+            let handler = CountingHandler::default();
+            let mut session = SessionState {
+                session_id: "lww-scope-test".into(),
+                rev: REV_SETTINGS_AS_STRINGS,
+                database: "default".into(),
+                quota_key: String::new(),
+                supplied_key: None,
+                principal: handler.authenticate(None).unwrap(),
+                readonly: crate::server::ch_http_format::ClickHouseReadOnlyMode::Off,
+            };
+            let mut conn = Duplex {
+                input: Cursor::new(query_packet_bytes(settings, sql)),
+                output: Vec::new(),
+            };
+            assert!(
+                handle_query_packet(&mut conn, &handler, &mut session, &cfg).unwrap(),
+                "{sql}: the connection stays open"
+            );
+            (handler.reached.load(Ordering::SeqCst), conn.output)
+        };
+        let exception = |output: &[u8]| -> (i32, String) {
+            let mut cur = Cursor::new(output);
+            assert_eq!(read_varint(&mut cur).unwrap(), SERVER_EXCEPTION);
+            let mut code = [0u8; 4];
+            cur.read_exact(&mut code).unwrap();
+            let _name = read_ch_string(&mut cur, 4096).unwrap();
+            (i32::from_le_bytes(code), read_ch_string(&mut cur, 4096).unwrap())
+        };
+
+        let none: &[(&str, &str)] = &[];
+        let packet: &[(&str, &str)] = &[("lww_scope", "user_id=A")];
+        for (settings, sql) in [
+            (none, "INSERT INTO spans SETTINGS lww_scope = 'user_id=A' VALUES"),
+            (none, "INSERT INTO spans FORMAT JSONEachRow SETTINGS lww_scope = 'user_id=A'"),
+            (none, "INSERT INTO spans SETTINGS lww_scope = 'user_id=A' VALUES ('t', 's')"),
+            (packet, "INSERT INTO spans VALUES"),
+        ] {
+            let (reached, output) = run(settings, sql);
+            assert_eq!(reached, 0, "{sql} must not reach the handler");
+            let (code, message) = exception(&output);
+            assert_eq!(code, CH_ERR_BAD_ARGUMENTS, "{sql}: {message}");
+            assert!(message.contains("lww_scope"), "{sql}: {message}");
+        }
+
+        let (reached, output) = run(none, "INSERT INTO spans VALUES");
+        assert_eq!(reached, 1, "an insert without lww_scope reaches the handler");
+        let (_, message) = exception(&output);
+        assert!(!message.contains("lww_scope"), "{message}");
+    }
+
+    #[test]
+    fn zoned_datetime_native_wire_and_json_text_parity() {
+        use crate::storage::custom_tables::CustomColType;
+
+        // UTC zone is preserved on the Native wire (zero offset), while non-UTC zones are
+        // stripped to unzoned DateTime / DateTime64(P) so clients encode/decode UTC ticks
+        // matching SQL INSERT, HTTP, and PGwire (including inside nested wrappers).
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::DateTime(Some("UTC".into()))).to_wire_name(),
+            "DateTime('UTC')"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::DateTime(Some("America/New_York".into())))
+                .to_wire_name(),
+            "DateTime"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::DateTime64Tz(3, "UTC".into()))
+                .to_wire_name(),
+            "DateTime64(3, 'UTC')"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::DateTime64Tz(
+                3,
+                "America/New_York".into()
+            ))
+            .to_wire_name(),
+            "DateTime64(3)"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::Nullable(Box::new(
+                CustomColType::DateTime64Tz(3, "America/New_York".into())
+            )))
+            .to_wire_name(),
+            "Nullable(DateTime64(3))"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::LowCardinality(Box::new(
+                CustomColType::DateTime(Some("Europe/London".into()))
+            )))
+            .to_wire_name(),
+            "LowCardinality(DateTime)"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::Array(Box::new(
+                CustomColType::DateTime64Tz(3, "America/New_York".into())
+            )))
+            .to_wire_name(),
+            "Array(DateTime64(3))"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::Tuple(vec![CustomColType::DateTime(
+                Some("America/New_York".into())
+            )]))
+            .to_wire_name(),
+            "Tuple(DateTime)"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::Map(
+                Box::new(CustomColType::String),
+                Box::new(CustomColType::DateTime64Tz(6, "Europe/Paris".into()))
+            ))
+            .to_wire_name(),
+            "Map(String, DateTime64(6))"
+        );
+        assert_eq!(
+            ChType::parse("DateTime64(3, 'America/New_York')")
+                .unwrap()
+                .to_wire_name(),
+            "DateTime64(3)"
+        );
+        assert_eq!(
+            ChType::parse("DateTime('America/New_York')")
+                .unwrap()
+                .to_wire_name(),
+            "DateTime"
+        );
+
+        // Read-time HTTP JSON formatter matches SQL wall-clock literals across positive,
+        // near-epoch, and pre-epoch timestamps for P < 9, leaving DateTime64(9) as integer ns.
+        let cases = [
+            (1_797_597_296_789_000_000i64, 3u32, "2026-12-18 12:34:56.789"),
+            (1_797_597_296_000_000_000i64, 0u32, "2026-12-18 12:34:56"),
+            (1_123_456_000i64, 6u32, "1970-01-01 00:00:01.123456"),
+            (-500_000_000i64, 3u32, "1969-12-31 23:59:59.500"),
+            (1_500_000_000i64, 9u32, "1970-01-01 00:00:01.500000000"),
+        ];
+        for (ns, scale, expected) in cases {
+            let formatted = format_ch_datetime_ns(ns, scale);
+            assert_eq!(formatted, expected, "ns={ns} scale={scale}");
+            assert_eq!(parse_iso8601_to_ns(&formatted), Some(ns), "roundtrip {expected}");
+        }
+        assert_eq!(
+            ch_datetime_json_text_cell(
+                &JsonValue::Int(1_797_597_296_789_000_000),
+                "DateTime64(3, 'America/New_York')"
+            )
+            .as_deref(),
+            Some("2026-12-18 12:34:56.789")
+        );
+        assert_eq!(
+            ch_datetime_json_text_cell(
+                &JsonValue::Int(1_797_597_296_000_000_000),
+                "Nullable(DateTime('UTC'))"
+            )
+            .as_deref(),
+            Some("2026-12-18 12:34:56")
+        );
+        assert_eq!(
+            ch_datetime_json_text_cell(
+                &JsonValue::Int(1_797_597_296_789_123_456),
+                "DateTime64(9)"
+            ),
+            None
+        );
+        assert_eq!(
+            ch_datetime_json_text_cell(
+                &JsonValue::String("2026-12-18 12:34:56.789".into()),
+                "DateTime64(3)"
+            ),
+            None
+        );
+        assert_eq!(ch_datetime_json_text_cell(&JsonValue::Null, "DateTime"), None);
+
+        // HTTP FORMAT Native block: DateTime/DateTime64 wire columns decode directly to UTC epoch
+        // nanoseconds, while integer-typed wire columns stay stored as supplied without rescaling
+        // or saturation.
+        let mut blk = Vec::new();
+        write_varint(&mut blk, 6).unwrap(); // ncols
+        write_varint(&mut blk, 1).unwrap(); // nrows
+        write_ch_string(&mut blk, "s_u32").unwrap();
+        write_ch_string(&mut blk, "UInt32").unwrap();
+        blk.extend_from_slice(&1_797_597_296u32.to_le_bytes());
+        write_ch_string(&mut blk, "ms_i64").unwrap();
+        write_ch_string(&mut blk, "Int64").unwrap();
+        blk.extend_from_slice(&1_797_597_296_789i64.to_le_bytes());
+        write_ch_string(&mut blk, "ns_i64").unwrap();
+        write_ch_string(&mut blk, "Int64").unwrap();
+        blk.extend_from_slice(&1_797_597_296_789_000_000i64.to_le_bytes());
+        write_ch_string(&mut blk, "min_i64").unwrap();
+        write_ch_string(&mut blk, "Int64").unwrap();
+        blk.extend_from_slice(&i64::MIN.to_le_bytes());
+        write_ch_string(&mut blk, "dt_wire").unwrap();
+        write_ch_string(&mut blk, "DateTime('UTC')").unwrap();
+        blk.extend_from_slice(&1_797_597_296u32.to_le_bytes());
+        write_ch_string(&mut blk, "dt64_wire").unwrap();
+        write_ch_string(&mut blk, "DateTime64(3, 'America/New_York')").unwrap();
+        blk.extend_from_slice(&1_797_597_296_789i64.to_le_bytes());
+
+        let (_, decoded) = decode_http_native_blocks(&blk).unwrap();
+        assert_eq!(decoded[0].get("s_u32"), Some(&JsonValue::Int(1_797_597_296)));
+        assert_eq!(
+            decoded[0].get("ms_i64"),
+            Some(&JsonValue::Int(1_797_597_296_789))
+        );
+        assert_eq!(
+            decoded[0].get("ns_i64"),
+            Some(&JsonValue::Int(1_797_597_296_789_000_000))
+        );
+        assert_eq!(decoded[0].get("min_i64"), Some(&JsonValue::Int(i64::MIN)));
+        assert_eq!(
+            decoded[0].get("dt_wire"),
+            Some(&JsonValue::Int(1_797_597_296_000_000_000))
+        );
+        assert_eq!(
+            decoded[0].get("dt64_wire"),
+            Some(&JsonValue::Int(1_797_597_296_789_000_000))
+        );
+    }
+
+    #[test]
+    fn ch_type_nothing_wire_format_is_ascii_zero_byte_per_row() {
+        let mut buf = Vec::new();
+        let nulls = [JsonValue::Null, JsonValue::Null, JsonValue::Null];
+        let refs: Vec<&JsonValue> = nulls.iter().collect();
+        write_column_data(&mut buf, &ChType::Nothing, &refs).unwrap();
+        assert_eq!(buf, b"000", "ClickHouse Nothing writes one '0' byte per row");
+
+        let mut budget = DecodeBudget::new(1024 * 1024, 1024);
+        let decoded = read_column_data(&mut Cursor::new(&buf), &ChType::Nothing, 3, &mut budget)
+            .unwrap();
+        assert_eq!(decoded, nulls);
+
+        // Nullable(Nothing): null map (1 per row) followed by '0' byte per row.
+        let nullable_nothing = ChType::Nullable(Box::new(ChType::Nothing));
+        assert_eq!(nullable_nothing.to_wire_name(), "Nullable(Nothing)");
+        assert_eq!(ChType::parse("Nullable(Nothing)").unwrap(), nullable_nothing);
+        let mut nbuf = Vec::new();
+        write_column_data(&mut nbuf, &nullable_nothing, &refs[..2]).unwrap();
+        assert_eq!(nbuf, [1u8, 1u8, b'0', b'0']);
+        let decoded_n = read_column_data(
+            &mut Cursor::new(&nbuf),
+            &nullable_nothing,
+            2,
+            &mut budget,
+        )
+        .unwrap();
+        assert_eq!(decoded_n, [JsonValue::Null, JsonValue::Null]);
+
+        // Array(Nothing) with an empty array writes only the 8-byte offset 0.
+        let arr_nothing = ChType::Array(Box::new(ChType::Nothing));
+        assert_eq!(ChType::parse("Array(Nothing)").unwrap(), arr_nothing);
+        let empty = JsonValue::Array(Vec::new());
+        let mut abuf = Vec::new();
+        write_column_data(&mut abuf, &arr_nothing, &[&empty]).unwrap();
+        assert_eq!(abuf, 0u64.to_le_bytes());
+    }
+
+    #[test]
+    fn ch_type_named_tuples_nested_commas_and_depth_bounds() {
+        let named = ChType::parse("Tuple(a Int64, b String)").unwrap();
+        assert_eq!(named.to_wire_name(), "Tuple(Int64, String)");
+
+        let nested =
+            ChType::parse("Tuple(a Map(String, Int64), b Tuple(x UInt8, y Decimal(10, 2)))")
+                .unwrap();
+        assert_eq!(
+            nested.to_wire_name(),
+            "Tuple(Map(String, Int64), Tuple(UInt8, Decimal(10, 2)))"
+        );
+
+        let quoted =
+            ChType::parse(r#"Tuple(`my, field` Int64, "other field" Enum8('a,b' = 1, 'c' = 2))"#)
+                .unwrap();
+        assert_eq!(
+            quoted.to_wire_name(),
+            "Tuple(Int64, Enum8('a,b' = 1, 'c' = 2))"
+        );
+
+        // Unbalanced wrapper must be rejected instead of stripping inner parens.
+        assert!(strip_wrapper("Tuple(Int64), Tuple(String)", "Tuple").is_none());
+        assert!(ChType::parse("Tuple(Int64), Tuple(String)").is_err());
+
+        // Hint parser must not reset nesting depth when crossing Tuple wrappers.
+        let mut deep = "Int64".to_string();
+        for i in 0..=MAX_TYPE_NESTING_DEPTH {
+            if i % 2 == 0 {
+                deep = format!("Tuple({deep})");
+            } else {
+                deep = format!("Array({deep})");
+            }
+        }
+        assert!(parse_ch_schema_hint_type(&deep).is_none());
+        assert!(ChType::parse(&deep).is_err());
     }
 }

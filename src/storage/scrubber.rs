@@ -20,12 +20,16 @@ use crate::codec::media::{
 use crate::crypto::aead;
 use crate::crypto::blake3::Blake3Hasher;
 use crate::crypto::crc32c::crc32c;
-use crate::storage::columnar_seg::ColumnarSegment;
+use crate::storage::columnar_seg::{
+    is_active_segment_guard, parse_segments_manifest_strict, ColumnarSegment,
+    ParsedSegmentsManifest,
+};
+use crate::storage::eval_lsm::{is_active_sst_guard, parse_lsm_manifest_strict, ParsedLsmManifest};
 use crate::storage::fulltext::FullTextIndex;
 use crate::storage::merkle_dag::{
-    decode_chunk_payload, decode_seekable_dict_block_full, FASTCDC_MANIFEST_MAGIC,
-    IMAGE_DELTA_ENVELOPE_MAGIC, MAX_SOLID_BLOCK_RAW_BYTES, SOLID_BLOCK_SENTINEL,
-    SOLID_DICT_BLOCK_SENTINEL,
+    decode_chunk_payload, decode_seekable_dict_block_full, find_next_valid_pack_frame,
+    is_valid_pack_frame_at, FASTCDC_MANIFEST_MAGIC, IMAGE_DELTA_ENVELOPE_MAGIC,
+    MAX_SOLID_BLOCK_RAW_BYTES, SOLID_BLOCK_SENTINEL, SOLID_DICT_BLOCK_SENTINEL,
 };
 use crate::storage::vector::HnswIndex;
 
@@ -37,6 +41,7 @@ pub struct ScrubReport {
     pub eval_ssts_checked: usize,
     pub indexes_checked: usize,
     pub corruptions_found: Vec<String>,
+    pub shredded_columns: Vec<String>,
 }
 
 impl ScrubReport {
@@ -61,10 +66,30 @@ impl ScrubReport {
                     .collect(),
             ),
         );
+        if !self.shredded_columns.is_empty() {
+            m.insert(
+                "shredded_columns".into(),
+                JsonValue::Array(
+                    self.shredded_columns
+                        .iter()
+                        .map(|c| JsonValue::String(c.clone()))
+                        .collect(),
+                ),
+            );
+        }
         JsonValue::Object(m)
     }
 
     pub fn render_ascii(&self) -> String {
+        let shredded_section = if self.shredded_columns.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "Shredded columns (key retired): {}\n  - {}\n",
+                self.shredded_columns.len(),
+                self.shredded_columns.join("\n  - ")
+            )
+        };
         format!(
             "=== TrajectDB Deep Storage Integrity Scrub ===\n\
              Status:                  {}\n\
@@ -73,7 +98,7 @@ impl ScrubReport {
              DAG nodes CRC32C checked:{}\n\
              Eval .tsst checked:      {}\n\
              Secondary indexes:       {}\n\
-             Corruptions detected:    {}\n{}",
+             Corruptions detected:    {}\n{}{}",
             if self.is_healthy() { "HEALTHY (0 bit-rot errors)" } else { "CORRUPTED" },
             self.segments_checked,
             self.chunks_blake3_verified,
@@ -81,6 +106,7 @@ impl ScrubReport {
             self.eval_ssts_checked,
             self.indexes_checked,
             self.corruptions_found.len(),
+            shredded_section,
             if self.corruptions_found.is_empty() {
                 String::new()
             } else {
@@ -120,8 +146,21 @@ pub fn scrub_directory_with_keyring_cancellable(
         return (rep, true);
     }
 
-    // 1. Scrub columnar segments (.tseg)
+    // 1. Scrub columnar segments (.tseg) + cross-check segments/MANIFEST (bracketed pre/post
+    //    reads so concurrent OPTIMIZE / flush / deferred-unlink never produce false positives!)
     let segs_dir = data_dir.join("segments");
+    let mut valid_local_segs: Vec<PathBuf> = Vec::new();
+    let segs_manifest_path = segs_dir.join("MANIFEST");
+    let read_segs_manifest = || -> Option<std::result::Result<ParsedSegmentsManifest, String>> {
+        match fs::read_to_string(&segs_manifest_path) {
+            Ok(content) => Some(parse_segments_manifest_strict(&content).map_err(|e| e.to_string())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => Some(Err(format!("read error: {err}"))),
+        }
+    };
+    let pre_segs_manifest = read_segs_manifest();
+    let mut disk_tseg_files: Vec<String> = Vec::new();
+    let mut corrupt_tseg_files: HashSet<String> = HashSet::new();
     match fs::read_dir(&segs_dir) {
         Ok(entries) => {
             for e in entries {
@@ -132,9 +171,30 @@ pub fn scrub_directory_with_keyring_cancellable(
                     Ok(ent) => {
                         let p = ent.path();
                         if p.extension().and_then(|s| s.to_str()) == Some("tseg") {
-                            rep.segments_checked += 1;
-                            if let Err(err) = ColumnarSegment::open_with_keyring(&p, key_ring.clone()) {
-                                rep.corruptions_found.push(format!("{:?}: {err}", p.file_name().unwrap()));
+                            let fname_opt = p.file_name().and_then(|n| n.to_str()).map(String::from);
+                            match ColumnarSegment::open_with_keyring(&p, key_ring.clone()) {
+                                Ok(_) => {
+                                    rep.segments_checked += 1;
+                                    valid_local_segs.push(p.clone());
+                                    if let Some(fname) = fname_opt {
+                                        disk_tseg_files.push(fname);
+                                    }
+                                }
+                                Err(crate::error::DbError::Io(ref ioe))
+                                    if ioe.kind() == std::io::ErrorKind::NotFound =>
+                                {
+                                    // Concurrently retired/unlinked by OPTIMIZE or compaction.
+                                    continue;
+                                }
+                                Err(err) => {
+                                    rep.segments_checked += 1;
+                                    if let Some(fname) = fname_opt {
+                                        disk_tseg_files.push(fname.clone());
+                                        corrupt_tseg_files.insert(fname);
+                                    }
+                                    rep.corruptions_found
+                                        .push(format!("{:?}: {err}", p.file_name().unwrap()));
+                                }
                             }
                         }
                     }
@@ -149,6 +209,98 @@ pub fn scrub_directory_with_keyring_cancellable(
         Err(err) => {
             rep.corruptions_found
                 .push(format!("segments dir read error: {err}"));
+        }
+    }
+    disk_tseg_files.sort();
+    let disk_tseg_set: HashSet<&str> = disk_tseg_files.iter().map(String::as_str).collect();
+    let post_segs_manifest = read_segs_manifest();
+    match post_segs_manifest {
+        Some(Ok(post)) => {
+            let mut tracked: HashSet<String> = HashSet::new();
+            for fname in &post.local_seg_fnames {
+                tracked.insert(fname.clone());
+            }
+            for (fname, _, _) in &post.pending_cold {
+                tracked.insert(fname.clone());
+            }
+            if let Some(Ok(ref pre)) = pre_segs_manifest {
+                for fname in &pre.local_seg_fnames {
+                    tracked.insert(fname.clone());
+                }
+                for (fname, _, _) in &pre.pending_cold {
+                    tracked.insert(fname.clone());
+                }
+            }
+            // Confirm any apparent missing `.tseg` against disk + a fresh MANIFEST read to avoid
+            // false positives when a concurrent OPTIMIZE/compaction publishes between reads.
+            let mut refreshed: Option<ParsedSegmentsManifest> = None;
+            for fname in &post.local_seg_fnames {
+                if !disk_tseg_set.contains(fname.as_str()) && !segs_dir.join(fname).exists() {
+                    if refreshed.is_none()
+                        && let Some(Ok(r)) = read_segs_manifest()
+                    {
+                        refreshed = Some(r);
+                    }
+                    let still_referenced = refreshed
+                        .as_ref()
+                        .is_none_or(|r| r.local_seg_fnames.iter().any(|f| f == fname));
+                    if still_referenced && !segs_dir.join(fname).exists() {
+                        rep.corruptions_found.push(format!(
+                            "segments/MANIFEST: missing .tseg referenced in MANIFEST: {fname}"
+                        ));
+                    }
+                }
+            }
+            // Check for orphaned `.tseg` files not tracked by pre/post MANIFEST and not owned by
+            // any live/staged/pending-unlink segment guard in this process.
+            for fname in &disk_tseg_files {
+                if tracked.contains(fname)
+                    || corrupt_tseg_files.contains(fname)
+                    || is_active_segment_guard(&segs_dir, fname)
+                    || !segs_dir.join(fname).exists()
+                {
+                    continue;
+                }
+                if refreshed.is_none()
+                    && let Some(Ok(r)) = read_segs_manifest()
+                {
+                    refreshed = Some(r);
+                }
+                let tracked_now = refreshed.as_ref().is_some_and(|r| {
+                    r.local_seg_fnames.iter().any(|f| f == fname)
+                        || r.pending_cold.iter().any(|(f, _, _)| f == fname)
+                });
+                if !tracked_now
+                    && !is_active_segment_guard(&segs_dir, fname)
+                    && segs_dir.join(fname).exists()
+                {
+                    rep.corruptions_found.push(format!(
+                        "segments/{fname}: orphaned .tseg file not referenced in segments/MANIFEST"
+                    ));
+                }
+            }
+        }
+        Some(Err(err)) => {
+            rep.corruptions_found
+                .push(format!("segments/MANIFEST: {err}"));
+        }
+        None => {
+            let unreported_orphans: Vec<&str> = disk_tseg_files
+                .iter()
+                .filter(|f| {
+                    !corrupt_tseg_files.contains(f.as_str())
+                        && !is_active_segment_guard(&segs_dir, f.as_str())
+                        && segs_dir.join(f.as_str()).exists()
+                })
+                .map(String::as_str)
+                .collect();
+            if !unreported_orphans.is_empty() {
+                rep.corruptions_found.push(format!(
+                    "segments/MANIFEST: missing MANIFEST while {} orphaned .tseg file(s) exist on disk (first: {})",
+                    unreported_orphans.len(),
+                    unreported_orphans[0]
+                ));
+            }
         }
     }
 
@@ -211,12 +363,20 @@ pub fn scrub_directory_with_keyring_cancellable(
                     let Some(end) = pos.checked_add(44).and_then(|v| v.checked_add(comp_len)) else {
                         rep.corruptions_found
                             .push(format!("{fname:?}: chunk length overflow at {pos}"));
+                        if let Some(next_pos) = find_next_valid_pack_frame(&data, pos + 1) {
+                            pos = next_pos;
+                            continue;
+                        }
                         broke_truncated = true;
                         break;
                     };
                     if end > data.len() {
                         rep.corruptions_found
                             .push(format!("{fname:?}: truncated chunk at {pos}"));
+                        if let Some(next_pos) = find_next_valid_pack_frame(&data, pos + 1) {
+                            pos = next_pos;
+                            continue;
+                        }
                         broke_truncated = true;
                         break;
                     }
@@ -224,6 +384,12 @@ pub fn scrub_directory_with_keyring_cancellable(
                         if crc32c(comp) != stored_crc {
                             rep.corruptions_found
                                 .push(format!("{fname:?}: chunk CRC32C mismatch at {pos}"));
+                            if end < data.len() && is_valid_pack_frame_at(&data, end).is_none()
+                                && let Some(next_pos) = find_next_valid_pack_frame(&data, pos + 1)
+                            {
+                                pos = next_pos;
+                                continue;
+                            }
                         } else if stored_hash == SOLID_BLOCK_SENTINEL {
                             if raw_len > MAX_SOLID_BLOCK_RAW_BYTES || comp.len() < 4 {
                                 rep.corruptions_found.push(format!(
@@ -557,12 +723,31 @@ pub fn scrub_directory_with_keyring_cancellable(
         }
     }
 
-    // 3. Scrub dag_nodes.log
+    // 3. Scrub dag_nodes.log (retry briefly only if the file is actively growing mid-append
+    //    so concurrent live writers never trigger a false partial-record alert; stationary torn
+    //    tails are always reported).
     if is_cancelled() {
         return (rep, true);
     }
+    let mut dag_nodes: DagNodeMap = HashMap::new();
     let dag_log = chunks_dir.join("dag_nodes.log");
-    match fs::read(&dag_log) {
+    let dag_read = (|| -> std::io::Result<Vec<u8>> {
+        let mut data = fs::read(&dag_log)?;
+        for _ in 0..4 {
+            if !data.len().is_multiple_of(109) {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let after_len = fs::metadata(&dag_log)
+                .map(|m| m.len())
+                .unwrap_or(data.len() as u64);
+            if after_len == data.len() as u64 {
+                break;
+            }
+            data = fs::read(&dag_log)?;
+        }
+        Ok(data)
+    })();
+    match dag_read {
         Ok(data) => {
             let mut pos = 0usize;
             while pos + 109 <= data.len() {
@@ -571,6 +756,19 @@ pub fn scrub_directory_with_keyring_cancellable(
                 if crc32c(&rec[0..105]) != stored {
                     rep.corruptions_found
                         .push(format!("dag_nodes.log: CRC32C error at {pos}"));
+                } else if rec[32] <= 1 {
+                    let mut nh = [0u8; 32];
+                    nh.copy_from_slice(&rec[0..32]);
+                    let parent = if rec[32] == 1 {
+                        let mut ph = [0u8; 32];
+                        ph.copy_from_slice(&rec[33..65]);
+                        Some(ph)
+                    } else {
+                        None
+                    };
+                    let mut ch = [0u8; 32];
+                    ch.copy_from_slice(&rec[65..97]);
+                    dag_nodes.insert(nh, (ch, parent));
                 }
                 rep.dag_nodes_checked += 1;
                 pos += 109;
@@ -589,11 +787,60 @@ pub fn scrub_directory_with_keyring_cancellable(
         }
     }
 
-    // 4. Scrub Eval LSM .tsst files
+    // 3b. Verify every content-addressed chunk and DAG node referenced by live local .tseg
+    //     segments (listed in segments/MANIFEST when present) exists in intact local packfiles /
+    //     dag_nodes.log.
+    if is_cancelled() {
+        return (rep, true);
+    }
+    let live_local_segs: Vec<PathBuf> = match fs::read_to_string(data_dir.join("segments/MANIFEST"))
+    {
+        Ok(manifest) => {
+            let live_names: HashSet<&str> = manifest
+                .lines()
+                .filter_map(|line| line.trim().strip_prefix("seg="))
+                .collect();
+            if live_names.is_empty() {
+                Vec::new()
+            } else {
+                valid_local_segs
+                    .iter()
+                    .filter(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| live_names.contains(n))
+                    })
+                    .cloned()
+                    .collect()
+            }
+        }
+        Err(_) => valid_local_segs.clone(),
+    };
+    scrub_span_chunk_references(
+        &live_local_segs,
+        &chunk_locs,
+        &dag_nodes,
+        key_ring.as_ref(),
+        &mut rep.corruptions_found,
+        cancel,
+    );
+
+    // 4. Scrub Eval LSM .tsst files + cross-check eval_lsm/LSM_MANIFEST (bracketed pre/post reads)
     if is_cancelled() {
         return (rep, true);
     }
     let lsm_dir = data_dir.join("eval_lsm");
+    let lsm_manifest_path = lsm_dir.join("LSM_MANIFEST");
+    let read_lsm_manifest = || -> Option<std::result::Result<ParsedLsmManifest, String>> {
+        match fs::read_to_string(&lsm_manifest_path) {
+            Ok(content) => Some(parse_lsm_manifest_strict(&content).map_err(|e| e.to_string())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => Some(Err(format!("read error: {err}"))),
+        }
+    };
+    let pre_lsm_manifest = read_lsm_manifest();
+    let mut disk_tsst_files: Vec<String> = Vec::new();
+    let mut corrupt_tsst_files: HashSet<String> = HashSet::new();
     match fs::read_dir(&lsm_dir) {
         Ok(entries) => {
             for e in entries {
@@ -604,26 +851,50 @@ pub fn scrub_directory_with_keyring_cancellable(
                     Ok(ent) => {
                         let p = ent.path();
                         if p.extension().and_then(|s| s.to_str()) == Some("tsst") {
-                            rep.eval_ssts_checked += 1;
+                            let fname_opt = p.file_name().and_then(|n| n.to_str()).map(String::from);
                             match fs::read(&p) {
                                 Ok(data) if data.len() >= 12 && &data[0..4] == b"TSST" => {
+                                    rep.eval_ssts_checked += 1;
                                     let stored =
                                         u32::from_le_bytes(data[data.len() - 4..].try_into().unwrap());
                                     if crc32c(&data[..data.len() - 4]) != stored {
+                                        if let Some(fname) = fname_opt {
+                                            disk_tsst_files.push(fname.clone());
+                                            corrupt_tsst_files.insert(fname);
+                                        }
                                         rep.corruptions_found.push(format!(
                                             "{:?}: SSTable CRC32C mismatch",
                                             p.file_name().unwrap()
                                         ));
+                                    } else if let Some(fname) = fname_opt {
+                                        disk_tsst_files.push(fname);
                                     }
                                 }
-                                Ok(_) => rep.corruptions_found.push(format!(
-                                    "{:?}: invalid .tsst header",
-                                    p.file_name().unwrap()
-                                )),
-                                Err(err) => rep.corruptions_found.push(format!(
-                                    "{:?}: read error: {err}",
-                                    p.file_name().unwrap()
-                                )),
+                                Ok(_) => {
+                                    rep.eval_ssts_checked += 1;
+                                    if let Some(fname) = fname_opt {
+                                        disk_tsst_files.push(fname.clone());
+                                        corrupt_tsst_files.insert(fname);
+                                    }
+                                    rep.corruptions_found.push(format!(
+                                        "{:?}: invalid .tsst header",
+                                        p.file_name().unwrap()
+                                    ));
+                                }
+                                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                                    continue;
+                                }
+                                Err(err) => {
+                                    rep.eval_ssts_checked += 1;
+                                    if let Some(fname) = fname_opt {
+                                        disk_tsst_files.push(fname.clone());
+                                        corrupt_tsst_files.insert(fname);
+                                    }
+                                    rep.corruptions_found.push(format!(
+                                        "{:?}: read error: {err}",
+                                        p.file_name().unwrap()
+                                    ));
+                                }
                             }
                         }
                     }
@@ -638,6 +909,94 @@ pub fn scrub_directory_with_keyring_cancellable(
         Err(err) => {
             rep.corruptions_found
                 .push(format!("eval_lsm dir read error: {err}"));
+        }
+    }
+    disk_tsst_files.sort();
+    let disk_tsst_set: HashSet<&str> = disk_tsst_files.iter().map(String::as_str).collect();
+    let post_lsm_manifest = read_lsm_manifest();
+    match post_lsm_manifest {
+        Some(Ok(post)) => {
+            let mut tracked: HashSet<String> = HashSet::new();
+            for (_, _, fname) in &post.local_ssts {
+                tracked.insert(fname.clone());
+            }
+            for r in &post.pending_remote {
+                tracked.insert(r.filename.clone());
+            }
+            if let Some(Ok(ref pre)) = pre_lsm_manifest {
+                for (_, _, fname) in &pre.local_ssts {
+                    tracked.insert(fname.clone());
+                }
+                for r in &pre.pending_remote {
+                    tracked.insert(r.filename.clone());
+                }
+            }
+            let mut refreshed: Option<ParsedLsmManifest> = None;
+            for (_, _, fname) in &post.local_ssts {
+                if !disk_tsst_set.contains(fname.as_str()) && !lsm_dir.join(fname).exists() {
+                    if refreshed.is_none()
+                        && let Some(Ok(r)) = read_lsm_manifest()
+                    {
+                        refreshed = Some(r);
+                    }
+                    let still_referenced = refreshed
+                        .as_ref()
+                        .is_none_or(|r| r.local_ssts.iter().any(|(_, _, f)| f == fname));
+                    if still_referenced && !lsm_dir.join(fname).exists() {
+                        rep.corruptions_found.push(format!(
+                            "eval_lsm/LSM_MANIFEST: missing .tsst referenced in LSM_MANIFEST: {fname}"
+                        ));
+                    }
+                }
+            }
+            for fname in &disk_tsst_files {
+                if tracked.contains(fname)
+                    || corrupt_tsst_files.contains(fname)
+                    || is_active_sst_guard(&lsm_dir, fname)
+                    || !lsm_dir.join(fname).exists()
+                {
+                    continue;
+                }
+                if refreshed.is_none()
+                    && let Some(Ok(r)) = read_lsm_manifest()
+                {
+                    refreshed = Some(r);
+                }
+                let tracked_now = refreshed.as_ref().is_some_and(|r| {
+                    r.local_ssts.iter().any(|(_, _, f)| f == fname)
+                        || r.pending_remote.iter().any(|e| e.filename == *fname)
+                });
+                if !tracked_now
+                    && !is_active_sst_guard(&lsm_dir, fname)
+                    && lsm_dir.join(fname).exists()
+                {
+                    rep.corruptions_found.push(format!(
+                        "eval_lsm/{fname}: orphaned .tsst file not referenced in eval_lsm/LSM_MANIFEST"
+                    ));
+                }
+            }
+        }
+        Some(Err(err)) => {
+            rep.corruptions_found
+                .push(format!("eval_lsm/LSM_MANIFEST: {err}"));
+        }
+        None => {
+            let unreported_orphans: Vec<&str> = disk_tsst_files
+                .iter()
+                .filter(|f| {
+                    !corrupt_tsst_files.contains(f.as_str())
+                        && !is_active_sst_guard(&lsm_dir, f.as_str())
+                        && lsm_dir.join(f.as_str()).exists()
+                })
+                .map(String::as_str)
+                .collect();
+            if !unreported_orphans.is_empty() {
+                rep.corruptions_found.push(format!(
+                    "eval_lsm/LSM_MANIFEST: missing LSM_MANIFEST while {} orphaned .tsst file(s) exist on disk (first: {})",
+                    unreported_orphans.len(),
+                    unreported_orphans[0]
+                ));
+            }
         }
     }
 
@@ -676,11 +1035,20 @@ pub fn scrub_directory_with_keyring_cancellable(
     if is_cancelled() {
         return (rep, true);
     }
-    if crate::storage::custom_tables::scrub_custom_tables_dir(
+    let shredded_keys = match load_completed_shredded_key_names(data_dir, key_ring.as_ref()) {
+        Ok(set) => set,
+        Err(err) => {
+            rep.corruptions_found.push(format!("kms/shredded_keys: {err}"));
+            HashSet::new()
+        }
+    };
+    if crate::storage::custom_tables::scrub_custom_tables_dir_with_shredded(
         data_dir,
         key_ring.as_ref(),
+        &shredded_keys,
         &mut rep.segments_checked,
         &mut rep.corruptions_found,
+        &mut rep.shredded_columns,
         cancel,
     ) {
         return (rep, true);
@@ -689,8 +1057,214 @@ pub fn scrub_directory_with_keyring_cancellable(
     (rep, false)
 }
 
+const SHREDDED_KEYS_AAD: &[u8] = b"trajectdb:shredded_keys:v1";
+
+fn load_completed_shredded_key_names(
+    data_dir: &Path,
+    key_ring: Option<&aead::KeyRing>,
+) -> std::result::Result<HashSet<String>, String> {
+    let kms_dir = data_dir.join("kms");
+    let enc_path = kms_dir.join("shredded_keys.tae2");
+    let plain_path = kms_dir.join("shredded_keys.json");
+    let has_master = key_ring.is_some_and(aead::KeyRing::has_master_key);
+
+    let mut raw_bytes = if enc_path.exists() {
+        let sealed = fs::read(&enc_path).map_err(|e| format!("read shredded_keys.tae2: {e}"))?;
+        let kr = key_ring
+            .filter(|k| k.has_master_key())
+            .ok_or_else(|| {
+                "encrypted kms/shredded_keys.tae2 present but KeyRing has no master key".to_string()
+            })?;
+        kr.decrypt(SHREDDED_KEYS_AAD, &sealed)
+            .map_err(|e| format!("decrypt shredded_keys.tae2: {e}"))?
+    } else if plain_path.exists() {
+        if has_master {
+            return Err(
+                "plaintext downgrade rejected: unencrypted kms/shredded_keys.json under active KMS KeyRing"
+                    .to_string(),
+            );
+        }
+        fs::read(&plain_path).map_err(|e| format!("read shredded_keys.json: {e}"))?
+    } else {
+        return Ok(HashSet::new());
+    };
+
+    let parsed = std::str::from_utf8(&raw_bytes)
+        .map_err(|_| "shredded_keys file is not valid UTF-8".to_string())
+        .and_then(|s| crate::codec::json::parse(s).map_err(|e| e.to_string()));
+    if has_master {
+        aead::zeroize_bytes(&mut raw_bytes);
+    }
+    let val = parsed?;
+    let mut completed = HashSet::new();
+    if let Some(arr) = val.get("records").and_then(|v| v.as_array()) {
+        for item in arr {
+            let pending = item
+                .get("pending")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !pending
+                && let Some(name) = item.get("key_name").and_then(|v| v.as_str())
+                && !name.is_empty()
+            {
+                completed.insert(name.to_string());
+            }
+        }
+    }
+    Ok(completed)
+}
+
 const SECONDARY_FULLTEXT_AAD: &[u8] = b"trajectdb:idx:fulltext";
 const SECONDARY_HNSW_AAD: &[u8] = b"trajectdb:idx:hnsw";
+
+fn decode_hex32_scrub(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 || !hex.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    let b = hex.as_bytes();
+    for i in 0..32 {
+        let hi = (b[i * 2] as char).to_digit(16)?;
+        let lo = (b[i * 2 + 1] as char).to_digit(16)?;
+        out[i] = ((hi << 4) | lo) as u8;
+    }
+    Some(out)
+}
+
+fn encode_hex32_scrub(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(64);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    s
+}
+
+type DagNodeMap = HashMap<[u8; 32], ([u8; 32], Option<[u8; 32]>)>;
+
+fn scrub_span_chunk_references(
+    seg_paths: &[PathBuf],
+    chunk_locs: &HashMap<[u8; 32], ScrubChunkLoc>,
+    dag_nodes: &DagNodeMap,
+    key_ring: Option<&aead::KeyRing>,
+    corruptions: &mut Vec<String>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) {
+    let mut seen_chunks: HashSet<[u8; 32]> = HashSet::new();
+    let mut seen_nodes: HashSet<[u8; 32]> = HashSet::new();
+    let mut reported = 0usize;
+    const MAX_REPORTED_PER_SCRUB: usize = 32;
+
+    for seg_path in seg_paths {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            return;
+        }
+        let seg_name = seg_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| seg_path.display().to_string());
+        let Ok(seg) = ColumnarSegment::open_with_keyring(seg_path, key_ring.cloned()) else {
+            continue;
+        };
+        if seg.is_cold_remote() {
+            continue;
+        }
+        let scan_res = seg.for_each_row_group_filtered(
+            |_| true,
+            |batch| {
+                for sp in &batch {
+                    for h in [sp.output_blob_ref, sp.tool_args_ref, sp.tool_result_ref]
+                        .into_iter()
+                        .flatten()
+                    {
+                        if seen_chunks.insert(h.0)
+                            && !chunk_locs.contains_key(&h.0)
+                            && reported < MAX_REPORTED_PER_SCRUB
+                        {
+                            corruptions.push(format!(
+                                "{seg_name}: missing referenced span chunk {} in chunks/pack_*.pak",
+                                encode_hex32_scrub(&h.0)
+                            ));
+                            reported += 1;
+                        }
+                    }
+                    if let Some(head) = sp.context_dag_head {
+                        let mut cur = Some(head.0);
+                        while let Some(nh) = cur {
+                            if !seen_nodes.insert(nh) {
+                                break;
+                            }
+                            match dag_nodes.get(&nh) {
+                                Some(&(ch, parent)) => {
+                                    if seen_chunks.insert(ch)
+                                        && !chunk_locs.contains_key(&ch)
+                                        && reported < MAX_REPORTED_PER_SCRUB
+                                    {
+                                        corruptions.push(format!(
+                                            "{seg_name}: missing referenced span chunk {} (from DAG node {}) in chunks/pack_*.pak",
+                                            encode_hex32_scrub(&ch),
+                                            encode_hex32_scrub(&nh)
+                                        ));
+                                        reported += 1;
+                                    }
+                                    cur = parent;
+                                }
+                                None => {
+                                    if reported < MAX_REPORTED_PER_SCRUB {
+                                        corruptions.push(format!(
+                                            "{seg_name}: missing referenced span DAG node {} in chunks/dag_nodes.log",
+                                            encode_hex32_scrub(&nh)
+                                        ));
+                                        reported += 1;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    for val in sp.attributes.values() {
+                        if let Some(s) = val.as_str()
+                            && let Some(hex) = s
+                                .strip_prefix("__tdb_cdc__:")
+                                .or_else(|| s.strip_prefix("__tdb_cdc_json__:"))
+                        {
+                            match decode_hex32_scrub(hex.trim()) {
+                                Some(mh) => {
+                                    if seen_chunks.insert(mh)
+                                        && !chunk_locs.contains_key(&mh)
+                                        && reported < MAX_REPORTED_PER_SCRUB
+                                    {
+                                        corruptions.push(format!(
+                                            "{seg_name}: missing referenced span attribute chunk {} in chunks/pack_*.pak",
+                                            encode_hex32_scrub(&mh)
+                                        ));
+                                        reported += 1;
+                                    }
+                                }
+                                None => {
+                                    if reported < MAX_REPORTED_PER_SCRUB {
+                                        corruptions.push(format!(
+                                            "{seg_name}: malformed span attribute chunk reference '{hex}'"
+                                        ));
+                                        reported += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(reported < MAX_REPORTED_PER_SCRUB)
+            },
+        );
+        if let Err(err) = scan_res {
+            corruptions.push(format!("{seg_name}: failed scanning span chunk references: {err}"));
+        }
+        if reported >= MAX_REPORTED_PER_SCRUB {
+            break;
+        }
+    }
+}
 
 fn scrub_secondary_index<T, F>(
     path: &Path,

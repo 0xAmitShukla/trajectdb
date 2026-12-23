@@ -60,6 +60,18 @@ spec:
             description: "Non-zero WAL/flush errors in the last 5m on {{ "{{ $labels.pod }}" }}; durability may be impacted."
             runbook_url: "{{ $runbook }}/wal-flush-errors/"
 
+        - alert: TrajectDbIngestLatched
+          expr: >-
+            trajectdb_ingest_latched{namespace="{{ $ns }}"} == 1
+          for: 0m
+          labels:
+            severity: critical
+            component: storage-wal
+          annotations:
+            summary: "TrajectDB node {{ "{{ $labels.pod }}" }} refuses writes"
+            description: "trajectdb_ingest_latched == 1 on {{ "{{ $labels.pod }}" }}: a failed local WAL write or fsync or a read-only latch (restart required), or a stateless object-store manifest that cannot be loaded. /readyz on the pod returns 503 with the reason."
+            runbook_url: "{{ $runbook }}/wal-flush-errors/"
+
         - alert: TrajectDbObjectStoreErrors
           expr: >-
             increase(trajectdb_s3_errors_total{namespace="{{ $ns }}"}[5m]) > 0

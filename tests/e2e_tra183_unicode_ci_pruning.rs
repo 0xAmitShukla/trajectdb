@@ -330,6 +330,8 @@ fn zonemap_with_trigram_blooms(bloom: &BloomFilter, unicode_folded_blooms: bool)
         shredded_attr_keys: 0,
         has_upper_case_expansion: false,
         unicode_folded_blooms,
+        payload_bloom_effective_text: true,
+        may_have_duplicate_span_ids: false,
     }
 }
 
@@ -367,6 +369,7 @@ fn test_tra183_legacy_zonemap_without_tag10_keeps_unicode_rows_and_tag10_round_t
     let by_attr = ilike_kiss(Expr::JsonExtract {
         column: "attributes".into(),
         path: "note".into(),
+        source_column: Default::default(),
     });
     assert_eq!(by_attr.attr_trigram_needles, vec!["kiss".to_string()]);
     let by_payload = PushdownHints {

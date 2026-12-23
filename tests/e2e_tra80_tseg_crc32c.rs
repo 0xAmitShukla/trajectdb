@@ -540,3 +540,676 @@ fn legacy_zonemap_damage_that_still_decodes_fails_aggregates_and_trace_reads() {
     let _ = fs::remove_dir_all(probe.parent().unwrap());
     fs::remove_dir_all(root).unwrap();
 }
+
+/// Live deletes on a damaged legacy zonemap that still decodes (empty trace and user Blooms).
+/// SQL `DELETE`, `DELETE USER` and `PURGE TRACE` check the deferred whole-file CRC32C of every
+/// legacy segment before they log anything, so each fails with the CRC error. Once the intact
+/// bytes are back, a reopen serves the trace, which shows that no delete or purge record was
+/// logged and replayed. On the intact legacy segment, `DELETE USER` deletes normally.
+#[test]
+fn legacy_zonemap_damage_fails_deletes_before_logging() {
+    let root = temp_dir("legacy_live_deletes");
+    let control_root = temp_dir("legacy_live_deletes_control");
+    let mut spans = make_spans(512);
+    spans[7].user_id = "tra80-user".into();
+    let target = spans[7].trace_id;
+    let open = |dir: &PathBuf| {
+        let mut cfg = DbConfig::new(dir);
+        cfg.enable_query_cache = false;
+        TrajectDb::open(cfg)
+    };
+    // Flush one segment in `dir`, replace it with its legacy form, and check that an open serves
+    // the trace from it without rewriting it. Returns the segment path and the legacy bytes.
+    let setup = |dir: &PathBuf| -> (PathBuf, Vec<u8>) {
+        {
+            let db = open(dir).unwrap();
+            db.ingest_spans(spans.clone()).unwrap();
+            db.flush().unwrap();
+        }
+        let seg_dir = dir.join("segments");
+        let files = tseg_files(&seg_dir);
+        assert_eq!(files.len(), 1, "expected one flushed segment: {files:?}");
+        let path = files[0].clone();
+        let legacy = legacy_segment(&fs::read(&path).unwrap());
+        assert!(!parse_tseg_sections(&legacy).contains_key("section_crcs"));
+        fs::write(&path, &legacy).unwrap();
+        {
+            let db = open(dir).unwrap();
+            let found = db.get_trace_spans(&target).unwrap();
+            assert_eq!(found.len(), 1, "intact legacy segment must serve the trace");
+            // Persist any index state the open rebuilt, so the next open reads no segment data.
+            db.flush().unwrap();
+        }
+        assert_eq!(
+            tseg_files(&seg_dir),
+            vec![path.clone()],
+            "the control run must not rewrite the legacy segment"
+        );
+        (path, legacy)
+    };
+
+    let (path, legacy) = setup(&root);
+    let damaged = legacy_with_edited_zonemap(&legacy, |zm| {
+        zm.trace_bloom = BloomFilter::with_capacity(512, 10);
+        zm.user_bloom = BloomFilter::with_capacity(512, 10);
+    });
+    fs::write(&path, &damaged).unwrap();
+    let crc_error = |res: Result<(), DbError>, what: &str| match res {
+        Err(e) => assert!(e.to_string().contains("CRC32C mismatch"), "{what}: {e}"),
+        Ok(()) => panic!("{what}: deleted over a damaged legacy zonemap without an error"),
+    };
+    {
+        let db = open(&root).unwrap();
+        // The SQL DELETE goes first: without the check it logs the delete and returns Ok(0).
+        crc_error(
+            db.query(&format!(
+                "DELETE FROM spans WHERE trace_id = '{}'",
+                target.to_hex()
+            ))
+            .map(|_| ()),
+            "SQL DELETE by trace_id",
+        );
+        crc_error(db.delete_user_data("tra80-user").map(|_| ()), "DELETE USER");
+        crc_error(db.purge_trace(&target).map(|_| ()), "PURGE TRACE");
+    }
+
+    // No delete or purge record was logged: with the intact bytes back, nothing is replayed.
+    fs::write(&path, &legacy).unwrap();
+    {
+        let db = open(&root).unwrap();
+        let found = db.get_trace_spans(&target).unwrap();
+        assert_eq!(found.len(), 1, "a failed delete must not be logged and replayed");
+        assert_eq!(found[0].user_id, "tra80-user");
+    }
+
+    // Positive control: on the intact legacy segment, DELETE USER deletes the user's span.
+    setup(&control_root);
+    {
+        let db = open(&control_root).unwrap();
+        db.delete_user_data("tra80-user").unwrap();
+        assert!(
+            db.get_trace_spans(&target).unwrap().is_empty(),
+            "DELETE USER on an intact legacy segment must delete the span"
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(control_root).unwrap();
+}
+
+/// Open-time WAL replay of a logged `DELETE USER` or trace `DELETE` checks every legacy segment
+/// first. Each leg logs its delete against the intact legacy segment and stops without a flush,
+/// so the next open replays the record. With a damaged legacy zonemap that still decodes, that
+/// open fails with the CRC error and names the segment file. With the intact bytes back, the
+/// open succeeds and the trace is still served. Local mode: the post-replay index rebuild also
+/// fails such an open, so this leg is a regression check; the store-level discriminating test is
+/// `columnar_seg::tests::pending_legacy_segments_are_verified_before_replay`.
+#[test]
+fn replayed_deletes_refuse_open_on_damaged_legacy_zonemap() {
+    for leg in ["user", "trace"] {
+        let root = temp_dir(&format!("legacy_replay_{leg}"));
+        let spans = make_spans(512);
+        let target = spans[7].trace_id;
+        let open = || {
+            let mut cfg = DbConfig::new(&root);
+            cfg.enable_query_cache = false;
+            TrajectDb::open(cfg)
+        };
+        {
+            let db = open().unwrap();
+            db.ingest_spans(spans.clone()).unwrap();
+            db.flush().unwrap();
+        }
+        let seg_dir = root.join("segments");
+        let files = tseg_files(&seg_dir);
+        assert_eq!(files.len(), 1, "{leg}: expected one flushed segment: {files:?}");
+        let path = files[0].clone();
+        let legacy = legacy_segment(&fs::read(&path).unwrap());
+        assert!(!parse_tseg_sections(&legacy).contains_key("section_crcs"));
+        fs::write(&path, &legacy).unwrap();
+
+        // Log the delete, then drop without a flush so the record stays above `flushed_lsn`.
+        {
+            let db = open().unwrap();
+            if leg == "user" {
+                db.delete_user_data("tra80-absent-user").unwrap();
+            } else {
+                db.query(&format!(
+                    "DELETE FROM spans WHERE trace_id = '{}'",
+                    TraceId::new_random().to_hex()
+                ))
+                .unwrap();
+            }
+        }
+        assert_eq!(
+            tseg_files(&seg_dir),
+            vec![path.clone()],
+            "{leg}: the delete must not replace the legacy segment"
+        );
+        assert!(
+            fs::read(&path).unwrap() == legacy,
+            "{leg}: the delete must not rewrite the legacy segment"
+        );
+
+        let damaged = legacy_with_edited_zonemap(&legacy, |zm| {
+            zm.user_bloom = BloomFilter::with_capacity(512, 10);
+            zm.trace_bloom = BloomFilter::with_capacity(512, 10);
+        });
+        fs::write(&path, &damaged).unwrap();
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap()
+            .to_string();
+        match open() {
+            Err(e) => {
+                let msg = e.to_string();
+                assert!(msg.contains("CRC32C mismatch"), "{leg}: {msg}");
+                assert!(msg.contains(&file_name), "{leg}: {msg}");
+            }
+            Ok(_) => panic!("{leg}: replayed a logged delete over a damaged legacy zonemap"),
+        }
+
+        // The intact bytes open and still serve the trace.
+        fs::write(&path, &legacy).unwrap();
+        {
+            let db = open().unwrap();
+            let found = db.get_trace_spans(&target).unwrap();
+            assert_eq!(found.len(), 1, "{leg}: the intact legacy segment must serve the trace");
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+/// Stateless S3: a trace-filtered scan checks the trace Bloom of each segment it has not cached
+/// through range reads before it downloads the segment. A legacy segment's zonemap there is
+/// unverified, so a damaged one that still decodes (an empty trace Bloom) must not prune the
+/// segment: the scan downloads it, and the whole-file CRC32C fails the read instead of
+/// returning no rows. The intact legacy segment is the positive control.
+#[test]
+fn stateless_trace_scan_does_not_prune_on_an_unverified_legacy_zonemap() {
+    use trajectdb::storage::stateless_ingest::{
+        stateless_manifest_key, ManifestFormat, StatelessManifestEntry, StatelessS3Config,
+        StatelessS3Ingestor, StatelessS3Reader, StatelessScanFilter,
+    };
+
+    let root = temp_dir("stateless_legacy_zonemap");
+    let prefix = "tra80-stateless-legacy";
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let spans = make_spans(64);
+    let target = spans[7].trace_id;
+    let ingestor =
+        StatelessS3Ingestor::new(Arc::clone(&store), StatelessS3Config::new(prefix, root.join("w")));
+    let receipt = ingestor.ingest_and_flush(spans).unwrap();
+    let object_key = receipt.segment_key.clone().expect("one committed segment");
+    let manifest_key = stateless_manifest_key(prefix, receipt.manifest_version);
+    let modern = store.get(&object_key).unwrap();
+    let legacy = legacy_segment(&modern);
+    assert!(!parse_tseg_sections(&legacy).contains_key("section_crcs"));
+
+    // Replace the segment object and record its new size in the manifest that lists it.
+    let publish = |bytes: &[u8]| {
+        store.put(&object_key, bytes).unwrap();
+        let raw = store.get(&manifest_key).unwrap();
+        let (mut entry, queue) = StatelessManifestEntry::from_json_bytes_with_queue(&raw).unwrap();
+        let listed = match &mut entry.format {
+            ManifestFormat::Full { segments } => segments,
+            ManifestFormat::Delta { added_segments, .. } => added_segments,
+        };
+        let seg = listed
+            .iter_mut()
+            .find(|s| s.object_key == object_key)
+            .expect("the manifest lists the segment");
+        seg.file_size_bytes = bytes.len() as u64;
+        store
+            .put(&manifest_key, &entry.to_json_bytes_with_queue(queue.as_ref()))
+            .unwrap();
+    };
+    let mut readers = 0;
+    let mut scan = |bytes: &[u8]| {
+        publish(bytes);
+        readers += 1;
+        let reader = StatelessS3Reader::new(
+            Arc::clone(&store),
+            StatelessS3Config::new(prefix, root.join(format!("r{readers}"))),
+        )
+        .unwrap();
+        reader.refresh_manifest().unwrap();
+        let filter = StatelessScanFilter {
+            trace_id: Some(target),
+            ..Default::default()
+        };
+        reader
+            .scan_progressive_newest_first_filtered(100, &filter, |_| true)
+            .map(|res| res.spans.len())
+    };
+
+    // Positive control: the intact legacy segment serves the trace.
+    assert_eq!(scan(&legacy).unwrap(), 1, "the intact legacy segment must serve the trace");
+
+    let damaged = legacy_with_edited_zonemap(&legacy, |zm| {
+        zm.trace_bloom = BloomFilter::with_capacity(512, 10);
+    });
+    match scan(&damaged) {
+        Err(e) => assert!(e.to_string().contains("CRC32C mismatch"), "{e}"),
+        Ok(n) => panic!("a damaged legacy zonemap pruned the segment: {n} spans, no error"),
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// A database in `dir` that reads a copy of `store` through a new stateless engine. In the copy,
+/// `object_key` holds `bytes`, and every manifest that lists it records their size.
+fn stateless_db(
+    store: &dyn ObjectStore,
+    prefix: &str,
+    object_key: &str,
+    bytes: &[u8],
+    dir: PathBuf,
+) -> TrajectDb {
+    use trajectdb::storage::stateless_ingest::{
+        ManifestFormat, StatelessManifestEntry, StatelessS3Config, StatelessS3ServerEngine,
+    };
+
+    let copy: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    for key in store.list("").unwrap() {
+        copy.put(&key, &store.get(&key).unwrap()).unwrap();
+    }
+    copy.put(object_key, bytes).unwrap();
+    let mut listed_by = 0;
+    for key in copy.list(prefix).unwrap() {
+        if !key.contains("stateless_manifests/") || !key.ends_with(".json") {
+            continue;
+        }
+        let raw = copy.get(&key).unwrap();
+        let Ok(parsed) = StatelessManifestEntry::from_json_bytes_with_queue(&raw) else {
+            continue;
+        };
+        let (mut entry, queue) = parsed;
+        let listed = match &mut entry.format {
+            ManifestFormat::Full { segments } => segments,
+            ManifestFormat::Delta { added_segments, .. } => added_segments,
+        };
+        let Some(seg) = listed.iter_mut().find(|s| s.object_key == object_key) else {
+            continue;
+        };
+        seg.file_size_bytes = bytes.len() as u64;
+        let json = entry.to_json_bytes_with_queue(queue.as_ref());
+        copy.put(&key, &json).unwrap();
+        listed_by += 1;
+    }
+    assert!(listed_by > 0, "no manifest lists {object_key}");
+    let mut db = TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap();
+    let config = StatelessS3Config::new(prefix, dir.join("cache"));
+    let engine = StatelessS3ServerEngine::new(copy, config, None).unwrap();
+    db.attach_stateless_s3(Arc::new(engine));
+    db
+}
+
+/// Stateless S3: a tenant-scoped linked read, here `attribute_catalog` under a row-level policy,
+/// skips a segment whose zonemap holds no row of the tenant's project. A legacy segment's
+/// zonemap is unverified, so a damaged one that still decodes must not hide the segment: the
+/// read checks the whole-file CRC32C first and fails. The intact legacy segment is the positive
+/// control.
+#[test]
+fn stateless_tenant_catalog_does_not_prune_on_an_unverified_legacy_zonemap() {
+    use std::collections::BTreeSet;
+    use trajectdb::codec::json::JsonValue;
+    use trajectdb::storage::stateless_ingest::{StatelessS3Config, StatelessS3Ingestor};
+
+    let root = temp_dir("stateless_legacy_catalog");
+    let prefix = "tra80-stateless-catalog";
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let mut spans = make_spans(64);
+    for sp in &mut spans {
+        sp.attributes
+            .insert("project_id".into(), JsonValue::String("acme".into()));
+        sp.attributes
+            .insert("llm.model_name".into(), JsonValue::Bool(true));
+    }
+    let ingestor =
+        StatelessS3Ingestor::new(Arc::clone(&store), StatelessS3Config::new(prefix, root.join("w")));
+    let receipt = ingestor.ingest_and_flush(spans).unwrap();
+    let object_key = receipt.segment_key.clone().expect("one committed segment");
+    let legacy = legacy_segment(&store.get(&object_key).unwrap());
+    assert!(!parse_tseg_sections(&legacy).contains_key("section_crcs"));
+
+    let catalog = |bytes: &[u8], label: &str| -> Result<Vec<Vec<JsonValue>>, DbError> {
+        let db = stateless_db(store.as_ref(), prefix, &object_key, bytes, root.join(label));
+        db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'tra80_owner'")?;
+        for sql in [
+            "CREATE ROLE tenant_reader API_KEY 'tra80_reader'",
+            "GRANT SELECT ON * TO tenant_reader",
+            "CREATE POLICY tenant_spans ON spans FOR tenant_reader USING (project_id = 'acme')",
+        ] {
+            db.query_as_role(sql, Some("owner_su"))?;
+        }
+        db.query_as_role("SELECT attr_key FROM attribute_catalog", Some("tenant_reader"))
+            .map(|res| res.rows)
+    };
+
+    // Positive control: the intact legacy segment serves the tenant's attribute.
+    let rows = catalog(&legacy, "control").unwrap();
+    let model = vec![JsonValue::String("llm.model_name".into())];
+    assert!(
+        rows.contains(&model),
+        "the intact legacy segment must serve the catalog: {rows:?}"
+    );
+
+    // Damage: the project index names only another tenant, re-encoded so the zonemap decodes.
+    let damaged = legacy_with_edited_zonemap(&legacy, |zm| {
+        zm.exact_projects = Some(BTreeSet::from(["globex".to_string()]));
+        zm.project_bloom = Some(BloomFilter::with_capacity(16, 10));
+    });
+    {
+        // The damaged zonemap opens and would prune the tenant's segment.
+        let probe: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        probe.put("legacy/damaged.tseg", &damaged).unwrap();
+        let seg = ColumnarSegment::open_remote_with_keyring(
+            root.join("probe.tseg"),
+            "legacy/damaged.tseg".into(),
+            damaged.len() as u64,
+            probe,
+            None,
+        )
+        .unwrap();
+        assert!(!seg.zonemap.may_match_project("acme"));
+    }
+    match catalog(&damaged, "damaged") {
+        Err(e) => assert!(e.to_string().contains("CRC32C mismatch"), "{e}"),
+        Ok(rows) => panic!("a damaged legacy zonemap pruned the tenant's segment: {rows:?}"),
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Stateless S3: a newer version of a span can sit in a segment outside the query's time window.
+/// The read does not scan that segment, but it probes it for rival versions of each trace it
+/// returns, and skips the probe when the segment's zonemap trace Bloom excludes the trace. A
+/// legacy segment's zonemap is unverified, so a damaged one that still decodes must not skip the
+/// probe: the probe checks the whole-file CRC32C and fails instead of returning the stale
+/// version. The intact legacy segment is the positive control.
+#[test]
+fn stateless_lww_rival_probe_does_not_skip_an_unverified_legacy_zonemap() {
+    use trajectdb::codec::json::JsonValue;
+    use trajectdb::storage::stateless_ingest::{StatelessS3Config, StatelessS3Ingestor};
+
+    const HOUR_NS: u64 = 3_600_000_000_000;
+    let root = temp_dir("stateless_legacy_rival");
+    let prefix = "tra80-stateless-rival";
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let mut spans = make_spans(2);
+    spans[0]
+        .attributes
+        .insert("_version".into(), JsonValue::Int(1));
+    let (from, to) = (spans[0].start_ns, spans[0].start_ns + HOUR_NS / 2);
+    // Version 2 of the first span, moved five hours later, outside the query window.
+    let mut moved = spans[0].clone();
+    moved.start_ns += 5 * HOUR_NS;
+    moved.end_ns += 5 * HOUR_NS;
+    moved.name = "moved".into();
+    moved
+        .attributes
+        .insert("_version".into(), JsonValue::Int(2));
+    let ingestor =
+        StatelessS3Ingestor::new(Arc::clone(&store), StatelessS3Config::new(prefix, root.join("w")));
+    ingestor.ingest_and_flush(spans).unwrap();
+    let receipt = ingestor.ingest_and_flush(vec![moved]).unwrap();
+    let object_key = receipt.segment_key.clone().expect("a second segment");
+    let legacy = legacy_segment(&store.get(&object_key).unwrap());
+    assert!(!parse_tseg_sections(&legacy).contains_key("section_crcs"));
+
+    let sql = format!("SELECT name FROM spans WHERE start_ns >= {from} AND start_ns <= {to}");
+    let names = |bytes: &[u8], label: &str| -> Result<Vec<Vec<JsonValue>>, DbError> {
+        let db = stateless_db(store.as_ref(), prefix, &object_key, bytes, root.join(label));
+        Ok(db.query(&sql)?.rows)
+    };
+
+    // Positive control: version 2 hides version 1, so only the second span is in the window.
+    assert_eq!(
+        names(&legacy, "control").unwrap(),
+        vec![vec![JsonValue::String("span_0001".into())]],
+        "the intact legacy segment must supersede the older version"
+    );
+
+    let damaged = legacy_with_edited_zonemap(&legacy, |zm| {
+        zm.trace_bloom = BloomFilter::with_capacity(512, 10);
+    });
+    match names(&damaged, "damaged") {
+        Err(e) => assert!(e.to_string().contains("CRC32C mismatch"), "{e}"),
+        Ok(n) => panic!("a damaged legacy zonemap skipped the newer version: {n:?}"),
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Replace the zonemap of a legacy segment in place without changing the file's total length,
+/// keeping the original whole-file CRC32C so only checksum verification detects the edit.
+fn legacy_with_edited_zonemap_same_size(
+    legacy: &[u8],
+    edit: impl FnOnce(&mut SegmentZoneMap),
+) -> Vec<u8> {
+    let sections = parse_tseg_sections(legacy);
+    let &(zm_offset, zm_len) = sections.get("zonemap").unwrap();
+    let start = zm_offset as usize;
+    let raw = lz4::decompress(&legacy[start..start + zm_len as usize]).unwrap();
+    let mut zonemap = SegmentZoneMap::decode(&raw).unwrap();
+    edit(&mut zonemap);
+    let section = lz4::compress(&zonemap.encode());
+    assert!(
+        section.len() <= zm_len as usize,
+        "edited zonemap ({}B) must fit inside original section ({zm_len}B)",
+        section.len()
+    );
+    let mut out = legacy.to_vec();
+    out[start..start + section.len()].copy_from_slice(&section);
+    // Update only the fixed 4-byte section length in the footer so the total file size is unchanged.
+    let footer_offset = u64::from_le_bytes(
+        out[out.len() - 20..out.len() - 12].try_into().unwrap(),
+    ) as usize;
+    let footer_len =
+        u32::from_le_bytes(out[out.len() - 12..out.len() - 8].try_into().unwrap()) as usize;
+    let fslice = &out[footer_offset..footer_offset + footer_len];
+    let mut pos = 0usize;
+    let count = varint::decode_u64(fslice, &mut pos).unwrap() as usize;
+    let mut len_field_abs = None;
+    for _ in 0..count {
+        let nlen = varint::decode_u64(fslice, &mut pos).unwrap() as usize;
+        let name = std::str::from_utf8(&fslice[pos..pos + nlen]).unwrap();
+        pos += nlen;
+        pos += 8; // fixed offset
+        if name == "zonemap" {
+            len_field_abs = Some(footer_offset + pos);
+            break;
+        }
+        pos += 4; // fixed length
+    }
+    let abs = len_field_abs.expect("zonemap entry in footer");
+    out[abs..abs + 4].copy_from_slice(&(section.len() as u32).to_le_bytes());
+    assert_eq!(out.len(), legacy.len());
+    out
+}
+
+/// A damaged legacy zonemap that still decodes must not be trusted by LWW/dedup probes, branch
+/// pinning, or deferred cold-tier GDPR purges: every path verifies the deferred whole-file CRC32C
+/// and fails closed with a CRC mismatch instead of silently skipping the segment.
+#[test]
+fn legacy_zonemap_damage_fails_lww_dedup_branch_and_deferred_cold_purge() {
+    use trajectdb::RetentionPolicy;
+    use trajectdb::codec::json::JsonValue;
+
+    let root = temp_dir("legacy_lww_branch_cold");
+    let mut spans = make_spans(128);
+    spans[5].user_id = "legacy-target-user".into();
+    spans[5]
+        .attributes
+        .insert("project_id".into(), JsonValue::String("proj-legacy".into()));
+    spans[5]
+        .attributes
+        .insert("_version".into(), JsonValue::Int(1));
+    let target_trace = spans[5].trace_id;
+    let target_span = spans[5].span_id;
+    let base_ns = spans[5].start_ns;
+
+    let open = |dir: &PathBuf| {
+        let mut cfg = DbConfig::new(dir);
+        cfg.enable_query_cache = false;
+        TrajectDb::open(cfg)
+    };
+
+    // 1. LWW/dedup probe + branch creation on a local legacy segment.
+    {
+        let local_dir = root.join("local");
+        {
+            let db = open(&local_dir).unwrap();
+            db.ingest_spans(spans.clone()).unwrap();
+            db.flush().unwrap();
+        }
+        let seg_dir = local_dir.join("segments");
+        let path = tseg_files(&seg_dir)[0].clone();
+        let legacy = legacy_segment(&fs::read(&path).unwrap());
+        assert!(!parse_tseg_sections(&legacy).contains_key("section_crcs"));
+
+        // Reopen once on the intact legacy segment and flush any rebuilt indexes so subsequent
+        // opens leave the deferred legacy CRC pending until first use.
+        fs::write(&path, &legacy).unwrap();
+        {
+            let db = open(&local_dir).unwrap();
+            assert_eq!(db.get_trace_spans(&target_trace).unwrap().len(), 1);
+            db.flush().unwrap();
+        }
+
+        let damaged = legacy_with_edited_zonemap_same_size(&legacy, |zm| {
+            zm.trace_bloom = BloomFilter::with_capacity(128, 10);
+            zm.span_bloom = BloomFilter::with_capacity(128, 10);
+            zm.user_bloom = BloomFilter::with_capacity(128, 10);
+            zm.exact_projects = None;
+            zm.project_bloom = None;
+            zm.attr_val_bloom = Some(BloomFilter::with_capacity(128, 10));
+        });
+        fs::write(&path, &damaged).unwrap();
+
+        let mut tomb = spans[5].clone();
+        tomb.attributes
+            .insert("_version".into(), JsonValue::Int(2));
+        tomb.attributes
+            .insert("is_deleted".into(), JsonValue::Bool(true));
+
+        let db = open(&local_dir).unwrap();
+        let lww_err = db
+            .ingest_spans_dedup(vec![tomb.clone()])
+            .expect_err("LWW dedup must not skip a damaged legacy segment on its unverified zonemap");
+        assert!(
+            lww_err.to_string().contains("CRC32C mismatch"),
+            "unexpected LWW dedup error: {lww_err}"
+        );
+        let br_err = db
+            .create_branch("legacy-br", None, "proj-legacy", "verify crc")
+            .expect_err("create_branch must verify legacy segment CRCs before pinning by zonemap");
+        assert!(
+            br_err.to_string().contains("CRC32C mismatch"),
+            "unexpected create_branch error: {br_err}"
+        );
+        drop(db);
+
+        // Positive control: restoring the intact legacy segment allows both branch creation and LWW tombstone.
+        fs::write(&path, &legacy).unwrap();
+        let db = open(&local_dir).unwrap();
+        let meta = db
+            .create_branch("legacy-br", None, "proj-legacy", "intact legacy")
+            .unwrap();
+        assert!(
+            !meta.base_segment_ids.is_empty(),
+            "intact legacy segment must be pinned for its tenant"
+        );
+        db.ingest_spans_dedup(vec![tomb]).unwrap();
+        assert!(
+            db.get_trace_spans(&target_trace).unwrap().is_empty(),
+            "intact legacy segment row must be tombstoned by LWW dedup"
+        );
+    }
+
+    // 2. Deferred GDPR purge on cold attach must not skip a damaged legacy cold segment.
+    {
+        let cold_dir = root.join("cold");
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        {
+            let db = open(&cold_dir).unwrap();
+            db.ingest_spans(spans.clone()).unwrap();
+            db.flush().unwrap();
+        }
+        // Convert the local segment to legacy format before offloading it to cold storage.
+        let seg_dir = cold_dir.join("segments");
+        let path = tseg_files(&seg_dir)[0].clone();
+        let legacy = legacy_segment(&fs::read(&path).unwrap());
+        fs::write(&path, &legacy).unwrap();
+        {
+            let mut cfg = DbConfig::new(&cold_dir);
+            cfg.enable_query_cache = false;
+            cfg.cold_store = Some(Arc::clone(&store));
+            let db = TrajectDb::open(cfg).unwrap();
+            db.set_retention_policy(RetentionPolicy {
+                policy_id: "legacy_cold_1h".into(),
+                warm_after_secs: Some(60),
+                cold_after_secs: Some(3_600),
+                tape_after_secs: None,
+                expire_after_secs: None,
+                keep_eval_scores_forever: true,
+                rules: Vec::new(),
+                created_ns: base_ns,
+            })
+            .unwrap();
+            let ret = db
+                .apply_retention(None, None, Some(base_ns + 7_200 * 1_000_000_000))
+                .unwrap();
+            assert_eq!(ret.get("moved_cold").and_then(|v| v.as_i64()), Some(1));
+        }
+
+        let cold_key = store
+            .list("")
+            .unwrap()
+            .into_iter()
+            .find(|k| k.ends_with(".tseg"))
+            .expect("offloaded cold .tseg object");
+        let cold_legacy = store.get(&cold_key).unwrap();
+        assert!(!parse_tseg_sections(&cold_legacy).contains_key("section_crcs"));
+
+        // Record a deferred GDPR user purge while the cold segment is detached (e.g. from WAL replay).
+        {
+            let mut cs = ColumnarStore::open(&seg_dir).unwrap();
+            cs.purge_user_during_replay("legacy-target-user").unwrap();
+        }
+
+        // Replace the remote cold legacy object with a same-size damaged zonemap (empty user/trace Blooms).
+        let damaged_cold = legacy_with_edited_zonemap_same_size(&cold_legacy, |zm| {
+            zm.user_bloom = BloomFilter::with_capacity(128, 10);
+            zm.trace_bloom = BloomFilter::with_capacity(128, 10);
+            zm.span_bloom = BloomFilter::with_capacity(128, 10);
+        });
+        store.put(&cold_key, &damaged_cold).unwrap();
+
+        // Attaching cold storage with a deferred purge must fail closed on CRC mismatch rather than
+        // skipping the purge and mounting the unverified legacy segment.
+        {
+            let db = open(&cold_dir).unwrap();
+            let err = db
+                .attach_cold_object_store(Arc::clone(&store))
+                .expect_err("attach with deferred purge must fail closed on damaged legacy cold zonemap");
+            assert!(
+                err.to_string().contains("CRC32C mismatch"),
+                "unexpected deferred cold purge error: {err}"
+            );
+        }
+
+        // Positive control: restoring the intact cold legacy object succeeds and purges the user's span.
+        store.put(&cold_key, &cold_legacy).unwrap();
+        {
+            let db = open(&cold_dir).unwrap();
+            let mounted = db.attach_cold_object_store(Arc::clone(&store)).unwrap();
+            assert_eq!(mounted, 1);
+            let remaining = db.get_trace_spans(&target_trace).unwrap();
+            assert!(
+                remaining.iter().all(|s| s.span_id != target_span),
+                "deferred GDPR purge must erase target span from intact legacy cold segment"
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

@@ -236,6 +236,49 @@ fn test_tra267_array_join_control_stops_at_the_budget() {
     );
 }
 
+/// Acceptance 5 control: the same ARRAY JOIN under a 100 ms deadline and a 512 MiB backstop
+/// budget stops at the deadline. The loop checks the context per source row and per expanded
+/// row, so the error is the in-execution deadline text, not the end-of-statement budget text.
+#[test]
+fn test_tra267_array_join_control_stops_at_the_deadline() {
+    let dir = TempDirGuard::new("aj_deadline");
+    // Load the table without a deadline, then reopen the same store with the 100 ms deadline.
+    {
+        let mut cfg = DbConfig::new(dir.path());
+        cfg.max_query_ms = None;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query("CREATE TABLE ev_aj (ts Int64, amount Float64) ENGINE = MergeTree ORDER BY ts")
+            .unwrap();
+        for chunk in 0..5 {
+            let vals: Vec<String> = (0..200)
+                .map(|i| {
+                    let id = chunk * 200 + i + 1;
+                    format!("({id}, {})", (id as f64) * 0.01)
+                })
+                .collect();
+            db.query(&format!("INSERT INTO ev_aj VALUES {}", vals.join(",")))
+                .unwrap();
+        }
+    }
+    let mut cfg = DbConfig::new(dir.path());
+    cfg.max_query_ms = Some(100);
+    cfg.max_query_memory_bytes = 512 * 1024 * 1024;
+    let db = TrajectDb::open(cfg).unwrap();
+    let t0 = Instant::now();
+    let err = db
+        .query("SELECT count() FROM ev_aj ARRAY JOIN range(100000) AS x")
+        .expect_err("a 100,000,000-row ARRAY JOIN must stop at the 100 ms deadline");
+    let elapsed = t0.elapsed();
+    assert!(
+        err.to_string().contains("deadline during execution"),
+        "expected the in-execution deadline error from ARRAY JOIN, got: {err}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "ARRAY JOIN took {elapsed:?} to stop"
+    );
+}
+
 #[test]
 fn test_tra267_exact_values_and_kill_query() {
     let dir = TempDirGuard::new("exact");
@@ -253,6 +296,7 @@ fn test_tra267_exact_values_and_kill_query() {
         .query("SELECT SUM(amount) OVER (ORDER BY ts) FROM ev2 ORDER BY ts")
         .unwrap();
     let got: Vec<f64> = r.rows.iter().map(|row| as_f64(&row[0])).collect();
+    assert_eq!(got.len(), 5, "running SUM: got {got:?}");
     let exp = [1.5, 3.75, 3.75, 4.0, 5.0];
     for (g, e) in got.iter().zip(exp.iter()) {
         assert!((g - e).abs() < 1e-9, "running SUM: got {got:?}, exp {exp:?}");
@@ -263,6 +307,7 @@ fn test_tra267_exact_values_and_kill_query() {
         .query("SELECT AVG(amount) OVER (ORDER BY ts) FROM ev2 ORDER BY ts")
         .unwrap();
     let got: Vec<f64> = r.rows.iter().map(|row| as_f64(&row[0])).collect();
+    assert_eq!(got.len(), 5, "running AVG: got {got:?}");
     let exp = [1.5, 1.875, 1.875, 4.0 / 3.0, 1.25];
     for (g, e) in got.iter().zip(exp.iter()) {
         assert!((g - e).abs() < 1e-9, "running AVG: got {got:?}, exp {exp:?}");
@@ -272,6 +317,7 @@ fn test_tra267_exact_values_and_kill_query() {
     let r = db
         .query("SELECT SUM(amount) OVER (PARTITION BY grp) FROM ev2 ORDER BY ts")
         .unwrap();
+    assert_eq!(r.rows.len(), 5, "whole-partition SUM: got {:?}", r.rows);
     for row in &r.rows {
         assert!((as_f64(&row[0]) - 5.0).abs() < 1e-9);
     }
@@ -296,6 +342,7 @@ fn test_tra267_exact_values_and_kill_query() {
         .query("SELECT SUM(amount) OVER (ORDER BY ts RANGE BETWEEN 2 PRECEDING AND CURRENT ROW) FROM ev2 ORDER BY ts")
         .unwrap();
     let got: Vec<f64> = r.rows.iter().map(|row| as_f64(&row[0])).collect();
+    assert_eq!(got.len(), 5, "range SUM: got {got:?}");
     let exp = [1.5, 3.75, 3.75, 2.5, 1.0];
     for (g, e) in got.iter().zip(exp.iter()) {
         assert!((g - e).abs() < 1e-9, "range SUM: got {got:?}, exp {exp:?}");
@@ -305,6 +352,7 @@ fn test_tra267_exact_values_and_kill_query() {
     let r = db
         .query("SELECT argMax(ts, amount) OVER (PARTITION BY grp) FROM ev2 ORDER BY ts")
         .unwrap();
+    assert_eq!(r.rows.len(), 5, "argMax: got {:?}", r.rows);
     for row in &r.rows {
         assert_eq!(row[0], JsonValue::Int(2));
     }

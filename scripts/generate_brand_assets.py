@@ -17,26 +17,38 @@ Produces:
   - docs/assets/trace-waterfall-demo.gif        (1200x680, animated)
   - docs/assets/metrics/{downloads,docker-pulls,packages,tests}.svg
 
-Optional `--bench-json <report_200x.json>` automatically refreshes the benchmark
-charts (and hero KPI proof strip via `--update-hero`) from a `200x_report_v1`
-JSON report produced by `benchmarks/prod_200x_suite/bench_200x_vs_clickhouse.py`.
+The hero banner's proof strip and the benchmark charts are drawn only from
+`--bench-json`, a committed `200x_report_v1` report under `benchmarks/` produced
+by `benchmarks/prod_200x_suite/bench_200x_vs_clickhouse.py`, with a provenance
+block and no `public_report_blockers`. Without `--bench-json` the script exits
+with status 2, unless `--skip-bench-charts` is given, which writes neither of
+those two PNGs. Each chart PNG records the report's path and sha256 in tEXt
+chunks. The trace demo GIF, the architecture diagram and the hero's trace frame
+carry illustrative product figures that no committed report backs; they are
+labelled as illustrations and state no ClickHouse comparison. The architecture
+PNG records this in a `trajectdb:figures` tEXt chunk.
 
 Usage:
-  uv run scripts/generate_brand_assets.py
-  uv run scripts/generate_brand_assets.py --bench-json path/to/report_200x.json --update-hero
+  uv run scripts/generate_brand_assets.py --bench-json benchmarks/prod_200x_suite/results/<YYYYMMDD>/<machine>/report_200x.json
+  uv run scripts/generate_brand_assets.py --skip-bench-charts
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
 import re
+import subprocess
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageDraw, ImageFont
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except ImportError:  # Argument and report checks run without Pillow; drawing needs it.
+    Image = ImageDraw = ImageFont = None  # type: ignore[assignment]
 
 if __package__:
     from .metric_badges import write_test_badge
@@ -362,102 +374,114 @@ def draw_r16_frame(
     return body_y
 
 
-def save_crisp_png(img_rgba: Image.Image, target_w: int, target_h: int, out_path: Path) -> int:
+def save_crisp_png(
+    img_rgba: Image.Image,
+    target_w: int,
+    target_h: int,
+    out_path: Path,
+    text: dict[str, str] | None = None,
+) -> int:
+    """Save a PNG; each `text` item is written as a tEXt chunk (keyword, value)."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    pnginfo = None
+    if text:
+        from PIL.PngImagePlugin import PngInfo
+
+        pnginfo = PngInfo()
+        for key, value in text.items():
+            pnginfo.add_text(key, value)
     final = img_rgba.convert("RGB").resize((target_w, target_h), Image.Resampling.LANCZOS)
-    final.save(out_path, format="PNG", optimize=True, compress_level=9)
+    final.save(out_path, format="PNG", optimize=True, compress_level=9, pnginfo=pnginfo)
     size = out_path.stat().st_size
     if size > 360 * 1024:
         q = final.quantize(colors=256, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
-        q.save(out_path, format="PNG", optimize=True, compress_level=9)
+        q.save(out_path, format="PNG", optimize=True, compress_level=9, pnginfo=pnginfo)
         size = out_path.stat().st_size
     return size
 
 
 # ---------------------------------------------------------------------------
-# Benchmark Data Loader (Verified Defaults + Optional --bench-json report_200x.json)
+# Benchmark Data Loader (--bench-json: a committed report_200x.json, no built-in figures)
 # ---------------------------------------------------------------------------
 # `storage_sources` values written by benchmarks/prod_200x_suite/bench_200x_vs_clickhouse.py
-# (CH_ACTIVE_PARTS_SOURCE and TRAJECT_COLD_INVENTORY_SOURCE there).
+# (CH_ACTIVE_PARTS_SOURCE, TRAJECT_BULK_REPORT_SOURCE and TRAJECT_COLD_INVENTORY_SOURCE there).
 BENCH_CH_ACTIVE_PARTS_SOURCE = "system.parts.active_1.bytes_on_disk"
+BENCH_TRAJECT_BULK_REPORT_SOURCE = "traject_bulk_report.compressed_bytes"
 BENCH_TRAJECT_COLD_INVENTORY_SOURCE = "traject_cold_inventory"
+# The one source each drawn stored size must come from.
+BENCH_STORAGE_SOURCES: dict[str, str] = {
+    "traject_hot": BENCH_TRAJECT_BULK_REPORT_SOURCE,
+    "traject_cold": BENCH_TRAJECT_COLD_INVENTORY_SOURCE,
+    "ch_hot": BENCH_CH_ACTIVE_PARTS_SOURCE,
+    "ch_cold": BENCH_CH_ACTIVE_PARTS_SOURCE,
+}
+# The report states sizes in decimal gigabytes.
+BYTES_PER_GB = 1e9
+# PNG tEXt keywords for the report a chart was drawn from: its repository path and sha256.
+PNG_ARTIFACT_PATH_KEY = "trajectdb:bench-artifact"
+PNG_ARTIFACT_SHA256_KEY = "trajectdb:bench-artifact-sha256"
+# PNG tEXt keyword and value on an image whose figures are labelled illustrations drawn from no
+# report (the architecture diagram), so a check can tell this generator's output from an older
+# image.
+PNG_FIGURES_KEY = "trajectdb:figures"
+PNG_FIGURES_ILLUSTRATIVE = "illustrative; no benchmark report"
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-def load_benchmark_data(bench_json: Path | None) -> dict[str, Any]:
-    """Return structured benchmark metrics for charts and hero proof strip."""
-    default: dict[str, Any] = {
-        "mode": "verified_baseline",
-        "title": "TrajectDB vs ClickHouse — 10.34M spans, Hot SSD and Cold GCS",
-        "subtitle": "10,341,400 spans · 346.0 GB raw JSON · 8 shards · 96/96 exact parity",
-        "hero_kpis": [
-            ("12.67×", "Cold GCS compression", "27.31 GB on 345.98 GB raw JSON"),
-            ("3,031 QPS", "Cold GCS 32-worker stress", "20.1 ms NVMe P50 · 0.00% errors"),
-            ("5.55 GB/s", "Post-quantum TAE3 Suite 6", "FIPS 203 ML-KEM-768 · Pure Rust"),
-            _rust_test_fn_kpi(),
-        ],
-        "storage_bars": [
-            ("ClickHouse Hot SSD", 46.04, "7.51×", STEEL_MID, "46.04 GB · 7.51×"),
-            ("TrajectDB Hot SSD", 31.16, "11.10×", BLUE, "31.16 GB · 11.10×"),
-            ("TrajectDB Cold GCS", 27.31, "12.67×", BLUE_2, "27.31 GB · 12.67×"),
-        ],
-        "storage_lead": "Measured footprint on 346.0 GB raw JSON (CH Cold pending active-parts re-run)",
-        # No ClickHouse cold measurement backs these defaults, so the callout states the
-        # TrajectDB cold compression ratio instead of a TrajectDB-vs-ClickHouse cold ratio.
-        "callout_value": "12.67×",
-        "callout_label": "Cold GCS compression",
-        "cold_ratio_detail": "27.31 GB on 345.98 GB raw JSON",
-        "storage_secondary": [
-            ("NVMe cache ring (stateless cold pod)", "20.1 ms Cold P50 · 0 local .tseg files"),
-            ("RLVR Merkle forest & Edge WASM", "17.7× faster RLVR (0 reads) · 212 KiB gzip WASM"),
-        ],
-        "latency_rows": [
-            ("Traject Hot SSD", 0.25, 0.32, 22.50, True),
-            ("Traject Cold GCS", 0.24, 0.30, 173.62, True),
-            ("ClickHouse Hot", 19.68, 141.70, 32.52, False),
-            ("ClickHouse Cold", 243.57, 783.21, 456.98, False),
-        ],
-        "cat_d_rows": [
-            ("Traject Hot SSD", 3066.25, 7.59, BLUE, True),
-            ("Traject Cold GCS", 3031.12, 7.34, BLUE_2, True),
-            ("ClickHouse Hot", 35.59, 406.50, STEEL_MID, False),
-            ("ClickHouse Cold", 14.15, 1314.16, STEEL_BASE, False),
-        ],
-        "parity_ok": 96,
-        "parity_tot": 96,
-        # Withdrawn: the historical cold stress runs used different cache settings on the two
-        # engines (cached TrajectDB vs uncached ClickHouse), so no cold QPS ratio is drawn.
-        "cold_qps_ratio": None,
-        # The default ClickHouse series is the hot active-parts footprint (46.04 GB at 200×).
-        "curve_ch_label": "ClickHouse Hot SSD",
-        # Starts at 200×: the 1× and 20× reference runs have no paired ClickHouse measurement, and
-        # sizes scaled from the 200× ratio must not be drawn as measured points.
-        "scaling_curve": [
-            {"label": "200×", "raw_gb": 345.98, "traject_gb": 27.31, "ch_gb": 46.04, "measured": True},
-            {"label": "10 TB", "raw_gb": 10_000.0, "traject_gb": 789.3, "ch_gb": 1_330.7, "measured": False},
-            {"label": "100 TB", "raw_gb": 100_000.0, "traject_gb": 7_892.7, "ch_gb": 13_307.1, "measured": False},
-            {"label": "1 PB", "raw_gb": 1_000_000.0, "traject_gb": 78_926.6, "ch_gb": 133_071.3, "measured": False},
-        ],
-        # "CH GCS" stays empty: no measured ClickHouse cold footprint backs a cost.
-        "tco_rows": [
-            ("10 TB", "$226", "—", "$16", "14.3×"),
-            ("100 TB", "$2,264", "—", "$158", "14.3×"),
-            ("1 PB", "$22,636", "—", "$1,579", "14.3×"),
-        ],
-        "tco_note": "GCP us-central1 · SSD $0.17/GB · GCS $0.02/GB · Hot SSD active-parts baseline",
-    }
+def resolve_bench_json(bench_json: Path, repo_root: Path = REPO_ROOT) -> tuple[str, str]:
+    """Return `(repository-relative path, sha256)` of the report at `bench_json`.
 
-    if bench_json is None:
-        return default
+    The report must be a file under `benchmarks/` that git tracks with no uncommitted change, so
+    the sha256 written into each PNG names committed bytes."""
+    root = repo_root.resolve()
+    path = bench_json.resolve()
+    if not path.is_file() or not path.is_relative_to(root / "benchmarks"):
+        raise SystemExit(f"{bench_json}: --bench-json must name a committed results file under benchmarks/")
+    rel = path.relative_to(root).as_posix()
+    for cmd, problem in (
+        (["git", "-C", str(root), "ls-files", "--error-unmatch", "--", rel], "is not tracked by git"),
+        (["git", "-C", str(root), "diff", "--quiet", "HEAD", "--", rel], "has uncommitted changes"),
+    ):
+        try:
+            done = subprocess.run(cmd, capture_output=True, check=False)
+        except OSError as exc:
+            raise SystemExit(f"{bench_json}: git is needed to check that the report is committed: {exc}") from exc
+        if done.returncode != 0:
+            raise SystemExit(f"{bench_json}: the report {problem}; commit it before drawing charts from it")
+    return rel, hashlib.sha256(path.read_bytes()).hexdigest()
 
+
+def load_benchmark_data(bench_json: Path) -> dict[str, Any]:
+    """Return chart and hero figures read from the `report_200x.json` at `bench_json`.
+
+    Every figure comes from the report. A report that lacks a field a chart needs is refused;
+    nothing is filled in from constants. A report without a provenance block, or whose session
+    the harness refused to publish (`public_report_blockers` missing or not empty), is refused."""
     raw = json.loads(bench_json.read_text(encoding="utf-8"))
+    if not isinstance(raw.get("provenance"), dict):
+        raise SystemExit(f"{bench_json}: the report has no provenance block; charts need a reproducible run")
+    blockers = raw.get("public_report_blockers")
+    if not isinstance(blockers, list):
+        raise SystemExit(f"{bench_json}: the report records no public_report_blockers; charts need a checked session")
+    if blockers:
+        raise SystemExit(f"{bench_json}: the harness refused to publish this session: {'; '.join(map(str, blockers))}")
     meta = raw.get("dataset_meta") or {}
     targets = raw.get("targets") or {}
     tco = raw.get("tco") or {}
     ms = tco.get("measured_storage") or {}
 
-    total_spans = int(meta.get("total_spans") or 10_341_400)
-    raw_gb = float(meta.get("total_raw_bytes") or 345_979_009_910) / 1e9
-    shards = int(meta.get("shards") or 8)
+    def _number(obj: Any, key: str, where: str, *, positive: bool = True) -> float:
+        value = obj.get(key) if isinstance(obj, dict) else None
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0 or (positive and value == 0):
+            raise SystemExit(f"{bench_json}: the report has no {'positive' if positive else 'non-negative'} {where}.{key}")
+        return float(value)
+
+    total_spans = int(_number(meta, "total_spans", "dataset_meta"))
+    raw_gb = _number(meta, "total_raw_bytes", "dataset_meta") / BYTES_PER_GB
+    shards = int(_number(meta, "shards", "dataset_meta"))
+    pricing = tco.get("pricing_model") or {}
+    ssd_price = _number(pricing, "ssd_pd_usd_per_gb_mo", "tco.pricing_model")
+    gcs_price = _number(pricing, "gcs_standard_usd_per_gb_mo", "tco.pricing_model")
 
     th = ms.get("traject_hot") or {}
     tc = ms.get("traject_cold") or {}
@@ -486,17 +510,14 @@ def load_benchmark_data(bench_json: Path | None) -> dict[str, Any]:
             f"{bench_json}: the report uses CLI byte overrides ({', '.join(sorted(overrides)) or 'unnamed'}); "
             "charts need measured storage"
         )
-    for target, entry in (("ch_hot", chh), ("ch_cold", chc)):
-        if _gb(entry) > 0 and sources.get(target) != BENCH_CH_ACTIVE_PARTS_SOURCE:
+    # Every drawn stored size must name the one source the harness writes for its target
+    # (`BENCH_STORAGE_SOURCES`); a size with any other or no recorded source is refused.
+    for target, entry in (("traject_hot", th), ("traject_cold", tc), ("ch_hot", chh), ("ch_cold", chc)):
+        if _gb(entry) > 0 and sources.get(target) != BENCH_STORAGE_SOURCES[target]:
             raise SystemExit(
                 f"{bench_json}: {target} size comes from {sources.get(target, 'an unrecorded source')!r}, "
-                f"not {BENCH_CH_ACTIVE_PARTS_SOURCE!r}"
+                f"not {BENCH_STORAGE_SOURCES[target]!r}"
             )
-    if _gb(tc) > 0 and sources.get("traject_cold") != BENCH_TRAJECT_COLD_INVENTORY_SOURCE:
-        raise SystemExit(
-            f"{bench_json}: traject_cold size comes from {sources.get('traject_cold', 'an unrecorded source')!r}, "
-            f"not an object inventory ({BENCH_TRAJECT_COLD_INVENTORY_SOURCE!r})"
-        )
 
     storage_bars = []
     if _gb(chc) > 0:
@@ -508,7 +529,7 @@ def load_benchmark_data(bench_json: Path | None) -> dict[str, Any]:
     if _gb(tc) > 0:
         storage_bars.append(("TrajectDB Cold GCS", _gb(tc), _ratio_s(tc), BLUE_2, f"{_gb(tc):.2f} GB · {_ratio_s(tc)}"))
     if not storage_bars:
-        storage_bars = default["storage_bars"]
+        raise SystemExit(f"{bench_json}: the report has no measured stored size (tco.measured_storage.*.stored_gb)")
 
     lat_rows = []
     for key, lbl, is_tj in (
@@ -519,27 +540,89 @@ def load_benchmark_data(bench_json: Path | None) -> dict[str, Any]:
     ):
         sl = (targets.get(key) or {}).get("summary_latency") or {}
         if sl:
+            where = f"targets.{key}.summary_latency"
             lat_rows.append((
                 lbl,
-                float(sl.get("warm_p50_ms") or 0.0),
-                float(sl.get("warm_p95_ms") or 0.0),
-                float(sl.get("cold_p50_ms") or 0.0),
+                _number(sl, "warm_p50_ms", where),
+                _number(sl, "warm_p95_ms", where),
+                _number(sl, "cold_p50_ms", where),
                 is_tj,
             ))
+    if not lat_rows:
+        raise SystemExit(f"{bench_json}: the report has no target with summary_latency")
 
     parity_ok = sum(int((targets.get(k) or {}).get("parity_passed") or 0) for k in ("traject_hot", "traject_cold", "ch_hot", "ch_cold"))
     parity_tot = sum(int((targets.get(k) or {}).get("parity_total") or 0) for k in ("traject_hot", "traject_cold", "ch_hot", "ch_cold"))
 
-    def _catd(tr: dict[str, Any]) -> tuple[float, float]:
-        cd = tr.get("cat_d_stress") or tr.get("cat_d") or {}
-        return float(cd.get("qps") or 0.0), float(cd.get("p50_ms") or 0.0)
+    # Stress bars come only from a target's own stress run. A target that ran none gets no row,
+    # never a 0 bar; a run is drawn only when its result-cache counter was read and shows no hits.
+    def _catd(tr: dict[str, Any], key: str) -> dict[str, Any] | None:
+        cd = tr.get("cat_d_stress") or tr.get("cat_d")
+        if not isinstance(cd, dict):
+            return None
+        where = f"targets.{key}.cat_d_stress"
+        delta = cd.get("query_cache_hits_delta")
+        hits = delta.get("total_cache_hits_delta") if isinstance(delta, dict) else None
+        if isinstance(hits, bool) or not isinstance(hits, int):
+            raise SystemExit(f"{bench_json}: {where} has no read result-cache counter (query_cache_hits_delta)")
+        if hits != 0:
+            raise SystemExit(f"{bench_json}: {where} recorded {hits} result-cache hits; its QPS is not uncached")
+        ooms = cd.get("oom_count")
+        return {
+            "qps": _number(cd, "qps", where),
+            "p50_ms": _number(cd, "p50_ms", where),
+            "concurrency": int(_number(cd, "concurrency", where)),
+            "total_queries": int(_number(cd, "total_queries", where)),
+            "error_queries": int(_number(cd, "error_queries", where, positive=False)),
+            "oom_count": ooms if isinstance(ooms, int) and not isinstance(ooms, bool) and ooms >= 0 else None,
+        }
 
-    th_qps, th_dp50 = _catd(th_res)
-    tc_qps, tc_dp50 = _catd(tc_res)
-    chh_qps, chh_dp50 = _catd(chh_res)
-    chc_qps, chc_dp50 = _catd(chc_res)
+    stress_runs = {
+        "traject_hot": _catd(th_res, "traject_hot"),
+        "traject_cold": _catd(tc_res, "traject_cold"),
+        "ch_hot": _catd(chh_res, "ch_hot"),
+        "ch_cold": _catd(chc_res, "ch_cold"),
+    }
+    cat_d_rows = []
+    for key, lbl, col, is_tj in (
+        ("traject_hot", "Traject Hot SSD", BLUE, True),
+        ("traject_cold", "Traject Cold GCS", BLUE_2, True),
+        ("ch_hot", "ClickHouse Hot", STEEL_MID, False),
+        ("ch_cold", "ClickHouse Cold", STEEL_BASE, False),
+    ):
+        run = stress_runs[key]
+        if run is not None:
+            cat_d_rows.append((lbl, run["qps"], run["p50_ms"], col, is_tj))
+    drawn_runs = [run for run in stress_runs.values() if run is not None]
+    # The heading states the workers and query count the runs used, read from the report.
+    shapes = {(run["concurrency"], run["total_queries"]) for run in drawn_runs}
+    if len(shapes) == 1:
+        workers, stress_queries = next(iter(shapes))
+        stress_heading = f"{workers}-worker concurrent stress ({stress_queries:,} mixed queries)"
+    elif shapes:
+        stress_heading = "Concurrent stress (worker and query counts differ by target)"
+    else:
+        stress_heading = "Concurrent stress: no stress run in this report"
+    # Error and OOM counts for the proof line, summed over the drawn runs; an OOM count is shown
+    # only when every run recorded one.
+    stress_errors = sum(run["error_queries"] for run in drawn_runs)
+    stress_total = sum(run["total_queries"] for run in drawn_runs)
+    oom_counts = [run["oom_count"] for run in drawn_runs]
+    stress_ooms = sum(oom_counts) if drawn_runs and all(c is not None for c in oom_counts) else None
     # A cold QPS comparison needs a measured ClickHouse cold stress run.
-    cold_qps_ratio = (tc_qps / chc_qps) if (tc_qps > 0 and chc_qps > 0) else None
+    tc_run, chc_run = stress_runs["traject_cold"], stress_runs["ch_cold"]
+    cold_qps_ratio = (tc_run["qps"] / chc_run["qps"]) if (tc_run and chc_run) else None
+    # The hero's stress figure is the TrajectDB cold run's own QPS, P50, worker count and errors.
+    tc_stress = tc_res.get("cat_d_stress") or tc_res.get("cat_d") or {}
+    where = "targets.traject_cold.cat_d_stress"
+    stress_kpi = (
+        f"{_number(tc_stress, 'qps', where):,.0f} QPS",
+        f"Cold GCS {int(_number(tc_stress, 'concurrency', where))}-worker stress",
+        f"{_number(tc_stress, 'p50_ms', where):.1f} ms P50 · "
+        f"{_number(tc_stress, 'error_rate_pct', where, positive=False):.2f}% errors",
+    )
+    if parity_tot <= 0:
+        raise SystemExit(f"{bench_json}: the report records no parity checks (targets.*.parity_total)")
 
     # Every ratio below comes from the report itself; none falls back to a constant.
     tj_cold_ratio = float(tc.get("compression_ratio") or 0.0)
@@ -562,11 +645,12 @@ def load_benchmark_data(bench_json: Path | None) -> dict[str, Any]:
 
     scaling_curve = []
     for row in tco.get("linear_scaling_curve") or []:
-        rgb = float(row.get("raw_gb") or 0.0)
+        rgb = _number(row, "raw_gb", "tco.linear_scaling_curve[]")
+        scale = str(row.get("scale", ""))
         is_meas = str(row.get("status", "")).lower().startswith("meas")
-        raw_lbl = str(row.get("scale", "")).split("(")[0].strip()
+        raw_lbl = scale.split("(")[0].strip()
         lbl_s = raw_lbl.replace(" Raw", "").replace("x", "×")
-        if is_meas and "200" in lbl_s:
+        if is_meas and "this run" in scale.lower():
             tgb = round(_gb(tc), 2)
             cgb = round(ch_curve_gb, 2)
         elif is_meas:
@@ -574,8 +658,9 @@ def load_benchmark_data(bench_json: Path | None) -> dict[str, Any]:
             # run's ratio onto them would draw an unmeasured ClickHouse size as measured.
             continue
         else:
-            tgb = round(rgb / max(0.1, tj_cold_ratio), 2)
-            cgb = round(rgb / max(0.1, ch_curve_ratio), 2)
+            # Both ratios were checked positive above.
+            tgb = round(rgb / tj_cold_ratio, 2)
+            cgb = round(rgb / ch_curve_ratio, 2)
         scaling_curve.append({
             "label": lbl_s,
             "raw_gb": rgb,
@@ -583,9 +668,9 @@ def load_benchmark_data(bench_json: Path | None) -> dict[str, Any]:
             "ch_gb": cgb,
             "measured": is_meas,
         })
-    # Never fall back to the historical defaults inside a chart drawn from this report.
-    if len(scaling_curve) < 2:
-        raise SystemExit(f"{bench_json}: the report has no measured 200x point plus projections to draw the scaling curve")
+    # The curve starts at this run's measured point; projections alone are not drawn.
+    if len(scaling_curve) < 2 or not scaling_curve[0]["measured"]:
+        raise SystemExit(f"{bench_json}: the report has no measured point for this run plus projections to draw the scaling curve")
 
     tco_rows = []
     for row in tco.get("tco_projections") or []:
@@ -604,28 +689,29 @@ def load_benchmark_data(bench_json: Path | None) -> dict[str, Any]:
     if not tco_rows:
         raise SystemExit(f"{bench_json}: the report has no 10 TB / 100 TB / 1 PB cost projections")
 
+    prices = f"SSD ${ssd_price:.2f}/GB-mo · GCS ${gcs_price:.2f}/GB-mo (report pricing model)"
     if cold_size_ratio is not None:
         # A ratio, not a claim of "smaller": a run may measure TrajectDB cold as the larger one.
         callout_value = f"{cold_size_ratio:.2f}×"
         callout_label = "Cold footprint ratio (CH / TrajectDB)"
         cold_ratio_detail = f"{_gb(tc):.2f} GB vs {_gb(chc):.2f} GB ClickHouse"
         hero_cold_kpi = (callout_value, "Cold size ratio (CH / TrajectDB)", f"{_gb(tc):.1f} GB vs {_gb(chc):.1f} GB ClickHouse")
-        tco_note = "GCP us-central1 · SSD $0.17/GB · GCS $0.02/GB · storage only"
+        tco_note = f"{prices} · storage only"
     else:
         callout_value = f"{tj_cold_ratio:.2f}×"
         callout_label = "Cold GCS compression"
         cold_ratio_detail = f"{_gb(tc):.2f} GB on {raw_gb:,.2f} GB raw JSON"
         hero_cold_kpi = (callout_value, "Cold GCS compression", cold_ratio_detail)
-        tco_note = "GCP us-central1 · SSD $0.17/GB · GCS $0.02/GB · no ClickHouse cold measurement"
+        tco_note = f"{prices} · no ClickHouse cold measurement"
 
     return {
         "mode": "bench_200x",
-        "title": f"TrajectDB vs ClickHouse — {total_spans / 1e6:.2f}M spans, Hot SSD and Cold GCS",
+        "title": f"TrajectDB vs ClickHouse — {total_spans:,} spans, Hot SSD and Cold GCS",
         "subtitle": f"{total_spans:,} spans · {raw_gb:,.1f} GB raw JSON · {shards} shards · {parity_ok}/{parity_tot} exact parity",
         "hero_kpis": [
             hero_cold_kpi,
-            (f"{tc_qps:,.0f} QPS", "Cold GCS 32-worker stress", "20.1 ms NVMe P50 · 0.00% errors"),
-            ("5.55 GB/s", "Post-quantum TAE3 Suite 6", "FIPS 203 ML-KEM-768 · Pure Rust"),
+            stress_kpi,
+            (f"{parity_ok}/{parity_tot}", "Exact parity checks", "every target against ground truth"),
             _rust_test_fn_kpi(),
         ],
         "storage_bars": storage_bars,
@@ -633,17 +719,17 @@ def load_benchmark_data(bench_json: Path | None) -> dict[str, Any]:
         "callout_value": callout_value,
         "callout_label": callout_label,
         "cold_ratio_detail": cold_ratio_detail,
+        # Statements the source checks above make true; no figures.
         "storage_secondary": [
-            ("NVMe cache ring (stateless cold pod)", "20.1 ms Cold P50 · 0 local .tseg files"),
-            ("RLVR Merkle forest & Edge WASM", "17.7× faster RLVR (0 reads) · 212 KiB gzip WASM"),
+            ("ClickHouse sizes", "system.parts bytes_on_disk, active parts only"),
+            ("TrajectDB cold size", "object inventory of the run's own prefix"),
         ],
-        "latency_rows": lat_rows if lat_rows else default["latency_rows"],
-        "cat_d_rows": [
-            ("Traject Hot SSD", th_qps, th_dp50, BLUE, True),
-            ("Traject Cold GCS", tc_qps, tc_dp50, BLUE_2, True),
-            ("ClickHouse Hot", chh_qps, chh_dp50, STEEL_MID, False),
-            ("ClickHouse Cold", chc_qps, chc_dp50, STEEL_BASE, False),
-        ],
+        "latency_rows": lat_rows,
+        "cat_d_rows": cat_d_rows,
+        "stress_heading": stress_heading,
+        "stress_errors": stress_errors,
+        "stress_total": stress_total,
+        "stress_ooms": stress_ooms,
         "parity_ok": parity_ok,
         "parity_tot": parity_tot,
         "cold_qps_ratio": cold_qps_ratio,
@@ -722,7 +808,9 @@ def render_hero_banner(out_path: Path, data: dict[str, Any], update_hero_from_be
         S,
         fonts,
         bg_parent=BG_HERO,
-        title_left="trace #7f9c4e2a",
+        # The trace frame is an illustration, not a benchmark result; the PNG's report hash covers
+        # only the proof strip below, so the frame says so.
+        title_left="illustrative trace #7f9c4e2a",
         title_right="21.8× lossless dedup",
         title_left_color=TEXT_SOFT,
         title_right_color=BLUE_2,
@@ -796,7 +884,7 @@ def render_hero_banner(out_path: Path, data: dict[str, Any], update_hero_from_be
         draw_text_xy(draw, tx, ry0 + 58, label, fonts.get("sans_reg", 13.5), S, TEXT_SOFT, anchor="lt")
         draw_text_xy(draw, tx, ry0 + 80, sub, fonts.get("mono_reg", 11), S, TEXT_DIM, anchor="lt")
 
-    return save_crisp_png(img, W, H, out_path)
+    return save_crisp_png(img, W, H, out_path, text=data.get("png_text"))
 
 
 # ---------------------------------------------------------------------------
@@ -956,7 +1044,8 @@ def render_architecture_diagram(out_path: Path) -> int:
     # Band 3: Unified storage, multimodal & post-quantum subsystems (2 cols x 4 rows hairline table)
     b3_y0 = b2_y1
     draw.line(((rx0 + 1) * S, b3_y0 * S, (rx1 - 1) * S, b3_y0 * S), fill=(*row_div, 255), width=max(1, S))
-    draw_text_xy(draw, rx0 + 22, b3_y0 + 13, "Unified storage, multimodal & cryptographic subsystems", fonts.get("mono_reg", 11), S, TEXT_DIM, anchor="lt")
+    # The figures in this table are illustrative product figures, not results of a committed report.
+    draw_text_xy(draw, rx0 + 22, b3_y0 + 13, "Unified storage, multimodal & cryptographic subsystems · illustrative figures", fonts.get("mono_reg", 11), S, TEXT_DIM, anchor="lt")
 
     subsystems = [
         (
@@ -994,10 +1083,12 @@ def render_architecture_diagram(out_path: Path) -> int:
 
     # Band 4: Verified outcomes strip aligned cleanly with left frame footer
     draw.line(((rx0 + 1) * S, foot_y * S, (rx1 - 1) * S, foot_y * S), fill=(*line_on(BG_PANEL, LINE_RULE), 255), width=max(1, S))
+    # No 200x benchmark figures here: this diagram is drawn without a report, and figures from a
+    # report appear only in the charts drawn from `--bench-json`.
     right_summary = [
-        ("12.67× cold GCS ratio", "27.31 GB on 345.98 GB raw", BLUE_2),
-        ("3,031 QPS cold stress", "20.1 ms NVMe P50 · 0% err", BLUE_2),
-        ("Zero CDC or sync lag", "96/96 exact 4-way parity", GOOD),
+        ("One storage engine", "spans, evals, text and vectors", BLUE_2),
+        ("One query layer", "SQL · ClickHouse TCP · PGwire", BLUE_2),
+        ("Zero CDC or sync lag", "one write path, no replication pipeline", GOOD),
     ]
     r_col_w = (rx1 - rx0 - 44) / 3.0
     for i, (ot, od, ocol) in enumerate(right_summary):
@@ -1007,12 +1098,25 @@ def render_architecture_diagram(out_path: Path) -> int:
         draw_text_xy(draw, cx, foot_y + 24, ot, fonts.get("sans_med", 14), S, ocol, anchor="lt")
         draw_text_xy(draw, cx, foot_y + 50, od, fonts.get("mono_reg", 10.5), S, TEXT_MUTED, anchor="lt")
 
-    return save_crisp_png(img, W, H, out_path)
+    return save_crisp_png(img, W, H, out_path, text={PNG_FIGURES_KEY: PNG_FIGURES_ILLUSTRATIVE})
 
 
 # ---------------------------------------------------------------------------
 # Asset 3: docs/assets/benchmark-comparison.png (1600 x 820)
 # ---------------------------------------------------------------------------
+def stress_proof_line(data: dict[str, Any]) -> str:
+    """The chart's error line, from the stress runs `load_benchmark_data` read: the error rate over
+    every drawn run's queries, and an OOM count only when every run recorded one."""
+    total = data["stress_total"]
+    if not total:
+        return "No stress run in this report"
+    errors = data["stress_errors"]
+    line = f"{errors / total * 100.0:.2f}% errors ({errors:,} of {total:,} stress queries)"
+    if data["stress_ooms"] is not None:
+        line += f" · {data['stress_ooms']:,} OOMs"
+    return line
+
+
 def render_benchmark_comparison(out_path: Path, data: dict[str, Any]) -> int:
     W, H, S = 1600, 820, 2
     fonts = Fonts(S)
@@ -1168,10 +1272,10 @@ def render_benchmark_comparison(out_path: Path, data: dict[str, Any]) -> int:
             val_s = f"{val:.1f}ms" if val >= 10 else f"{val:.2f}ms"
             draw_text_xy(draw, bar_x + bw + 6, by + 4.5, val_s, fonts.get("mono_reg", 9.5), S, TEXT_SOFT if is_tj else TEXT_MUTED, anchor="lm")
 
-    # Cat D 32-worker concurrent stress section (hairline separated)
+    # Cat D concurrent stress section (hairline separated); workers and query count from the report
     cd_y0 = 534
     draw.line(((p2[0] + 18) * S, cd_y0 * S, (p2[2] - 18) * S, cd_y0 * S), fill=(*row_div, 255), width=max(1, S))
-    draw_text_xy(draw, 578, cd_y0 + 14, "32-worker concurrent stress (2,000 mixed queries)", fonts.get("sans_med", 13), S, TEXT_PRIMARY, anchor="lt")
+    draw_text_xy(draw, 578, cd_y0 + 14, data["stress_heading"], fonts.get("sans_med", 13), S, TEXT_PRIMARY, anchor="lt")
 
     cat_d_rows = data["cat_d_rows"]
     max_qps = max((r[1] for r in cat_d_rows), default=100.0) * 1.10
@@ -1200,7 +1304,8 @@ def render_benchmark_comparison(out_path: Path, data: dict[str, Any]) -> int:
         GOOD,
         anchor="lm",
     )
-    proof_line = "0.00% errors · 0 OOMs · 0 PII"
+    # Error and OOM figures come from the report's stress runs; the report records no PII check.
+    proof_line = stress_proof_line(data)
     if data["cold_qps_ratio"] is not None:
         proof_line += f" · {data['cold_qps_ratio']:.0f}× cold QPS vs ClickHouse"
     draw_text_xy(
@@ -1351,7 +1456,7 @@ def render_benchmark_comparison(out_path: Path, data: dict[str, Any]) -> int:
 
     draw_text_xy(draw, 1106, 754, data["tco_note"], fonts.get("mono_reg", 10.5), S, TEXT_DIM, anchor="lt")
 
-    return save_crisp_png(img, W, H, out_path)
+    return save_crisp_png(img, W, H, out_path, text=data.get("png_text"))
 
 
 # ---------------------------------------------------------------------------
@@ -1634,22 +1739,23 @@ def render_trace_demo_gif(out_path: Path) -> tuple[int, int, Image.Image]:
         # Lower Right: Execution telemetry
         draw_text_xy(draw, 826, 294, "Execution telemetry", fonts.get("sans_med", 15), S, TEXT_PRIMARY, anchor="lt")
         if executed:
+            # Demo figures: this GIF is drawn without a report, so it states no benchmark result and
+            # draws no ClickHouse comparison. Measured comparisons are on the benchmark pages.
             draw_text_xy(draw, 826, 330, "5.46 ms", fonts.get("display_light", 42), S, TEXT_PRIMARY, anchor="lt", tracking_em=-0.04)
-            draw_text_xy(draw, 826, 384, "Cold P50 across 1,000,000 spans", fonts.get("sans_reg", 13), S, TEXT_SOFT, anchor="lt")
-            draw_text_xy(draw, 826, 406, "4-shard GCS · 0.00% errors · 0 cache hits", fonts.get("mono_reg", 10.5), S, TEXT_DIM, anchor="lt")
+            draw_text_xy(draw, 826, 384, "Illustrative demo timing", fonts.get("sans_reg", 13), S, TEXT_SOFT, anchor="lt")
+            draw_text_xy(draw, 826, 406, "not a benchmark result", fonts.get("mono_reg", 10.5), S, TEXT_DIM, anchor="lt")
 
             draw.line((826, 434, 1156, 434), fill=(*div_col, 255), width=1)
-            draw_text_xy(draw, 826, 450, "Full-text search vs ClickHouse", fonts.get("sans_med", 13), S, TEXT_PRIMARY, anchor="lt")
+            draw_text_xy(draw, 826, 450, "Full-text search path", fonts.get("sans_med", 13), S, TEXT_PRIMARY, anchor="lt")
 
             draw_text_xy(draw, 826, 480, "TrajectDB (.tidx FST + SA02)", fonts.get("mono_reg", 11), S, BLUE_2, anchor="lt")
             draw.rounded_rectangle((826, 500, 1156, 516), radius=3, fill=(*BG_BAR, 255))
             draw.rounded_rectangle((826, 500, 848, 516), radius=3, fill=(*BLUE, 255))
-            draw_text_xy(draw, 858, 508, "5.46 ms (35× faster P50)", fonts.get("mono_reg", 10.5), S, BLUE_2, anchor="lm")
+            draw_text_xy(draw, 858, 508, "illustrative timing", fonts.get("mono_reg", 10.5), S, BLUE_2, anchor="lm")
 
-            draw_text_xy(draw, 826, 536, "ClickHouse full-text baseline", fonts.get("mono_reg", 11), S, TEXT_MUTED, anchor="lt")
+            draw_text_xy(draw, 826, 536, "ClickHouse comparison", fonts.get("mono_reg", 11), S, TEXT_MUTED, anchor="lt")
             draw.rounded_rectangle((826, 556, 1156, 572), radius=3, fill=(*BG_BAR, 255))
-            draw.rounded_rectangle((826, 556, 1130, 572), radius=3, fill=(*STEEL_BASE, 255))
-            draw_text_xy(draw, 1120, 564, "191.2 ms", fonts.get("mono_reg", 10.5), S, TEXT_SOFT, anchor="rm")
+            draw_text_xy(draw, 1146, 564, "see docs/benchmarks", fonts.get("mono_reg", 10.5), S, TEXT_SOFT, anchor="rm")
 
             draw.line((826, 596, 1156, 596), fill=(*div_col, 255), width=1)
             draw_text_xy(draw, 826, 616, "FST TIX2  ·  24B DFA  ·  0 OOMs", fonts.get("mono_reg", 11), S, GOOD, anchor="lt")
@@ -1730,7 +1836,7 @@ def render_trace_demo_gif(out_path: Path) -> tuple[int, int, Image.Image]:
             ("Local disk footprint", "9.0 MiB", "0 local .tseg or .pak files", BLUE_2, 0.08),
             ("Pod memory (RSS)", "74 MiB", "Bounded CLOCK-LRU · 0 OOMs", BLUE_2, 0.16),
             ("TLS 1.3 keep-alive pool", "8× parallel", "Coalesced HTTP 206 Range GETs", BLUE, 0.86),
-            ("Cloud storage cost", "$0.02 / GB", "14.3× lower than Hot SSD clusters", GOOD, 0.94),
+            ("Cloud storage cost", "$0.02 / GB", "GCS Standard list price per month", GOOD, 0.94),
         ]
         for gi, (gt, gv, gd, gcol, gfill) in enumerate(gauges):
             gy = 180 + gi * 102
@@ -1841,7 +1947,7 @@ def write_initial_metric_badges(metrics_dir: Path) -> list[Path]:
     specs = [
         ("downloads.svg", "downloads", "live via CI", "#8FB0FF", "#F4F6FA"),
         ("docker-pulls.svg", "ghcr / docker", "amd64 + arm64", "#8FB0FF", "#F4F6FA"),
-        ("packages.svg", "private sdks", "py · npm · go", "#4F7BFF", "#F4F6FA"),
+        ("packages.svg", "sdks", "py · npm · go", "#4F7BFF", "#F4F6FA"),
     ]
     written: list[Path] = []
     for fname, label, val, dot_hex, val_hex in specs:
@@ -1869,12 +1975,23 @@ def main() -> int:
         "--bench-json",
         type=Path,
         default=None,
-        help="Optional path to report_200x.json (schema 200x_report_v1) to refresh benchmark charts automatically",
+        help=(
+            "Committed report_200x.json (schema 200x_report_v1) under benchmarks/ that the hero proof strip "
+            "and every benchmark chart figure are read from. Required unless --skip-bench-charts is given"
+        ),
+    )
+    parser.add_argument(
+        "--skip-bench-charts",
+        action="store_true",
+        help=(
+            "Write no hero-banner.png or benchmark-comparison.png (the assets drawn from a report); the GIF "
+            "and architecture diagram carry illustrative product figures only"
+        ),
     )
     parser.add_argument(
         "--update-hero",
         action="store_true",
-        help="Also refresh hero-banner.png proof strip from --bench-json when provided",
+        help="Kept for existing commands: hero-banner.png is always drawn from --bench-json",
     )
     parser.add_argument(
         "--skip-gif",
@@ -1893,24 +2010,38 @@ def main() -> int:
         help="Optional path to save a PNG snapshot of GIF scene 1/2/3 for visual QA",
     )
     args = parser.parse_args()
+    # No benchmark figure is built in: the charts need a committed report, or must be skipped.
+    if args.bench_json is None and not args.skip_bench_charts:
+        parser.error("--bench-json <committed report under benchmarks/> is required (or pass --skip-bench-charts)")
+    if args.bench_json is not None and args.skip_bench_charts:
+        parser.error("--bench-json and --skip-bench-charts cannot be combined")
+
+    data: dict[str, Any] | None = None
+    if args.bench_json is not None:
+        rel, sha256 = resolve_bench_json(args.bench_json)
+        data = load_benchmark_data(args.bench_json)
+        data["png_text"] = {PNG_ARTIFACT_PATH_KEY: rel, PNG_ARTIFACT_SHA256_KEY: sha256}
+    if Image is None:
+        raise SystemExit("Pillow is required to draw the assets; run with `uv run scripts/generate_brand_assets.py`")
 
     out_dir: Path = args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
-    data = load_benchmark_data(args.bench_json)
 
     hero_path = out_dir / "hero-banner.png"
     arch_path = out_dir / "why-trajectdb-architecture.png"
     bench_path = out_dir / "benchmark-comparison.png"
     gif_path = out_dir / "trace-waterfall-demo.gif"
 
-    s_hero = render_hero_banner(hero_path, data, update_hero_from_bench=args.update_hero and args.bench_json is not None)
-    print(f"[ok] {hero_path} ({s_hero / 1024:.1f} KiB)")
+    if data is not None:
+        s_hero = render_hero_banner(hero_path, data, update_hero_from_bench=True)
+        print(f"[ok] {hero_path} ({s_hero / 1024:.1f} KiB)")
 
     s_arch = render_architecture_diagram(arch_path)
     print(f"[ok] {arch_path} ({s_arch / 1024:.1f} KiB)")
 
-    s_bench = render_benchmark_comparison(bench_path, data)
-    print(f"[ok] {bench_path} ({s_bench / 1024:.1f} KiB, mode={data['mode']})")
+    if data is not None:
+        s_bench = render_benchmark_comparison(bench_path, data)
+        print(f"[ok] {bench_path} ({s_bench / 1024:.1f} KiB, mode={data['mode']})")
 
     if not args.skip_gif:
         s_gif, n_frames, preview = render_trace_demo_gif(gif_path)

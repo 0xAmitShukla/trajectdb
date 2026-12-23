@@ -9,7 +9,15 @@ use std::process::Command;
 fn tra269_flight_snapshots_opt_in_fanout_and_abort_stale_reads() {
     let bin = env!("CARGO_BIN_EXE_trajectdb");
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/flight_snapshots.py");
-    let mut python = if Command::new("uv").arg("--version").output().is_ok() {
+    // TRAJECTDB_TEST_PYTHON names an interpreter that already has pyarrow and protobuf; the Rust
+    // gate workflow points it at its hash-pinned venv (tests/python/requirements-ci.txt). When it
+    // is unset, the test uses uv's cached environment if uv is installed, else bare `python3`.
+    let pinned = std::env::var("TRAJECTDB_TEST_PYTHON")
+        .ok()
+        .filter(|p| !p.is_empty());
+    let mut python = if let Some(interpreter) = pinned {
+        Command::new(interpreter)
+    } else if Command::new("uv").arg("--version").output().is_ok() {
         let mut uv = Command::new("uv");
         uv.args(["run", "--offline", "--with", "pyarrow", "--with", "protobuf", "python3"]);
         uv

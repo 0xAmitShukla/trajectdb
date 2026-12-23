@@ -247,12 +247,106 @@ class TargetLabelsCarryMeasuredShardCount(unittest.TestCase):
         new = {"target": "traject_hot", "label": "x", "traject_shard_count": 4}
         self.assertEqual(bench.result_label("traject_hot", new), "TrajectDB Hot SSD (4-Shard)")
 
+    def test_scaling_note_names_only_a_measured_shard_count(self) -> None:
+        # TRA-2: the '200x (This Run)' note once took dataset_meta.shards, the generator's target.
+        tail = "Multi-Agent + 20 Monster Traces (250k spans/trace) vs ClickHouse Hot & Cold"
+        self.assertEqual(bench.this_run_scaling_note({"traject_hot": {"traject_shard_count": 4}}), f"4-shard {tail}")
+        self.assertEqual(bench.this_run_scaling_note({"traject_hot": {"label": "TrajectDB Hot SSD (8-Shard)"}}), tail)
+        self.assertEqual(bench.this_run_scaling_note({"traject_hot": None}), tail)
+        self.assertEqual(bench.this_run_scaling_note({}), tail)
+
     def test_shard_count_from_topology(self) -> None:
         topo = json.loads(_topology([["http://a:1"], ["http://b:1"], ["http://c:1"], ["http://d:1"]]))
         self.assertEqual(bench.traject_shard_count_from_topology(topo), 4)
         topo["shard_count"] = 8
         self.assertIsNone(bench.traject_shard_count_from_topology(topo))
         self.assertIsNone(bench.traject_shard_count_from_topology({}))
+
+
+class ClickHouseQueryCacheCounter(unittest.TestCase):
+    class FakeClickHouse:
+        def __init__(self, body: str = "", exc: Exception | None = None) -> None:
+            self.body = body
+            self.exc = exc
+            self.calls: list[tuple[str, object]] = []
+
+        def execute_raw(self, sql: str, extra_params: dict[str, str] | None = None) -> tuple[str, float]:
+            self.calls.append((sql, extra_params))
+            if self.exc is not None:
+                raise self.exc
+            return self.body, 1.0
+
+    def test_reads_query_cache_hits_with_zero_values_shown(self) -> None:
+        ch = self.FakeClickHouse('{"value":"7"}\n')
+        self.assertEqual(bench.read_ch_query_cache_hits(ch), 7)
+        sql, params = ch.calls[0]
+        self.assertIn("system.events", sql)
+        self.assertIn("QueryCacheHits", sql)
+        self.assertEqual(params, {"system_events_show_zero_values": "1"})
+
+    def test_absent_event_is_zero_but_failed_read_is_not(self) -> None:
+        self.assertEqual(bench.read_ch_query_cache_hits(self.FakeClickHouse("")), 0)
+        with self.assertRaises(bench.CacheHitCounterError):
+            bench.read_ch_query_cache_hits(self.FakeClickHouse(exc=RuntimeError("ClickHouse HTTP 500: boom")))
+        with self.assertRaises(bench.CacheHitCounterError):
+            bench.read_ch_query_cache_hits(self.FakeClickHouse("not json\n"))
+
+    def test_clickhouse_delta_is_none_when_unread_or_reset(self) -> None:
+        self.assertEqual(bench.ch_cache_hits_delta(5, 5)["total_cache_hits_delta"], 0)
+        self.assertEqual(bench.ch_cache_hits_delta(5, 9)["total_cache_hits_delta"], 4)
+        self.assertIsNone(bench.ch_cache_hits_delta(None, 5))
+        self.assertIsNone(bench.ch_cache_hits_delta(5, None))
+        # A restart between the reads resets the counter; that hides hits, so it is no delta.
+        self.assertIsNone(bench.ch_cache_hits_delta(9, 2))
+
+    def test_per_query_windows_sum_and_fail_closed(self) -> None:
+        total = bench.sum_cache_hit_deltas([{"total_cache_hits_delta": 0}, {"total_cache_hits_delta": 2}])
+        self.assertEqual(total["total_cache_hits_delta"], 2)
+        self.assertEqual(total["windows"], 2)
+        self.assertIsNone(bench.sum_cache_hit_deltas([{"total_cache_hits_delta": 0}, None]))
+        self.assertIsNone(bench.sum_cache_hit_deltas([]))
+
+
+class TrajectStorageBreakdown(unittest.TestCase):
+    @staticmethod
+    def _bulk(text_index: int = 300, other: int = 7) -> dict:
+        components = {
+            "column_segments_bytes": 1000,
+            "table_sstables_bytes": 200,
+            "text_index_bytes": text_index,
+            "vector_index_bytes": 0,
+            "merkle_dag_bytes": 90,
+            "eval_lsm_bytes": 40,
+            "wal_bytes": 3,
+            "other_bytes": other,
+        }
+        total = sum(components.values())
+        breakdown = dict(components, total_bytes=total, excluding_text_index_bytes=total - text_index)
+        return {"compressed_bytes": total, "storage_breakdown": breakdown}
+
+    def test_breakdown_is_kept_when_it_sums_to_compressed_bytes(self) -> None:
+        bulk = self._bulk()
+        got = bench.traject_storage_breakdown(bulk)
+        self.assertEqual(got["total_bytes"], 1640)
+        self.assertEqual(got["excluding_text_index_bytes"], 1340)
+        self.assertEqual(got["text_index_bytes"], 300)
+
+    def test_report_without_breakdown_is_none(self) -> None:
+        self.assertIsNone(bench.traject_storage_breakdown({"compressed_bytes": 10}))
+
+    def test_breakdown_that_does_not_sum_is_refused(self) -> None:
+        bulk = self._bulk()
+        bulk["compressed_bytes"] += 1
+        with self.assertRaises(ValueError):
+            bench.traject_storage_breakdown(bulk)
+        bulk = self._bulk()
+        bulk["storage_breakdown"]["other_bytes"] += 5
+        with self.assertRaises(ValueError):
+            bench.traject_storage_breakdown(bulk)
+        bulk = self._bulk()
+        bulk["storage_breakdown"]["excluding_text_index_bytes"] = bulk["compressed_bytes"]
+        with self.assertRaises(ValueError):
+            bench.traject_storage_breakdown(bulk)
 
 
 if __name__ == "__main__":

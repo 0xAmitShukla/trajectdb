@@ -222,6 +222,116 @@ fn test_tra337_matches_lockfree_ingest_pruning_memory_budget_and_exactness() {
     }
 }
 
+/// Acceptance checks 1 and 2 at the ticket's scale: 300,000 spans in 20 projects, each project
+/// flushed into its own segment, then a reopen, so the in-memory BM25 index is incomplete and
+/// `WHERE MATCHES` takes the exact fallback.
+///
+/// 1. The exact hit-set phase is kept busy for 2 s by the test pause; a 1-span ingest started
+///    500 ms in must return within 500 ms, while the query is still paused.
+/// 2. `project_id = 'p1'` must bound the spans decoded for MATCHES to p1's segment (15,000
+///    spans) plus the memtable, not all 20 projects.
+#[test]
+fn test_tra337_ingest_not_blocked_and_project_pruning_on_a_300k_span_store() {
+    const PROJECTS: u64 = 20;
+    const PER_PROJECT: u64 = 15_000;
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let tmp = TempDir::new("scale_300k");
+    let open = || {
+        let mut cfg = DbConfig::new(&tmp.0);
+        cfg.auto_sketch_embeddings = false;
+        cfg.enable_query_cache = false;
+        // Only the explicit flushes below create segments, so no segment mixes two projects.
+        cfg.span_memtable_flush_rows = 10_000_000;
+        cfg.span_memtable_flush_bytes = usize::MAX;
+        // The unfiltered MATCHES decodes the whole fixture after its pause. The deadline and
+        // the memory budget are checked by the other tests in this file, not here.
+        cfg.max_query_ms = None;
+        cfg.max_query_memory_bytes = 1 << 30;
+        TrajectDb::open(cfg).unwrap()
+    };
+    {
+        let db = open();
+        for p in 1..=PROJECTS {
+            let proj = format!("p{p}");
+            let batch: Vec<Span> = (0..PER_PROJECT)
+                .map(|i| {
+                    let word = if i % 10 == 0 { "timeout" } else { "ok" };
+                    let text = format!("commonhit {word} project_{p}");
+                    make_project_span(&proj, p * 100_000 + i, &text)
+                })
+                .collect();
+            db.ingest_spans(batch).unwrap();
+            db.flush().unwrap();
+        }
+        let total = db.query("SELECT count() FROM spans").unwrap();
+        assert_eq!(
+            total.rows[0][0].as_i64(),
+            Some((PROJECTS * PER_PROJECT) as i64),
+            "fixture must hold 300,000 spans"
+        );
+    }
+    let segments = fs::read_dir(tmp.0.join("segments"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("tseg"))
+        .count();
+    assert!(
+        segments >= 10,
+        "fixture must be flushed into at least 10 segments, found {segments}"
+    );
+
+    // Reopen: the saved `fulltext.tidx` has documents, so the index is incomplete.
+    let db = Arc::new(open());
+
+    // 1. A concurrent 1-span ingest is not blocked while the exact hit set is built.
+    set_exact_matches_test_pause_ms(2_000);
+    let db_q = Arc::clone(&db);
+    let q_handle = std::thread::spawn(move || {
+        db_q.query("SELECT trace_id FROM spans WHERE MATCHES 'commonhit' LIMIT 20")
+            .map(|res| res.rows.len())
+            .map_err(|e| e.to_string())
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let t0 = Instant::now();
+    let ingest = db.ingest_spans(vec![make_project_span("p1", 999_999, "concurrent write")]);
+    let ingest_elapsed = t0.elapsed();
+    let still_paused = !q_handle.is_finished();
+    let q_rows = q_handle.join().unwrap();
+    set_exact_matches_test_pause_ms(0);
+    ingest.unwrap();
+    assert_eq!(q_rows, Ok(20), "MATCHES 'commonhit' LIMIT 20");
+    assert!(
+        still_paused,
+        "the MATCHES query must still be in its 2 s hit-set pause when the ingest returns"
+    );
+    assert!(
+        ingest_elapsed < Duration::from_millis(500),
+        "concurrent 1-span ingest took {ingest_elapsed:?} while the MATCHES hit set was built \
+         on a 300,000-span store (DbInner lock held)"
+    );
+
+    // 2. The project filter bounds the spans decoded for MATCHES.
+    reset_exact_matches_spans_decoded();
+    let p1 = db
+        .query("SELECT trace_id FROM spans WHERE project_id = 'p1' AND MATCHES 'timeout' LIMIT 20")
+        .unwrap();
+    let decoded = exact_matches_spans_decoded();
+    assert_eq!(p1.rows.len(), 20);
+    assert!(
+        decoded > 0,
+        "the reopened store must take the exact MATCHES fallback (decoded {decoded})"
+    );
+    // p1's segment holds 15,000 spans and the memtable the one concurrent span; any other
+    // project's segment would add 15,000 more. The counter is process-global, so allow for a
+    // few spans decoded by unrelated tests in the same binary.
+    assert!(
+        decoded <= PER_PROJECT + 1_000,
+        "project_id = 'p1' must decode only p1's segment plus the memtable, decoded {decoded} \
+         of {} spans",
+        PROJECTS * PER_PROJECT
+    );
+}
+
 fn media_asset(asset_id: &str, trace_id: TraceId, span_id: Option<SpanId>, transcript: &str) -> MediaAsset {
     MediaAsset {
         asset_id: asset_id.into(),

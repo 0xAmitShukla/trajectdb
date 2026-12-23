@@ -46,6 +46,35 @@ use crate::storage::object_store::{
 };
 use crate::storage::vector::{l2_normalize, DistanceMetric, VectorHit};
 
+#[cfg(test)]
+type CompactTestHook = Box<dyn FnMut()>;
+
+#[cfg(test)]
+thread_local! {
+    static IVF_COMPACT_TEST_HOOK: std::cell::RefCell<Option<CompactTestHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_ivf_compact_test_hook(hook: Option<CompactTestHook>) {
+    IVF_COMPACT_TEST_HOOK.with(|h| {
+        *h.borrow_mut() = hook;
+    });
+}
+
+#[cfg(test)]
+fn run_ivf_compact_test_hook() {
+    IVF_COMPACT_TEST_HOOK.with(|h| {
+        if let Some(cb) = h.borrow_mut().as_mut() {
+            cb();
+        }
+    });
+}
+
+#[cfg(not(test))]
+#[inline]
+fn run_ivf_compact_test_hook() {}
+
 pub const TIVF_MAGIC: &[u8; 4] = b"TIV1";
 pub const TIVF_MAGIC_V2: &[u8; 4] = b"TIV2";
 pub const TIVF_VERSION: u32 = 1;
@@ -55,10 +84,14 @@ pub const TIVF_V2_HEADER_BYTES: usize = 72;
 const TIVF_FLAG_HAS_EXACT_TV01: u8 = 1 << 0;
 const IVF_FLAG_ENCRYPTED: u8 = 1 << 1;
 const TIV2_FLAG_BLOCK256_FWHT: u8 = 1 << 2;
+const IVF_FLAG_HAS_RAW_IDS: u8 = 1 << 3;
 const IVF_BLOCK_KIND_CENTROIDS: u8 = 0;
 const IVF_BLOCK_KIND_RABITQ: u8 = 1;
 const IVF_BLOCK_KIND_SQ8: u8 = 2;
 const IVF_BLOCK_KIND_EXACT: u8 = 3;
+const IVF_BLOCK_KIND_RAW_IDS: u8 = 4;
+const RAW_ID_DIR_ENTRY_BYTES: usize = 16;
+const RAW_ID_FOOTER_BYTES: usize = 16;
 const TAE2_MIN_ENVELOPE_BYTES: u64 = 36;
 const TAE_MAX_ENVELOPE_OVERHEAD: u64 = crate::crypto::aead::TAE_MAX_ENVELOPE_OVERHEAD as u64;
 
@@ -111,6 +144,33 @@ const MAX_IVF_HEAD_META_BYTES: usize = 256 * 1024 * 1024;
 const MAX_BUILD_WORKERS: usize = 128;
 
 static TIVF_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Masked share of an index, in thousandths, above which [`IvfIndexSummary::needs_rebuild`]
+/// is set. The default is 200 (20%).
+static IVF_REBUILD_MASKED_PERMILLE: AtomicU32 = AtomicU32::new(200);
+
+/// Set the masked share of an IVF index above which its summary reports `needs_rebuild`.
+/// `fraction` is clamped to `0.001..=1.0`, and a value that is not finite restores the 20%
+/// default. The setting applies to every IVF index in the process.
+pub fn set_ivf_rebuild_masked_fraction(fraction: f64) {
+    let permille = if fraction.is_finite() {
+        (fraction.clamp(0.001, 1.0) * 1000.0).round() as u32
+    } else {
+        200
+    };
+    IVF_REBUILD_MASKED_PERMILLE.store(permille, AtomicOrdering::Relaxed);
+}
+
+/// The masked share of an IVF index above which its summary reports `needs_rebuild`.
+pub fn ivf_rebuild_masked_fraction() -> f64 {
+    f64::from(IVF_REBUILD_MASKED_PERMILLE.load(AtomicOrdering::Relaxed)) / 1000.0
+}
+
+/// Whether `masked` of `total` vectors is above `permille` thousandths. Masking never makes
+/// an empty index need a rebuild.
+fn masked_share_exceeds(masked: u64, total: u64, permille: u32) -> bool {
+    total > 0 && u128::from(masked) * 1000 > u128::from(total) * u128::from(permille)
+}
 
 /// Deterministic 64-bit tenant hash stored inline inside every RaBitQ posting record for
 /// zero-leak ACORN-style pre-filtering (`tenant_id == ""` maps to `0`).
@@ -400,6 +460,16 @@ pub struct IvfIndexSummary {
     pub file_bytes: u64,
     pub raw_f32_bytes: u64,
     pub rabitq_bytes_on_disk: u64,
+    /// Vector ids masked in memory by deletes and updates. It estimates the dead share of the
+    /// index and does not count masks on whole traces. On a local index, each compaction check
+    /// of the file (deletes, purges, retention expiry, `VACUUM`) unmasks the ids the file does
+    /// not hold, so only masks added since the last check can name ids the index never held. On
+    /// a remote index the masks are never checked against the file.
+    pub masked_vectors: u64,
+    /// `masked_vectors` is above the rebuild threshold share of `total_vectors` (20% unless
+    /// changed with [`set_ivf_rebuild_masked_fraction`]). Rebuild the index to drop them.
+    /// Always `false` for a remote index, whose masks are not checked against the file.
+    pub needs_rebuild: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -960,6 +1030,7 @@ struct SearchScratch {
     b4_l2_q_hi: Vec<i8>,
     all_centroids: Vec<CentroidCand>,
     probe_cids: Vec<u32>,
+    all_probed_cids: Vec<u32>,
     stage1: Vec<Stage1Cand>,
     needed_cids: Vec<u32>,
     stage15: Vec<Stage15Cand>,
@@ -1040,6 +1111,7 @@ pub struct IvfVectorIndex {
     /// Precomputed 2-round Rademacher sign tables (`+1.0 / -1.0`, length `dim.next_power_of_two()`).
     hadamard_signs: [Vec<f32>; 2],
     directory: Vec<ClusterDirEntry>,
+    raw_id_dir: Vec<RawIdDirEntry>,
     backing: IvfBacking,
     cache: ShardedBlockCache,
     /// Per-cluster verified `(FileMetaStamp, tv01_inner_crc)` recorded strictly AFTER full-block
@@ -1050,6 +1122,9 @@ pub struct IvfVectorIndex {
     deleted_ids: RwLock<HashSet<[u8; 24]>>,
     deleted_traces: RwLock<HashSet<TraceId>>,
     has_deleted: AtomicBool,
+    /// `true` when in-place compaction without exact `TV01`/`SQ8` blocks shrank at least one
+    /// cluster, leaving its stored centroid derived from pre-erasure vectors until rebuilt.
+    centroids_stale: AtomicBool,
 }
 
 impl IvfVectorIndex {
@@ -1061,21 +1136,95 @@ impl IvfVectorIndex {
         cfg: &IvfBuildConfig,
         out_path: &Path,
     ) -> Result<Self> {
-        let workers = default_worker_count();
-        Self::build_and_save_with_workers(items, cfg, out_path, workers)
+        Self::build_and_save_with_raw_ids(items, None, cfg, out_path)
     }
 
+    pub fn build_and_save_with_raw_ids(
+        items: &[IvfVectorItem],
+        raw_ids: Option<&[(Option<String>, Option<String>)]>,
+        cfg: &IvfBuildConfig,
+        out_path: &Path,
+    ) -> Result<Self> {
+        let workers = default_worker_count();
+        Self::build_and_save_with_limits_and_raw_ids(
+            items,
+            raw_ids,
+            cfg,
+            out_path,
+            workers,
+            MAX_TENSOR_ELEMS,
+        )
+    }
+
+    #[cfg(test)]
     fn build_and_save_with_workers(
         items: &[IvfVectorItem],
         cfg: &IvfBuildConfig,
         out_path: &Path,
         workers: usize,
     ) -> Result<Self> {
-        Self::build_and_save_with_limits(items, cfg, out_path, workers, MAX_TENSOR_ELEMS)
+        Self::build_and_save_with_limits_and_raw_ids(
+            items,
+            None,
+            cfg,
+            out_path,
+            workers,
+            MAX_TENSOR_ELEMS,
+        )
     }
 
+    #[cfg(test)]
     fn build_and_save_with_limits(
         items: &[IvfVectorItem],
+        cfg: &IvfBuildConfig,
+        out_path: &Path,
+        workers: usize,
+        max_exact_elems: usize,
+    ) -> Result<Self> {
+        Self::build_and_save_with_limits_and_raw_ids(
+            items,
+            None,
+            cfg,
+            out_path,
+            workers,
+            max_exact_elems,
+        )
+    }
+
+    fn build_and_save_with_limits_and_raw_ids(
+        items: &[IvfVectorItem],
+        raw_ids: Option<&[(Option<String>, Option<String>)]>,
+        cfg: &IvfBuildConfig,
+        out_path: &Path,
+        workers: usize,
+        max_exact_elems: usize,
+    ) -> Result<Self> {
+        let dim = cfg.dim;
+        if dim == 0 || dim > MAX_IVF_DIM {
+            return Err(DbError::InvalidArgument(format!(
+                "invalid IVF vector dim {dim} (must be 1..={MAX_IVF_DIM})"
+            )));
+        }
+        let workers = workers.clamp(1, MAX_BUILD_WORKERS);
+        let norm = cfg.metric == DistanceMetric::Cosine;
+        // Validate exact dimensions and finiteness up front, normalize for Cosine, and exclude
+        // zero-norm vectors under Cosine (where cosine distance is undefined, matching SQL).
+        let (meta, adapted) = prepare_flat_vectors_prehashed(items, dim, norm, workers)?;
+        Self::build_and_save_from_adapted(
+            &meta,
+            &adapted,
+            raw_ids,
+            cfg,
+            out_path,
+            workers,
+            max_exact_elems,
+        )
+    }
+
+    fn build_and_save_from_adapted(
+        items: &[PrehashedItemMeta],
+        adapted: &[f32],
+        raw_ids: Option<&[(Option<String>, Option<String>)]>,
         cfg: &IvfBuildConfig,
         out_path: &Path,
         workers: usize,
@@ -1089,8 +1238,8 @@ impl IvfVectorIndex {
             )));
         }
         let n = items.len();
+        debug_assert_eq!(adapted.len(), n.saturating_mul(dim));
         let workers = workers.clamp(1, MAX_BUILD_WORKERS);
-        let norm = cfg.metric == DistanceMetric::Cosine;
         let rabitq_bits = cfg.rabitq_bits;
         let is_v2 = rabitq_bits != IvfQuantBits::Bits1;
         let block256_fwht = is_v2 && supports_block256_fwht(dim);
@@ -1106,10 +1255,6 @@ impl IvfVectorIndex {
         };
         let hadamard_signs = build_hadamard_signs_seeded(padded_dim, rot_seed);
 
-        // Validate exact dimensions and normalize all vectors up front into one flat contiguous
-        // buffer (fail-closed on mismatch; parallel across cores for large inputs).
-        let adapted = prepare_flat_vectors(items, dim, norm, workers)?;
-
         let nlist = if n == 0 {
             0
         } else if cfg.nlist > 0 {
@@ -1122,7 +1267,7 @@ impl IvfVectorIndex {
             (Vec::new(), Vec::new())
         } else {
             run_kmeans_pp(
-                &adapted,
+                adapted,
                 n,
                 dim,
                 nlist,
@@ -1268,7 +1413,7 @@ impl IvfVectorIndex {
                     for &i in idxs {
                         let it = &items[i];
                         let v = &adapted[i * dim..(i + 1) * dim];
-                        let th = tenant_hash_u64(&it.tenant_id);
+                        let th = it.tenant_hash;
                         let (factor, res_norm_sq) = encode_rabitq_residual_into(
                             v,
                             centroid,
@@ -1324,7 +1469,7 @@ impl IvfVectorIndex {
                     for (local_i, &i) in idxs.iter().enumerate() {
                         let it = &items[i];
                         let v = &adapted[i * dim..(i + 1) * dim];
-                        let th = tenant_hash_u64(&it.tenant_id);
+                        let th = it.tenant_hash;
                         let (res_norm, f_rescale, f_add, f_error) = encode_rabitq_multibit_into(
                             v,
                             centroid,
@@ -1586,6 +1731,89 @@ impl IvfVectorIndex {
             });
         }
 
+        // Build optional per-cluster sparse raw-ID blocks when any item carries non-canonical IDs.
+        let mut raw_id_blobs: Vec<Vec<u8>> = Vec::new();
+        let mut raw_id_dir: Vec<RawIdDirEntry> = Vec::new();
+        let mut raw_dir_blob: Vec<u8> = Vec::new();
+        let mut raw_footer: Option<[u8; RAW_ID_FOOTER_BYTES]> = None;
+        if let Some(raws) = raw_ids
+            && raws.len() == items.len()
+            && raws.iter().any(|(t, s)| t.is_some() || s.is_some())
+        {
+            raw_id_blobs.reserve(nlist);
+            raw_id_dir.reserve(nlist);
+            for (cid, item_idxs) in clusters.iter().enumerate() {
+                let mut entries: Vec<RawIdClusterEntry> = Vec::new();
+                for (local_idx, &orig_idx) in item_idxs.iter().enumerate() {
+                    let (rt, rs) = &raws[orig_idx];
+                    if rt.is_some() || rs.is_some() {
+                        entries.push(RawIdClusterEntry {
+                            local_idx: local_idx as u32,
+                            trace_id: items[orig_idx].trace_id,
+                            span_id: items[orig_idx].span_id,
+                            raw_trace_id: rt.clone().unwrap_or_default(),
+                            raw_span_id: rs.clone().unwrap_or_default(),
+                        });
+                    }
+                }
+                if entries.is_empty() {
+                    raw_id_blobs.push(Vec::new());
+                    raw_id_dir.push(RawIdDirEntry {
+                        off: 0,
+                        len: 0,
+                        crc: 0,
+                    });
+                } else {
+                    let mut blob = encode_raw_id_cluster_block(&entries)?;
+                    if let Some(kr) = active_kr {
+                        blob = kr.encrypt(
+                            &ivf_block_aad(aad_ctx, IVF_BLOCK_KIND_RAW_IDS, cid as u32),
+                            &blob,
+                        )?;
+                    }
+                    if blob.len() > MAX_IVF_BLOCK_BYTES {
+                        return Err(DbError::Storage(
+                            "TIVF raw-id block exceeds MAX_IVF_BLOCK_BYTES".into(),
+                        ));
+                    }
+                    let off = cur_off;
+                    let len = u32::try_from(blob.len())
+                        .map_err(|_| DbError::Storage("TIVF raw-id block > u32::MAX".into()))?;
+                    let crc = crc32c(&blob);
+                    cur_off = cur_off
+                        .checked_add(len as u64)
+                        .ok_or_else(|| DbError::Storage("TIVF file offset overflow".into()))?;
+                    raw_id_blobs.push(blob);
+                    raw_id_dir.push(RawIdDirEntry { off, len, crc });
+                }
+            }
+            let raw_dir_off = cur_off;
+            let mut dir_plain = Vec::with_capacity(nlist * RAW_ID_DIR_ENTRY_BYTES);
+            for e in &raw_id_dir {
+                e.encode(&mut dir_plain);
+            }
+            raw_dir_blob = if let Some(kr) = active_kr {
+                kr.encrypt(
+                    &ivf_block_aad(aad_ctx, IVF_BLOCK_KIND_RAW_IDS, u32::MAX),
+                    &dir_plain,
+                )?
+            } else {
+                dir_plain
+            };
+            let raw_dir_len = u32::try_from(raw_dir_blob.len())
+                .map_err(|_| DbError::Storage("TIVF raw-id dir > u32::MAX".into()))?;
+            let raw_dir_crc = crc32c(&raw_dir_blob);
+            cur_off = cur_off
+                .checked_add(raw_dir_len as u64)
+                .and_then(|v| v.checked_add(RAW_ID_FOOTER_BYTES as u64))
+                .ok_or_else(|| DbError::Storage("TIVF file offset overflow".into()))?;
+            let mut ftr = [0u8; RAW_ID_FOOTER_BYTES];
+            ftr[0..8].copy_from_slice(&raw_dir_off.to_le_bytes());
+            ftr[8..12].copy_from_slice(&raw_dir_len.to_le_bytes());
+            ftr[12..16].copy_from_slice(&raw_dir_crc.to_le_bytes());
+            raw_footer = Some(ftr);
+        }
+
         // Assemble header + centroids + directory.
         let has_exact_tv01 = if n == 0 {
             cfg.store_exact_f32
@@ -1602,6 +1830,9 @@ impl IvfVectorIndex {
         }
         if block256_fwht {
             flags |= TIV2_FLAG_BLOCK256_FWHT;
+        }
+        if raw_footer.is_some() {
+            flags |= IVF_FLAG_HAS_RAW_IDS;
         }
         let magic = if is_v2 { TIVF_MAGIC_V2 } else { TIVF_MAGIC };
         let mut head_meta = Vec::with_capacity(postings_offset as usize);
@@ -1675,6 +1906,15 @@ impl IvfVectorIndex {
                         f.write_all(&bc.exact_blob)?;
                     }
                 }
+                if let Some(ref ftr) = raw_footer {
+                    for rb in &raw_id_blobs {
+                        if !rb.is_empty() {
+                            f.write_all(rb)?;
+                        }
+                    }
+                    f.write_all(&raw_dir_blob)?;
+                    f.write_all(ftr)?;
+                }
                 f.write_all(&meta_crc.to_le_bytes())?;
                 f.write_all(magic)?;
                 f.sync_data()?;
@@ -1720,6 +1960,7 @@ impl IvfVectorIndex {
             centroid_inv_norm_sq,
             hadamard_signs,
             directory,
+            raw_id_dir,
             backing: IvfBacking::Local {
                 path: out_path.to_path_buf(),
                 #[cfg(unix)]
@@ -1737,6 +1978,7 @@ impl IvfVectorIndex {
             deleted_ids: RwLock::new(HashSet::new()),
             deleted_traces: RwLock::new(HashSet::new()),
             has_deleted: AtomicBool::new(false),
+            centroids_stale: AtomicBool::new(false),
         })
     }
 
@@ -1761,6 +2003,9 @@ impl IvfVectorIndex {
     ///
     /// Returns:
     /// - `Ok(Some(None))` when 0 vectors matched any exclusion (existing file untouched; caller keeps `self`).
+    ///   When the local file was scanned, the ids and traces it was checked against are also
+    ///   unmasked on `self`: the file holds none of them, so the masks hide nothing and would
+    ///   only count toward `masked_vectors` and `needs_rebuild`.
     /// - `Ok(Some(Some(rebuilt)))` when >= 1 vectors were removed and >= 1 survive (`out_path` atomically replaced).
     /// - `Ok(None)` when ALL vectors were removed (`out_path` removed).
     pub fn compact_excluding_ids_and_traces(
@@ -1769,9 +2014,9 @@ impl IvfVectorIndex {
         excluded_traces: &HashSet<TraceId>,
         out_path: &Path,
     ) -> Result<Option<Option<Self>>> {
-        let IvfBacking::Local { ref path, .. } = self.backing else {
+        if matches!(self.backing, IvfBacking::Remote { .. }) {
             return Ok(Some(None));
-        };
+        }
 
         let mut all_excluded_ids: HashSet<[u8; 24]> = excluded_ids.clone();
         if let Ok(g) = self.deleted_ids.read() {
@@ -1789,8 +2034,26 @@ impl IvfVectorIndex {
         let rq_rec_len = self.rabitq_words.saturating_mul(8).saturating_add(40);
         let sq8_rec_len = self.dim.saturating_add(8);
 
-        let mut f = File::open(path)?;
-        let mut read_range = |off: u64, len: u32, expected_crc: u32, label: &str| -> Result<Vec<u8>> {
+        #[cfg(unix)]
+        let backing_file: &File = match &self.backing {
+            IvfBacking::Local { file, .. } => file,
+            IvfBacking::Remote { .. } => unreachable!(),
+        };
+        #[cfg(not(unix))]
+        let opened_file: File = match &self.backing {
+            IvfBacking::Local { path, .. } => File::open(path)?,
+            IvfBacking::Remote { .. } => unreachable!(),
+        };
+        #[cfg(not(unix))]
+        let backing_file: &File = &opened_file;
+
+        fn read_range(
+            f: &File,
+            off: u64,
+            len: u32,
+            expected_crc: u32,
+            label: &str,
+        ) -> Result<Vec<u8>> {
             let n = len as usize;
             if n == 0 {
                 return Ok(Vec::new());
@@ -1800,9 +2063,8 @@ impl IvfVectorIndex {
                     "TIVF {label} block len {n} exceeds MAX_IVF_BLOCK_BYTES"
                 )));
             }
-            f.seek(SeekFrom::Start(off))?;
             let mut buf = vec![0u8; n];
-            f.read_exact(&mut buf)?;
+            read_file_range_into(f, off, n, &mut buf)?;
             let got_crc = crc32c(&buf);
             if got_crc != expected_crc {
                 return Err(DbError::Corruption(format!(
@@ -1810,7 +2072,7 @@ impl IvfVectorIndex {
                 )));
             }
             Ok(buf)
-        };
+        }
 
         // Pass 1: inspect every cluster's RaBitQ block to collect surviving indices without
         // rewriting disk if 0 vectors match any exclusion.
@@ -1824,7 +2086,13 @@ impl IvfVectorIndex {
                 cluster_keeps.push((Vec::new(), Vec::new()));
                 continue;
             }
-            let enc_rq = read_range(dir.rabitq_off, dir.rabitq_len, dir.rabitq_crc, "rabitq")?;
+            let enc_rq = read_range(
+                backing_file,
+                dir.rabitq_off,
+                dir.rabitq_len,
+                dir.rabitq_crc,
+                "rabitq",
+            )?;
             let pt_rq = self.decrypt_block_if_needed(cid as u32, 0, &enc_rq)?;
             let rq_raw = decompress_ivf_block(&pt_rq)?;
 
@@ -1879,6 +2147,8 @@ impl IvfVectorIndex {
         }
 
         if total_removed == 0 {
+            // Pass 1 checked every vector in the file, so it holds none of these ids or traces.
+            self.unmask_absent(&all_excluded_ids, &all_excluded_traces);
             return Ok(Some(None));
         }
         if new_total == 0 {
@@ -1890,13 +2160,221 @@ impl IvfVectorIndex {
             return Ok(None);
         }
 
-        // Pass 2: filter each cluster's RaBitQ, SQ8 (TIV1), and Exact TV01 blocks preserving
-        // centroids, inline tenant hashes, quantization codes, and exact vectors bit-for-bit.
+        run_ivf_compact_test_hook();
+
+        // Pass 2: rebuild centroids and postings strictly from surviving vectors whenever exact
+        // `TV01` or `SQ8` data is present so NO erased vector or its centroid contribution can
+        // remain in the compacted `.tivf` file. When neither is present (`TIV2` without `TV01`),
+        // drop all emptied clusters so erased vectors never survive as silent centroids.
         let active_kr = self.key_ring.as_ref().filter(|kr| kr.has_master_key());
+        let can_rebuild_from_exact = self.has_exact_tv01
+            && cluster_keeps
+                .iter()
+                .zip(self.directory.iter())
+                .all(|((keep, _), dir)| keep.is_empty() || dir.exact_len > 0);
+        let can_rebuild_from_sq8 = !can_rebuild_from_exact
+            && !is_v2
+            && cluster_keeps
+                .iter()
+                .zip(self.directory.iter())
+                .all(|((keep, _), dir)| keep.is_empty() || dir.sq8_len > 0);
+
+        if can_rebuild_from_exact || can_rebuild_from_sq8 {
+            let new_total_usize = usize::try_from(new_total)
+                .map_err(|_| DbError::Storage("TIVF compacted vector count overflow".into()))?;
+            let mut meta: Vec<PrehashedItemMeta> = Vec::with_capacity(new_total_usize);
+            let mut adapted: Vec<f32> = Vec::with_capacity(
+                new_total_usize
+                    .checked_mul(self.dim)
+                    .ok_or_else(|| DbError::Storage("TIVF compacted vector buffer overflow".into()))?,
+            );
+            let preserve_raw_ids = !self.raw_id_dir.is_empty();
+            let mut rebuilt_raw_ids: Vec<(Option<String>, Option<String>)> = if preserve_raw_ids {
+                Vec::with_capacity(new_total_usize)
+            } else {
+                Vec::new()
+            };
+            for (cid, ((keep, rq_raw), dir)) in cluster_keeps
+                .into_iter()
+                .zip(self.directory.iter())
+                .enumerate()
+            {
+                if keep.is_empty() {
+                    continue;
+                }
+                let old_raw_by_idx: HashMap<u32, RawIdClusterEntry> =
+                    if preserve_raw_ids && let Some(old_entry) = self.raw_id_dir.get(cid)
+                        && old_entry.len > 0
+                    {
+                        let raw_buf = read_range(
+                            backing_file,
+                            old_entry.off,
+                            old_entry.len,
+                            old_entry.crc,
+                            "raw_ids",
+                        )?;
+                        decode_verified_raw_id_cluster_block(
+                            &raw_buf,
+                            old_entry.crc,
+                            cid as u32,
+                            self.is_encrypted,
+                            active_kr,
+                            IvfAadContext {
+                                dim: self.dim,
+                                nlist: self.nlist,
+                                total_vectors: self.total_vectors,
+                                rot_seed: self.rot_seed,
+                                rabitq_bits: self.rabitq_bits,
+                            },
+                        )?
+                        .into_iter()
+                        .map(|e| (e.local_idx, e))
+                        .collect()
+                    } else {
+                        HashMap::new()
+                    };
+                let old_cnt = dir.count as usize;
+                let exact_vals = if can_rebuild_from_exact {
+                    let enc_ex = read_range(backing_file, dir.exact_off, dir.exact_len, dir.exact_crc, "exact")?;
+                    let pt_ex = self.decrypt_block_if_needed(cid as u32, 2, &enc_ex)?;
+                    let vals = decode_f32_tensor_lossless(&pt_ex, MAX_TENSOR_ELEMS)?;
+                    if vals.len() < old_cnt.saturating_mul(self.dim) {
+                        return Err(DbError::Corruption(
+                            "TIVF exact TV01 block shorter than declared count".into(),
+                        ));
+                    }
+                    Some(vals)
+                } else {
+                    None
+                };
+                let sq8_raw = if can_rebuild_from_sq8 {
+                    let enc_sq8 = read_range(backing_file, dir.sq8_off, dir.sq8_len, dir.sq8_crc, "sq8")?;
+                    let pt_sq8 = self.decrypt_block_if_needed(cid as u32, 1, &enc_sq8)?;
+                    let raw = decompress_ivf_block(&pt_sq8)?;
+                    if raw.len() < old_cnt.saturating_mul(sq8_rec_len) {
+                        return Err(DbError::Corruption(
+                            "TIV1 sq8 block shorter than declared count".into(),
+                        ));
+                    }
+                    Some(raw)
+                } else {
+                    None
+                };
+                let mut decoded_buf = vec![0.0f32; self.dim];
+                let id_base = old_cnt * 24;
+                for old_i in keep {
+                    let (tid, sid, tenant_hash) = if !is_v2 {
+                        let off = old_i * rq_rec_len;
+                        let mut tid_b = [0u8; 16];
+                        tid_b.copy_from_slice(&rq_raw[off..off + 16]);
+                        let mut sid_b = [0u8; 8];
+                        sid_b.copy_from_slice(&rq_raw[off + 16..off + 24]);
+                        let th = u64::from_le_bytes(rq_raw[off + 24..off + 32].try_into().unwrap());
+                        (TraceId(tid_b), SpanId(sid_b), th)
+                    } else {
+                        let th = u64::from_le_bytes(
+                            rq_raw[old_i * 8..old_i * 8 + 8].try_into().unwrap(),
+                        );
+                        let id_off = id_base + old_i * 24;
+                        let mut tid_b = [0u8; 16];
+                        tid_b.copy_from_slice(&rq_raw[id_off..id_off + 16]);
+                        let mut sid_b = [0u8; 8];
+                        sid_b.copy_from_slice(&rq_raw[id_off + 16..id_off + 24]);
+                        (TraceId(tid_b), SpanId(sid_b), th)
+                    };
+                    let vec_slice: &[f32] = if let Some(ref vals) = exact_vals {
+                        let off = old_i * self.dim;
+                        &vals[off..off + self.dim]
+                    } else {
+                        let raw = sq8_raw.as_ref().unwrap();
+                        let off = old_i * sq8_rec_len;
+                        let min_v = f32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+                        let scale = f32::from_le_bytes(raw[off + 4..off + 8].try_into().unwrap());
+                        let codes = &raw[off + 8..off + sq8_rec_len];
+                        for (dst, &c) in decoded_buf.iter_mut().zip(codes.iter()) {
+                            *dst = min_v + (c as f32) * scale;
+                        }
+                        if self.metric == DistanceMetric::Cosine {
+                            l2_normalize(&mut decoded_buf);
+                        }
+                        &decoded_buf
+                    };
+                    if self.metric == DistanceMetric::Cosine && ivf_vec_is_zero_norm(vec_slice) {
+                        continue;
+                    }
+                    meta.push(PrehashedItemMeta {
+                        trace_id: tid,
+                        span_id: sid,
+                        tenant_hash,
+                    });
+                    adapted.extend_from_slice(vec_slice);
+                    if preserve_raw_ids {
+                        let pair = old_raw_by_idx
+                            .get(&(old_i as u32))
+                            .map(|e| {
+                                (
+                                    (!e.raw_trace_id.is_empty()).then(|| e.raw_trace_id.clone()),
+                                    (!e.raw_span_id.is_empty()).then(|| e.raw_span_id.clone()),
+                                )
+                            })
+                            .unwrap_or((None, None));
+                        rebuilt_raw_ids.push(pair);
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            drop(opened_file);
+            if meta.is_empty() {
+                if let Err(e) = fs::remove_file(out_path)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(DbError::Io(e));
+                }
+                return Ok(None);
+            }
+            let rebuild_cfg = IvfBuildConfig {
+                dim: self.dim,
+                metric: self.metric,
+                nlist: self.nlist.min(meta.len()).max(1),
+                store_exact_f32: self.has_exact_tv01,
+                rabitq_bits: self.rabitq_bits,
+                rot_seed: self.rot_seed,
+                key_ring: active_kr.cloned(),
+                ..IvfBuildConfig::default()
+            };
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, MAX_BUILD_WORKERS);
+            let rebuilt = Self::build_and_save_from_adapted(
+                &meta,
+                &adapted,
+                preserve_raw_ids.then_some(rebuilt_raw_ids.as_slice()),
+                &rebuild_cfg,
+                out_path,
+                workers,
+                MAX_TENSOR_ELEMS,
+            )?;
+            return Ok(Some(Some(rebuilt)));
+        }
+
+        let any_cluster_shrank = cluster_keeps
+            .iter()
+            .zip(self.directory.iter())
+            .any(|((keep, _), dir)| !keep.is_empty() && keep.len() < dir.count as usize);
         let is_encrypted = self.is_encrypted || active_kr.is_some();
+        let mut surviving_centroids: Vec<f32> = Vec::with_capacity(self.centroids.len());
+        let mut new_nlist = 0usize;
+        for (cid, (keep, _)) in cluster_keeps.iter().enumerate() {
+            if !keep.is_empty() {
+                surviving_centroids
+                    .extend_from_slice(&self.centroids[cid * self.dim..(cid + 1) * self.dim]);
+                new_nlist += 1;
+            }
+        }
         let new_aad_ctx = IvfAadContext {
             dim: self.dim,
-            nlist: self.nlist,
+            nlist: new_nlist,
             total_vectors: new_total,
             rot_seed: self.rot_seed,
             rabitq_bits: self.rabitq_bits,
@@ -1908,8 +2386,8 @@ impl IvfVectorIndex {
             TIVF_HEADER_BYTES
         };
         let centroids_offset = header_bytes as u64;
-        let mut centroids_raw = Vec::with_capacity(self.centroids.len().saturating_mul(4));
-        for &c in &self.centroids {
+        let mut centroids_raw = Vec::with_capacity(surviving_centroids.len().saturating_mul(4));
+        for &c in &surviving_centroids {
             centroids_raw.extend_from_slice(&c.to_le_bytes());
         }
         let centroids_disk = if let Some(kr) = active_kr {
@@ -1923,8 +2401,7 @@ impl IvfVectorIndex {
         let directory_offset = centroids_offset
             .checked_add(centroids_disk.len() as u64)
             .ok_or_else(|| DbError::Storage("TIVF directory offset overflow".into()))?;
-        let directory_bytes_len = self
-            .nlist
+        let directory_bytes_len = new_nlist
             .checked_mul(DIR_ENTRY_BYTES)
             .ok_or_else(|| DbError::Storage("TIVF directory size overflow".into()))?;
         let postings_offset = directory_offset
@@ -1942,7 +2419,13 @@ impl IvfVectorIndex {
         }
 
         let use_raw_tv01 = (new_total as usize).saturating_mul(self.dim) > 500_000;
-        let mut compact_clusters: Vec<CompactCluster> = Vec::with_capacity(self.nlist);
+        let mut compact_clusters: Vec<CompactCluster> = Vec::with_capacity(new_nlist);
+        let mut compact_raw_blobs: Vec<Vec<u8>> = if self.raw_id_dir.is_empty() {
+            Vec::new()
+        } else {
+            Vec::with_capacity(new_nlist)
+        };
+        let mut any_compact_raw_ids = false;
 
         for (cid, ((keep, rq_raw), dir)) in cluster_keeps
             .into_iter()
@@ -1950,16 +2433,59 @@ impl IvfVectorIndex {
             .enumerate()
         {
             if keep.is_empty() {
-                compact_clusters.push(CompactCluster {
-                    count: 0,
-                    rabitq_blob: Vec::new(),
-                    sq8_blob: Vec::new(),
-                    exact_blob: Vec::new(),
-                    rabitq_crc: 0,
-                    sq8_crc: 0,
-                    exact_crc: 0,
-                });
                 continue;
+            }
+            let new_cid_u32 = compact_clusters.len() as u32;
+            if !self.raw_id_dir.is_empty() {
+                let mut filtered_entries: Vec<RawIdClusterEntry> = Vec::new();
+                if let Some(old_entry) = self.raw_id_dir.get(cid)
+                    && old_entry.len > 0
+                {
+                    let raw_buf = read_range(
+                        backing_file,
+                        old_entry.off,
+                        old_entry.len,
+                        old_entry.crc,
+                        "raw_ids",
+                    )?;
+                    let old_entries = decode_verified_raw_id_cluster_block(
+                        &raw_buf,
+                        old_entry.crc,
+                        cid as u32,
+                        self.is_encrypted,
+                        active_kr,
+                        IvfAadContext {
+                            dim: self.dim,
+                            nlist: self.nlist,
+                            total_vectors: self.total_vectors,
+                            rot_seed: self.rot_seed,
+                            rabitq_bits: self.rabitq_bits,
+                        },
+                    )?;
+                    let old_by_idx: HashMap<u32, RawIdClusterEntry> = old_entries
+                        .into_iter()
+                        .map(|e| (e.local_idx, e))
+                        .collect();
+                    for (new_i, &old_i) in keep.iter().enumerate() {
+                        if let Some(mut e) = old_by_idx.get(&(old_i as u32)).cloned() {
+                            e.local_idx = new_i as u32;
+                            filtered_entries.push(e);
+                        }
+                    }
+                }
+                if filtered_entries.is_empty() {
+                    compact_raw_blobs.push(Vec::new());
+                } else {
+                    any_compact_raw_ids = true;
+                    let mut blob = encode_raw_id_cluster_block(&filtered_entries)?;
+                    if let Some(kr) = active_kr {
+                        blob = kr.encrypt(
+                            &ivf_block_aad(new_aad_ctx, IVF_BLOCK_KIND_RAW_IDS, new_cid_u32),
+                            &blob,
+                        )?;
+                    }
+                    compact_raw_blobs.push(blob);
+                }
             }
             let old_cnt = dir.count as usize;
             let new_cnt = keep.len();
@@ -2040,7 +2566,7 @@ impl IvfVectorIndex {
 
             // 2. Filter SQ8 block (TIV1 only)
             let mut sq8_blob = if !is_v2 && dir.sq8_len > 0 {
-                let enc_sq8 = read_range(dir.sq8_off, dir.sq8_len, dir.sq8_crc, "sq8")?;
+                let enc_sq8 = read_range(backing_file, dir.sq8_off, dir.sq8_len, dir.sq8_crc, "sq8")?;
                 let pt_sq8 = self.decrypt_block_if_needed(cid as u32, 1, &enc_sq8)?;
                 let sq8_raw = decompress_ivf_block(&pt_sq8)?;
                 if sq8_raw.len() < old_cnt.saturating_mul(sq8_rec_len) {
@@ -2064,7 +2590,7 @@ impl IvfVectorIndex {
 
             // 3. Filter Exact TV01 block (if present)
             let mut exact_blob = if dir.exact_len > 0 {
-                let enc_ex = read_range(dir.exact_off, dir.exact_len, dir.exact_crc, "exact")?;
+                let enc_ex = read_range(backing_file, dir.exact_off, dir.exact_len, dir.exact_crc, "exact")?;
                 let pt_ex = self.decrypt_block_if_needed(cid as u32, 2, &enc_ex)?;
                 let vals = decode_f32_tensor_lossless(&pt_ex, MAX_TENSOR_ELEMS)?;
                 if vals.len() < old_cnt.saturating_mul(self.dim) {
@@ -2093,22 +2619,21 @@ impl IvfVectorIndex {
             };
 
             if let Some(kr) = active_kr {
-                let cid_u32 = cid as u32;
                 if !rabitq_blob.is_empty() {
                     rabitq_blob = kr.encrypt(
-                        &ivf_block_aad(new_aad_ctx, IVF_BLOCK_KIND_RABITQ, cid_u32),
+                        &ivf_block_aad(new_aad_ctx, IVF_BLOCK_KIND_RABITQ, new_cid_u32),
                         &rabitq_blob,
                     )?;
                 }
                 if !sq8_blob.is_empty() {
                     sq8_blob = kr.encrypt(
-                        &ivf_block_aad(new_aad_ctx, IVF_BLOCK_KIND_SQ8, cid_u32),
+                        &ivf_block_aad(new_aad_ctx, IVF_BLOCK_KIND_SQ8, new_cid_u32),
                         &sq8_blob,
                     )?;
                 }
                 if !exact_blob.is_empty() {
                     let sealed = kr.encrypt(
-                        &ivf_block_aad(new_aad_ctx, IVF_BLOCK_KIND_EXACT, cid_u32),
+                        &ivf_block_aad(new_aad_ctx, IVF_BLOCK_KIND_EXACT, new_cid_u32),
                         &exact_blob,
                     )?;
                     exact_blob = if sealed.len() > MAX_IVF_BLOCK_BYTES {
@@ -2140,7 +2665,7 @@ impl IvfVectorIndex {
             });
         }
 
-        let mut directory = Vec::with_capacity(self.nlist);
+        let mut directory = Vec::with_capacity(new_nlist);
         let mut cur_off = postings_offset;
         for bc in &compact_clusters {
             let rabitq_off = cur_off;
@@ -2192,6 +2717,48 @@ impl IvfVectorIndex {
             });
         }
 
+        let mut compact_raw_dir_blob: Vec<u8> = Vec::new();
+        let mut compact_raw_footer: Option<[u8; RAW_ID_FOOTER_BYTES]> = None;
+        if any_compact_raw_ids {
+            let mut dir_plain = Vec::with_capacity(new_nlist * RAW_ID_DIR_ENTRY_BYTES);
+            for rb in &compact_raw_blobs {
+                if rb.is_empty() {
+                    RawIdDirEntry {
+                        off: 0,
+                        len: 0,
+                        crc: 0,
+                    }
+                    .encode(&mut dir_plain);
+                } else {
+                    let off = cur_off;
+                    let len = u32::try_from(rb.len())
+                        .map_err(|_| DbError::Storage("TIVF raw-id block > u32::MAX".into()))?;
+                    let crc = crc32c(rb);
+                    cur_off = cur_off
+                        .checked_add(len as u64)
+                        .ok_or_else(|| DbError::Storage("TIVF file offset overflow".into()))?;
+                    RawIdDirEntry { off, len, crc }.encode(&mut dir_plain);
+                }
+            }
+            let raw_dir_off = cur_off;
+            compact_raw_dir_blob = if let Some(kr) = active_kr {
+                kr.encrypt(
+                    &ivf_block_aad(new_aad_ctx, IVF_BLOCK_KIND_RAW_IDS, u32::MAX),
+                    &dir_plain,
+                )?
+            } else {
+                dir_plain
+            };
+            let raw_dir_len = u32::try_from(compact_raw_dir_blob.len())
+                .map_err(|_| DbError::Storage("TIVF raw-id dir > u32::MAX".into()))?;
+            let raw_dir_crc = crc32c(&compact_raw_dir_blob);
+            let mut ftr = [0u8; RAW_ID_FOOTER_BYTES];
+            ftr[0..8].copy_from_slice(&raw_dir_off.to_le_bytes());
+            ftr[8..12].copy_from_slice(&raw_dir_len.to_le_bytes());
+            ftr[12..16].copy_from_slice(&raw_dir_crc.to_le_bytes());
+            compact_raw_footer = Some(ftr);
+        }
+
         let has_exact_tv01 = self.has_exact_tv01 && directory.iter().any(|d| d.exact_len > 0);
         let mut flags = if has_exact_tv01 {
             TIVF_FLAG_HAS_EXACT_TV01
@@ -2204,6 +2771,9 @@ impl IvfVectorIndex {
         if self.block256_fwht {
             flags |= TIV2_FLAG_BLOCK256_FWHT;
         }
+        if compact_raw_footer.is_some() {
+            flags |= IVF_FLAG_HAS_RAW_IDS;
+        }
         let magic = if is_v2 { TIVF_MAGIC_V2 } else { TIVF_MAGIC };
         let mut head_meta = Vec::with_capacity(postings_offset as usize);
         if !is_v2 {
@@ -2214,7 +2784,7 @@ impl IvfVectorIndex {
             head_meta.push(flags);
             head_meta.extend_from_slice(&0u16.to_le_bytes());
             head_meta.extend_from_slice(&new_total.to_le_bytes());
-            head_meta.extend_from_slice(&(self.nlist as u32).to_le_bytes());
+            head_meta.extend_from_slice(&(new_nlist as u32).to_le_bytes());
             head_meta.extend_from_slice(&(self.rabitq_words as u32).to_le_bytes());
             head_meta.extend_from_slice(&centroids_offset.to_le_bytes());
             head_meta.extend_from_slice(&directory_offset.to_le_bytes());
@@ -2231,7 +2801,7 @@ impl IvfVectorIndex {
             head_meta.push(self.rabitq_bits.bits());
             head_meta.push(0u8);
             head_meta.extend_from_slice(&new_total.to_le_bytes());
-            head_meta.extend_from_slice(&(self.nlist as u32).to_le_bytes());
+            head_meta.extend_from_slice(&(new_nlist as u32).to_le_bytes());
             head_meta.extend_from_slice(&(self.rabitq_code_bytes as u32).to_le_bytes());
             head_meta.extend_from_slice(&centroids_offset.to_le_bytes());
             head_meta.extend_from_slice(&directory_offset.to_le_bytes());
@@ -2271,6 +2841,15 @@ impl IvfVectorIndex {
                         wf.write_all(&bc.exact_blob)?;
                     }
                 }
+                if let Some(ref ftr) = compact_raw_footer {
+                    for rb in &compact_raw_blobs {
+                        if !rb.is_empty() {
+                            wf.write_all(rb)?;
+                        }
+                    }
+                    wf.write_all(&compact_raw_dir_blob)?;
+                    wf.write_all(ftr)?;
+                }
                 wf.write_all(&meta_crc.to_le_bytes())?;
                 wf.write_all(magic)?;
                 wf.sync_data()?;
@@ -2285,8 +2864,12 @@ impl IvfVectorIndex {
             let _ = fs::remove_file(&tmp_path);
             return Err(e);
         }
-        drop(f);
+        #[cfg(not(unix))]
+        drop(opened_file);
         let reopened = Self::open_with_keyring(out_path, active_kr.cloned())?;
+        if self.has_stale_centroids() || any_cluster_shrank {
+            reopened.set_centroids_stale(true);
+        }
         Ok(Some(Some(reopened)))
     }
 
@@ -2332,6 +2915,11 @@ impl IvfVectorIndex {
         let active_kr = key_ring.filter(|kr| kr.has_master_key());
         let (centroids, directory) =
             parse_centroids_and_dir(&head_meta, &parsed, active_kr.as_ref())?;
+        let raw_id_dir = if parsed.has_raw_ids {
+            load_local_raw_id_dir(&f, &parsed, active_kr.as_ref())?
+        } else {
+            Vec::new()
+        };
         let (centroid_is_unit, centroid_inv_norm_sq) =
             compute_centroid_norm_meta(&centroids, parsed.nlist, parsed.dim);
         let padded_dim = fwht_padded_dim(parsed.dim, parsed.block256_fwht);
@@ -2362,6 +2950,7 @@ impl IvfVectorIndex {
             centroid_inv_norm_sq,
             hadamard_signs,
             directory,
+            raw_id_dir,
             backing: IvfBacking::Local {
                 path,
                 #[cfg(unix)]
@@ -2379,6 +2968,7 @@ impl IvfVectorIndex {
             deleted_ids: RwLock::new(HashSet::new()),
             deleted_traces: RwLock::new(HashSet::new()),
             has_deleted: AtomicBool::new(false),
+            centroids_stale: AtomicBool::new(false),
         })
     }
 
@@ -2443,6 +3033,11 @@ impl IvfVectorIndex {
         let active_kr = key_ring.filter(|kr| kr.has_master_key());
         let (centroids, directory) =
             parse_centroids_and_dir(head_meta, &parsed, active_kr.as_ref())?;
+        let raw_id_dir = if parsed.has_raw_ids {
+            load_remote_raw_id_dir(&key, &store, &parsed, active_kr.as_ref())?
+        } else {
+            Vec::new()
+        };
         let (centroid_is_unit, centroid_inv_norm_sq) =
             compute_centroid_norm_meta(&centroids, parsed.nlist, parsed.dim);
         let padded_dim = fwht_padded_dim(parsed.dim, parsed.block256_fwht);
@@ -2474,6 +3069,7 @@ impl IvfVectorIndex {
             centroid_inv_norm_sq,
             hadamard_signs,
             directory,
+            raw_id_dir,
             backing: IvfBacking::Remote { key, store },
             cache: ShardedBlockCache::new(
                 DEFAULT_BLOCK_CACHE_BYTES,
@@ -2487,6 +3083,7 @@ impl IvfVectorIndex {
             deleted_ids: RwLock::new(HashSet::new()),
             deleted_traces: RwLock::new(HashSet::new()),
             has_deleted: AtomicBool::new(false),
+            centroids_stale: AtomicBool::new(false),
         })
     }
 
@@ -2534,6 +3131,7 @@ impl IvfVectorIndex {
             .saturating_mul(self.dim as u64)
             .saturating_mul(4);
         let rabitq_bytes_on_disk: u64 = self.directory.iter().map(|d| d.rabitq_len as u64).sum();
+        let masked_vectors = self.deleted_count() as u64;
         IvfIndexSummary {
             dim: self.dim,
             metric: self.metric,
@@ -2547,7 +3145,38 @@ impl IvfVectorIndex {
             file_bytes: self.file_bytes,
             raw_f32_bytes,
             rabitq_bytes_on_disk,
+            masked_vectors,
+            needs_rebuild: self.has_stale_centroids() || self.masked_needs_rebuild(masked_vectors),
         }
+    }
+
+    /// Whether any cluster's stored centroid predates an in-place erasure without exact `TV01`
+    /// or `SQ8` vectors to recompute it.
+    pub fn has_stale_centroids(&self) -> bool {
+        self.centroids_stale.load(AtomicOrdering::Acquire)
+    }
+
+    /// Record whether this index's stored centroids require a full rebuild after erasure.
+    pub fn set_centroids_stale(&self, stale: bool) {
+        self.centroids_stale.store(stale, AtomicOrdering::Release);
+    }
+
+    /// Whether the masked share of this index is above the rebuild threshold, or a prior
+    /// in-place compaction could not recompute centroids. See [`IvfIndexSummary::needs_rebuild`].
+    pub fn needs_rebuild(&self) -> bool {
+        self.has_stale_centroids() || self.masked_needs_rebuild(self.deleted_count() as u64)
+    }
+
+    /// Whether `masked` ids are above the rebuild threshold share of this index. Always `false`
+    /// for a remote index: its masks are never checked against the file, so they can name ids
+    /// the file does not hold.
+    fn masked_needs_rebuild(&self, masked: u64) -> bool {
+        !matches!(self.backing, IvfBacking::Remote { .. })
+            && masked_share_exceeds(
+                masked,
+                self.total_vectors,
+                IVF_REBUILD_MASKED_PERMILLE.load(AtomicOrdering::Relaxed),
+            )
     }
 
     /// Rebalance-filtered [`IvfIndexSummary`] (`TRA-18`): counts only live vectors whose
@@ -2763,6 +3392,83 @@ impl IvfVectorIndex {
             return 0;
         }
         self.deleted_ids.read().map(|g| g.len()).unwrap_or(0)
+    }
+
+    /// Unmask ids and traces that a scan of every vector in this index's file found in none of
+    /// them. Only exactly those are removed; a mask on any other id, such as one a concurrent
+    /// delete adds after the scan started, is kept.
+    fn unmask_absent(&self, ids: &HashSet<[u8; 24]>, traces: &HashSet<TraceId>) {
+        if !ids.is_empty()
+            && let Ok(mut guard) = self.deleted_ids.write()
+        {
+            guard.retain(|id| !ids.contains(id));
+        }
+        if !traces.is_empty()
+            && let Ok(mut guard) = self.deleted_traces.write()
+        {
+            guard.retain(|tid| !traces.contains(tid));
+        }
+    }
+
+    /// Exact `(distance, similarity)` from `query` to `vector` in the units this index's search
+    /// results use (under cosine both are L2-normalized first, as the index does). `None` when
+    /// either length differs from the index dimension, a value is not finite, or a cosine
+    /// operand has zero norm.
+    pub fn exact_distance(&self, query: &[f32], vector: &[f32]) -> Option<(f32, f32)> {
+        if query.len() != self.dim
+            || vector.len() != self.dim
+            || query.iter().chain(vector).any(|x| !x.is_finite())
+        {
+            return None;
+        }
+        let dist = if self.metric == DistanceMetric::Cosine {
+            let mut q = Vec::new();
+            let mut v = Vec::new();
+            if !validate_and_prep_vec_into(query, self.dim, true, &mut q).ok()?
+                || !validate_and_prep_vec_into(vector, self.dim, true, &mut v).ok()?
+            {
+                return None;
+            }
+            dist_f32(&q, &v, self.metric)
+        } else {
+            dist_f32(query, vector, self.metric)
+        };
+        Some((dist, distance_to_similarity(dist, self.metric)))
+    }
+
+    /// `query` checked and, under cosine, L2-normalized once, for many
+    /// [`Self::exact_distance_prepared`] calls. `None` when [`Self::exact_distance`] would return
+    /// `None` for every vector.
+    pub fn prepare_exact_query(&self, query: &[f32]) -> Option<Vec<f32>> {
+        let mut q = Vec::new();
+        validate_and_prep_vec_into(query, self.dim, self.metric == DistanceMetric::Cosine, &mut q)
+            .ok()?
+            .then_some(q)
+    }
+
+    /// [`Self::exact_distance`] for a query from [`Self::prepare_exact_query`]. `scratch` holds
+    /// the normalized `vector` under cosine, so repeated calls do not allocate.
+    pub fn exact_distance_prepared(
+        &self,
+        prepared: &[f32],
+        vector: &[f32],
+        scratch: &mut Vec<f32>,
+    ) -> Option<(f32, f32)> {
+        if prepared.len() != self.dim {
+            return None;
+        }
+        let dist = if self.metric == DistanceMetric::Cosine {
+            if !validate_and_prep_vec_into(vector, self.dim, true, scratch).ok()? {
+                return None;
+            }
+            dist_f32(prepared, scratch.as_slice(), self.metric)
+        } else {
+            if vector.len() != self.dim || vector.iter().any(|x| !x.is_finite()) {
+                return None;
+            }
+            dist_f32(prepared, vector, self.metric)
+        };
+        Some((dist, distance_to_similarity(dist, self.metric)))
     }
 
     /// Top-K nearest-neighbor search with optional inline ACORN-style tenant pre-filter.
@@ -3155,6 +3861,145 @@ impl IvfVectorIndex {
         id_filter: &EvalPrefilter<'_>,
         scratch: &mut SearchScratch,
     ) -> Result<(Vec<VectorHit>, IvfSearchStats)> {
+        scratch.all_probed_cids.clear();
+        let (mut hits, stats) = self.search_with_scratch_filtered_inner(
+            query_vec,
+            k,
+            nprobe,
+            rerank_k_arg,
+            tenant_id,
+            id_filter,
+            scratch,
+        )?;
+        if !self.raw_id_dir.is_empty() && !hits.is_empty() {
+            self.attach_raw_ids_to_hits(&mut hits, &scratch.all_probed_cids)?;
+        }
+        Ok((hits, stats))
+    }
+
+    fn attach_raw_ids_to_hits(&self, hits: &mut [VectorHit], probe_cids: &[u32]) -> Result<()> {
+        if self.raw_id_dir.is_empty() || hits.is_empty() {
+            return Ok(());
+        }
+        let mut needed_cids: Vec<usize> = Vec::new();
+        for &cid_u32 in probe_cids {
+            let cid = cid_u32 as usize;
+            if self.raw_id_dir.get(cid).is_some_and(|e| e.len > 0) && !needed_cids.contains(&cid) {
+                needed_cids.push(cid);
+            }
+        }
+        if needed_cids.is_empty() {
+            for (cid, entry) in self.raw_id_dir.iter().enumerate() {
+                if entry.len > 0 {
+                    needed_cids.push(cid);
+                }
+            }
+        }
+        if needed_cids.is_empty() {
+            return Ok(());
+        }
+        let aad_ctx = IvfAadContext {
+            dim: self.dim,
+            nlist: self.nlist,
+            total_vectors: self.total_vectors,
+            rot_seed: self.rot_seed,
+            rabitq_bits: self.rabitq_bits,
+        };
+        let active_kr = self.key_ring.as_ref().filter(|kr| kr.has_master_key());
+        let mut raw_blobs: Vec<(usize, Vec<u8>)> = Vec::with_capacity(needed_cids.len());
+        match &self.backing {
+            IvfBacking::Local {
+                #[cfg(not(unix))]
+                path,
+                #[cfg(unix)]
+                file,
+                ..
+            } => {
+                #[cfg(not(unix))]
+                let opened = File::open(path)?;
+                #[cfg(not(unix))]
+                let file = &opened;
+                for cid in needed_cids {
+                    let entry = self.raw_id_dir[cid];
+                    let mut buf = vec![0u8; entry.len as usize];
+                    read_file_range_into(file, entry.off, entry.len as usize, &mut buf)?;
+                    raw_blobs.push((cid, buf));
+                }
+            }
+            IvfBacking::Remote { key, store } => {
+                let ranges: Vec<ByteRange> = needed_cids
+                    .iter()
+                    .map(|&cid| {
+                        let e = self.raw_id_dir[cid];
+                        ByteRange::new(e.off, e.len as u64)
+                    })
+                    .collect();
+                let fetched = store.get_ranges_coalesced(
+                    key,
+                    &ranges,
+                    DEFAULT_COALESCE_MAX_GAP_BYTES,
+                    DEFAULT_COALESCE_MAX_MERGED_BYTES,
+                )?;
+                for (cid, blob) in needed_cids.into_iter().zip(fetched) {
+                    raw_blobs.push((cid, blob));
+                }
+            }
+        }
+        let mut unresolved = hits.len();
+        for (cid, blob) in raw_blobs {
+            if unresolved == 0 {
+                break;
+            }
+            let entry = self.raw_id_dir[cid];
+            let entries = decode_verified_raw_id_cluster_block(
+                &blob,
+                entry.crc,
+                cid as u32,
+                self.is_encrypted,
+                active_kr,
+                aad_ctx,
+            )?;
+            for h in hits.iter_mut() {
+                if h.raw_trace_id.is_some() || h.raw_span_id.is_some() {
+                    continue;
+                }
+                if let Some(m) = entries
+                    .iter()
+                    .find(|e| {
+                        e.trace_id == h.trace_id
+                            && e.span_id == h.span_id
+                            && e.local_idx == h.node_id
+                    })
+                    .or_else(|| {
+                        entries
+                            .iter()
+                            .find(|e| e.trace_id == h.trace_id && e.span_id == h.span_id)
+                    })
+                {
+                    if !m.raw_trace_id.is_empty() {
+                        h.raw_trace_id = Some(m.raw_trace_id.clone());
+                    }
+                    if !m.raw_span_id.is_empty() {
+                        h.raw_span_id = Some(m.raw_span_id.clone());
+                    }
+                    unresolved = unresolved.saturating_sub(1);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_with_scratch_filtered_inner(
+        &self,
+        query_vec: &[f32],
+        k: usize,
+        nprobe: usize,
+        rerank_k_arg: usize,
+        tenant_id: Option<&str>,
+        id_filter: &EvalPrefilter<'_>,
+        scratch: &mut SearchScratch,
+    ) -> Result<(Vec<VectorHit>, IvfSearchStats)> {
         let mut stats = IvfSearchStats::default();
         if id_filter.is_definitely_empty() {
             validate_query_vec_dim_and_finite(query_vec, self.dim)?;
@@ -3383,6 +4228,7 @@ impl IvfVectorIndex {
                     .iter()
                     .map(|c| c.cluster_id),
             );
+            scratch.all_probed_cids.extend_from_slice(&scratch.probe_cids);
             let round_start = probed;
             probed = target_probe;
             stats.clusters_probed = probed;
@@ -3689,10 +4535,15 @@ impl IvfVectorIndex {
                     scale,
                     self.metric,
                 );
+                if !dist.is_finite() {
+                    continue;
+                }
                 scratch.scored.push(VectorHit {
                     node_id: cand.local_idx,
                     trace_id: cand.trace_id,
                     span_id: cand.span_id,
+                    raw_trace_id: None,
+                    raw_span_id: None,
                     distance: dist,
                     similarity: distance_to_similarity(dist, self.metric),
                 });
@@ -3750,6 +4601,9 @@ impl IvfVectorIndex {
                 scale,
                 self.metric,
             );
+            if !sq8_dist.is_finite() {
+                continue;
+            }
             // Skewed clusters without a TV01 block retain their SQ8 distance as final distance.
             let dist_lb = if self.directory[cand.cluster_id as usize].exact_len == 0 {
                 sq8_dist
@@ -3800,6 +4654,8 @@ impl IvfVectorIndex {
                         node_id: cand.local_idx,
                         trace_id: cand.trace_id,
                         span_id: cand.span_id,
+                        raw_trace_id: None,
+                        raw_span_id: None,
                         distance: cand.sq8_dist,
                         similarity: distance_to_similarity(cand.sq8_dist, self.metric),
                     },
@@ -3864,18 +4720,23 @@ impl IvfVectorIndex {
                                 "truncated TIV1 exact TV01 block".into(),
                             ));
                         }
-                        let dist = dist_f32(&scratch.q, &vals[start..end], self.metric);
-                        kth_dist = push_top_k_hit(
-                            &mut scratch.scored,
-                            VectorHit {
-                                node_id: cand.local_idx,
-                                trace_id: cand.trace_id,
-                                span_id: cand.span_id,
-                                distance: dist,
-                                similarity: distance_to_similarity(dist, self.metric),
-                            },
-                            k,
-                        );
+                        if let Some(dist) =
+                            exact_dist_or_skip(&scratch.q, &vals[start..end], self.metric)
+                        {
+                            kth_dist = push_top_k_hit(
+                                &mut scratch.scored,
+                                VectorHit {
+                                    node_id: cand.local_idx,
+                                    trace_id: cand.trace_id,
+                                    span_id: cand.span_id,
+                                    raw_trace_id: None,
+                                    raw_span_id: None,
+                                    distance: dist,
+                                    similarity: distance_to_similarity(dist, self.metric),
+                                },
+                                k,
+                            );
+                        }
                         stats.exact_candidates_evaluated += 1;
                     }
                 }
@@ -3905,6 +4766,8 @@ impl IvfVectorIndex {
                         node_id: cand.local_idx,
                         trace_id: cand.trace_id,
                         span_id: cand.span_id,
+                        raw_trace_id: None,
+                        raw_span_id: None,
                         distance: cand.sq8_dist,
                         similarity: distance_to_similarity(cand.sq8_dist, self.metric),
                     },
@@ -3968,18 +4831,23 @@ impl IvfVectorIndex {
                             "truncated TIV1 exact TV01 block".into(),
                         ));
                     }
-                    let dist = dist_f32(&scratch.q, &vals[start..end], self.metric);
-                    kth_dist = push_top_k_hit(
-                        &mut scratch.scored,
-                        VectorHit {
-                            node_id: cand.local_idx,
-                            trace_id: cand.trace_id,
-                            span_id: cand.span_id,
-                            distance: dist,
-                            similarity: distance_to_similarity(dist, self.metric),
-                        },
-                        k,
-                    );
+                    if let Some(dist) =
+                        exact_dist_or_skip(&scratch.q, &vals[start..end], self.metric)
+                    {
+                        kth_dist = push_top_k_hit(
+                            &mut scratch.scored,
+                            VectorHit {
+                                node_id: cand.local_idx,
+                                trace_id: cand.trace_id,
+                                span_id: cand.span_id,
+                                raw_trace_id: None,
+                                raw_span_id: None,
+                                distance: dist,
+                                similarity: distance_to_similarity(dist, self.metric),
+                            },
+                            k,
+                        );
+                    }
                     stats.exact_candidates_evaluated += 1;
                 }
             } else {
@@ -4054,18 +4922,23 @@ impl IvfVectorIndex {
                                     "truncated TIV1 exact TV01 block".into(),
                                 ));
                             }
-                            let dist = dist_f32(&scratch.q, &vals[start..end], self.metric);
-                            kth_dist = push_top_k_hit(
-                                &mut scratch.scored,
-                                VectorHit {
-                                    node_id: cand.local_idx,
-                                    trace_id: cand.trace_id,
-                                    span_id: cand.span_id,
-                                    distance: dist,
-                                    similarity: distance_to_similarity(dist, self.metric),
-                                },
-                                k,
-                            );
+                            if let Some(dist) =
+                                exact_dist_or_skip(&scratch.q, &vals[start..end], self.metric)
+                            {
+                                kth_dist = push_top_k_hit(
+                                    &mut scratch.scored,
+                                    VectorHit {
+                                        node_id: cand.local_idx,
+                                        trace_id: cand.trace_id,
+                                        span_id: cand.span_id,
+                                        raw_trace_id: None,
+                                        raw_span_id: None,
+                                        distance: dist,
+                                        similarity: distance_to_similarity(dist, self.metric),
+                                    },
+                                    k,
+                                );
+                            }
                             stats.exact_candidates_evaluated += 1;
                         }
                     }
@@ -4127,18 +5000,23 @@ impl IvfVectorIndex {
                                         "truncated TIV1 exact TV01 block".into(),
                                     ));
                                 }
-                                let dist = dist_f32(&scratch.q, &vals[start..end], self.metric);
-                                kth_dist = push_top_k_hit(
-                                    &mut scratch.scored,
-                                    VectorHit {
-                                        node_id: cand.local_idx,
-                                        trace_id: cand.trace_id,
-                                        span_id: cand.span_id,
-                                        distance: dist,
-                                        similarity: distance_to_similarity(dist, self.metric),
-                                    },
-                                    k,
-                                );
+                                if let Some(dist) =
+                                    exact_dist_or_skip(&scratch.q, &vals[start..end], self.metric)
+                                {
+                                    kth_dist = push_top_k_hit(
+                                        &mut scratch.scored,
+                                        VectorHit {
+                                            node_id: cand.local_idx,
+                                            trace_id: cand.trace_id,
+                                            span_id: cand.span_id,
+                                            raw_trace_id: None,
+                                            raw_span_id: None,
+                                            distance: dist,
+                                            similarity: distance_to_similarity(dist, self.metric),
+                                        },
+                                        k,
+                                    );
+                                }
                                 stats.exact_candidates_evaluated += 1;
                             }
                         }
@@ -4424,6 +5302,7 @@ impl IvfVectorIndex {
                     .iter()
                     .map(|c| c.cluster_id),
             );
+            scratch.all_probed_cids.extend_from_slice(&scratch.probe_cids);
             let round_start = probed;
             probed = target_probe;
             stats.clusters_probed = probed;
@@ -4903,6 +5782,8 @@ impl IvfVectorIndex {
                     node_id: cand.local_idx,
                     trace_id: cand.trace_id,
                     span_id: cand.span_id,
+                    raw_trace_id: None,
+                    raw_span_id: None,
                     distance: cand.est_dist,
                     similarity: distance_to_similarity(cand.est_dist, self.metric),
                 });
@@ -4945,6 +5826,8 @@ impl IvfVectorIndex {
                         node_id: cand.local_idx,
                         trace_id: cand.trace_id,
                         span_id: cand.span_id,
+                        raw_trace_id: None,
+                        raw_span_id: None,
                         distance: cand.est_dist,
                         similarity: distance_to_similarity(cand.est_dist, self.metric),
                     },
@@ -5003,18 +5886,23 @@ impl IvfVectorIndex {
                                 "truncated TIV2 exact TV01 block".into(),
                             ));
                         }
-                        let dist = dist_f32(&scratch.q, &vals[start..end], self.metric);
-                        kth_dist = push_top_k_hit(
-                            &mut scratch.scored,
-                            VectorHit {
-                                node_id: cand.local_idx,
-                                trace_id: cand.trace_id,
-                                span_id: cand.span_id,
-                                distance: dist,
-                                similarity: distance_to_similarity(dist, self.metric),
-                            },
-                            k,
-                        );
+                        if let Some(dist) =
+                            exact_dist_or_skip(&scratch.q, &vals[start..end], self.metric)
+                        {
+                            kth_dist = push_top_k_hit(
+                                &mut scratch.scored,
+                                VectorHit {
+                                    node_id: cand.local_idx,
+                                    trace_id: cand.trace_id,
+                                    span_id: cand.span_id,
+                                    raw_trace_id: None,
+                                    raw_span_id: None,
+                                    distance: dist,
+                                    similarity: distance_to_similarity(dist, self.metric),
+                                },
+                                k,
+                            );
+                        }
                         stats.exact_candidates_evaluated += 1;
                     }
                 }
@@ -5185,18 +6073,23 @@ impl IvfVectorIndex {
                                 "TIV1 cluster {cid} exact TV01 contains non-finite float"
                             )));
                         }
-                        let dist = dist_f32(&scratch.q, &scratch.exact_vec, self.metric);
-                        *kth_dist = push_top_k_hit(
-                            &mut scratch.scored,
-                            VectorHit {
-                                node_id: cand.local_idx,
-                                trace_id: cand.trace_id,
-                                span_id: cand.span_id,
-                                distance: dist,
-                                similarity: distance_to_similarity(dist, self.metric),
-                            },
-                            k,
-                        );
+                        if let Some(dist) =
+                            exact_dist_or_skip(&scratch.q, &scratch.exact_vec, self.metric)
+                        {
+                            *kth_dist = push_top_k_hit(
+                                &mut scratch.scored,
+                                VectorHit {
+                                    node_id: cand.local_idx,
+                                    trace_id: cand.trace_id,
+                                    span_id: cand.span_id,
+                                    raw_trace_id: None,
+                                    raw_span_id: None,
+                                    distance: dist,
+                                    similarity: distance_to_similarity(dist, self.metric),
+                                },
+                                k,
+                            );
+                        }
                         stats.exact_candidates_evaluated += 1;
                     }
                     Ok(())
@@ -5295,18 +6188,23 @@ impl IvfVectorIndex {
                             "TIV1 cluster {cid} exact TV01 contains non-finite float"
                         )));
                     }
-                    let dist = dist_f32(&scratch.q, &scratch.exact_vec, self.metric);
-                    *kth_dist = push_top_k_hit(
-                        &mut scratch.scored,
-                        VectorHit {
-                            node_id: cand.local_idx,
-                            trace_id: cand.trace_id,
-                            span_id: cand.span_id,
-                            distance: dist,
-                            similarity: distance_to_similarity(dist, self.metric),
-                        },
-                        k,
-                    );
+                    if let Some(dist) =
+                        exact_dist_or_skip(&scratch.q, &scratch.exact_vec, self.metric)
+                    {
+                        *kth_dist = push_top_k_hit(
+                            &mut scratch.scored,
+                            VectorHit {
+                                node_id: cand.local_idx,
+                                trace_id: cand.trace_id,
+                                span_id: cand.span_id,
+                                raw_trace_id: None,
+                                raw_span_id: None,
+                                distance: dist,
+                                similarity: distance_to_similarity(dist, self.metric),
+                            },
+                            k,
+                        );
+                    }
                     stats.exact_candidates_evaluated += 1;
                 }
                 return Ok(());
@@ -5341,18 +6239,21 @@ impl IvfVectorIndex {
                         "truncated TIV1 exact TV01 block".into(),
                     ));
                 }
-                let dist = dist_f32(&scratch.q, &vals[start..end], self.metric);
-                *kth_dist = push_top_k_hit(
-                    &mut scratch.scored,
-                    VectorHit {
-                        node_id: cand.local_idx,
-                        trace_id: cand.trace_id,
-                        span_id: cand.span_id,
-                        distance: dist,
-                        similarity: distance_to_similarity(dist, self.metric),
-                    },
-                    k,
-                );
+                if let Some(dist) = exact_dist_or_skip(&scratch.q, &vals[start..end], self.metric) {
+                    *kth_dist = push_top_k_hit(
+                        &mut scratch.scored,
+                        VectorHit {
+                            node_id: cand.local_idx,
+                            trace_id: cand.trace_id,
+                            span_id: cand.span_id,
+                            raw_trace_id: None,
+                            raw_span_id: None,
+                            distance: dist,
+                            similarity: distance_to_similarity(dist, self.metric),
+                        },
+                        k,
+                    );
+                }
                 stats.exact_candidates_evaluated += 1;
             }
             Ok(())
@@ -7592,11 +8493,10 @@ fn simd_sq8_dist_and_lb(
                 + scale_f * scale_f * (sum_c2 as f64))
                 .max(0.0) as f32;
             let denom = (q_norm_sq * v_norm_sq).sqrt();
-            let sq8_dist = if denom > 1e-12 {
-                1.0 - (sq8_dot / denom).clamp(-1.0, 1.0)
-            } else {
-                1.0
-            };
+            if denom <= 1e-12 || v_norm_sq <= 1e-24 {
+                return (f32::NAN, f32::INFINITY);
+            }
+            let sq8_dist = 1.0 - (sq8_dot / denom).clamp(-1.0, 1.0);
             let dim_eps = 1e-5 + (codes.len() as f32) * 1.2e-7;
             let holder_ub = sq8_dot + half_scale * q_l1 + dim_eps;
             let dot_ub = if v_norm_sq > 1e-6 && v_norm_sq <= 1.0001 && sq8_dot >= 0.0 {
@@ -7885,6 +8785,7 @@ struct ParsedHeader {
     rot_seed: u64,
     has_exact_tv01: bool,
     is_encrypted: bool,
+    has_raw_ids: bool,
     centroids_offset: u64,
     directory_offset: u64,
     postings_offset: u64,
@@ -7941,7 +8842,10 @@ fn parse_tivf_header(head: &[u8], file_bytes: u64) -> Result<ParsedHeader> {
     };
     if is_v2
         && (head[13]
-            & !(TIVF_FLAG_HAS_EXACT_TV01 | IVF_FLAG_ENCRYPTED | TIV2_FLAG_BLOCK256_FWHT))
+            & !(TIVF_FLAG_HAS_EXACT_TV01
+                | IVF_FLAG_ENCRYPTED
+                | TIV2_FLAG_BLOCK256_FWHT
+                | IVF_FLAG_HAS_RAW_IDS))
             != 0
     {
         return Err(DbError::Corruption(format!(
@@ -7952,6 +8856,7 @@ fn parse_tivf_header(head: &[u8], file_bytes: u64) -> Result<ParsedHeader> {
     let has_exact_tv01 = (head[13] & TIVF_FLAG_HAS_EXACT_TV01) != 0;
     let is_encrypted = (head[13] & IVF_FLAG_ENCRYPTED) != 0;
     let block256_fwht = is_v2 && (head[13] & TIV2_FLAG_BLOCK256_FWHT) != 0;
+    let has_raw_ids = (head[13] & IVF_FLAG_HAS_RAW_IDS) != 0;
     if block256_fwht && !supports_block256_fwht(dim) {
         return Err(DbError::Corruption(format!(
             "invalid TIV2 block256 FWHT flag for dim {dim}"
@@ -8067,6 +8972,7 @@ fn parse_tivf_header(head: &[u8], file_bytes: u64) -> Result<ParsedHeader> {
         rot_seed,
         has_exact_tv01,
         is_encrypted,
+        has_raw_ids,
         centroids_offset,
         directory_offset,
         postings_offset,
@@ -8087,6 +8993,245 @@ fn verify_tivf_trailer(
         return Err(DbError::Corruption(".tivf metadata CRC32C mismatch".into()));
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct RawIdDirEntry {
+    off: u64,
+    len: u32,
+    crc: u32,
+}
+
+impl RawIdDirEntry {
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.off.to_le_bytes());
+        out.extend_from_slice(&self.len.to_le_bytes());
+        out.extend_from_slice(&self.crc.to_le_bytes());
+    }
+
+    fn decode(chunk: &[u8]) -> Result<Self> {
+        if chunk.len() != RAW_ID_DIR_ENTRY_BYTES {
+            return Err(DbError::Corruption("truncated .tivf raw-id directory entry".into()));
+        }
+        Ok(Self {
+            off: u64::from_le_bytes(chunk[0..8].try_into().unwrap()),
+            len: u32::from_le_bytes(chunk[8..12].try_into().unwrap()),
+            crc: u32::from_le_bytes(chunk[12..16].try_into().unwrap()),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RawIdClusterEntry {
+    local_idx: u32,
+    trace_id: TraceId,
+    span_id: SpanId,
+    raw_trace_id: String,
+    raw_span_id: String,
+}
+
+fn encode_raw_id_cluster_block(entries: &[RawIdClusterEntry]) -> Result<Vec<u8>> {
+    let mut plain = Vec::with_capacity(entries.len().saturating_mul(64) + 4);
+    let cnt = u32::try_from(entries.len())
+        .map_err(|_| DbError::Storage("TIVF raw-id entry count > u32::MAX".into()))?;
+    plain.extend_from_slice(&cnt.to_le_bytes());
+    for e in entries {
+        plain.extend_from_slice(&e.local_idx.to_le_bytes());
+        plain.extend_from_slice(&e.trace_id.0);
+        plain.extend_from_slice(&e.span_id.0);
+        let rt_len = u32::try_from(e.raw_trace_id.len())
+            .map_err(|_| DbError::Storage("raw trace_id > u32::MAX".into()))?;
+        plain.extend_from_slice(&rt_len.to_le_bytes());
+        plain.extend_from_slice(e.raw_trace_id.as_bytes());
+        let rs_len = u32::try_from(e.raw_span_id.len())
+            .map_err(|_| DbError::Storage("raw span_id > u32::MAX".into()))?;
+        plain.extend_from_slice(&rs_len.to_le_bytes());
+        plain.extend_from_slice(e.raw_span_id.as_bytes());
+    }
+    compress_ivf_block(&plain)
+}
+
+fn decode_verified_raw_id_cluster_block(
+    blob: &[u8],
+    expected_crc: u32,
+    cluster_id: u32,
+    is_encrypted: bool,
+    key_ring: Option<&KeyRing>,
+    aad_ctx: IvfAadContext,
+) -> Result<Vec<RawIdClusterEntry>> {
+    if crc32c(blob) != expected_crc {
+        return Err(DbError::Corruption(format!(
+            ".tivf cluster {cluster_id} raw-id block CRC32C mismatch"
+        )));
+    }
+    let compressed: Cow<'_, [u8]> = if is_encrypted {
+        let kr = key_ring.ok_or_else(|| {
+            DbError::PermissionDenied("encrypted .tivf raw-id block requires active master key".into())
+        })?;
+        Cow::Owned(kr.decrypt(
+            &ivf_block_aad(aad_ctx, IVF_BLOCK_KIND_RAW_IDS, cluster_id),
+            blob,
+        )?)
+    } else {
+        Cow::Borrowed(blob)
+    };
+    let plain = decompress_ivf_block(&compressed)?;
+    if plain.len() < 4 {
+        return Err(DbError::Corruption("truncated .tivf raw-id block".into()));
+    }
+    let cnt = u32::from_le_bytes(plain[0..4].try_into().unwrap()) as usize;
+    let mut pos = 4usize;
+    let mut out = Vec::with_capacity(cnt.min(1024));
+    for _ in 0..cnt {
+        if pos + 32 > plain.len() {
+            return Err(DbError::Corruption("truncated .tivf raw-id entry header".into()));
+        }
+        let local_idx = u32::from_le_bytes(plain[pos..pos + 4].try_into().unwrap());
+        let mut tid = [0u8; 16];
+        tid.copy_from_slice(&plain[pos + 4..pos + 20]);
+        let mut sid = [0u8; 8];
+        sid.copy_from_slice(&plain[pos + 20..pos + 28]);
+        let rt_len = u32::from_le_bytes(plain[pos + 28..pos + 32].try_into().unwrap()) as usize;
+        pos += 32;
+        if pos.checked_add(rt_len).is_none_or(|e| e + 4 > plain.len()) {
+            return Err(DbError::Corruption("truncated .tivf raw trace_id bytes".into()));
+        }
+        let raw_trace_id = std::str::from_utf8(&plain[pos..pos + rt_len])
+            .map_err(|_| DbError::Corruption("invalid UTF-8 in .tivf raw trace_id".into()))?
+            .to_string();
+        pos += rt_len;
+        let rs_len = u32::from_le_bytes(plain[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if pos.checked_add(rs_len).is_none_or(|e| e > plain.len()) {
+            return Err(DbError::Corruption("truncated .tivf raw span_id bytes".into()));
+        }
+        let raw_span_id = std::str::from_utf8(&plain[pos..pos + rs_len])
+            .map_err(|_| DbError::Corruption("invalid UTF-8 in .tivf raw span_id".into()))?
+            .to_string();
+        pos += rs_len;
+        out.push(RawIdClusterEntry {
+            local_idx,
+            trace_id: TraceId(tid),
+            span_id: SpanId(sid),
+            raw_trace_id,
+            raw_span_id,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_raw_id_footer_and_dir_bytes(
+    footer: &[u8],
+    parsed: &ParsedHeader,
+) -> Result<(u64, u32, u32)> {
+    if footer.len() != RAW_ID_FOOTER_BYTES {
+        return Err(DbError::Corruption("truncated .tivf raw-id footer".into()));
+    }
+    let dir_off = u64::from_le_bytes(footer[0..8].try_into().unwrap());
+    let dir_len = u32::from_le_bytes(footer[8..12].try_into().unwrap());
+    let dir_crc = u32::from_le_bytes(footer[12..16].try_into().unwrap());
+    let footer_start = parsed
+        .file_bytes
+        .checked_sub((8 + RAW_ID_FOOTER_BYTES) as u64)
+        .ok_or_else(|| DbError::Corruption("truncated .tivf raw-id section".into()))?;
+    if dir_off < parsed.postings_offset
+        || dir_off.checked_add(dir_len as u64) != Some(footer_start)
+        || (dir_len as usize) > MAX_IVF_BLOCK_BYTES
+    {
+        return Err(DbError::Corruption("invalid .tivf raw-id directory bounds".into()));
+    }
+    Ok((dir_off, dir_len, dir_crc))
+}
+
+fn decode_verified_raw_id_dir(
+    dir_blob: &[u8],
+    dir_off: u64,
+    dir_crc: u32,
+    parsed: &ParsedHeader,
+    key_ring: Option<&KeyRing>,
+) -> Result<Vec<RawIdDirEntry>> {
+    if crc32c(dir_blob) != dir_crc {
+        return Err(DbError::Corruption(".tivf raw-id directory CRC32C mismatch".into()));
+    }
+    let aad_ctx = IvfAadContext {
+        dim: parsed.dim,
+        nlist: parsed.nlist,
+        total_vectors: parsed.total_vectors,
+        rot_seed: parsed.rot_seed,
+        rabitq_bits: parsed.rabitq_bits,
+    };
+    let plain: Cow<'_, [u8]> = if parsed.is_encrypted {
+        let kr = key_ring.ok_or_else(|| {
+            DbError::PermissionDenied("encrypted .tivf raw-id directory requires active master key".into())
+        })?;
+        Cow::Owned(kr.decrypt(
+            &ivf_block_aad(aad_ctx, IVF_BLOCK_KIND_RAW_IDS, u32::MAX),
+            dir_blob,
+        )?)
+    } else {
+        Cow::Borrowed(dir_blob)
+    };
+    let expected_len = parsed
+        .nlist
+        .checked_mul(RAW_ID_DIR_ENTRY_BYTES)
+        .ok_or_else(|| DbError::Corruption(".tivf raw-id directory length overflow".into()))?;
+    if plain.len() != expected_len {
+        return Err(DbError::Corruption(".tivf raw-id directory length mismatch".into()));
+    }
+    let mut out = Vec::with_capacity(parsed.nlist);
+    for (cid, chunk) in plain.as_chunks::<RAW_ID_DIR_ENTRY_BYTES>().0.iter().enumerate() {
+        let e = RawIdDirEntry::decode(chunk)?;
+        if e.len > 0
+            && ((e.len as usize) > MAX_IVF_BLOCK_BYTES
+                || e.off < parsed.postings_offset
+                || e.off
+                    .checked_add(e.len as u64)
+                    .is_none_or(|end| end > dir_off))
+        {
+            return Err(DbError::Corruption(format!(
+                ".tivf cluster {cid} raw-id block out of bounds"
+            )));
+        }
+        out.push(e);
+    }
+    Ok(out)
+}
+
+fn load_local_raw_id_dir(
+    file: &File,
+    parsed: &ParsedHeader,
+    key_ring: Option<&KeyRing>,
+) -> Result<Vec<RawIdDirEntry>> {
+    let footer_start = parsed
+        .file_bytes
+        .checked_sub((8 + RAW_ID_FOOTER_BYTES) as u64)
+        .ok_or_else(|| DbError::Corruption("truncated .tivf raw-id footer".into()))?;
+    let mut footer = [0u8; RAW_ID_FOOTER_BYTES];
+    read_file_range_into(file, footer_start, RAW_ID_FOOTER_BYTES, &mut footer)?;
+    let (dir_off, dir_len, dir_crc) = parse_raw_id_footer_and_dir_bytes(&footer, parsed)?;
+    let mut dir_blob = vec![0u8; dir_len as usize];
+    read_file_range_into(file, dir_off, dir_len as usize, &mut dir_blob)?;
+    decode_verified_raw_id_dir(&dir_blob, dir_off, dir_crc, parsed, key_ring)
+}
+
+fn load_remote_raw_id_dir(
+    key: &str,
+    store: &Arc<dyn ObjectStore>,
+    parsed: &ParsedHeader,
+    key_ring: Option<&KeyRing>,
+) -> Result<Vec<RawIdDirEntry>> {
+    let footer_start = parsed
+        .file_bytes
+        .checked_sub((8 + RAW_ID_FOOTER_BYTES) as u64)
+        .ok_or_else(|| DbError::Corruption("truncated remote .tivf raw-id footer".into()))?;
+    let footer = store.get_range(key, footer_start, footer_start + RAW_ID_FOOTER_BYTES as u64 - 1)?;
+    let (dir_off, dir_len, dir_crc) = parse_raw_id_footer_and_dir_bytes(&footer, parsed)?;
+    let dir_blob = if dir_len == 0 {
+        Vec::new()
+    } else {
+        store.get_range(key, dir_off, dir_off + dir_len as u64 - 1)?
+    };
+    decode_verified_raw_id_dir(&dir_blob, dir_off, dir_crc, parsed, key_ring)
 }
 
 fn parse_centroids_and_dir(
@@ -8294,16 +9439,40 @@ fn validate_and_prep_vec_into(
     Ok(true)
 }
 
-fn prepare_flat_vectors(
+#[derive(Clone, Copy)]
+struct PrehashedItemMeta {
+    trace_id: TraceId,
+    span_id: SpanId,
+    tenant_hash: u64,
+}
+
+#[inline]
+fn ivf_vec_is_zero_norm(v: &[f32]) -> bool {
+    let mut norm_sq = 0.0f64;
+    for &x in v {
+        if !x.is_finite() {
+            return true;
+        }
+        let xf = x as f64;
+        norm_sq += xf * xf;
+    }
+    !norm_sq.is_finite() || norm_sq <= 1e-24
+}
+
+#[inline]
+fn exact_dist_or_skip(q: &[f32], v: &[f32], metric: DistanceMetric) -> Option<f32> {
+    if metric == DistanceMetric::Cosine && ivf_vec_is_zero_norm(v) {
+        return None;
+    }
+    Some(dist_f32(q, v, metric))
+}
+
+fn prepare_flat_vectors_prehashed(
     items: &[IvfVectorItem],
     dim: usize,
     normalize: bool,
     workers: usize,
-) -> Result<Vec<f32>> {
-    let n = items.len();
-    let total_elems = n
-        .checked_mul(dim)
-        .ok_or_else(|| DbError::Storage("TIV1 input vectors size overflow".into()))?;
+) -> Result<(Vec<PrehashedItemMeta>, Vec<f32>)> {
     for (i, it) in items.iter().enumerate() {
         if it.vector.len() != dim {
             return Err(DbError::InvalidArgument(format!(
@@ -8317,16 +9486,40 @@ fn prepare_flat_vectors(
             )));
         }
     }
+    let kept_indices: Vec<usize> = if normalize {
+        items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, it)| (!ivf_vec_is_zero_norm(&it.vector)).then_some(i))
+            .collect()
+    } else {
+        (0..items.len()).collect()
+    };
+    let n = kept_indices.len();
+    let total_elems = n
+        .checked_mul(dim)
+        .ok_or_else(|| DbError::Storage("TIV1 input vectors size overflow".into()))?;
+    let meta: Vec<PrehashedItemMeta> = kept_indices
+        .iter()
+        .map(|&idx| {
+            let it = &items[idx];
+            PrehashedItemMeta {
+                trace_id: it.trace_id,
+                span_id: it.span_id,
+                tenant_hash: tenant_hash_u64(&it.tenant_id),
+            }
+        })
+        .collect();
     let mut adapted = vec![0.0f32; total_elems];
     if n < 2_048 || workers <= 1 {
-        for (i, it) in items.iter().enumerate() {
-            let dst = &mut adapted[i * dim..(i + 1) * dim];
-            dst.copy_from_slice(&it.vector);
+        for (dst_i, &src_i) in kept_indices.iter().enumerate() {
+            let dst = &mut adapted[dst_i * dim..(dst_i + 1) * dim];
+            dst.copy_from_slice(&items[src_i].vector);
             if normalize {
                 l2_normalize(dst);
             }
         }
-        return Ok(adapted);
+        return Ok((meta, adapted));
     }
 
     let chunk_vecs = n.div_ceil(workers);
@@ -8335,11 +9528,11 @@ fn prepare_flat_vectors(
         for (ci, out_chunk) in adapted.chunks_mut(chunk_elems).enumerate() {
             let start_i = ci * chunk_vecs;
             let count = out_chunk.len() / dim;
-            let item_slice = &items[start_i..start_i + count];
+            let idx_slice = &kept_indices[start_i..start_i + count];
             s.spawn(move || {
-                for (local_i, it) in item_slice.iter().enumerate() {
+                for (local_i, &src_i) in idx_slice.iter().enumerate() {
                     let dst = &mut out_chunk[local_i * dim..(local_i + 1) * dim];
-                    dst.copy_from_slice(&it.vector);
+                    dst.copy_from_slice(&items[src_i].vector);
                     if normalize {
                         l2_normalize(dst);
                     }
@@ -8347,7 +9540,7 @@ fn prepare_flat_vectors(
             });
         }
     });
-    Ok(adapted)
+    Ok((meta, adapted))
 }
 
 #[inline]
@@ -10880,6 +12073,8 @@ mod tests {
                 node_id: cand.local_idx,
                 trace_id: cand.trace_id,
                 span_id: cand.span_id,
+                raw_trace_id: None,
+                raw_span_id: None,
                 distance: dist,
                 similarity: distance_to_similarity(dist, idx.metric),
             });
@@ -11393,6 +12588,242 @@ mod tests {
             let (all_hits, _) = idx.search_with_stats(&q, 5, 2, None).unwrap();
             assert_eq!(all_hits.len(), 2, "{tag}: None returns both untenanted and tenanted");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A query prepared once gives the same distances as `exact_distance`, for every metric,
+    /// with one scratch buffer reused across vectors, and rejects what `exact_distance` rejects.
+    #[test]
+    fn exact_distance_prepared_matches_exact_distance() {
+        let dir = std::env::temp_dir().join(format!(
+            "tivf_exact_prepared_{}",
+            SpanId::new_random().to_hex()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let items: Vec<IvfVectorItem> = (0..4u8)
+            .map(|i| {
+                let mut v = vec![0.1f32; 4];
+                v[usize::from(i)] = 1.0;
+                IvfVectorItem {
+                    trace_id: TraceId([i + 1; 16]),
+                    span_id: SpanId([i + 1; 8]),
+                    tenant_id: String::new(),
+                    vector: v,
+                }
+            })
+            .collect();
+        let query = [0.3f32, -2.0, 0.7, 1.5];
+        let vectors = [
+            vec![1.0f32, 2.0, 3.0, 4.0],
+            vec![-0.5, 0.25, 8.0, 0.0],
+            vec![3.0, -1.0, 0.0, 2.0],
+        ];
+        for (tag, metric) in [
+            ("cos", DistanceMetric::Cosine),
+            ("l2", DistanceMetric::L2),
+            ("dot", DistanceMetric::Dot),
+        ] {
+            let cfg = IvfBuildConfig {
+                dim: 4,
+                metric,
+                nlist: 2,
+                ..Default::default()
+            };
+            let idx =
+                IvfVectorIndex::build_and_save(&items, &cfg, &dir.join(format!("{tag}.tivf")))
+                    .unwrap();
+            let prepared = idx.prepare_exact_query(&query).expect("finite query");
+            let mut scratch = Vec::new();
+            for v in &vectors {
+                let (want_d, want_s) = idx.exact_distance(&query, v).unwrap();
+                let (got_d, got_s) = idx.exact_distance_prepared(&prepared, v, &mut scratch).unwrap();
+                assert!((want_d - got_d).abs() <= 1e-6, "{tag}: distance {got_d} vs {want_d}");
+                assert!((want_s - got_s).abs() <= 1e-6, "{tag}: similarity {got_s} vs {want_s}");
+            }
+            assert!(idx.exact_distance_prepared(&prepared, &[1.0, 2.0], &mut scratch).is_none());
+            assert!(
+                idx.exact_distance_prepared(&prepared, &[f32::NAN, 0.0, 0.0, 0.0], &mut scratch)
+                    .is_none()
+            );
+            assert!(idx.prepare_exact_query(&[1.0, 2.0]).is_none());
+        }
+        let cfg = IvfBuildConfig {
+            dim: 4,
+            metric: DistanceMetric::Cosine,
+            nlist: 2,
+            ..Default::default()
+        };
+        let idx = IvfVectorIndex::build_and_save(&items, &cfg, &dir.join("zero.tivf")).unwrap();
+        assert!(
+            idx.prepare_exact_query(&[0.0; 4]).is_none(),
+            "a zero-norm cosine query has no distance"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Masked vectors set `needs_rebuild` once their share passes the threshold. Search skips
+    /// them and widens its probes, so `k` live results still come back.
+    #[test]
+    fn masked_vectors_set_needs_rebuild_and_search_still_returns_k_live_hits() {
+        assert!(!masked_share_exceeds(0, 0, 200));
+        assert!(!masked_share_exceeds(7, 0, 200));
+        assert!(!masked_share_exceeds(20, 100, 200));
+        assert!(masked_share_exceeds(21, 100, 200));
+        assert!(masked_share_exceeds(u64::MAX, u64::MAX, 999));
+        assert!(!masked_share_exceeds(u64::MAX, u64::MAX, 1000));
+
+        let pack = |tid: TraceId, sid: SpanId| {
+            let mut key = [0u8; 24];
+            key[..16].copy_from_slice(&tid.0);
+            key[16..].copy_from_slice(&sid.0);
+            key
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "tivf_masked_rebuild_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let items = make_clustered_dataset(200, 16, 1, 0x5EED);
+        for (tag, rabitq_bits) in [("tiv1", IvfQuantBits::Bits1), ("tiv2", IvfQuantBits::Bits4)] {
+            let cfg = IvfBuildConfig {
+                dim: 16,
+                metric: DistanceMetric::Cosine,
+                nlist: 8,
+                rabitq_bits,
+                ..IvfBuildConfig::default()
+            };
+            let path = dir.join(format!("{tag}.tivf"));
+            let idx = IvfVectorIndex::build_and_save(&items, &cfg, &path).unwrap();
+            let sum = idx.summary();
+            assert_eq!(sum.masked_vectors, 0, "{tag}");
+            assert!(!sum.needs_rebuild, "{tag}");
+
+            let tenth: HashSet<[u8; 24]> = items[..20]
+                .iter()
+                .map(|it| pack(it.trace_id, it.span_id))
+                .collect();
+            idx.mark_deleted_packed(&tenth);
+            let sum = idx.summary();
+            assert_eq!(sum.masked_vectors, 20, "{tag}");
+            assert!(
+                !sum.needs_rebuild && !idx.needs_rebuild(),
+                "{tag}: 10% masked is under the default 20% threshold"
+            );
+
+            let masked: HashSet<[u8; 24]> = items[..120]
+                .iter()
+                .map(|it| pack(it.trace_id, it.span_id))
+                .collect();
+            idx.mark_deleted_packed(&masked);
+            let sum = idx.summary();
+            assert_eq!(sum.masked_vectors, 120, "{tag}");
+            assert!(
+                sum.needs_rebuild && idx.needs_rebuild(),
+                "{tag}: 60% masked is above the default 20% threshold"
+            );
+
+            let (hits, _) = idx.search_with_stats(&items[0].vector, 30, 1, None).unwrap();
+            assert_eq!(hits.len(), 30, "{tag}: probes widen until k live vectors are found");
+            assert!(
+                hits.iter().all(|h| !masked.contains(&pack(h.trace_id, h.span_id))),
+                "{tag}: a masked vector was returned"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A compaction that matches nothing unmasks the ids and traces the file does not hold, so
+    /// they stop counting toward `needs_rebuild`. A compaction that removes vectors leaves the
+    /// old handle's masks in place for readers that still hold it. A remote index never
+    /// reports `needs_rebuild`, because its masks are not checked against the file.
+    #[test]
+    fn compaction_unmasks_ids_absent_from_the_file_and_remote_never_needs_rebuild() {
+        let pack = |tid: TraceId, sid: SpanId| {
+            let mut key = [0u8; 24];
+            key[..16].copy_from_slice(&tid.0);
+            key[16..].copy_from_slice(&sid.0);
+            key
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "tivf_unmask_absent_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let items = make_clustered_dataset(100, 16, 1, 0x0AB5);
+        let cfg = IvfBuildConfig {
+            dim: 16,
+            metric: DistanceMetric::Cosine,
+            nlist: 4,
+            ..IvfBuildConfig::default()
+        };
+        let path = dir.join("absent.tivf");
+        let out_path = dir.join("absent_out.tivf");
+        let idx = IvfVectorIndex::build_and_save(&items, &cfg, &path).unwrap();
+
+        // 50 ids and one trace that the file does not hold: half the index.
+        let absent: HashSet<[u8; 24]> = (0..50)
+            .map(|_| pack(TraceId::new_random(), SpanId::new_random()))
+            .collect();
+        let absent_traces: HashSet<TraceId> = [TraceId::new_random()].into_iter().collect();
+        idx.mark_deleted_packed(&absent);
+        idx.mark_deleted_traces(&absent_traces);
+        assert_eq!(idx.summary().masked_vectors, 50);
+        assert!(idx.needs_rebuild(), "masks count until the file is checked");
+
+        let res = idx
+            .compact_excluding_ids_and_traces(&HashSet::new(), &HashSet::new(), &out_path)
+            .unwrap();
+        assert!(matches!(res, Some(None)), "nothing matched, so the file is kept");
+        let sum = idx.summary();
+        assert_eq!(sum.masked_vectors, 0, "ids the file does not hold are unmasked");
+        assert!(!sum.needs_rebuild && !idx.needs_rebuild());
+        assert!(
+            idx.deleted_traces.read().unwrap().is_empty(),
+            "traces the file does not hold are unmasked"
+        );
+        let (hits, _) = idx.search_with_stats(&items[0].vector, 10, 4, None).unwrap();
+        assert_eq!(hits.len(), 10, "every vector in the file is still served");
+
+        // Ten of these ids are in the file, so the compaction removes them and rebuilds.
+        let present: HashSet<[u8; 24]> = items[..10]
+            .iter()
+            .map(|it| pack(it.trace_id, it.span_id))
+            .collect();
+        let mixed: HashSet<[u8; 24]> = present.union(&absent).copied().collect();
+        idx.mark_deleted_packed(&mixed);
+        let rebuilt = idx
+            .compact_excluding_ids_and_traces(&HashSet::new(), &HashSet::new(), &out_path)
+            .unwrap()
+            .expect("vectors survive the compaction")
+            .expect("ten vectors match, so the file is rewritten");
+        assert_eq!(rebuilt.len(), 90);
+        assert_eq!(rebuilt.summary().masked_vectors, 0);
+        assert_eq!(
+            idx.summary().masked_vectors,
+            60,
+            "the replaced handle keeps every mask for readers that still hold it"
+        );
+        let (hits, _) = idx.search_with_stats(&items[0].vector, 100, 4, None).unwrap();
+        assert!(
+            hits.iter().all(|h| !present.contains(&pack(h.trace_id, h.span_id))),
+            "the replaced handle must not serve a masked vector"
+        );
+
+        // A remote copy of the original file: masks are counted but never checked.
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(LocalFsObjectStore::new(dir.join("obj")).unwrap());
+        let file_len =
+            IvfVectorIndex::publish_file_to_object_store(&path, store.as_ref(), "absent.tivf")
+                .unwrap();
+        let remote = IvfVectorIndex::open_remote("absent.tivf", file_len, store).unwrap();
+        remote.mark_deleted_packed(&mixed);
+        let sum = remote.summary();
+        assert!(sum.is_remote);
+        assert_eq!(sum.masked_vectors, 60);
+        assert!(
+            !sum.needs_rebuild && !remote.needs_rebuild(),
+            "a remote index never reports needs_rebuild"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

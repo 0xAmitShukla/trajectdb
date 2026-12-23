@@ -944,6 +944,7 @@ fn test_helm_templates_and_grafana_cluster_ops_dashboard() {
         "TrajectDbRaftQuorumDegraded",
         "TrajectDbComponentNotReady",
         "TrajectDbWalOrFlushErrors",
+        "TrajectDbIngestLatched",
         "TrajectDbObjectStoreErrors",
         "TrajectDbBitRotCorruptionDetected",
         "TrajectDbShardSkewHigh",
@@ -1035,9 +1036,7 @@ fn test_helm_templates_and_grafana_cluster_ops_dashboard() {
         assert!(lower.contains(kw));
     }
 
-    if let Ok(ver) = Command::new("helm").arg("version").output()
-        && ver.status.success()
-    {
+    if Command::new("helm").arg("version").output().is_ok_and(|o| o.status.success()) {
         let lint = Command::new("helm")
             .args([
                 "lint",
@@ -1092,5 +1091,10 @@ fn test_helm_templates_and_grafana_cluster_ops_dashboard() {
         ] {
             assert!(rendered.contains(expected));
         }
+    } else {
+        crate::require::require_or_skip(
+            crate::require::Capability::Helm,
+            "helm is not on PATH, so helm lint and helm template did not run",
+        );
     }
 }

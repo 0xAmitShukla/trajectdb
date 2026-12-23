@@ -31,3 +31,7 @@ class StorageAccounting(unittest.TestCase):
             report = collect_storage_report(root, 200, 1234, 2000, 10)
             self.assertEqual(report["total_persistent_bytes"], 165)
             self.assertEqual(report["persistent_over_source_file_x"], 165 / 200)
+
+
+if __name__ == "__main__":
+    unittest.main()

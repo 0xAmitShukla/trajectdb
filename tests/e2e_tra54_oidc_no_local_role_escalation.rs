@@ -656,6 +656,10 @@ fn tra54_coordinator_oidc_ch_tcp_and_pgwire_rejects_unscoped_admin_jwt() {
     wait_for_ports(&[shard_port], &mut shard);
 
     let jwt_admin_notenant = mint_jwt(issuer, audience, secret, "eve", "admin", None);
+    // A complete OIDC settings body equal to the shard's startup flags.
+    let oidc_body = format!(
+        r#"{{"issuer":"{issuer}","audience":"{audience}","hs256_secret":"{secret}","admin_roles":["admin"],"write_roles":[]}}"#
+    );
 
     // 1. Coordinator with EMPTY `--oidc-admin-roles`: CH TCP MUST return Code 516 and PGwire 28P01!
     {
@@ -705,6 +709,39 @@ fn tra54_coordinator_oidc_ch_tcp_and_pgwire_rejects_unscoped_admin_jwt() {
             pg_code, "28P01",
             "expected PGwire SQLSTATE 28P01 on Coordinator PGwire, got {pg_code}: {pg_msg}"
         );
+
+        // This coordinator started with OIDC and no API keys, so its HTTP listener checks the
+        // JWT with its own verifier before anything else. Its admin_roles is empty, so the
+        // shard superuser's role=admin JWT is not a superuser here: the POST gets the
+        // coordinator's 403, not the memory-only refusal (which describes how this coordinator
+        // stores its settings), and no shard changes. The 400 refusal for a caller that is a
+        // superuser on this kind of coordinator is checked in block 2.
+        let (st_post, body_post) = http_req(
+            &format!("127.0.0.1:{c_http}"),
+            "POST",
+            "/api/v1/security/oidc",
+            Some(&jwt_admin_notenant),
+            "application/json",
+            oidc_body.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            st_post, 403,
+            "coordinator with empty --oidc-admin-roles must refuse POST /api/v1/security/oidc from a non-allowlisted role=admin JWT with its own 403, got {st_post}: {body_post}"
+        );
+        assert!(body_post.contains("not allowlisted in admin_roles"), "{body_post}");
+        assert!(!body_post.contains("--state-dir"), "{body_post}");
+        let (st_get, body_get) = http_req(
+            &shard_addr,
+            "GET",
+            "/api/v1/security/oidc",
+            Some(&jwt_admin_notenant),
+            "application/json",
+            b"",
+        )
+        .unwrap();
+        assert_eq!(st_get, 200, "{body_get}");
+        assert!(body_get.contains(r#""source":"startup""#), "{body_get}");
         coord.stop();
     }
 
@@ -754,6 +791,105 @@ fn tra54_coordinator_oidc_ch_tcp_and_pgwire_rejects_unscoped_admin_jwt() {
         let jwt_admin_tenant = mint_jwt(issuer, audience, secret, "frank", "admin", Some("tenant_a"));
         ch_tcp_try_select_1(c_ch, &jwt_admin_tenant)
             .expect("Coordinator CH TCP tenant-scoped admin token should execute SELECT 1");
+
+        // This coordinator was started with OIDC flags and without --state-dir or --raft-dir,
+        // so it cannot keep an OIDC change across a restart. The role=admin JWT is allowlisted
+        // in its admin_roles, so the caller passes its own JWT check as a superuser, and the
+        // POST is refused with 400 before any shard changes.
+        let (st_post, body_post) = http_req(
+            &format!("127.0.0.1:{c_http}"),
+            "POST",
+            "/api/v1/security/oidc",
+            Some(&jwt_admin_notenant),
+            "application/json",
+            oidc_body.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            st_post, 400,
+            "coordinator without --state-dir must refuse POST /api/v1/security/oidc, got {st_post}: {body_post}"
+        );
+        assert!(body_post.contains("--state-dir"), "{body_post}");
+        assert!(body_post.contains("No shard was changed"), "{body_post}");
+        let (st_get, body_get) = http_req(
+            &shard_addr,
+            "GET",
+            "/api/v1/security/oidc",
+            Some(&jwt_admin_notenant),
+            "application/json",
+            b"",
+        )
+        .unwrap();
+        assert_eq!(st_get, 200, "{body_get}");
+        assert!(body_get.contains(r#""source":"startup""#), "{body_get}");
+        coord.stop();
+    }
+
+    // 3. Control: the same POST through a coordinator started with --state-dir reaches the
+    // shard, and the coordinator saves its own copy in that directory. Without a key ring a
+    // symmetric secret is saved only to an owner-only POSIX file, so this runs on Unix.
+    if cfg!(unix) {
+        let c_http = free_port();
+        let state_dir = tmp.0.join("coord_state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let mut c3_cmd = Command::new(bin);
+        clear_oidc_env(&mut c3_cmd);
+        let mut coord = ChildGuard(Some(
+            c3_cmd
+                .args([
+                    "coordinator",
+                    "--bind",
+                    &format!("127.0.0.1:{c_http}"),
+                    "--shards",
+                    &format!("http://{shard_addr}"),
+                    "--state-dir",
+                    state_dir.to_str().unwrap(),
+                    "--oidc-issuer",
+                    issuer,
+                    "--oidc-audience",
+                    audience,
+                    "--oidc-hs256-secret",
+                    secret,
+                    "--oidc-admin-roles",
+                    "admin",
+                    "--workers",
+                    "2",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn coordinator with --state-dir"),
+        ));
+        wait_for_ports(&[c_http], &mut coord);
+
+        let (st_post, body_post) = http_req(
+            &format!("127.0.0.1:{c_http}"),
+            "POST",
+            "/api/v1/security/oidc",
+            Some(&jwt_admin_notenant),
+            "application/json",
+            oidc_body.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            st_post, 200,
+            "coordinator with --state-dir must accept POST /api/v1/security/oidc, got {st_post}: {body_post}"
+        );
+        assert!(
+            state_dir.join("oidc_settings.bin").exists(),
+            "coordinator must save its OIDC settings under --state-dir"
+        );
+        let (st_get, body_get) = http_req(
+            &shard_addr,
+            "GET",
+            "/api/v1/security/oidc",
+            Some(&jwt_admin_notenant),
+            "application/json",
+            b"",
+        )
+        .unwrap();
+        assert_eq!(st_get, 200, "{body_get}");
+        assert!(body_get.contains(r#""source":"saved""#), "{body_get}");
         coord.stop();
     }
 

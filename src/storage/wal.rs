@@ -62,6 +62,7 @@ pub enum WalRecordType {
     SpanDelete = 34,
     CliRoleBatch = 35,
     RebalancePruneAux = 36,
+    UserTableDelta = 37,
 }
 
 impl WalRecordType {
@@ -103,9 +104,27 @@ impl WalRecordType {
             34 => Ok(WalRecordType::SpanDelete),
             35 => Ok(WalRecordType::CliRoleBatch),
             36 => Ok(WalRecordType::RebalancePruneAux),
+            37 => Ok(WalRecordType::UserTableDelta),
             other => Err(DbError::Corruption(format!("unknown WAL record type {other}"))),
         }
     }
+}
+
+/// Why a WAL append is refused under a vault-only database key ring.
+pub const VAULT_ONLY_WAL_REFUSAL: &str = "span ingest and other writes to the main write-ahead log are disabled: the database key ring is vault-only (named column keys, no master key), so WAL records cannot be sealed; configure a master key, for example with rotate_encryption_key, to enable them";
+
+/// Refuse to seal a WAL frame under a vault-only key ring, which has no master key, with an
+/// error that names the cause. Nothing is written in plaintext either way. While a replicated
+/// entry is applied the append is left to fail in `KeyRing::encrypt` as before, so every build
+/// classifies that failure the same way (it halts apply instead of skipping the entry).
+fn refuse_vault_only_frame_sealing(kr: &KeyRing) -> Result<()> {
+    if kr.is_vault_only()
+        && !crate::engine::in_replicated_apply()
+        && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
+    {
+        return Err(DbError::PermissionDenied(VAULT_ONLY_WAL_REFUSAL.into()));
+    }
+    Ok(())
 }
 
 /// Canonical 9-byte AEAD Associated Data binding every WAL frame to its exact `(lsn, record_type)`.
@@ -151,9 +170,156 @@ pub struct WriteAheadLog {
     // A successful checkpoint left just its own marker in the active WAL.
     clean_checkpoint: Option<u64>,
     key_ring: Option<KeyRing>,
+    // Set once an fsync of the active segment failed, or a frame write failed in a way that
+    // cannot be undone safely; see `sync_fault` and `write_frames`.
+    sync_fault: bool,
+    #[cfg(test)]
+    fail_next_sync: bool,
+    // Fail the next frame write with this error kind after writing half of the frames.
+    #[cfg(test)]
+    fail_next_write: Option<std::io::ErrorKind>,
+    // Make the rollback after the next failed frame write fail.
+    #[cfg(test)]
+    fail_next_rollback: bool,
+}
+
+/// Retry delay suggested to clients while the WAL refuses writes after a failed fsync.
+pub(crate) const WAL_SYNC_FAULT_RETRY_MS: u64 = 10_000;
+
+/// The error for the write whose fsync failed. It is ambiguous: the frames were written and the
+/// rollback truncation is not itself synced, so WAL recovery after a crash or restart may still
+/// replay them.
+fn wal_sync_failed_error(e: &std::io::Error) -> DbError {
+    DbError::unavailable(
+        "wal_sync_failed",
+        WAL_SYNC_FAULT_RETRY_MS,
+        true,
+        format!(
+            "WAL fsync failed ({e}); this write may or may not be durable, and the WAL refuses writes until the node restarts and WAL recovery runs"
+        ),
+    )
+}
+
+/// The error for a frame write that failed in a way the WAL cannot safely recover from in
+/// place: an I/O error other than a full disk, quota or file-size limit, or a failed rollback.
+/// It is ambiguous: complete frames written before the error may still be replayed by WAL
+/// recovery, because the rollback truncation is not synced.
+fn wal_write_failed_error(e: &std::io::Error, rolled_back: bool) -> DbError {
+    let rollback = if rolled_back {
+        ""
+    } else {
+        " and the partial frame could not be removed"
+    };
+    DbError::unavailable(
+        "wal_sync_failed",
+        WAL_SYNC_FAULT_RETRY_MS,
+        true,
+        format!(
+            "WAL write failed ({e}){rollback}; this write may or may not be durable, and the WAL refuses writes until the node restarts and WAL recovery runs"
+        ),
+    )
+}
+
+/// Write failures after which the WAL stays usable once the partial frame is removed: the
+/// disk or quota is full, or the file reached its size limit. The write is refused with its
+/// own I/O class and a later write can succeed once space is freed.
+fn wal_write_error_keeps_wal_usable(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::StorageFull
+            | std::io::ErrorKind::QuotaExceeded
+            | std::io::ErrorKind::FileTooLarge
+    )
 }
 
 impl WriteAheadLog {
+    /// `true` once an fsync of the WAL failed, or a frame write failed with an I/O error other
+    /// than a full disk, quota or file-size limit or could not be rolled back. After a failed
+    /// fsync the kernel may already have dropped the dirty pages, so a later fsync can report
+    /// success for data that never reached the disk. The writer therefore never retries: it
+    /// refuses every later append, sync and rotation until the process restarts and recovery
+    /// rereads the WAL from disk.
+    pub(crate) fn sync_fault(&self) -> bool {
+        self.sync_fault
+    }
+
+    fn check_no_sync_fault(&self) -> Result<()> {
+        if self.sync_fault {
+            return Err(DbError::unavailable(
+                "wal_sync_failed",
+                WAL_SYNC_FAULT_RETRY_MS,
+                false,
+                "an earlier WAL write or fsync failed; the WAL refuses writes until the node restarts and WAL recovery runs",
+            ));
+        }
+        Ok(())
+    }
+
+    /// `sync_data` on the active segment that records a failure in `sync_fault`.
+    fn sync_data_tracked(&mut self) -> std::io::Result<()> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_sync) {
+            self.sync_fault = true;
+            return Err(std::io::Error::other("injected WAL fsync failure"));
+        }
+        let res = self.file.sync_data();
+        if res.is_err() {
+            self.sync_fault = true;
+        }
+        res
+    }
+
+    /// Make the next fsync of this WAL fail, as a failing disk would.
+    #[cfg(test)]
+    pub(crate) fn fail_next_sync_for_test(&mut self) {
+        self.fail_next_sync = true;
+    }
+
+    /// Make the next frame write fail with `kind` after half of the frames reached the file,
+    /// and, if `fail_rollback`, make the truncation that removes them fail too.
+    #[cfg(test)]
+    pub(crate) fn fail_next_write_for_test(&mut self, kind: std::io::ErrorKind, fail_rollback: bool) {
+        self.fail_next_write = Some(kind);
+        self.fail_next_rollback = fail_rollback;
+    }
+
+    /// Append `frames` at `prev_size`, the current end of the active segment. On a failed
+    /// write, truncate back to `prev_size`. A full disk, quota or file-size limit then returns
+    /// its own I/O error and leaves the WAL usable. Any other write error, or a failed
+    /// truncation, latches the WAL like a failed fsync: a partial frame left in the segment
+    /// would sit in front of every later write, and recovery truncates at the first torn frame,
+    /// which would drop those later acknowledged writes.
+    fn write_frames(&mut self, frames: &[u8], prev_size: u64) -> Result<()> {
+        let Err(e) = self.write_all_tracked(frames) else {
+            return Ok(());
+        };
+        let rolled_back = self.rollback_to(prev_size);
+        if rolled_back && wal_write_error_keeps_wal_usable(e.kind()) {
+            return Err(e.into());
+        }
+        self.sync_fault = true;
+        Err(wal_write_failed_error(&e, rolled_back))
+    }
+
+    fn write_all_tracked(&mut self, frames: &[u8]) -> std::io::Result<()> {
+        #[cfg(test)]
+        if let Some(kind) = self.fail_next_write.take() {
+            // A failing disk can accept part of the frames before it reports the error.
+            self.file.write_all(&frames[..frames.len() / 2])?;
+            return Err(std::io::Error::new(kind, "injected WAL write failure"));
+        }
+        self.file.write_all(frames)
+    }
+
+    /// Truncate the active segment back to `prev_size` and seek there; `false` if either fails.
+    fn rollback_to(&mut self, prev_size: u64) -> bool {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_rollback) {
+            return false;
+        }
+        self.file.set_len(prev_size).is_ok() && self.file.seek(SeekFrom::Start(prev_size)).is_ok()
+    }
+
     /// Open WAL directory, replay all valid frames, truncate any torn tail, and position for append.
     pub fn open(
         dir: impl AsRef<Path>,
@@ -235,6 +401,13 @@ impl WriteAheadLog {
                 clean_checkpoint: (seg_files.len() == 1 && entries.len() == 1
                     && entries[0].record_type == WalRecordType::FlushMarker).then_some(max_lsn),
                 key_ring,
+                sync_fault: false,
+                #[cfg(test)]
+                fail_next_sync: false,
+                #[cfg(test)]
+                fail_next_write: None,
+                #[cfg(test)]
+                fail_next_rollback: false,
             },
             entries,
             report,
@@ -268,10 +441,17 @@ impl WriteAheadLog {
     /// On ANY write or fsync failure, truncates back to the exact pre-append offset and rolls back
     /// LSN so a partial frame can NEVER poison subsequent acknowledged writes!
     pub fn append(&mut self, record_type: WalRecordType, payload: &[u8]) -> Result<u64> {
+        self.check_no_sync_fault()?;
+        #[cfg(test)]
+        if FAIL_NEXT_APPEND_OF.get() == Some(record_type) {
+            FAIL_NEXT_APPEND_OF.set(None);
+            return Err(std::io::Error::other("injected WAL append failure").into());
+        }
         let lsn = self.next_lsn;
 
         let sealed_buf: Vec<u8>;
         let stored_payload: &[u8] = if let Some(ref kr) = self.key_ring {
+            refuse_vault_only_frame_sealing(kr)?;
             let aad = wal_frame_aad(lsn, record_type);
             sealed_buf = kr.encrypt(&aad, payload)?;
             &sealed_buf
@@ -301,11 +481,7 @@ impl WriteAheadLog {
         }
 
         let prev_size = self.file_size;
-        if let Err(e) = self.file.write_all(&frame) {
-            let _ = self.file.set_len(prev_size);
-            let _ = self.file.seek(SeekFrom::Start(prev_size));
-            return Err(e.into());
-        }
+        self.write_frames(&frame, prev_size)?;
 
         let needs_sync = match self.sync_mode {
             SyncMode::Always => true,
@@ -313,10 +489,10 @@ impl WriteAheadLog {
             _ => false,
         };
         if needs_sync {
-            if let Err(e) = self.file.sync_data() {
+            if let Err(e) = self.sync_data_tracked() {
                 let _ = self.file.set_len(prev_size);
                 let _ = self.file.seek(SeekFrom::Start(prev_size));
-                return Err(e.into());
+                return Err(wal_sync_failed_error(&e));
             }
             self.writes_since_sync = 0;
         } else {
@@ -339,6 +515,10 @@ impl WriteAheadLog {
     ) -> Result<(u64, u64)> {
         if payloads.is_empty() {
             return Ok((self.last_lsn(), self.last_lsn()));
+        }
+        self.check_no_sync_fault()?;
+        if let Some(ref kr) = self.key_ring {
+            refuse_vault_only_frame_sealing(kr)?;
         }
         let start_lsn = self.next_lsn;
         let est_bytes: usize = payloads.iter().map(|p| p.len() + 96).sum();
@@ -377,11 +557,7 @@ impl WriteAheadLog {
         }
 
         let prev_size = self.file_size;
-        if let Err(e) = self.file.write_all(&batch_buf) {
-            let _ = self.file.set_len(prev_size);
-            let _ = self.file.seek(SeekFrom::Start(prev_size));
-            return Err(e.into());
-        }
+        self.write_frames(&batch_buf, prev_size)?;
 
         let count = payloads.len() as u64;
         let needs_sync = match self.sync_mode {
@@ -390,10 +566,91 @@ impl WriteAheadLog {
             _ => false,
         };
         if needs_sync {
-            if let Err(e) = self.file.sync_data() {
+            if let Err(e) = self.sync_data_tracked() {
                 let _ = self.file.set_len(prev_size);
                 let _ = self.file.seek(SeekFrom::Start(prev_size));
-                return Err(e.into());
+                return Err(wal_sync_failed_error(&e));
+            }
+            self.writes_since_sync = 0;
+        } else {
+            self.writes_since_sync += count;
+        }
+
+        self.file_size = prev_size + batch_buf.len() as u64;
+        self.next_lsn = lsn;
+        Ok((start_lsn, lsn - 1))
+    }
+
+    /// Group-commit batch append for heterogeneous record types: encodes all `(record_type, payload)`
+    /// entries into one contiguous write buffer (one `write_all` and at most one `sync_data`),
+    /// rolling back to `prev_size` on any I/O or fsync failure.
+    pub fn append_mixed_batch(
+        &mut self,
+        records: &[(WalRecordType, Vec<u8>)],
+    ) -> Result<(u64, u64)> {
+        if records.is_empty() {
+            return Ok((self.last_lsn(), self.last_lsn()));
+        }
+        self.check_no_sync_fault()?;
+        #[cfg(test)]
+        if let Some(fail_rt) = FAIL_NEXT_APPEND_OF.get()
+            && records.iter().any(|(rt, _)| *rt == fail_rt)
+        {
+            FAIL_NEXT_APPEND_OF.set(None);
+            return Err(std::io::Error::other("injected WAL append failure").into());
+        }
+        if let Some(ref kr) = self.key_ring {
+            refuse_vault_only_frame_sealing(kr)?;
+        }
+        let start_lsn = self.next_lsn;
+        let est_bytes: usize = records.iter().map(|(_, p)| p.len() + 96).sum();
+        let mut batch_buf = Vec::with_capacity(est_bytes);
+
+        let mut lsn = start_lsn;
+        for (record_type, payload) in records {
+            let sealed_buf: Vec<u8>;
+            let stored_payload: &[u8] = if let Some(ref kr) = self.key_ring {
+                let aad = wal_frame_aad(lsn, *record_type);
+                sealed_buf = kr.encrypt(&aad, payload)?;
+                &sealed_buf
+            } else {
+                payload.as_slice()
+            };
+            let body_len = 8 + 1 + stored_payload.len();
+            let body_len_u32 = u32::try_from(body_len)
+                .map_err(|_| DbError::Storage("WAL record exceeds u32::MAX".into()))?;
+            let hdr_pos = batch_buf.len();
+            batch_buf.extend_from_slice(&body_len_u32.to_le_bytes());
+            batch_buf.extend_from_slice(&[0u8; 4]);
+            let body_start = batch_buf.len();
+            batch_buf.extend_from_slice(&lsn.to_le_bytes());
+            batch_buf.push(*record_type as u8);
+            batch_buf.extend_from_slice(stored_payload);
+            let checksum = crc32c(&batch_buf[body_start..]);
+            batch_buf[hdr_pos + 4..hdr_pos + 8].copy_from_slice(&checksum.to_le_bytes());
+            lsn += 1;
+        }
+
+        if self.file_size + (batch_buf.len() as u64) > self.max_segment_bytes
+            && self.file_size > FILE_HEADER_LEN as u64
+        {
+            self.rotate()?;
+        }
+
+        let prev_size = self.file_size;
+        self.write_frames(&batch_buf, prev_size)?;
+
+        let count = records.len() as u64;
+        let needs_sync = match self.sync_mode {
+            SyncMode::Always => true,
+            SyncMode::EveryN(n) if n > 0 && self.writes_since_sync + count >= n => true,
+            _ => false,
+        };
+        if needs_sync {
+            if let Err(e) = self.sync_data_tracked() {
+                let _ = self.file.set_len(prev_size);
+                let _ = self.file.seek(SeekFrom::Start(prev_size));
+                return Err(wal_sync_failed_error(&e));
             }
             self.writes_since_sync = 0;
         } else {
@@ -431,16 +688,26 @@ impl WriteAheadLog {
         Ok(())
     }
 
+    /// Appended records not yet covered by a WAL sync.
+    #[cfg(test)]
+    pub(crate) fn writes_since_sync(&self) -> u64 {
+        self.writes_since_sync
+    }
+
     pub fn sync(&mut self) -> Result<()> {
-        self.file.sync_data()?;
+        self.check_no_sync_fault()?;
+        self.sync_data_tracked()
+            .map_err(|e| wal_sync_failed_error(&e))?;
         self.writes_since_sync = 0;
         Ok(())
     }
 
     pub(crate) fn rotate(&mut self) -> Result<()> {
+        self.check_no_sync_fault()?;
         let next = self.segment_id.checked_add(1)
             .ok_or_else(|| DbError::Storage("WAL segment ID exhausted".into()))?;
-        self.file.sync_data()?;
+        self.sync_data_tracked()
+            .map_err(|e| wal_sync_failed_error(&e))?;
         let (f, sz) = create_wal_segment(&self.dir, next)?;
         self.segment_id = next;
         self.clean_checkpoint = None;
@@ -719,8 +986,10 @@ impl WriteAheadLog {
                             return Ok(out);
                         }
                     }
+                    let keep_tx_open = e.record_type == WalRecordType::UserTableDelta
+                        && crate::storage::relations::is_open_user_tx_delta(&e.payload);
                     out.push(e);
-                    if out.len() >= limit {
+                    if out.len() >= limit && !keep_tx_open {
                         return Ok(out);
                     }
                 }
@@ -850,6 +1119,92 @@ pub fn wal_archive_max_bytes() -> u64 {
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&n| n >= 1)
         .unwrap_or(DEFAULT_WAL_ARCHIVE_MAX_BYTES)
+}
+
+impl WriteAheadLog {
+    /// Atomic multi-type batch append: encodes heterogeneous `(WalRecordType, payload)` frames
+    /// into ONE contiguous buffer (single `write_frames` call + single fsync when `force_sync` or
+    /// `sync_mode` requires it), rolling back `file_size` and `next_lsn` completely on ANY write,
+    /// sync, or injected fault error. Returns `(first_lsn, last_lsn)`.
+    pub(crate) fn append_records_atomic(
+        &mut self,
+        records: &[(WalRecordType, &[u8])],
+        force_sync: bool,
+    ) -> Result<(u64, u64)> {
+        if records.is_empty() {
+            return Ok((self.last_lsn(), self.last_lsn()));
+        }
+        self.check_no_sync_fault()?;
+        #[cfg(test)]
+        if let Some(fail_rt) = FAIL_NEXT_APPEND_OF.get()
+            && records.iter().any(|(rt, _)| *rt == fail_rt)
+        {
+            FAIL_NEXT_APPEND_OF.set(None);
+            return Err(std::io::Error::other("injected WAL append failure").into());
+        }
+        if let Some(ref kr) = self.key_ring {
+            refuse_vault_only_frame_sealing(kr)?;
+        }
+        let start_lsn = self.next_lsn;
+        let est_bytes: usize = records.iter().map(|(_, p)| p.len() + 96).sum();
+        let mut batch_buf = Vec::with_capacity(est_bytes);
+
+        let mut lsn = start_lsn;
+        for &(record_type, payload) in records {
+            let sealed_buf: Vec<u8>;
+            let stored_payload: &[u8] = if let Some(ref kr) = self.key_ring {
+                let aad = wal_frame_aad(lsn, record_type);
+                sealed_buf = kr.encrypt(&aad, payload)?;
+                &sealed_buf
+            } else {
+                payload
+            };
+            let body_len = 8 + 1 + stored_payload.len();
+            let body_len_u32 = u32::try_from(body_len)
+                .map_err(|_| DbError::Storage("WAL record exceeds u32::MAX".into()))?;
+            let hdr_pos = batch_buf.len();
+            batch_buf.extend_from_slice(&body_len_u32.to_le_bytes());
+            batch_buf.extend_from_slice(&[0u8; 4]);
+            let body_start = batch_buf.len();
+            batch_buf.extend_from_slice(&lsn.to_le_bytes());
+            batch_buf.push(record_type as u8);
+            batch_buf.extend_from_slice(stored_payload);
+            let checksum = crc32c(&batch_buf[body_start..]);
+            batch_buf[hdr_pos + 4..hdr_pos + 8].copy_from_slice(&checksum.to_le_bytes());
+            lsn += 1;
+        }
+
+        if self.file_size + (batch_buf.len() as u64) > self.max_segment_bytes
+            && self.file_size > FILE_HEADER_LEN as u64
+        {
+            self.rotate()?;
+        }
+
+        let prev_size = self.file_size;
+        self.write_frames(&batch_buf, prev_size)?;
+
+        let count = records.len() as u64;
+        let needs_sync = force_sync
+            || match self.sync_mode {
+                SyncMode::Always => true,
+                SyncMode::EveryN(n) if n > 0 && self.writes_since_sync + count >= n => true,
+                _ => false,
+            };
+        if needs_sync {
+            if let Err(e) = self.sync_data_tracked() {
+                let _ = self.file.set_len(prev_size);
+                let _ = self.file.seek(SeekFrom::Start(prev_size));
+                return Err(wal_sync_failed_error(&e));
+            }
+            self.writes_since_sync = 0;
+        } else {
+            self.writes_since_sync += count;
+        }
+
+        self.file_size = prev_size + batch_buf.len() as u64;
+        self.next_lsn = lsn;
+        Ok((start_lsn, lsn - 1))
+    }
 }
 
 fn prune_old_archive_segments(
@@ -1099,6 +1454,15 @@ fn wal_segment_path(dir: &Path, id: u64) -> PathBuf {
 #[cfg(test)]
 std::thread_local! {
     static FAIL_HEADER_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static FAIL_NEXT_APPEND_OF: std::cell::Cell<Option<WalRecordType>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Make the next [`WriteAheadLog::append`] of `record_type` on this thread fail before it
+/// writes anything, as a failed write or fsync does after its rollback.
+#[cfg(test)]
+pub(crate) fn fail_next_append_of(record_type: WalRecordType) {
+    FAIL_NEXT_APPEND_OF.set(Some(record_type));
 }
 
 fn create_wal_segment(dir: &Path, id: u64) -> Result<(File, u64)> {
@@ -1153,6 +1517,197 @@ pub fn list_wal_segments(dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
 pub fn read_wal_segment_entries(path: &Path) -> Result<Vec<WalEntry>> {
     let (entries, _) = read_and_repair_segment_with_keyring(path, false, None)?;
     Ok(entries)
+}
+
+/// `true` when `data_dir` holds a WAL segment file in `wal/` or `wal_archive/`.
+pub(crate) fn has_wal_segments(data_dir: &Path) -> Result<bool> {
+    for sub in ["wal", "wal_archive"] {
+        let dir = data_dir.join(sub);
+        if dir.exists() && !list_wal_segments(&dir)?.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The highest LSN among the checksum-valid frames at the start of a WAL segment file, as
+/// [`scan_segment_max_lsn`] computes it, and whether any of those frames carries an encrypted
+/// payload. No payload is decoded.
+fn scan_segment_max_lsn_and_encryption(path: &Path) -> (u64, bool) {
+    let Ok(raw) = fs::read(path) else {
+        return (0, false);
+    };
+    if raw.len() < FILE_HEADER_LEN || &raw[0..4] != WAL_MAGIC {
+        return (0, false);
+    }
+    let (mut pos, mut max_lsn, mut encrypted) = (FILE_HEADER_LEN, 0u64, false);
+    while pos + FRAME_OVERHEAD <= raw.len() {
+        let body_len = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
+        let expected_crc = u32::from_le_bytes(raw[pos + 4..pos + 8].try_into().unwrap());
+        let Some(frame_end) = pos
+            .checked_add(FRAME_OVERHEAD)
+            .and_then(|v| v.checked_add(body_len))
+        else {
+            break;
+        };
+        if body_len < 9 || frame_end > raw.len() {
+            break;
+        }
+        let body = &raw[pos + FRAME_OVERHEAD..frame_end];
+        if crc32c(body) != expected_crc {
+            break;
+        }
+        max_lsn = max_lsn.max(u64::from_le_bytes(body[0..8].try_into().unwrap()));
+        encrypted |= crate::crypto::aead::is_aead_envelope(&body[9..]);
+        pos = frame_end;
+    }
+    (max_lsn, encrypted)
+}
+
+/// Passes the records of the `wal/` and `wal_archive/` segments of `data_dir`, flush markers
+/// included, to `visit` one segment at a time in segment order, read without modifying any file,
+/// so at most one decoded segment is held in memory. A segment present in both directories is
+/// read from `wal/`. Segments whose highest LSN is at or below `skip_through` are not decoded.
+/// Callers check continuity and skip a repeated LSN. Does nothing when `data_dir` has no WAL
+/// segment files.
+///
+/// Under a key ring a plaintext frame is refused as a downgrade, except in a segment written
+/// before at-rest encryption was enabled: one that is wholly plaintext, older than every `wal/`
+/// segment, preceded by no segment that holds an encrypted frame (decoded or not), and whose
+/// highest LSN is at or below `plaintext_through`. This is the boundary the `wal_archive/` import of the
+/// tape purge ledger applies, bounded by `plaintext_through` so that a caller can require every
+/// record above that LSN to be authenticated.
+pub(crate) fn visit_wal_segments_above(
+    data_dir: &Path,
+    skip_through: u64,
+    plaintext_through: u64,
+    key_ring: Option<&KeyRing>,
+    mut visit: impl FnMut(Vec<WalEntry>) -> Result<()>,
+) -> Result<()> {
+    let mut paths: Vec<(u64, bool, PathBuf)> = Vec::new();
+    for (sub, is_archive) in [("wal", false), ("wal_archive", true)] {
+        let dir = data_dir.join(sub);
+        if dir.exists() {
+            paths.extend(
+                list_wal_segments(&dir)?
+                    .into_iter()
+                    .map(|(id, path)| (id, is_archive, path)),
+            );
+        }
+    }
+    paths.sort_by_key(|(id, is_archive, _)| (*id, *is_archive));
+    paths.dedup_by_key(|(id, _, _)| *id);
+    let first_active = paths
+        .iter()
+        .find(|(_, is_archive, _)| !is_archive)
+        .map(|(id, _, _)| *id);
+    let mut saw_encrypted = false;
+    for (id, _, path) in paths {
+        let (max_lsn, encrypted) = scan_segment_max_lsn_and_encryption(&path);
+        let after_encrypted = saw_encrypted;
+        saw_encrypted |= encrypted;
+        if max_lsn != 0 && max_lsn <= skip_through {
+            continue;
+        }
+        let policy = if key_ring.is_some()
+            && !after_encrypted
+            && max_lsn <= plaintext_through
+            && first_active.is_none_or(|active| id < active)
+        {
+            PlaintextPolicy::AllowWholePlaintextSegment
+        } else {
+            PlaintextPolicy::RejectWithKeyRing
+        };
+        let (entries, _, _) =
+            read_segment_with_keyring_and_policy(&path, false, key_ring, None, policy)?;
+        visit(entries)?;
+    }
+    Ok(())
+}
+
+/// Snapshot `(segment_id, is_archive, path, synced_byte_len)` across `wal/` and `wal_archive/`,
+/// deduplicated by segment ID with active `wal/` taking priority. Intended to be captured under
+/// the engine write lock after `wal.sync()` so off-lock readers decode a consistent prefix.
+pub(crate) fn snapshot_wal_segments(data_dir: &Path) -> Result<Vec<(u64, bool, PathBuf, u64)>> {
+    let mut paths: Vec<(u64, bool, PathBuf)> = Vec::new();
+    for (sub, is_archive) in [("wal", false), ("wal_archive", true)] {
+        let dir = data_dir.join(sub);
+        if dir.exists() {
+            paths.extend(
+                list_wal_segments(&dir)?
+                    .into_iter()
+                    .map(|(id, path)| (id, is_archive, path)),
+            );
+        }
+    }
+    paths.sort_by_key(|(id, is_archive, _)| (*id, *is_archive));
+    paths.dedup_by_key(|(id, _, _)| *id);
+    let mut out = Vec::with_capacity(paths.len());
+    for (id, is_archive, path) in paths {
+        let len = match fs::metadata(&path) {
+            Ok(m) => m.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        out.push((id, is_archive, path, len));
+    }
+    Ok(out)
+}
+
+/// Visit the entries of a previously snapshotted `wal/` + `wal_archive/` segment set without
+/// mutating any file. Reads at most each segment's snapshotted byte length so concurrent appends
+/// to active WAL segments never surface partial tail frames.
+pub(crate) fn visit_wal_segment_snapshot(
+    data_dir: &Path,
+    snapshot: &[(u64, bool, PathBuf, u64)],
+    key_ring: Option<&KeyRing>,
+    mut visit: impl FnMut(Vec<WalEntry>) -> Result<()>,
+) -> Result<()> {
+    let first_active = snapshot
+        .iter()
+        .find(|(_, is_archive, _, _)| !is_archive)
+        .map(|(id, _, _, _)| *id);
+    let mut saw_encrypted = false;
+    for &(id, is_archive, ref path, snap_len) in snapshot {
+        if snap_len < FILE_HEADER_LEN as u64 {
+            continue;
+        }
+        let resolved = if path.try_exists()? {
+            path.clone()
+        } else if !is_archive
+            && let Some(fname) = path.file_name()
+            && data_dir.join("wal_archive").join(fname).try_exists()?
+        {
+            data_dir.join("wal_archive").join(fname)
+        } else {
+            // Segment was concurrently pruned from `wal_archive/`.
+            continue;
+        };
+        let (_, encrypted) = scan_segment_max_lsn_and_encryption(&resolved);
+        let after_encrypted = saw_encrypted;
+        saw_encrypted |= encrypted;
+        let policy = if key_ring.is_some()
+            && !after_encrypted
+            && first_active.is_none_or(|active| id < active)
+        {
+            PlaintextPolicy::AllowWholePlaintextSegment
+        } else {
+            PlaintextPolicy::RejectWithKeyRing
+        };
+        match read_segment_prefix_with_keyring_and_policy(
+            &resolved,
+            Some(snap_len),
+            false,
+            key_ring,
+            None,
+            policy,
+        ) {
+            Ok((entries, _, _)) => visit(entries)?,
+            Err(DbError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// A torn body can contain many overlapping candidate frame lengths. Once direct
@@ -1291,10 +1846,35 @@ fn read_segment_with_keyring_and_policy(
     stop_at: Option<u64>,
     plaintext_policy: PlaintextPolicy,
 ) -> Result<(Vec<WalEntry>, u64, bool)> {
+    read_segment_prefix_with_keyring_and_policy(
+        path,
+        None,
+        repair_tail,
+        key_ring,
+        stop_at,
+        plaintext_policy,
+    )
+}
+
+fn read_segment_prefix_with_keyring_and_policy(
+    path: &Path,
+    max_bytes: Option<u64>,
+    repair_tail: bool,
+    key_ring: Option<&KeyRing>,
+    stop_at: Option<u64>,
+    plaintext_policy: PlaintextPolicy,
+) -> Result<(Vec<WalEntry>, u64, bool)> {
     let mut raw = Vec::new();
     {
         let mut f = File::open(path)?;
-        f.read_to_end(&mut raw)?;
+        match max_bytes {
+            Some(cap) => {
+                f.take(cap).read_to_end(&mut raw)?;
+            }
+            None => {
+                f.read_to_end(&mut raw)?;
+            }
+        }
     }
     if raw.len() < FILE_HEADER_LEN {
         if repair_tail {
@@ -1446,6 +2026,169 @@ fn read_segment_with_keyring_and_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failed fsync is never retried: the failing write gets an ambiguous `Unavailable`
+    /// error and every later append, batch, sync and rotation is refused without touching the
+    /// file. Reopening the WAL (a restart) runs recovery and accepts writes again.
+    #[test]
+    fn failed_fsync_latches_the_wal_until_reopen() {
+        let dir = std::env::temp_dir()
+            .join(format!("wal-sync-fault-{}", crate::model::ids::SpanId::new_random().to_hex()))
+            .join("wal");
+        let (mut wal, _, _) = WriteAheadLog::open(&dir, 1 << 20, SyncMode::Always).unwrap();
+        assert_eq!(wal.append(WalRecordType::Span, b"before").unwrap(), 1);
+
+        wal.fail_next_sync_for_test();
+        let err = wal
+            .append_batch(WalRecordType::Span, &[b"a".to_vec(), b"b".to_vec()])
+            .unwrap_err();
+        assert_eq!(err.error_code(), "ERR_UNAVAILABLE", "{err}");
+        assert!(err.is_ambiguous(), "{err}");
+        assert_eq!(err.retry_after_ms(), Some(WAL_SYNC_FAULT_RETRY_MS));
+        assert!(wal.sync_fault());
+
+        let size_after_fault = fs::metadata(wal_segment_path(&dir, 1)).unwrap().len();
+        for attempt in [
+            wal.append(WalRecordType::Span, b"later").map(|_| ()),
+            wal.append_batch(WalRecordType::Span, &[b"later".to_vec()]).map(|_| ()),
+            wal.sync(),
+            wal.rotate(),
+        ] {
+            let err = attempt.unwrap_err();
+            assert_eq!(err.error_code(), "ERR_UNAVAILABLE", "{err}");
+            assert!(!err.is_ambiguous(), "a refused write never reached the WAL: {err}");
+        }
+        assert_eq!(
+            fs::metadata(wal_segment_path(&dir, 1)).unwrap().len(),
+            size_after_fault,
+            "a latched WAL must not write"
+        );
+        drop(wal);
+
+        let (mut wal, entries, _) = WriteAheadLog::open(&dir, 1 << 20, SyncMode::Always).unwrap();
+        assert!(!wal.sync_fault());
+        assert!(entries.iter().any(|e| e.payload == b"before"));
+        assert!(wal.append(WalRecordType::Span, b"after restart").is_ok());
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// A frame write that fails on a full disk and rolls back cleanly keeps its I/O class and
+    /// leaves the WAL usable. Any other write error latches the WAL like a failed fsync, and so
+    /// does a failed rollback, even on a full disk: the partial frame left behind would sit in
+    /// front of every later write, and recovery truncates at the first torn frame.
+    #[test]
+    fn failed_frame_write_latches_unless_a_full_disk_rolled_back() {
+        let root = std::env::temp_dir().join(format!(
+            "wal-write-fault-{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let dir = root.join("wal");
+        let segment_len = || fs::metadata(wal_segment_path(&dir, 1)).unwrap().len();
+        let (mut wal, _, _) = WriteAheadLog::open(&dir, 1 << 20, SyncMode::Always).unwrap();
+        assert_eq!(wal.append(WalRecordType::Span, b"before").unwrap(), 1);
+
+        // Full disk, clean rollback: an I/O error, no latch, no partial frame left.
+        let clean_len = segment_len();
+        wal.fail_next_write_for_test(std::io::ErrorKind::StorageFull, false);
+        let err = wal
+            .append_batch(WalRecordType::Span, &[b"full-a".to_vec(), b"full-b".to_vec()])
+            .unwrap_err();
+        assert!(
+            matches!(&err, DbError::Io(e) if e.kind() == std::io::ErrorKind::StorageFull),
+            "{err}"
+        );
+        assert!(!wal.sync_fault());
+        assert_eq!(segment_len(), clean_len);
+        assert_eq!(wal.append(WalRecordType::Span, b"after-full").unwrap(), 2);
+
+        // Another write error latches even after a clean rollback.
+        wal.fail_next_write_for_test(std::io::ErrorKind::Other, false);
+        let err = wal.append(WalRecordType::Span, b"eio").unwrap_err();
+        assert_eq!(err.error_code(), "ERR_UNAVAILABLE", "{err}");
+        assert!(err.is_ambiguous(), "{err}");
+        assert!(wal.sync_fault());
+        let refused = wal.append(WalRecordType::Span, b"later").unwrap_err();
+        assert!(!refused.is_ambiguous(), "{refused}");
+        drop(wal);
+
+        // A failed rollback latches even on a full disk, and the torn frame stays on disk.
+        let (mut wal, entries, _) = WriteAheadLog::open(&dir, 1 << 20, SyncMode::Always).unwrap();
+        let payloads: Vec<&[u8]> = entries.iter().map(|e| e.payload.as_slice()).collect();
+        assert_eq!(payloads, [b"before".as_slice(), b"after-full".as_slice()]);
+        let clean_len = segment_len();
+        wal.fail_next_write_for_test(std::io::ErrorKind::StorageFull, true);
+        let err = wal.append(WalRecordType::Span, b"torn").unwrap_err();
+        assert_eq!(err.error_code(), "ERR_UNAVAILABLE", "{err}");
+        assert!(err.is_ambiguous(), "{err}");
+        assert!(wal.sync_fault(), "a frame that could not be removed must latch the WAL");
+        let torn_len = segment_len();
+        assert!(torn_len > clean_len, "the injected partial frame stays in the segment");
+        let refused = wal.append(WalRecordType::Span, b"later").unwrap_err();
+        assert_eq!(refused.error_code(), "ERR_UNAVAILABLE", "{refused}");
+        assert_eq!(segment_len(), torn_len, "a latched WAL must not append after a torn frame");
+        drop(wal);
+
+        // Restart: recovery removes the torn tail and keeps every acknowledged write.
+        let (mut wal, entries, report) =
+            WriteAheadLog::open(&dir, 1 << 20, SyncMode::Always).unwrap();
+        assert!(report.truncated_corrupt_tail_bytes > 0);
+        let payloads: Vec<&[u8]> = entries.iter().map(|e| e.payload.as_slice()).collect();
+        assert_eq!(payloads, [b"before".as_slice(), b"after-full".as_slice()]);
+        assert!(!wal.sync_fault());
+        assert!(wal.append(WalRecordType::Span, b"after restart").is_ok());
+        drop(wal);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A WAL under a vault-only key ring refuses appends with an error that names the cause and
+    /// writes nothing. While a replicated entry is applied the append fails as before, with the
+    /// error a missing master key has always given, so apply keeps halting on it instead of
+    /// recording a skippable refusal. A master key restored into the shared ring ends the refusal.
+    #[test]
+    fn vault_only_ring_refuses_appends_with_a_named_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_wal_vault_only_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ring = KeyRing::new_named_vault_only();
+        let (mut wal, _, _) = WriteAheadLog::open_with_keyring(
+            &dir,
+            1 << 20,
+            SyncMode::Always,
+            Some(ring.clone()),
+        )
+        .unwrap();
+        let size_before = wal.file_size;
+        match wal.append(WalRecordType::Span, b"payload") {
+            Err(DbError::PermissionDenied(msg)) => assert_eq!(msg, VAULT_ONLY_WAL_REFUSAL),
+            other => panic!("a vault-only ring must refuse the append by name: {other:?}"),
+        }
+        match wal.append_batch(WalRecordType::Span, &[b"a".to_vec(), b"b".to_vec()]) {
+            Err(DbError::PermissionDenied(msg)) => assert_eq!(msg, VAULT_ONLY_WAL_REFUSAL),
+            other => panic!("a vault-only ring must refuse the batch by name: {other:?}"),
+        }
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            match wal.append(WalRecordType::Span, b"payload") {
+                Err(DbError::Corruption(msg)) => {
+                    assert!(msg.contains("active KMS key missing or locked"), "{msg}")
+                }
+                other => panic!("replicated apply must keep the earlier error: {other:?}"),
+            }
+        }
+        assert_eq!(wal.file_size, size_before, "a refused append writes nothing");
+        assert_eq!(wal.last_lsn(), 0);
+
+        ring.restore_master_key(1, [9; 32]).unwrap();
+        let lsn = wal.append(WalRecordType::Span, b"payload").unwrap();
+        assert_eq!(lsn, 1, "a ring with a master key seals the append");
+        drop(wal);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn tra119_index_matches_direct_crc_for_unaligned_ranges() {

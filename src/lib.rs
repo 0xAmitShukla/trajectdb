@@ -16,6 +16,8 @@ pub mod error;
 #[cfg(feature = "full")]
 pub mod eval;
 #[cfg(feature = "full")]
+pub mod fault_hooks;
+#[cfg(feature = "full")]
 pub mod ffi;
 #[cfg(feature = "full")]
 pub mod ingest;

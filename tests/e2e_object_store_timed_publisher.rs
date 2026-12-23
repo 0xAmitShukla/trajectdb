@@ -195,6 +195,147 @@ fn quiet_object_store_writer_reaches_reader_without_manual_flush() {
     }
 }
 
+/// Custom-table manifests published under `prefix` (one per publish that carried custom tables).
+fn custom_table_manifests(store: &InMemoryObjectStore, prefix: &str) -> usize {
+    trajectdb::storage::object_store::ObjectStore::list(store, &format!("{prefix}/custom_tables/"))
+        .expect("list custom-table objects")
+        .iter()
+        .filter(|key| key.contains("custom_tables/manifest_e"))
+        .count()
+}
+
+/// Wait until `dir`'s listing stops changing for 150 ms (at most 10 s) and return it.
+fn settled_listing(dir: &Path) -> BTreeMap<String, u64> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut listing = dir_listing(dir);
+    loop {
+        std::thread::sleep(Duration::from_millis(150));
+        let next = dir_listing(dir);
+        let stable = next == listing;
+        listing = next;
+        if stable || Instant::now() >= deadline {
+            return listing;
+        }
+    }
+}
+
+/// TRA-392: custom tables log to their own WALs, never to the span WAL, so the publisher used
+/// to see nothing pending after a custom-table-only write and never published it. The write
+/// must reach the object store in exactly one timed publish, and the publisher must then go
+/// idle again with a custom table present.
+#[test]
+fn custom_table_only_write_triggers_exactly_one_publish_then_idles() {
+    let store = Arc::new(InMemoryObjectStore::new());
+    let prefix = "timed-publish-ct/shard-0";
+    let writer_dir = TempDir::new("ct_writer");
+
+    let mut w_cfg = DbConfig::new(writer_dir.path());
+    w_cfg.cold_store = Some(store.clone());
+    w_cfg.object_store_primary = true;
+    w_cfg.object_store_prefix = prefix.to_string();
+    let writer = TrajectDb::open(w_cfg).expect("open writer");
+    writer
+        .query("CREATE TABLE tra392_ct (id Int64, note String) ENGINE = MergeTree ORDER BY id")
+        .expect("create custom table");
+    writer.flush().expect("publish the new table");
+    assert!(
+        !writer.has_unflushed_writes(),
+        "a successful flush must publish the new custom table"
+    );
+    let before = custom_table_manifests(&store, prefix);
+    assert!(before >= 1, "the flush must publish a custom-table manifest");
+
+    writer
+        .query("INSERT INTO tra392_ct VALUES (1, 'a'), (2, 'b')")
+        .expect("insert into the custom table");
+    assert!(
+        writer.has_unflushed_writes(),
+        "a custom-table-only write must be pending publication"
+    );
+    assert_eq!(custom_table_manifests(&store, prefix), before, "nothing published yet");
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let publisher =
+        writer.spawn_object_store_publisher(Duration::from_millis(100), shutdown.clone());
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while (custom_table_manifests(&store, prefix) == before || writer.has_unflushed_writes())
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let after_publish = custom_table_manifests(&store, prefix);
+    let pending_after_publish = writer.has_unflushed_writes();
+
+    // Let the publishing flush finish its WAL checkpoint, then watch six idle intervals.
+    let archive_dir = writer_dir.path().join("wal_archive");
+    let archive_before_idle = settled_listing(&archive_dir);
+    let manifests_before_idle = custom_table_manifests(&store, prefix);
+    std::thread::sleep(Duration::from_millis(600));
+    let manifests_after_idle = custom_table_manifests(&store, prefix);
+    let archive_after_idle = dir_listing(&archive_dir);
+    let pending_after_idle = writer.has_unflushed_writes();
+
+    shutdown.store(true, Ordering::Release);
+    publisher.join().expect("publisher thread panicked");
+
+    assert_eq!(
+        after_publish,
+        before + 1,
+        "the timed publisher must publish a custom-table-only write exactly once"
+    );
+    assert!(!pending_after_publish, "the publish must leave nothing pending");
+    assert_eq!(
+        manifests_after_idle, manifests_before_idle,
+        "an idle publisher must not publish custom tables again"
+    );
+    assert_eq!(manifests_after_idle, before + 1, "exactly one publish in total");
+    assert_eq!(
+        archive_after_idle, archive_before_idle,
+        "an idle publisher must not archive WAL segments (wal_archive names and sizes)"
+    );
+    assert!(!pending_after_idle, "nothing may become pending while idle");
+}
+
+/// TRA-392: a custom table created before a restart, with no rows in any memtable, may never
+/// have been published. A reopened writer must report it as pending so the timed publisher
+/// publishes once, and a flush must then clear it.
+#[test]
+fn custom_table_from_before_restart_is_pending_until_published() {
+    let store = Arc::new(InMemoryObjectStore::new());
+    let prefix = "timed-publish-ct-reopen/shard-0";
+    let writer_dir = TempDir::new("ct_reopen");
+    let open_writer = || {
+        let mut cfg = DbConfig::new(writer_dir.path());
+        cfg.cold_store = Some(store.clone());
+        cfg.object_store_primary = true;
+        cfg.object_store_prefix = prefix.to_string();
+        TrajectDb::open(cfg).expect("open writer")
+    };
+
+    {
+        let writer = open_writer();
+        writer
+            .query("CREATE TABLE tra392_reopen (id Int64) ENGINE = MergeTree ORDER BY id")
+            .expect("create custom table");
+    }
+
+    let writer = open_writer();
+    assert!(
+        writer.has_unflushed_writes(),
+        "a custom table from before the restart must be pending publication"
+    );
+    writer.flush().expect("publish after reopen");
+    assert!(
+        !writer.has_unflushed_writes(),
+        "a successful flush must leave nothing to publish"
+    );
+    assert!(
+        custom_table_manifests(&store, prefix) >= 1,
+        "the flush must publish a custom-table manifest"
+    );
+}
+
 #[test]
 fn publisher_tracks_pending_writes_and_stops_promptly() {
     let dir = TempDir::new("local");

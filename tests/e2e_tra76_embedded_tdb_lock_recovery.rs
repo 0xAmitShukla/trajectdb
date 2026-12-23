@@ -178,6 +178,26 @@ fn tra76_child_helper() {
             }
             panic!("parent never interrupted the ingest loop");
         }
+        "legacy_writer_and_sigkill" => {
+            // An older native release unpacked the bundle straight into
+            // `.<stem>.tdb.work.<pid>.<seq>`, opened that directory and wrote there.
+            let tdb = Path::new(&tdb_path);
+            let stem = tdb.file_stem().unwrap().to_str().unwrap();
+            let legacy = tdb.with_file_name(format!(".{stem}.tdb.work.{}.0", std::process::id()));
+            trajectdb::unpack_tdb_to_dir(tdb, &legacy).unwrap();
+            let c_dir = CString::new(legacy.to_str().unwrap()).unwrap();
+            let h = unsafe { trajectdb_open(c_dir.as_ptr()) };
+            assert!(!h.is_null(), "child legacy open failed: {}", last_err_string());
+            ingest_one_span(h, 2);
+            println!("LEGACY:{}", legacy.display());
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            unsafe {
+                kill(std::process::id() as i32, SIGKILL);
+            }
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
         other => panic!("unknown TRA76_CHILD_MODE: {other}"),
     }
 }
@@ -677,5 +697,157 @@ fn tra76_bare_and_dot_slash_relative_paths_share_same_lock() {
         err.contains("already locked"),
         "expected 'already locked', got: {err}"
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A workspace that an older native release left after a crash is refused by every open.
+/// `trajectdb embedded-recover --inspect` reports it without changing anything, and `--adopt`
+/// packs it into the bundle after verifying it, so the saved span and the crashed writer's
+/// unsaved span are both kept and the workspace is renamed out of the recovery namespace.
+#[test]
+fn tra76_embedded_recover_adopts_crashed_legacy_workspace() {
+    let dir = unique_dir("adopt");
+    let tdb_path = dir.join("legacy.tdb");
+    let saved = save_one_span_bundle(&tdb_path);
+    let exe = std::env::current_exe().unwrap();
+    let exact = match module_path!().split_once("::") {
+        Some((_, mod_path)) => format!("{mod_path}::tra76_child_helper"),
+        None => "tra76_child_helper".to_string(),
+    };
+    let mut child = Command::new(&exe)
+        .args(["--exact", &exact, "--nocapture"])
+        .env("TRA76_CHILD_MODE", "legacy_writer_and_sigkill")
+        .env("TRA76_TDB_PATH", &tdb_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn child");
+    let reader = BufReader::new(child.stdout.take().unwrap());
+    let mut legacy = None;
+    for line in reader.lines().map_while(Result::ok) {
+        if let Some(path) = line.trim().strip_prefix("LEGACY:") {
+            legacy = Some(PathBuf::from(path));
+        }
+    }
+    assert_eq!(child.wait().unwrap().signal(), Some(SIGKILL));
+    let legacy = legacy.expect("child must report its workspace before SIGKILL");
+    assert!(legacy.is_dir());
+
+    let c_path = CString::new(tdb_path.to_str().unwrap()).unwrap();
+    let h = unsafe { trajectdb_open(c_path.as_ptr()) };
+    assert!(h.is_null(), "an open must never adopt a legacy workspace");
+    let err = last_err_string();
+    assert!(err.contains("unverified .tdb workspace"), "{err}");
+    assert!(
+        err.contains("trajectdb embedded-recover") && err.contains("--inspect"),
+        "the refusal must point to the recovery command: {err}"
+    );
+    assert_eq!(fs::read(&tdb_path).unwrap(), saved);
+
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let inspect = Command::new(bin)
+        .args(["embedded-recover", tdb_path.to_str().unwrap(), "--inspect"])
+        .output()
+        .unwrap();
+    let report = String::from_utf8_lossy(&inspect.stdout).into_owned();
+    assert!(
+        inspect.status.success(),
+        "inspect failed: {}",
+        String::from_utf8_lossy(&inspect.stderr)
+    );
+    assert!(report.contains(legacy.to_str().unwrap()), "{report}");
+    assert!(report.contains("(not running)"), "{report}");
+    assert!(report.contains("content check for --adopt: passed"), "{report}");
+    assert_eq!(fs::read(&tdb_path).unwrap(), saved, "inspect must not change the bundle");
+    assert!(legacy.is_dir(), "inspect must not move the workspace");
+
+    let adopt = Command::new(bin)
+        .args([
+            "embedded-recover",
+            tdb_path.to_str().unwrap(),
+            "--adopt",
+            legacy.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        adopt.status.success(),
+        "adopt failed: {}",
+        String::from_utf8_lossy(&adopt.stderr)
+    );
+    assert!(!legacy.exists(), "the adopted workspace must leave the recovery namespace");
+    let kept = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(".legacy.tdb.recovered-legacy."))
+        })
+        .count();
+    assert_eq!(kept, 1, "the adopted workspace must be kept for the operator");
+
+    let h = unsafe { trajectdb_open(c_path.as_ptr()) };
+    assert!(!h.is_null(), "reopen after adopt failed: {}", last_err_string());
+    assert_eq!(
+        query_span_count(h),
+        2,
+        "the saved span and the crashed writer's unsaved span must both be kept"
+    );
+    assert_eq!(unsafe { trajectdb_close(h) }, 0, "close failed: {}", last_err_string());
+    assert_eq!(count_work_dirs(&dir, "legacy"), 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `--discard` moves a refused workspace out of the recovery namespace without deleting it, and
+/// the saved bundle opens again.
+#[test]
+fn tra76_embedded_recover_discard_sets_workspace_aside() {
+    let dir = unique_dir("discard");
+    let tdb_path = dir.join("aside.tdb");
+    let saved = save_one_span_bundle(&tdb_path);
+    let legacy = dir.join(".aside.tdb.work.4294967295.0");
+    fs::create_dir(&legacy).unwrap();
+    fs::write(legacy.join("junk"), b"partial unpack or unsaved writes").unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_trajectdb"))
+        .args([
+            "embedded-recover",
+            tdb_path.to_str().unwrap(),
+            "--discard",
+            legacy.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "discard failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!legacy.exists());
+    let aside: Vec<PathBuf> = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(".aside.tdb.discarded."))
+        })
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(aside.len(), 1, "the workspace must be kept: {aside:?}");
+    assert_eq!(
+        fs::read(aside[0].join("junk")).unwrap(),
+        b"partial unpack or unsaved writes"
+    );
+    assert_eq!(fs::read(&tdb_path).unwrap(), saved, "discard must not change the bundle");
+
+    let c_path = CString::new(tdb_path.to_str().unwrap()).unwrap();
+    let h = unsafe { trajectdb_open(c_path.as_ptr()) };
+    assert!(!h.is_null(), "reopen after discard failed: {}", last_err_string());
+    assert_eq!(query_span_count(h), 1, "the saved span must survive");
+    assert_eq!(unsafe { trajectdb_close(h) }, 0, "close failed: {}", last_err_string());
+
     let _ = fs::remove_dir_all(&dir);
 }

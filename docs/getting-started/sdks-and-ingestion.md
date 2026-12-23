@@ -7,10 +7,11 @@ Every SDK automatically provides:
 - Persistent HTTP/1.1 Keep-Alive connection pooling
 - TLS 1.3 custom CA & mTLS client-certificate support
 - `Authorization: Bearer <api_key>` authentication
-- Automatic exponential backoff + jitter retries honoring `Retry-After` on `429`/`502`/`503`/`504`
-- Per-request `Idempotency-Key` headers on mutating `POST` writes (preventing duplicate spans, scores, or annotations on retries)
+- Automatic exponential backoff + jitter retries (default `3` retries, `200 ms` base, `10 s` cap) honoring both delta-seconds and RFC 7231 HTTP-date `Retry-After` headers on `429`/`502`/`503`/`504`, plus `409 Conflict` with `Retry-After` for in-flight `Idempotency-Key` conflicts
+- Per-request `Idempotency-Key` headers on server-deduplicated mutating `POST` writes, raising a distinct `AmbiguousWriteError` (with the `idempotency_key` attached) if retries are exhausted on an in-flight `409` or after a post-send transport failure whose outcome is unknown
+- Separate `dropped_spans` (queue full / closed) and `failed_spans` (export error) counters, `on_drop` / `on_export_error` callbacks, forwarded `max_queue_size`, and bounded `BatchSpanProcessor` shutdown/close
 
-The [Python](https://github.com/future-agi/trajectdb/blob/main/sdk/python/trajectdb.py), [TypeScript](https://github.com/future-agi/trajectdb/blob/main/sdk/typescript/trajectdb.ts) and [Go](https://github.com/future-agi/trajectdb/blob/main/sdk/go/trajectdb.go) sources implement these features. [Retry receipts](../interfaces/http-rest-api.md#replay-limits) expire and are local to a process. Reconcile ambiguous writes.
+The [Python](https://github.com/future-agi/trajectdb/blob/main/sdk/python/trajectdb.py), [TypeScript](https://github.com/future-agi/trajectdb/blob/main/sdk/typescript/trajectdb.ts) and [Go](https://github.com/future-agi/trajectdb/blob/main/sdk/go/trajectdb.go) sources implement these features. Server-side [retry receipts](../interfaces/http-rest-api.md#replay-limits) are stored **in memory only** (`16,384` entries, `600 s` completed-receipt TTL, `60 s` pending-write window) and are **process-local / not replicated** (hosted by the standalone server on single-node deployments, and term-scoped on the shard leader's proposer path in Multi-Raft clusters): a process restart, shard-leader failover, or cache eviction clears receipts, so any later retry with the same key can execute again. Reconcile `AmbiguousWriteError` outcomes or use stable record IDs before replaying across restarts or failovers.
 
 Run examples from a fresh repository checkout with [authentication enabled](quickstart.md#enable-authentication). Set `TRAJECTDB_API_KEY` to an ingestion key. Commands labeled Admin use a **separate** `TRAJECTDB_ADMIN_KEY`. All plaintext examples use loopback. Use TLS for remote connections.
 
@@ -22,7 +23,7 @@ Run examples from a fresh repository checkout with [authentication enabled](quic
 
 ## 1. Python SDK (Python 3.9+, Zero Dependencies) {#python-sdk}
 
-Source: `sdk/python/trajectdb.py` (installable from `sdk/python/` via `pip install -e sdk/python`).
+Source: `sdk/python/trajectdb.py` (installable from `sdk/python/` via `pip install -e sdk/python` in a virtual environment).
 
 For the source checkout, run `export PYTHONPATH="$PWD/sdk/python"` before the Python examples. Alternatively, install `python3 -m pip install -e sdk/python` in a virtual environment.
 
@@ -160,6 +161,8 @@ console.log(mcpStats);
 client.close();
 ```
 
+**64-bit integers and nanosecond timestamps:** `TrajectClient` decodes all JSON and SSE responses through `parseJsonLossless` and encodes request bodies through `stringifyJsonLossless`. Integers outside JavaScript's IEEE-754 safe range (`±9,007,199,254,740,991`) — including nanosecond timestamps, `UInt64` counters, and 64-bit snapshot/sequence IDs — are returned as exact `bigint` values across `query()`, `openEmbedded()`, and all typed read helpers (`querySpatial4d`, `queryRollupView`, `queryExternalLake`, `sliceVideo`, `alertHistory`, `streamAlerts`, `mcpCall`, etc.). `openEmbedded().query()` preserves positional array rows matching the CLI `--format json` output. Pass `bigint` or decimal integer strings for exact 64-bit precision on fields such as `start_ns`/`end_ns`, `t_start_ns`/`t_end_ns`, `frame_timestamps_ns`, and `snapshot_id`; finite JS `number` values remain accepted for compatibility with earlier releases, though values outside `±9,007,199,254,740,991` lose precision in IEEE-754 before serialization (only non-finite numbers and non-integer strings throw `RangeError`).
+
 ---
 
 ## 3. Go SDK (Zero Dependencies) {#go-sdk}
@@ -235,6 +238,8 @@ func main() {
 	fmt.Printf("rows=%d elapsed=%.2fms data=%v\n", qr.RowCount, qr.Elapsed, qr.Rows)
 }
 ```
+
+**64-bit integers and retry opt-out:** The Go SDK decodes JSON responses with `json.Decoder.UseNumber()`, so numeric values inside `QueryResponse.Rows` and `map[string]any` helper responses arrive as `json.Number` (preserving exact 64-bit `Int64`/`UInt64` and nanosecond timestamps via `.Int64()` / `strconv.ParseUint(..., 10, 64)` instead of rounding through `float64`). Leaving `MaxRetries: 0` uses the default of `3` retries; set `DisableRetries: true` (or `MaxRetries: -1`) to disable automatic retries explicitly.
 
 ---
 
@@ -352,9 +357,9 @@ Python and C/C++ use the native library in-process. Node/TypeScript runs the mat
 
 Only one handle can open a `.tdb` file at a time, even for queries. A second open or a standalone `trajectdb pack` to that file fails while the handle is open. `save()` publishes a snapshot without releasing the lock. A successful `close()` packs the final snapshot and releases it. If publishing unsaved Node data fails, the error identifies the retained working directory. The handle keeps its lock so you can fix the underlying error and retry `close()`.
 
-The lock lives on a sidecar file next to the bundle (for example, `.agent_runs.tdb.lock`), which stays in place. Leave this file in place. On Linux and macOS the handle holds `flock` on it. On Windows the native library holds `LockFileEx` on the same sidecar, and Node on Windows keeps a `trajectdb embedded-session` child process that holds it and releases it and exits on `close()` or when the Node process exits. The OS releases the lock when the last descriptor or handle closes, including on process exit or a crash. After a Node crash, only successful saves are guaranteed. Native and matching Node clients recover a native writer’s fully unpacked workspace on the next open. Preserve any unverified legacy workspace for [separate inspection](embedded.md#choose-a-storage-path). Older native clients, and builds for targets that are neither Unix nor Windows, use an exclusive marker file instead, which can remain after a crash. Upgrade the CLI and SDKs together and close older handles before switching versions.
+The lock lives on a sidecar file next to the bundle (for example, `.agent_runs.tdb.lock`), which stays in place. Leave this file in place. On Linux and macOS the handle holds `flock` on it. On Windows the native library holds `LockFileEx` on the same sidecar, and Node on Windows keeps a `trajectdb embedded-session` child process that holds it and releases it and exits on `close()` or when the Node process exits. The OS releases the lock when the last descriptor or handle closes, including on process exit or a crash. Both native and matching Node clients stage a sibling `.<stem>.tdb.work.ready-v1.<16 hex digits>` workspace next to the bundle so acknowledged writes are recovered and repacked on the next open after a crash, even without an explicit `save()`. Preserve any unverified legacy workspace for [separate inspection](embedded.md#choose-a-storage-path). Older native clients, and builds for targets that are neither Unix nor Windows, use an exclusive marker file instead, which can remain after a crash. Upgrade the CLI and SDKs together and close older handles before switching versions.
 
-Workspace recovery follows fixed rules. Before an open unpacks the bundle, it removes this release's private staging directories (`.<stem>.tdb.tmp.session-v1.<16 hex digits>`), which hold incomplete extractions or retired snapshots. If more than one `.<stem>.tdb.work.*` directory exists, the open fails and lists all of them. A single empty one is removed when the bundle exists. A single `.<stem>.tdb.work.ready-v1.<16 hex digits>` workspace is replayed, packed into the bundle and removed. Any other single workspace, such as `.<stem>.tdb.work.<pid>.<seq>` from an older native release, is not recovered: every open fails with `unverified .tdb workspace` and names the directory, because it can hold a partial unpack as well as unsaved writes. The bundle and the directory are left unchanged. Move the directory out of the bundle's folder and inspect it separately, then reopen.
+Workspace recovery follows fixed rules. Before an open unpacks the bundle, it removes this release's private staging directories (`.<stem>.tdb.tmp.session-v1.<16 hex digits>`), which hold incomplete extractions or retired snapshots. If more than one `.<stem>.tdb.work.*` directory exists, the open fails and lists all of them. A single empty one is removed when the bundle exists. A single `.<stem>.tdb.work.ready-v1.<16 hex digits>` workspace is replayed, packed into the bundle and removed. Any other single workspace, such as `.<stem>.tdb.work.<pid>.<seq>` from an older native release, is not recovered: every open fails with `unverified .tdb workspace` and names the directory, because it can hold a partial unpack as well as unsaved writes. The bundle and the directory are left unchanged. Move the directory out of the bundle's folder and inspect it separately, then reopen. `trajectdb embedded-recover` [reports, adopts after verification, or sets aside](embedded.md#choose-a-storage-path) such a directory without deleting it.
 
 Python embedding uses a native shared library via ctypes. Installing the Python module alone does not provide that library. Build the [library target](https://github.com/future-agi/trajectdb/blob/main/Cargo.toml) and point [the loader](https://github.com/future-agi/trajectdb/blob/main/sdk/python/trajectdb.py) to it. This Linux example assumes the default Cargo target directory. Use `libtrajectdb.dylib` on macOS.
 

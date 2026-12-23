@@ -2,7 +2,7 @@
 
 # Command-line reference
 
-This page describes the development build. Check `trajectdb --version` and `trajectdb --help` on the installed binary. A package with a matching version string can have a different command set. The Unix-only `embedded-open` and `embedded-pack` actions are internal SDK helpers. The [dispatcher](https://github.com/future-agi/trajectdb/blob/main/src/bin/trajectdb.rs) also accepts `help` and `version`. Follow each command link for the parser’s flag table.
+This page describes the development build. Check `trajectdb --version` and `trajectdb --help` on the installed binary. A package with a matching version string can have a different command set. The Unix-only `embedded-open`, `embedded-pack`, and `embedded-retire` actions are internal SDK helpers. The [dispatcher](https://github.com/future-agi/trajectdb/blob/main/src/bin/trajectdb.rs) also accepts `help` and `version`. Follow each command link for the parser’s flag table.
 
 The `trajectdb` single binary serves every runtime role — standalone storage node, stateless read-only replica (`reader`), distributed query coordinator, Raft control-plane peer, stateless S3 compactor, PostgreSQL logical CDC mirror (`pg-mirror`), object-store garbage collector — as well as all operational, schema-migration, backup/restore, health diagnostic, and interactive SQL/ATQL commands.
 
@@ -29,6 +29,7 @@ Every daemon flag enforces strict parsing (unknown flags fail fast with exit cod
 | [`verify-compliance`](../reference/configuration.md#verify-compliance) | `verify_compliance` | Verify online or saved evidence with a trusted public key. |
 | [`doctor`](../reference/configuration.md#doctor) | — | Inspect local state or query the remote diagnostic endpoint. |
 | [`check-table`](../reference/configuration.md#check-table) | — | Check a table’s stored parts. |
+| [`roles`](../reference/configuration.md#roles) | — | Preview the startup role changes of a key list on a stopped data directory with `check`. |
 | [`shell`](../reference/configuration.md#shell) | `repl` | Start an interactive SQL session. |
 | [`query`](../reference/configuration.md#query) | — | Run one SQL statement or a file. |
 | [`ingest`](../reference/configuration.md#ingest) | — | Read a local spans or OTLP file. |
@@ -41,6 +42,7 @@ Every daemon flag enforces strict parsing (unknown flags fail fast with exit cod
 | [`rebuild-fst`](../reference/configuration.md#rebuild-fst) | `rebuild_fst` | Rebuild text index sidecars on flushed segments. |
 | [`pack`](../reference/configuration.md#pack) | — | Archive a stopped directory into a .tdb file. |
 | [`unpack`](../reference/configuration.md#unpack) | — | Expand a .tdb file into a separate directory. |
+| [`embedded-recover`](../reference/configuration.md#embedded-recover) | — | Inspect, adopt after verification, or set aside a workspace that opening a .tdb file refuses. |
 | [`scrub`](../reference/configuration.md#scrub) | `verify` | Check local storage integrity. |
 
 ## Command Tree {#command-tree}
@@ -88,7 +90,7 @@ trajectdb
     └── bench                             Run ingest, Merkle-DAG dedup, 2,000-attr shredded, search & recovery benchmarks
 ```
 
-The [command table](#commands) also lists `audit-upgrade`, `verify-compliance`, `bulk-convert`, `rebuild-fst`, `pack` and `unpack`.
+The [command table](#commands) also lists `audit-upgrade`, `verify-compliance`, `roles`, `bulk-convert`, `rebuild-fst`, `pack`, `unpack` and `embedded-recover`.
 
 ## Global Conventions, Argument Parsing & Exit Codes {#conventions}
 
@@ -105,7 +107,7 @@ The [command table](#commands) also lists `audit-upgrade`, `verify-compliance`, 
 | Exit Code | Meaning | Typical Causes |
 | :--- | :--- | :--- |
 | `0` | Success | Command completed cleanly, healthcheck returned HTTP `2xx`, validation passed, or daemon received `SIGTERM`/`SIGINT` and drained cleanly. |
-| `1` | Error / Failure | Unknown or malformed CLI flag, missing required option, fail-closed TLS/auth violation, SQL syntax or execution error, migration checksum drift (`migrate validate`), backup checksum mismatch (`verify-backup`), corrupted table part (`check-table`), or non-`2xx` HTTP response (`healthcheck` / `flush`). Local `scrub` prints its report and can still return `0`. |
+| `1` | Error / Failure | Unknown or malformed CLI flag, missing required option, fail-closed TLS/auth violation, SQL syntax or execution error, migration checksum drift (`migrate validate`), backup checksum mismatch (`verify-backup`), corrupted table part (`check-table`), non-`2xx` HTTP response (`healthcheck` / `flush`), or a WAL write or fsync failure under `serve --exit-on-storage-fault`. Local `scrub` prints its report and can still return `0`. |
 
 ## Start a node {#serve}
 
@@ -117,13 +119,15 @@ A reader needs an object store and the writer prefixes to mount: `--object-store
 
 See the [reader flag table](../reference/configuration.md#reader). Set `--nvme-cache-dir` to a writable local cache and `--nvme-cache-mb 16384` for a 16 GiB budget. An explicit block cache budget is divided across physical mounts, one per listed prefix. `--manifest-poll-ms` controls polling frequency. Cold reads can lag until a writer flushes and the reader refreshes.
 
-For `serve` and `reader`, choose a durable `--audit-log-path` or retain the default ledger under `--data`. The [archival procedure](../operations/enterprise-security.md#siem-log-growth-and-archival) covers retention, checkpoints and verification. The CLI has no automatic audit rotation command.
+For `serve` and `reader`, choose a durable `--audit-log-path` or retain the default ledger under `--data`. A `reader` with neither option keeps its ledger in a temporary directory. It refuses to start that way when it binds a non-loopback address or has authentication configured, unless `--audit-ephemeral` accepts losing audit history on restart; on loopback without authentication it starts with a warning. `--audit-on-failure` sets what an authenticated HTTP request does when its `auth.success` record cannot be written: `fail-operation` (the default) refuses it with HTTP 503 while the failure is an I/O error the ledger recovers from, or HTTP 500 once the ledger needs an operator, `continue` serves it and counts the failure, and `shutdown` stops the process. The [archival procedure](../operations/enterprise-security.md#siem-log-growth-and-archival) covers retention, checkpoints and verification. The CLI has no automatic audit rotation command.
 
 ## Verify compliance {#verify-compliance}
 
 For offline verification, use `trajectdb verify-compliance --bundle evidence.json --public-key attestation_pk.json`. Pass `--bundle -` for standard input. The input may be a raw bundle or the saved HTTP report, up to 16 MiB.
 
 The online command `trajectdb verify-compliance --url http://127.0.0.1:4318 --public-key ./attestation_pk.json` fetches the report and verifies it using a previously trusted public key. For remote use select HTTPS, provide the CA and pass a protected `--api-key-file`. Fetching the key from the same server does not establish its identity independently.
+
+Offline `--bundle` verification does not read the audit ledger. Add `--url` to `--bundle` to also ask that node whether the bundle's recorded audit tip is still entry `audit_entries_count` of its verified ledger (`POST /api/v1/security/compliance-report/verify`, superuser key). `TRAJECTDB_URL` alone does not turn this check on. A signature the node does not accept and a missing audit tip fail with separate errors. With `--json` the node's answer is added as `ledger_check`. That output is a report, not `--bundle` input: verification rejects it as an unexpected unsigned field, so keep the original bundle or saved HTTP report to verify again. See [audit evidence checks](../operations/enterprise-security.md#audit-evidence-checks) for what the answer does and does not show.
 
 The public key verifies the evidence signature. Neither `--fetch-attestation-key` nor offline verification checks a hardware quote. The default report leaves `tee_attestation_verified` false, even when a quote is attached. See [hardware attestation scope](../operations/enterprise-security.md#hardware-attestation) for the Rust library API.
 
@@ -179,9 +183,11 @@ To [rebuild the mirror](../guides/postgresql-cdc.md#rebuild-with-a-replacement-s
 
 `pg-mirror` accepts a static key ring for encrypted checkpoints. External key providers are unavailable on this command. `--flush-interval-ms` has a 10 ms minimum. `--status-interval-secs` has a one-second minimum.
 
+A full volume or an exhausted disk quota while `pg-mirror` writes a spill file or its checkpoint stops it with exit code `1` and an error naming the file, instead of reconnecting. Under an orchestrator the restart backoff is the retry. See [large transactions](../guides/postgresql-cdc.md#large-transactions).
+
 Use `--metrics-bind` for the separate HTTP monitor serving `/metrics`, `/readyz`, `/health`, `/healthz` and `/status`. The alias `--health-bind` applies only when neither the metrics flag nor its environment setting supplies an address. Keep this listener private.
 
-Choose a separate checkpoint per slot. Checkpoint encryption is optional and periodic remote backups can lag the local checkpoint. Restarting an incomplete late-table backfill truncates that destination. When the destination is shared with another `--table-route-override` source, the restart stops the mirror with an error naming the table instead, and the destination must be rebuilt. Exceeding a [transaction limit](../reference/limits.md) with no remaining spill capacity stops the mirror. A snapshot or late-table backfill row over the 64 MiB [COPY row limit](../reference/limits.md) also stops the mirror with an error naming the table. The slot continues to retain WAL. Check lag, resolve the error and verify destination data before switching readers.
+Choose a separate checkpoint per slot. Checkpoint encryption is optional and periodic remote backups can lag the local checkpoint. Restarting an incomplete late-table backfill truncates that destination. When the destination is shared with another `--table-route-override` source, the restart stops the mirror with an error naming the table instead, and the destination must be rebuilt. Exceeding a [transaction limit](../reference/limits.md) with no remaining spill capacity stops the mirror, and the slot continues to retain WAL. A snapshot or late-table backfill row over the [COPY row limit](../reference/limits.md) also stops the mirror with an error naming the table. The limit is 64 MiB of COPY wire text by default. With a local `--data` sink, `--max-copy-row-mb` raises it to at most 128 MiB; with `--target-url` the HTTP sink's 64 MiB request limit applies and larger values are refused. A limit above 64 MiB needs `--snapshot-parallelism 1`: a snapshot worker holds its current row about six times in memory while it decodes and stores it, so plan for about six times the limit per worker. The local sink writes a large row on its own, and that write holds at most 128 MiB after JSON encoding, which can double text full of quotes or backslashes, so the encoded size is the effective ceiling. Hex-encoded `bytea` takes about two wire bytes per stored byte, and changes streamed from the WAL keep the 64 MiB message limit. After such a stop the mirror writes a halt marker, the checkpoint path with `.halt` appended (also copied to the object store when one is set), and later starts refuse until a run with `--clear-halt`, so a supervisor restart does not truncate the destinations and copy them again. A stop during the initial copy also drops the slot so it does not retain WAL. Without an object store the partly copied destinations are truncated first; with one, the slot is dropped only after the marker is stored there. A stop during a late-table backfill keeps the slot, which retains WAL until the mirror resumes. The stopped mirror serves no `/status`, so check the WAL a kept slot retains in PostgreSQL, for example `SELECT slot_name, pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) FROM pg_replication_slots`. Fix or delete the row, leave the table out of `--tables` or raise the limit, then pass `--clear-halt` once and keep it out of supervisor arguments. Check lag, resolve the error and verify destination data before switching readers.
 
 `pg-mirror` streams PostgreSQL OLTP tables into TrajectDB `ReplacingMergeTree` `.ctseg` tables using a built-in Rust PostgreSQL v3.0 wire & `pgoutput` logical replication client (TLS via `rustls`/`ring` in the default `full` binary) — keeping PostgreSQL as OLTP source of truth while eliminating standalone PeerDB, Debezium, Temporal, or Kafka Connect containers.
 
@@ -264,6 +270,7 @@ trajectdb restore --backup /backups/snap-2026-06-01 --data-dir /var/lib/trajectd
 | `backup` | `--out <dst>` and (`--data-dir <src>` or `--url <http-url>`) | `--api-key <key>`, `--api-key-file <path>` | Flushes memtables, custom tables, and MV states before snapshotting and writing the BLAKE3 manifest. With `--url`, `--out` must be a plain name; the server writes it under `<data_dir>/backups/` (or its `--copy-allowed-dir`). |
 | `verify-backup` | `--backup <dir>` | — | Re-hashes every file listed in the manifest and fails with exit code `1` on any missing, resized, or bit-flipped file. |
 | `restore` | `--backup <src> --data-dir <dst>` | — | Performs full pre-mutation BLAKE3 verification before modifying `<dst>` (a stopped data directory), writes atomically, and removes stale files/directories from `<dst>`. |
+| `restore --discard-legacy` | `--data-dir <dir> --discard-legacy <legacy-dir>` | — | Removes one `.trajectdb_restore_old_<pid>_<ns>` or `.trajectdb_restore_staging_<pid>_<ns>` directory left next to `<dir>` by an older release's restore. Refuses another name, a symbolic link, `<dir>` itself, a directory that contains `<dir>` after symbolic links are resolved, a directory in another parent, a missing `<dir>`, and a directory whose lock is held (on Unix a `flock`; on Windows, its `.trajectdb.lock` open in another process). Startup, `restore` and `doctor` list these directories with this command. |
 
 ### `trajectdb doctor`
 
@@ -382,7 +389,7 @@ trajectdb serve \
 
 <!-- illustrative -->
 ```bash
-# Stateless ingest/query pod (auto-scales horizontally)
+# Stateless ingest/query pod (pods on one prefix share one manifest; see below)
 trajectdb serve \
   --bind 0.0.0.0:4318 \
   --health-bind 0.0.0.0:8081 \
@@ -404,6 +411,8 @@ trajectdb compactor \
 ```
 
 The stateless pod still uses local scratch space for its temporary WAL and evaluation store. See [durability](../architecture/durability.md).
+
+Adding pods on one prefix adds query capacity, not commit throughput. Every commit on a prefix creates the next manifest version, and only one writer can create each version. Sync writers in one pod share a commit, but pods on the same prefix race for each version. A writer that loses retries up to `--stateless-s3-max-cas-retries` attempts (32 by default), then the request fails with a storage error. For write-heavy loads, batch spans, use `--stateless-s3-durability async`, or give writers separate prefixes. See section 4.7 of [troubleshooting](../operations/troubleshooting.md).
 
 ### 3. CI/CD Schema Migration & Disaster Recovery Pipeline
 
@@ -471,10 +480,15 @@ Build the ultra-compact edge binary (Browser WASM, plus native CLI & Swift 6 / A
 ```bash
 # Build minimal zero-dependency CLI + C-ABI / WASM libraries (or use scripts/build_edge_targets.sh)
 cargo build --locked --profile edge --no-default-features --features edge --lib --bin trajectdb-edge
+rustup target add wasm32-unknown-unknown
 cargo build --locked --profile edge --target wasm32-unknown-unknown --no-default-features --features edge --lib
+mkdir -p "$HOME/.local/bin"
+install -m 0755 "${CARGO_TARGET_DIR:-target}/edge/trajectdb-edge" "$HOME/.local/bin/trajectdb-edge"
+export PATH="$HOME/.local/bin:$PATH"
 
 # Edge CLI subcommands (atomic `.tedge` snapshots + append-only `.tedge.wal` micro-WAL)
 trajectdb-edge open --wal ./agent.tedge
+# ./spans.ndjson is your own span NDJSON: one span object per line with model and latency_ms
 trajectdb-edge ingest-ndjson --wal ./agent.tedge ./spans.ndjson
 trajectdb-edge checkpoint ./agent.tedge
 trajectdb-edge query ./agent.tedge "SELECT model, COUNT(*), AVG(latency_ms) FROM spans GROUP BY model"

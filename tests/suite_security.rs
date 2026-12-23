@@ -1,5 +1,10 @@
 //! Consolidated integration test harness: security, auth, RLS, TLS, compliance, and audit suites.
 
+#[path = "support/ports.rs"]
+mod ports;
+#[path = "support/require.rs"]
+mod require;
+
 #[path = "audit_configuration.rs"]
 mod audit_configuration;
 #[path = "audit_local.rs"]
@@ -8,13 +13,27 @@ mod audit_local;
 mod audit_recovery;
 #[path = "audit_upgrade.rs"]
 mod audit_upgrade;
+#[path = "clickhouse_http_readonly_enforcement.rs"]
+mod clickhouse_http_readonly_enforcement;
+#[path = "e2e_compliance_strict_schema_and_shred.rs"]
+mod e2e_compliance_strict_schema_and_shred;
+#[path = "e2e_dictionary_access_control.rs"]
+mod e2e_dictionary_access_control;
 #[path = "e2e_gdpr_vacuum_purge_visibility.rs"]
 mod e2e_gdpr_vacuum_purge_visibility;
+#[path = "e2e_media_ingest_and_scoped_admin_rls.rs"]
+mod e2e_media_ingest_and_scoped_admin_rls;
+#[path = "e2e_role_rls_branch_blob_scoping.rs"]
+mod e2e_role_rls_branch_blob_scoping;
 #[cfg(feature = "full")]
 #[path = "e2e_perf_compliance_sdk_regressions.rs"]
 mod e2e_perf_compliance_sdk_regressions;
+#[path = "e2e_prove_trace_index_lookup.rs"]
+mod e2e_prove_trace_index_lookup;
 #[path = "e2e_security_durability_cli.rs"]
 mod e2e_security_durability_cli;
+#[path = "e2e_shred_key_wal_coord_cache_and_score_rls.rs"]
+mod e2e_shred_key_wal_coord_cache_and_score_rls;
 #[path = "e2e_tra100_auth_before_decompression.rs"]
 mod e2e_tra100_auth_before_decompression;
 #[path = "e2e_tra13_span_lww_rls_isolation.rs"]
@@ -127,6 +146,10 @@ mod legacy_user_erasure;
 mod linked_span_rls;
 #[path = "span_view_erasure.rs"]
 mod span_view_erasure;
+#[path = "sql_insert_rls_and_waterfall_ui.rs"]
+mod sql_insert_rls_and_waterfall_ui;
+#[path = "superuser_lww_scope.rs"]
+mod superuser_lww_scope;
 #[cfg(feature = "full")]
 #[path = "tape_erasure.rs"]
 mod tape_erasure;
@@ -141,3 +164,5 @@ mod tra314_media_track_header_auth;
 mod tra414_415_tde_upgrade;
 #[path = "tra61_compliance.rs"]
 mod tra61_compliance;
+#[path = "trajectory_rls_visible_spans.rs"]
+mod trajectory_rls_visible_spans;
