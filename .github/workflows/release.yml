@@ -52,8 +52,8 @@ jobs:
 
   build-binaries:
     name: Release Binaries (${{ matrix.target }})
-    needs: [ci-gate, edge-feature-tests]
-    # Give all 4 targets ample headroom for full release builds + release-mode test gates.
+    # Build in parallel with ci-gate and edge-feature-tests; publish-container and
+    # github-release still gate strictly on ci-gate + edge-feature-tests before publishing.
     timeout-minutes: 180
     env:
       CARGO_PROFILE_RELEASE_DEBUG: "0"
@@ -187,7 +187,6 @@ jobs:
 
   build-edge-wasm:
     name: Edge WebAssembly (wasm32-unknown-unknown)
-    needs: [ci-gate, edge-feature-tests]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -254,7 +253,6 @@ jobs:
     # builds its own copy for the private registry and does not touch the Release.
     # scripts/check_workflow_release_assets.py checks both (TRA-162).
     name: Python SDK Wheel & SDist (Release Assets)
-    needs: [ci-gate]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -303,7 +301,7 @@ jobs:
 
   publish-container:
     name: Multi-Arch Container (GHCR + SBOM + Provenance)
-    needs: [build-binaries]
+    needs: [ci-gate, edge-feature-tests, build-binaries]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -372,7 +370,7 @@ jobs:
           push-to-registry: true
 
   github-release:
-    needs: [build-binaries, build-edge-wasm, publish-container, build-python-sdk]
+    needs: [ci-gate, edge-feature-tests, build-binaries, build-edge-wasm, publish-container, build-python-sdk]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
