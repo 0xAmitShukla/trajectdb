@@ -53,11 +53,12 @@ jobs:
   build-binaries:
     name: Release Binaries (${{ matrix.target }})
     needs: [ci-gate, edge-feature-tests]
-    # A cold release build took about 31 minutes on CI's runner, plus a release-mode test build.
-    timeout-minutes: 120
+    # Give all 4 targets ample headroom for full release builds + release-mode test gates.
+    timeout-minutes: 180
     env:
       CARGO_PROFILE_RELEASE_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ matrix.codegen_units }}
     strategy:
       fail-fast: false
       matrix:
@@ -66,18 +67,24 @@ jobs:
             target: x86_64-unknown-linux-gnu
             platform: linux-amd64
             archive_ext: tar.gz
+            codegen_units: "1"
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             platform: linux-arm64
             archive_ext: tar.gz
+            codegen_units: "1"
           - os: macos-latest
             target: aarch64-apple-darwin
             platform: darwin-arm64
             archive_ext: tar.gz
+            # GitHub's 3-vCPU / 7 GiB macOS runner swap-thrashes on single-CGU release builds;
+            # 16 CGUs with thin LTO keeps peak RSS well within runner memory and cuts build time ~4x.
+            codegen_units: "16"
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             platform: windows-amd64
             archive_ext: zip
+            codegen_units: "1"
     runs-on: ${{ matrix.os }}
     steps:
       - name: Free runner disk space
