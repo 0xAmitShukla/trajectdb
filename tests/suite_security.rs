@@ -15,13 +15,21 @@ mod audit_recovery;
 mod audit_upgrade;
 #[path = "clickhouse_http_readonly_enforcement.rs"]
 mod clickhouse_http_readonly_enforcement;
+#[path = "e2e_compliance_strict_schema_and_shred.rs"]
+mod e2e_compliance_strict_schema_and_shred;
 #[path = "e2e_dictionary_access_control.rs"]
 mod e2e_dictionary_access_control;
 #[path = "e2e_gdpr_vacuum_purge_visibility.rs"]
 mod e2e_gdpr_vacuum_purge_visibility;
+#[path = "e2e_media_ingest_and_scoped_admin_rls.rs"]
+mod e2e_media_ingest_and_scoped_admin_rls;
+#[path = "e2e_role_rls_branch_blob_scoping.rs"]
+mod e2e_role_rls_branch_blob_scoping;
 #[cfg(feature = "full")]
 #[path = "e2e_perf_compliance_sdk_regressions.rs"]
 mod e2e_perf_compliance_sdk_regressions;
+#[path = "e2e_prove_trace_index_lookup.rs"]
+mod e2e_prove_trace_index_lookup;
 #[path = "e2e_security_durability_cli.rs"]
 mod e2e_security_durability_cli;
 #[path = "e2e_shred_key_wal_coord_cache_and_score_rls.rs"]
@@ -138,6 +146,8 @@ mod legacy_user_erasure;
 mod linked_span_rls;
 #[path = "span_view_erasure.rs"]
 mod span_view_erasure;
+#[path = "sql_insert_rls_and_waterfall_ui.rs"]
+mod sql_insert_rls_and_waterfall_ui;
 #[path = "superuser_lww_scope.rs"]
 mod superuser_lww_scope;
 #[cfg(feature = "full")]

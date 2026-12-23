@@ -15,13 +15,13 @@ const MAX_SIZE: usize = 8 * 1024 * 1024;
 #[derive(Clone)]
 enum Location {
     Local(PathBuf),
-    Object(Arc<dyn ObjectStore>, String),
+    Object(Arc<dyn ObjectStore>, String, String),
 }
 
 impl Location {
     fn read(&self) -> Result<Option<Vec<u8>>> {
         match self {
-            Self::Object(store, key) => match store.get_bounded(key, MAX_SIZE as u64) {
+            Self::Object(store, _prefix, key) => match store.get_bounded(key, MAX_SIZE as u64) {
                 Err(DbError::NotFound(_)) => Ok(None),
                 result => result.map(Some),
             },
@@ -34,12 +34,21 @@ impl Location {
 
     fn write(&self, bytes: &[u8]) -> Result<()> {
         match self {
-            Self::Local(path) => {
-                write_atomic_0600(path, bytes)?;
-                crate::storage::kernel_io::sync_dir(path.parent().unwrap_or(Path::new(".")))?;
-                Ok(())
+            Self::Local(path) => write_atomic_0600(path, bytes)
+                .and_then(|()| {
+                    crate::storage::kernel_io::sync_dir(path.parent().unwrap_or(Path::new(".")))
+                        .map_err(DbError::Io)
+                })
+                .map_err(|_| DbError::Storage("could not persist OIDC settings".into())),
+            Self::Object(store, prefix, key) => {
+                crate::storage::stateless_ingest::ensure_stateless_not_rollback_pinned(
+                    store.as_ref(),
+                    prefix,
+                )?;
+                store
+                    .put(key, bytes)
+                    .map_err(|_| DbError::Storage("could not persist OIDC settings".into()))
             }
-            Self::Object(store, key) => store.put(key, bytes),
         }
     }
 }
@@ -133,6 +142,61 @@ fn serialize(cfg: &OidcConfig) -> Vec<u8> {
     record.to_canonical_string().into_bytes()
 }
 
+fn has_symmetric_material(cfg: &OidcConfig) -> bool {
+    cfg.hs256_secret.is_some() || cfg.jwks.iter().any(|j| j.k.is_some())
+}
+
+pub(crate) fn encode_record(
+    cfg: Option<&OidcConfig>,
+    ring: Option<&KeyRing>,
+    require_ring_for_secrets: bool,
+) -> Result<Vec<u8>> {
+    let ring = ring.filter(|r| r.has_master_key());
+    if let Some(c) = cfg {
+        c.validate()?;
+    }
+    let sensitive = cfg.is_some_and(has_symmetric_material);
+    if sensitive && ring.is_none() && require_ring_for_secrets {
+        return Err(DbError::InvalidArgument(
+            "symmetric OIDC settings require an encryption key ring on this storage backend"
+                .into(),
+        ));
+    }
+    // A null record is an atomic reset. It erases the saved payload
+    // without introducing a remove-before-rename window.
+    let mut raw = cfg.map(serialize).unwrap_or_else(|| b"null".to_vec());
+    let encoded = encode_sealed_envelope(MAGIC, AAD, &raw, ring, false);
+    crate::crypto::aead::zeroize_bytes(&mut raw);
+    let mut bytes = encoded?;
+    if bytes.len() > MAX_SIZE {
+        crate::crypto::aead::zeroize_bytes(&mut bytes);
+        return Err(DbError::PayloadTooLarge(
+            "OIDC settings exceed 8 MiB".into(),
+        ));
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn decode_record(
+    bytes: &[u8],
+    ring: Option<&KeyRing>,
+    require_ring_for_secrets: bool,
+) -> Result<Option<OidcConfig>> {
+    let ring = ring.filter(|r| r.has_master_key());
+    let decoded = decode(bytes, ring)?;
+    if require_ring_for_secrets
+        && ring.is_none()
+        && decoded.as_ref().is_some_and(has_symmetric_material)
+    {
+        return Err(invalid_settings());
+    }
+    Ok(decoded)
+}
+
+pub(crate) fn read_local_raw(directory: &Path) -> Result<Option<Vec<u8>>> {
+    Location::Local(directory.join(FILE)).read()
+}
+
 fn decode(bytes: &[u8], ring: Option<&KeyRing>) -> Result<Option<OidcConfig>> {
     let mut raw =
         decode_sealed_envelope(bytes, MAGIC, AAD, ring).map_err(|_| invalid_settings())?;
@@ -152,12 +216,17 @@ fn decode(bytes: &[u8], ring: Option<&KeyRing>) -> Result<Option<OidcConfig>> {
 impl Settings {
     pub(super) fn open(config: &DbConfig, ring: Option<&KeyRing>) -> Result<(Self, OidcVerifier)> {
         let location = if let Some((store, cfg)) = &config.stateless_s3 {
-            Location::Object(store.clone(), stateless_state_key(&cfg.prefix, FILE)?)
+            Location::Object(
+                store.clone(),
+                cfg.prefix.clone(),
+                stateless_state_key(&cfg.prefix, FILE)?,
+            )
         } else if let Some(store) = &config.cold_store
             && (config.object_store_primary || config.read_only)
         {
             Location::Object(
                 store.clone(),
+                config.object_store_prefix.clone(),
                 stateless_state_key(&config.object_store_prefix, FILE)?,
             )
         } else {
@@ -179,34 +248,11 @@ impl Settings {
     }
 
     fn save(&self, cfg: Option<&OidcConfig>, ring: Option<&KeyRing>) -> Result<()> {
-        let sensitive =
-            cfg.is_some_and(|c| c.hs256_secret.is_some() || c.jwks.iter().any(|j| j.k.is_some()));
         // A local POSIX file can be owner-only. A generic object store
         // cannot provide that guarantee, so require encryption for secrets.
-        if sensitive
-            && ring.is_none()
-            && (!cfg!(unix) || matches!(self.location, Location::Object(..)))
-        {
-            return Err(DbError::InvalidArgument(
-                "symmetric OIDC settings require an encryption key ring on this storage backend"
-                    .into(),
-            ));
-        }
-        // A null record is an atomic reset. It erases the saved payload
-        // without introducing a remove-before-rename window.
-        let mut raw = cfg.map(serialize).unwrap_or_else(|| b"null".to_vec());
-        let encoded = encode_sealed_envelope(MAGIC, AAD, &raw, ring, false);
-        crate::crypto::aead::zeroize_bytes(&mut raw);
-        let mut bytes = encoded?;
-        let result = if bytes.len() > MAX_SIZE {
-            Err(DbError::PayloadTooLarge(
-                "OIDC settings exceed 8 MiB".into(),
-            ))
-        } else {
-            self.location
-                .write(&bytes)
-                .map_err(|_| DbError::Storage("could not persist OIDC settings".into()))
-        };
+        let require_ring_for_secrets = !cfg!(unix) || matches!(self.location, Location::Object(..));
+        let mut bytes = encode_record(cfg, ring, require_ring_for_secrets)?;
+        let result = self.location.write(&bytes);
         crate::crypto::aead::zeroize_bytes(&mut bytes);
         result
     }
@@ -228,6 +274,7 @@ impl TrajectDb {
         startup: Option<OidcConfig>,
         ring: Option<&KeyRing>,
     ) -> Result<Option<OidcConfig>> {
+        let ring = ring.filter(|r| r.has_master_key());
         let bytes = Location::Local(directory.join(FILE)).read()?;
         let saved = bytes
             .as_deref()

@@ -71,6 +71,8 @@ pub(super) struct Snapshot {
     mem: Vec<Arc<Span>>,
     merkle: MerkleReadHandle,
     lww: bool,
+    lww_tombstones: crate::engine::LwwTombstoneSnapshot,
+    key_ring: Option<crate::crypto::aead::KeyRing>,
     eval_lsm_snap: Option<crate::storage::eval_lsm::EvalLsmLinkedSnapshot>,
     ivf: Option<Arc<IvfVectorIndex>>,
 }
@@ -143,16 +145,22 @@ fn retain(
     hit: Hit,
     k: usize,
     qctx: &QueryExecutionContext,
+    charged: &mut usize,
 ) -> Result<()> {
     if heap.len() < k {
         // Includes a slot for growth and the later ID/position lookup.
-        qctx.reserve_memory(2 * std::mem::size_of::<Hit>() + 128 + hit.raw_bytes())?;
+        let delta = 2 * std::mem::size_of::<Hit>() + 128 + hit.raw_bytes();
+        qctx.reserve_memory(delta)?;
+        *charged = charged.saturating_add(delta);
         heap.push(hit);
     } else if let Some(mut worst) = heap.peek_mut()
         && hit < *worst
     {
-        qctx.reserve_memory(hit.raw_bytes().saturating_sub(worst.raw_bytes()))?;
-        qctx.release_memory(worst.raw_bytes().saturating_sub(hit.raw_bytes()));
+        let add = hit.raw_bytes().saturating_sub(worst.raw_bytes());
+        let sub = worst.raw_bytes().saturating_sub(hit.raw_bytes());
+        qctx.reserve_memory(add)?;
+        qctx.release_memory(sub);
+        *charged = charged.saturating_add(add).saturating_sub(sub);
         *worst = hit;
     }
     Ok(())
@@ -646,6 +654,17 @@ impl Snapshot {
             (mem.len() + segments.len()).saturating_mul(std::mem::size_of::<usize>()),
         )?;
         let lww = mem_lww || guard.lww_read_dedup_needed.load(AtomicOrdering::Acquire);
+        let use_durable_lww_tombs = guard.use_durable_lww_tombstones();
+        let lww_tombstones = if use_durable_lww_tombs && lww && !guard.lww_tombstones.is_empty() {
+            guard.lww_tombstones.snapshot()
+        } else {
+            crate::engine::LwwTombstoneSnapshot::default()
+        };
+        let key_ring = if !lww_tombstones.is_empty() {
+            guard.config.resolved_key_ring()
+        } else {
+            None
+        };
         let ivf = if !lww && mem.is_empty() && spec.kind == HybridQueryKind::VectorOnly {
             guard.indexes.read().ok().and_then(|idx| {
                 if segments
@@ -677,6 +696,8 @@ impl Snapshot {
             mem,
             merkle: guard.merkle.read_handle(),
             lww,
+            lww_tombstones,
+            key_ring,
             eval_lsm_snap,
             ivf,
         })
@@ -856,6 +877,14 @@ impl Snapshot {
                 }
                 Ok(())
             })?;
+            if !self.lww_tombstones.is_empty() && !winners.is_empty() {
+                let tombs = self
+                    .lww_tombstones
+                    .lookup_many(winners.keys(), self.key_ring.as_ref())?;
+                if !tombs.is_empty() {
+                    winners.retain(|k, &mut (ver, _, _, _)| tombs.get(k).is_none_or(|&tv| ver > tv));
+                }
+            }
         }
         let live = |pos, sp: &Span| {
             !self.lww
@@ -930,7 +959,17 @@ impl Snapshot {
                 }
                 let bytes = crate::engine::hydrate_span_with_handle(&mut sp, &self.merkle)?;
                 qctx.reserve_memory(bytes)?;
-                if policies.is_empty() || row_satisfies_rls(&filtered_row(&mut sp), policies) {
+                let visible = if policies.is_empty() {
+                    true
+                } else {
+                    let row = filtered_row(&mut sp);
+                    let row_bytes = estimate_rowmap_bytes(&row);
+                    qctx.reserve_memory(row_bytes)?;
+                    let ok = row_satisfies_rls(&row, policies);
+                    qctx.release_memory(row_bytes);
+                    ok
+                };
+                if visible {
                     let old = acc.prefix_dfs.len();
                     accumulate(p, acc, &sp);
                     acc.matches.clear();
@@ -1040,6 +1079,8 @@ impl Snapshot {
             };
             let mut vectors = BinaryHeap::new();
             let mut lexical = BinaryHeap::new();
+            let mut vectors_charged = 0usize;
+            let mut lexical_charged = 0usize;
             let mut restrict = if !nulls_first
                 && stmt.where_clause.is_none()
                 && policies.is_empty()
@@ -1079,6 +1120,7 @@ impl Snapshot {
                             },
                             cap,
                             qctx,
+                            &mut vectors_charged,
                         )?;
                     }
                     if let Some(score) = score {
@@ -1093,6 +1135,7 @@ impl Snapshot {
                             },
                             cap,
                             qctx,
+                            &mut lexical_charged,
                         )?;
                     }
                     Ok(())
@@ -1100,13 +1143,15 @@ impl Snapshot {
                 if restrict.is_none() || vectors.len() >= k {
                     break scanned;
                 }
-                qctx.release_memory(vectors.len() * (2 * std::mem::size_of::<Hit>() + 128));
+                qctx.release_memory(vectors_charged);
+                vectors_charged = 0;
                 vectors.clear();
                 restrict = None;
             };
             let mut ranked = Vec::new();
             if parsed.is_some() {
-                qctx.reserve_memory((vectors.len() + lexical.len()).saturating_mul(192))?;
+                let fuse_bytes = (vectors.len() + lexical.len()).saturating_mul(192);
+                qctx.reserve_memory(fuse_bytes)?;
                 let positions: HashMap<_, _> = vectors
                     .iter()
                     .chain(lexical.iter())
@@ -1129,6 +1174,16 @@ impl Snapshot {
                         h.bm25_score,
                     ));
                 }
+                drop(positions);
+                drop(bm);
+                drop(vec);
+                let retained_bytes = ranked
+                    .len()
+                    .saturating_mul(std::mem::size_of::<(Position, Option<f64>, Option<f64>)>());
+                let total_charged = vectors_charged
+                    .saturating_add(lexical_charged)
+                    .saturating_add(fuse_bytes);
+                qctx.release_memory(total_charged.saturating_sub(retained_bytes));
             } else {
                 ranked.extend(
                     vectors
@@ -1555,5 +1610,54 @@ mod rrf_window_tests {
         assert!(!full_legs_may_exceed_budget(rows, &qctx));
         qctx.reserve_memory(2 * need + 2).unwrap();
         assert!(full_legs_may_exceed_budget(rows, &qctx));
+    }
+
+    /// Both the window pass and the second-read count pass reject cleanly when `max_query_memory_bytes`
+    /// is exceeded, never allowing unbounded map growth.
+    #[test]
+    fn rrf_windows_enforce_budget_in_observe_and_count_passes() {
+        let n = 3_000u64;
+        let rows: Vec<Row> = (0..n)
+            .map(|i| Row {
+                id: id(i),
+                bm25: Some(1.0 + (i % 3) as f64),
+                dist: Some(i as f32),
+            })
+            .collect();
+
+        // Budget too small for the two 81-entry windows (~41 KiB) fails during `observe`.
+        let tight_observe = QueryExecutionContext::new(None, 4 << 10, None);
+        let mut fusion = RrfWindows::new(10, 60.0, 1.0, 1.0).unwrap();
+        let observe_err = rows
+            .iter()
+            .enumerate()
+            .try_for_each(|(i, r)| {
+                fusion.observe(r.id, (0, i), r.bm25, r.dist.map(f64::from), &tight_observe)
+            })
+            .expect_err("tight budget must reject window allocation");
+        assert!(
+            observe_err.to_string().contains("max_query_memory_bytes"),
+            "{observe_err}"
+        );
+
+        // Budget that fits both windows (~41 KiB) plus `need` (~10 KiB) but is smaller than the
+        // unrelated-leg `ahead` count map (~190 KiB) must fail cleanly during `count`.
+        let tight_count = QueryExecutionContext::new(None, 64 << 10, None);
+        let mut fusion = RrfWindows::new(10, 60.0, 1.0, 1.0).unwrap();
+        for (i, r) in rows.iter().enumerate() {
+            fusion
+                .observe(r.id, (0, i), r.bm25, r.dist.map(f64::from), &tight_count)
+                .unwrap();
+        }
+        assert!(fusion.needs_count());
+        fusion.start_count(&tight_count).unwrap();
+        let count_err = rows
+            .iter()
+            .try_for_each(|r| fusion.count(r.id, r.bm25, r.dist.map(f64::from), &tight_count))
+            .expect_err("tight budget must reject unbounded count-map growth");
+        assert!(
+            count_err.to_string().contains("max_query_memory_bytes"),
+            "{count_err}"
+        );
     }
 }

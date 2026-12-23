@@ -65,7 +65,7 @@ impl OtlpDecodeBudget {
 fn json_value_decoded_bytes(v: &JsonValue) -> usize {
     match v {
         JsonValue::Null | JsonValue::Bool(_) => 8,
-        JsonValue::Int(_) | JsonValue::Float(_) => 16,
+        JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_) => 16,
         JsonValue::String(s) => 24usize.saturating_add(s.len()),
         JsonValue::Array(arr) => arr.iter().fold(24usize, |acc, item| {
             acc.saturating_add(json_value_decoded_bytes(item))
@@ -522,12 +522,61 @@ pub(crate) fn parse_otlp_json_value_with_id_flags(root: JsonValue) -> Result<Vec
                 };
                 budget.charge(trace_state.len())?;
 
-                let start_ns = take_json_field(&mut sp_map, "startTimeUnixNano", "start_time_unix_nano")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                let end_ns = take_json_field(&mut sp_map, "endTimeUnixNano", "end_time_unix_nano")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(start_ns);
+                let enforce_ts_bound = !crate::cluster::apply_level::replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_STRICT_SPAN_UINT64_TIMESTAMP,
+                );
+                let parse_otlp_ts = |map: &mut BTreeMap<String, JsonValue>,
+                                     camel: &str,
+                                     snake: &str|
+                 -> Result<Option<u64>> {
+                    if !enforce_ts_bound {
+                        // Level-1 replicated apply preserves exact legacy camelCase-first
+                        // `take_json_field` semantics without upper-bound rejection.
+                        return Ok(take_json_field(map, camel, snake).and_then(|v| v.as_u64()));
+                    }
+                    let v1 = map.remove(camel);
+                    let v2 = map.remove(snake);
+                    for (fname, opt_v) in [(camel, &v1), (snake, &v2)] {
+                        let Some(val) = opt_v else { continue };
+                        if matches!(val, JsonValue::Null) {
+                            continue;
+                        }
+                        let exceeds = match val {
+                            JsonValue::Float(f) => {
+                                !f.is_finite() || *f < 0.0 || *f >= 9223372036854775808.0
+                            }
+                            JsonValue::String(s) => {
+                                let t = s.trim();
+                                if t.bytes().all(|b| b.is_ascii_digit()) && !t.is_empty() {
+                                    t.parse::<u64>().map_or(true, |u| u > i64::MAX as u64)
+                                } else {
+                                    false
+                                }
+                            }
+                            _ => false,
+                        };
+                        if exceeds {
+                            return Err(DbError::InvalidArgument(format!(
+                                "invalid {fname}: OTLP timestamp exceeds maximum supported signed 64-bit nanosecond range (i64::MAX)"
+                            )));
+                        }
+                        if let Some(u) = val.as_u64()
+                            && u > i64::MAX as u64
+                        {
+                            return Err(DbError::InvalidArgument(format!(
+                                "invalid {fname}: OTLP timestamp {u} exceeds maximum supported signed 64-bit nanosecond range (i64::MAX)"
+                            )));
+                        }
+                    }
+                    Ok(v1.or(v2).and_then(|v| v.as_u64()))
+                };
+
+                let start_ns =
+                    parse_otlp_ts(&mut sp_map, "startTimeUnixNano", "start_time_unix_nano")?
+                        .unwrap_or(0);
+                let end_ns =
+                    parse_otlp_ts(&mut sp_map, "endTimeUnixNano", "end_time_unix_nano")?
+                        .unwrap_or(start_ns);
 
                 let mut attrs = if scope_base_attrs.is_empty() {
                     BTreeMap::new()
@@ -586,9 +635,9 @@ pub(crate) fn parse_otlp_json_value_with_id_flags(root: JsonValue) -> Result<Vec
                         };
                         let ev_name = take_json_string(&mut ev_map, "name");
                         budget.charge(64usize.saturating_add(ev_name.len()))?;
-                        let ts = take_json_field(&mut ev_map, "timeUnixNano", "time_unix_nano")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(start_ns);
+                        let ts =
+                            parse_otlp_ts(&mut ev_map, "timeUnixNano", "time_unix_nano")?
+                                .unwrap_or(start_ns);
                         let mut ev_attrs = BTreeMap::new();
                         if let Some(JsonValue::Array(ea)) = ev_map.remove("attributes") {
                             extract_otlp_json_attrs_owned(
@@ -977,8 +1026,28 @@ fn decode_proto_span(
             }
             (5, WireType::LengthDelimited) => name_slice = read_proto_str(&mut r)?,
             (6, WireType::Varint) => otel_span_kind = otlp_span_kind_from_code(r.read_varint()?),
-            (7, WireType::Fixed64) => start_ns = r.read_fixed64()?,
-            (8, WireType::Fixed64) => end_ns = r.read_fixed64()?,
+            (7, WireType::Fixed64) => {
+                start_ns = r.read_fixed64()?;
+                if !crate::cluster::apply_level::replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_STRICT_SPAN_UINT64_TIMESTAMP,
+                ) && start_ns > i64::MAX as u64
+                {
+                    return Err(DbError::InvalidArgument(format!(
+                        "invalid start_time_unix_nano: OTLP timestamp {start_ns} exceeds maximum supported signed 64-bit nanosecond range (i64::MAX)"
+                    )));
+                }
+            }
+            (8, WireType::Fixed64) => {
+                end_ns = r.read_fixed64()?;
+                if !crate::cluster::apply_level::replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_STRICT_SPAN_UINT64_TIMESTAMP,
+                ) && end_ns > i64::MAX as u64
+                {
+                    return Err(DbError::InvalidArgument(format!(
+                        "invalid end_time_unix_nano: OTLP timestamp {end_ns} exceeds maximum supported signed 64-bit nanosecond range (i64::MAX)"
+                    )));
+                }
+            }
             (9, WireType::LengthDelimited) => {
                 if attrs.len() >= MAX_OTLP_ATTRS_PER_ENTITY {
                     return Err(DbError::PayloadTooLarge(format!(
@@ -1079,7 +1148,17 @@ fn decode_proto_event(data: &[u8], budget: &mut OtlpDecodeBudget) -> Result<Span
     let mut attributes = BTreeMap::new();
     while let Some((f, w)) = r.read_tag()? {
         match (f, w) {
-            (1, WireType::Fixed64) => timestamp_ns = r.read_fixed64()?,
+            (1, WireType::Fixed64) => {
+                timestamp_ns = r.read_fixed64()?;
+                if !crate::cluster::apply_level::replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_STRICT_SPAN_UINT64_TIMESTAMP,
+                ) && timestamp_ns > i64::MAX as u64
+                {
+                    return Err(DbError::InvalidArgument(format!(
+                        "invalid event time_unix_nano: OTLP timestamp {timestamp_ns} exceeds maximum supported signed 64-bit nanosecond range (i64::MAX)"
+                    )));
+                }
+            }
             (2, WireType::LengthDelimited) => name_slice = read_proto_str(&mut r)?,
             (3, WireType::LengthDelimited) => {
                 if attributes.len() >= MAX_OTLP_ATTRS_PER_ENTITY {
@@ -1739,26 +1818,66 @@ fn map_otlp_to_agent_span(
         input_messages = indexed.into_values().map(|(r, c)| ChatMessage::new(r, c)).collect();
     }
 
-    let output_text = get_attr_str(
-        &attrs,
-        &[
-            "gen_ai.output.messages",
-            "langfuse.observation.output",
-            "output.value",
-            "llm.output_messages.0.message.content",
-            "voice.transcript.agent",
-            "voice.transcript",
-            "asr.transcript",
-        ],
-    )
-    .map(str::to_owned)
-    .unwrap_or_else(|| {
-        indexed_messages(&attrs, "gen_ai.completion.", ".")
-            .into_values()
-            .filter_map(|(_, content)| (!content.is_empty()).then_some(content))
-            .collect::<Vec<_>>()
-            .join("\n")
-    });
+    let legacy_otlp_output_projection = {
+        #[cfg(feature = "full")]
+        {
+            crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_OTLP_OUTPUT_TEXT_PROJECTION,
+            )
+        }
+        #[cfg(not(feature = "full"))]
+        {
+            false
+        }
+    };
+    let output_text = if legacy_otlp_output_projection {
+        get_attr_str(
+            &attrs,
+            &[
+                "gen_ai.output.messages",
+                "langfuse.observation.output",
+                "output.value",
+                "llm.output_messages.0.message.content",
+                "voice.transcript.agent",
+                "voice.transcript",
+                "asr.transcript",
+            ],
+        )
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            indexed_messages(&attrs, "gen_ai.completion.", ".")
+                .into_values()
+                .filter_map(|(_, content)| (!content.is_empty()).then_some(content))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+    } else {
+        attrs
+            .get("gen_ai.output.messages")
+            .and_then(extract_output_messages_text)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                get_attr_str(
+                    &attrs,
+                    &[
+                        "langfuse.observation.output",
+                        "output.value",
+                        "llm.output_messages.0.message.content",
+                        "voice.transcript.agent",
+                        "voice.transcript",
+                        "asr.transcript",
+                    ],
+                )
+                .map(str::to_owned)
+            })
+            .unwrap_or_else(|| {
+                indexed_messages(&attrs, "gen_ai.completion.", ".")
+                    .into_values()
+                    .filter_map(|(_, content)| (!content.is_empty()).then_some(content))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+    };
     // Avoid cloning potentially multi-KB `input.value`/`output.value` for non-tool/non-MCP spans!
     let (tool_args, tool_result) = if matches!(kind, SpanKind::Tool | SpanKind::Mcp) {
         (
@@ -1882,6 +2001,199 @@ fn map_otlp_to_agent_span(
         attributes: attrs,
         events,
         ..Span::default()
+    }
+}
+
+/// Extract text parts from a message's `parts` or `content` array.
+fn extract_message_parts_text(parts: &[JsonValue]) -> String {
+    let mut text = String::new();
+    for part in parts {
+        match part {
+            JsonValue::String(s) => text.push_str(s),
+            JsonValue::Object(map) => {
+                let kind = map.get("type").and_then(JsonValue::as_str);
+                if matches!(kind, None | Some("text") | Some("output_text"))
+                    && let Some(s) = map
+                        .get("content")
+                        .or_else(|| map.get("text"))
+                        .and_then(JsonValue::as_str)
+                {
+                    text.push_str(s);
+                }
+            }
+            _ => {}
+        }
+    }
+    text
+}
+
+/// Extract `(role, text)` from a single GenAI output message object or string.
+fn extract_single_output_message_text(msg: &JsonValue) -> Option<(Option<&str>, String)> {
+    match msg {
+        JsonValue::String(s) => Some((None, s.clone())),
+        JsonValue::Object(map) => {
+            let role = map.get("role").and_then(JsonValue::as_str);
+            let text = match map.get("content") {
+                Some(JsonValue::String(s)) => s.clone(),
+                Some(JsonValue::Array(parts)) => extract_message_parts_text(parts),
+                Some(JsonValue::Null) | None => map
+                    .get("parts")
+                    .and_then(JsonValue::as_array)
+                    .map(extract_message_parts_text)
+                    .or_else(|| {
+                        map.get("message")
+                            .and_then(extract_single_output_message_text)
+                            .map(|(_, t)| t)
+                    })
+                    .unwrap_or_default(),
+                Some(other) => other.to_canonical_string(),
+            };
+            Some((role, text))
+        }
+        _ => None,
+    }
+}
+
+/// Convert a Python-repr single-quoted message envelope (e.g. `[{'role': 'assistant', ...}]`)
+/// into valid JSON when strict `json::parse` fails.
+fn parse_py_envelope_fallback(s: &str) -> Option<JsonValue> {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let ch = s[i..].chars().next()?;
+        let clen = ch.len_utf8();
+        if in_single {
+            if ch == '\\' && i + 1 < bytes.len() {
+                let next = s[i + 1..].chars().next()?;
+                match next {
+                    '\'' => out.push('\''),
+                    '"' => out.push_str("\\\""),
+                    _ => {
+                        out.push('\\');
+                        out.push(next);
+                    }
+                }
+                i += 1 + next.len_utf8();
+                continue;
+            } else if ch == '\'' {
+                in_single = false;
+                out.push('"');
+            } else if ch == '"' {
+                out.push_str("\\\"");
+            } else {
+                out.push(ch);
+            }
+            i += clen;
+        } else if in_double {
+            if ch == '\\' && i + 1 < bytes.len() {
+                let next = s[i + 1..].chars().next()?;
+                out.push('\\');
+                out.push(next);
+                i += 1 + next.len_utf8();
+                continue;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            out.push(ch);
+            i += clen;
+        } else if ch == '\'' {
+            in_single = true;
+            out.push('"');
+            i += clen;
+        } else if ch == '"' {
+            in_double = true;
+            out.push('"');
+            i += clen;
+        } else if s[i..].starts_with("None")
+            && !s[i + 4..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        {
+            out.push_str("null");
+            i += 4;
+        } else if s[i..].starts_with("True")
+            && !s[i + 4..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        {
+            out.push_str("true");
+            i += 4;
+        } else if s[i..].starts_with("False")
+            && !s[i + 5..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        {
+            out.push_str("false");
+            i += 5;
+        } else {
+            out.push(ch);
+            i += clen;
+        }
+    }
+    if in_single || in_double {
+        return None;
+    }
+    json::parse(&out).ok()
+}
+
+/// Project `gen_ai.output.messages` (OTLP `arrayValue` of `kvlistValue`, serialized JSON array/object
+/// envelope, or plain completion string) into plain completion text for `spans.output_text`.
+fn extract_output_messages_text(raw: &JsonValue) -> Option<String> {
+    match raw {
+        JsonValue::Array(arr) => {
+            let mut assistant_texts = Vec::new();
+            let mut all_texts = Vec::new();
+            for item in arr {
+                if let Some((role, text)) = extract_single_output_message_text(item)
+                    && !text.is_empty()
+                {
+                    if role.is_some_and(|r| r.eq_ignore_ascii_case("assistant")) {
+                        assistant_texts.push(text.clone());
+                    }
+                    all_texts.push(text);
+                }
+            }
+            let chosen = if !assistant_texts.is_empty() {
+                assistant_texts
+            } else {
+                all_texts
+            };
+            if chosen.is_empty() {
+                None
+            } else {
+                Some(chosen.join("\n"))
+            }
+        }
+        JsonValue::Object(_) => extract_single_output_message_text(raw)
+            .map(|(_, text)| text)
+            .filter(|t| !t.is_empty()),
+        JsonValue::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if trimmed.starts_with('[') || trimmed.starts_with('{') {
+                let parsed = json::parse(trimmed)
+                    .ok()
+                    .or_else(|| parse_py_envelope_fallback(trimmed));
+                if let Some(val @ (JsonValue::Array(_) | JsonValue::Object(_))) = parsed {
+                    // Only treat parsed JSON/Python containers as GenAI message envelopes when
+                    // they contain message objects with extractable text; preserve plain JSON-mode
+                    // completions (`{"answer":42}`, `[1,2,3]`, `["a","b"]`) verbatim.
+                    let has_msg_object = match &val {
+                        JsonValue::Object(_) => true,
+                        JsonValue::Array(items) => {
+                            items.iter().any(|item| matches!(item, JsonValue::Object(_)))
+                        }
+                        _ => false,
+                    };
+                    if has_msg_object
+                        && let Some(extracted) = extract_output_messages_text(&val)
+                    {
+                        return Some(extracted);
+                    }
+                }
+            }
+            Some(s.clone())
+        }
+        _ => None,
     }
 }
 

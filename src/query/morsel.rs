@@ -326,19 +326,27 @@ impl ScopedWorkerPool {
         }
 
         // Helper threads do not share the caller's thread-locals. Carry over any active
-        // custom-table worker cap pin, apply-level / replicated-apply state, and active query
-        // cancel/deadline probe so nested `ct_worker_count()` and
-        // `apply_level::replicated_apply_below(...)` checks on worker threads agree with the
-        // caller and parallel segment/tile workers observe the same limits as the caller thread.
-        // In the default direct-query configuration none is active and `f` runs unwrapped.
+        // custom-table worker cap pin, dedicated apply-level worker flags (including
+        // `legacy_relational_type_coercion` via `ApplyContextSnapshot` and
+        // `legacy_array_temporal`), and active query cancel/deadline probe so nested
+        // `ct_worker_count()` and per-feature apply-level checks on worker threads agree with
+        // the caller without carrying whole-context state. In the default direct-query
+        // configuration none is active and `f` runs unwrapped.
         let cap = crate::storage::custom_tables::ct_worker_cap_to_pin();
         let apply_ctx = crate::cluster::apply_level::capture_apply_context();
+        let legacy_array_temporal = crate::query::executor::array_temporal_norm_legacy_to_pin();
         let qcheck_opt = crate::query::executor::active_query_check_to_pin();
         let regex_hook = crate::query::regex::current_abort_hook();
-        if cap.is_none() && !apply_ctx.is_active() && qcheck_opt.is_none() && regex_hook.is_none() {
-            return self.dispatch_to_helpers(eff_workers, num_tasks, f);
+        if cap.is_none()
+            && !apply_ctx.is_active()
+            && !legacy_array_temporal
+            && qcheck_opt.is_none()
+            && regex_hook.is_none()
+        {
+            self.dispatch_to_helpers(eff_workers, num_tasks, f);
+            return;
         }
-        let wrapped = |task_idx: usize| {
+        self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
             let _regex_guard = regex_hook.as_ref().map(|(dl, cancel, tripped)| {
                 crate::query::regex::install_abort_shared(
                     *dl,
@@ -346,61 +354,31 @@ impl ScopedWorkerPool {
                     Arc::clone(tripped),
                 )
             });
-            f(task_idx)
-        };
-        let f = &wrapped;
-        match (cap, apply_ctx.is_active(), qcheck_opt) {
-            (None, false, None) => self.dispatch_to_helpers(eff_workers, num_tasks, f),
-            (Some(cap), false, None) => {
-                self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
-                    crate::storage::custom_tables::with_pinned_ct_worker_cap(cap, || f(task_idx))
-                })
-            }
-            (None, true, None) => self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
-                crate::cluster::apply_level::with_apply_context(apply_ctx, || f(task_idx))
-            }),
-            (Some(cap), true, None) => {
-                self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
-                    crate::storage::custom_tables::with_pinned_ct_worker_cap(cap, || {
-                        crate::cluster::apply_level::with_apply_context(apply_ctx, || f(task_idx))
-                    })
-                })
-            }
-            (None, false, Some(ref qcheck)) => {
-                self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
+            let run_qcheck = || match qcheck_opt.as_ref() {
+                Some(qcheck) => {
                     crate::query::executor::with_pinned_active_query_check(qcheck, || f(task_idx))
-                })
+                }
+                None => f(task_idx),
+            };
+            let run_arr = || {
+                if legacy_array_temporal {
+                    crate::query::executor::with_pinned_array_temporal_norm_legacy(run_qcheck)
+                } else {
+                    run_qcheck()
+                }
+            };
+            let run_apply = || {
+                if apply_ctx.is_active() {
+                    crate::cluster::apply_level::with_apply_context(apply_ctx, run_arr)
+                } else {
+                    run_arr()
+                }
+            };
+            match cap {
+                Some(c) => crate::storage::custom_tables::with_pinned_ct_worker_cap(c, run_apply),
+                None => run_apply(),
             }
-            (Some(cap), false, Some(ref qcheck)) => {
-                self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
-                    crate::storage::custom_tables::with_pinned_ct_worker_cap(cap, || {
-                        crate::query::executor::with_pinned_active_query_check(qcheck, || {
-                            f(task_idx)
-                        })
-                    })
-                })
-            }
-            (None, true, Some(ref qcheck)) => {
-                self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
-                    crate::cluster::apply_level::with_apply_context(apply_ctx, || {
-                        crate::query::executor::with_pinned_active_query_check(qcheck, || {
-                            f(task_idx)
-                        })
-                    })
-                })
-            }
-            (Some(cap), true, Some(ref qcheck)) => {
-                self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
-                    crate::storage::custom_tables::with_pinned_ct_worker_cap(cap, || {
-                        crate::cluster::apply_level::with_apply_context(apply_ctx, || {
-                            crate::query::executor::with_pinned_active_query_check(qcheck, || {
-                                f(task_idx)
-                            })
-                        })
-                    })
-                })
-            }
-        }
+        });
     }
 
     /// Run all tasks on the caller thread plus up to `eff_workers - 1` pool helpers
@@ -498,19 +476,29 @@ pub fn run_scoped<F>(num_tasks: usize, f: F)
 where
     F: Fn(usize) + Sync,
 {
-    // Pool workers evaluate custom-table aggregates, trajectory subqueries and query tasks for the
-    // caller, so they inherit the caller's dedicated replicated-apply compatibility flags (without
-    // forwarding the full apply context) and any active query budget.
+    // Pool workers evaluate custom-table aggregates, temporal/segment scans, trajectory subqueries,
+    // query tasks, and dictionary lookups for the caller, so they inherit whether the caller
+    // applies a replicated log entry (see `ct_int_expr_legacy`, which also governs
+    // `QueryExecutionContext::scan_budget_exempt`), the caller's dedicated replicated-apply
+    // compatibility flags (without forwarding the full apply context), forwarded apply level,
+    // the dictionary apply context, and any active query budget.
     let legacy = crate::storage::custom_tables::ct_int_expr_legacy();
     let v2_store_blocked = crate::storage::custom_tables::ct_compact_v2_store_blocked();
+    let dt_legacy = crate::storage::custom_tables::legacy_ct_temporal_apply();
+    let fwd_level = crate::cluster::apply_level::forwarded_apply_level();
+    let nf_legacy = crate::cluster::apply_level::non_finite_float_legacy();
     let join_legacy = crate::query::executor::join_exact_int_agg_legacy();
     let traj_legacy = crate::query::executor::trajectory_prefilter_legacy();
     let apply_state = crate::cluster::apply_level::capture_worker_apply_level_state();
+    let legacy_epoch = crate::cluster::apply_level::capture_legacy_epoch_datetime_compare();
     let legacy_range = crate::cluster::apply_level::legacy_range_truncate_active();
     let skip_eval_budget = crate::cluster::apply_level::skip_eval_budget_active();
     let backtick_legacy = !crate::query::lexer::backtick_quoted_ident_enabled();
     let budget = crate::storage::custom_tables::current_ct_query_budget();
+    let dict_apply = crate::cluster::apply_level::dict_worker_apply_context();
     ScopedWorkerPool::global().run_scoped(num_tasks, |idx| {
+        let _epoch_guard =
+            crate::cluster::apply_level::LegacyEpochCompareScope::enter(legacy_epoch);
         let _budget_guard = crate::storage::custom_tables::enter_ct_query_budget(budget.clone());
         crate::cluster::apply_level::with_worker_apply_level_state(apply_state, || {
             crate::cluster::apply_level::with_worker_skip_eval_budget(skip_eval_budget, || {
@@ -518,22 +506,45 @@ where
                     crate::storage::custom_tables::with_ct_compact_v2_store_blocked(
                         v2_store_blocked,
                         || {
-                            crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || {
-                                crate::query::lexer::with_backtick_quoted_ident_legacy(
-                                    backtick_legacy,
-                                    || {
-                                        crate::query::executor::with_join_exact_int_agg_legacy(
-                                            join_legacy,
-                                            || {
-                                                crate::query::executor::with_trajectory_prefilter_legacy(
-                                                    traj_legacy,
-                                                    || f(idx),
-                                                )
-                                            },
-                                        )
-                                    },
-                                )
-                            })
+                            crate::storage::custom_tables::with_ct_datetime64_legacy(
+                                dt_legacy,
+                                || {
+                                    crate::storage::custom_tables::with_ct_int_expr_legacy(
+                                        legacy,
+                                        || {
+                                            crate::query::lexer::with_backtick_quoted_ident_legacy(
+                                                backtick_legacy,
+                                                || {
+                                                    crate::cluster::apply_level::with_dict_worker_apply_context(
+                                                        dict_apply,
+                                                        || {
+                                                            crate::cluster::apply_level::with_non_finite_float_legacy(
+                                                                nf_legacy,
+                                                                || {
+                                                                    crate::cluster::apply_level::with_forwarded_apply_level(
+                                                                        fwd_level,
+                                                                        || {
+                                                                            crate::query::executor::with_join_exact_int_agg_legacy(
+                                                                                join_legacy,
+                                                                                || {
+                                                                                    crate::query::executor::with_trajectory_prefilter_legacy(
+                                                                                        traj_legacy,
+                                                                                        || f(idx),
+                                                                                    )
+                                                                                },
+                                                                            )
+                                                                        },
+                                                                    )
+                                                                },
+                                                            )
+                                                        },
+                                                    )
+                                                },
+                                            )
+                                        },
+                                    )
+                                },
+                            )
                         },
                     )
                 })
@@ -554,14 +565,21 @@ where
     // Same inheritance as `run_scoped`.
     let legacy = crate::storage::custom_tables::ct_int_expr_legacy();
     let v2_store_blocked = crate::storage::custom_tables::ct_compact_v2_store_blocked();
+    let dt_legacy = crate::storage::custom_tables::legacy_ct_temporal_apply();
+    let fwd_level = crate::cluster::apply_level::forwarded_apply_level();
+    let nf_legacy = crate::cluster::apply_level::non_finite_float_legacy();
     let join_legacy = crate::query::executor::join_exact_int_agg_legacy();
     let traj_legacy = crate::query::executor::trajectory_prefilter_legacy();
     let apply_state = crate::cluster::apply_level::capture_worker_apply_level_state();
+    let legacy_epoch = crate::cluster::apply_level::capture_legacy_epoch_datetime_compare();
     let legacy_range = crate::cluster::apply_level::legacy_range_truncate_active();
     let skip_eval_budget = crate::cluster::apply_level::skip_eval_budget_active();
     let backtick_legacy = !crate::query::lexer::backtick_quoted_ident_enabled();
     let budget = crate::storage::custom_tables::current_ct_query_budget();
+    let dict_apply = crate::cluster::apply_level::dict_worker_apply_context();
     let task = |idx: usize| {
+        let _epoch_guard =
+            crate::cluster::apply_level::LegacyEpochCompareScope::enter(legacy_epoch);
         let _budget_guard = crate::storage::custom_tables::enter_ct_query_budget(budget.clone());
         crate::cluster::apply_level::with_worker_apply_level_state(apply_state, || {
             crate::cluster::apply_level::with_worker_skip_eval_budget(skip_eval_budget, || {
@@ -569,22 +587,45 @@ where
                     crate::storage::custom_tables::with_ct_compact_v2_store_blocked(
                         v2_store_blocked,
                         || {
-                            crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || {
-                                crate::query::lexer::with_backtick_quoted_ident_legacy(
-                                    backtick_legacy,
-                                    || {
-                                        crate::query::executor::with_join_exact_int_agg_legacy(
-                                            join_legacy,
-                                            || {
-                                                crate::query::executor::with_trajectory_prefilter_legacy(
-                                                    traj_legacy,
-                                                    || f(idx),
-                                                )
-                                            },
-                                        )
-                                    },
-                                )
-                            })
+                            crate::storage::custom_tables::with_ct_datetime64_legacy(
+                                dt_legacy,
+                                || {
+                                    crate::storage::custom_tables::with_ct_int_expr_legacy(
+                                        legacy,
+                                        || {
+                                            crate::query::lexer::with_backtick_quoted_ident_legacy(
+                                                backtick_legacy,
+                                                || {
+                                                    crate::cluster::apply_level::with_dict_worker_apply_context(
+                                                        dict_apply,
+                                                        || {
+                                                            crate::cluster::apply_level::with_non_finite_float_legacy(
+                                                                nf_legacy,
+                                                                || {
+                                                                    crate::cluster::apply_level::with_forwarded_apply_level(
+                                                                        fwd_level,
+                                                                        || {
+                                                                            crate::query::executor::with_join_exact_int_agg_legacy(
+                                                                                join_legacy,
+                                                                                || {
+                                                                                    crate::query::executor::with_trajectory_prefilter_legacy(
+                                                                                        traj_legacy,
+                                                                                        || f(idx),
+                                                                                    )
+                                                                                },
+                                                                            )
+                                                                        },
+                                                                    )
+                                                                },
+                                                            )
+                                                        },
+                                                    )
+                                                },
+                                            )
+                                        },
+                                    )
+                                },
+                            )
                         },
                     )
                 })
@@ -3779,5 +3820,40 @@ mod tests {
             MorselTileGroupBy::group_by_compressed_str_tiles(&[fdbp_sel_tile], 4, true),
             MorselTileGroupBy::group_by_dict_str_tiles(&[dense_sel_tile], 4, true)
         );
+    }
+
+    #[test]
+    fn run_scoped_limited_forwards_only_datetime64_legacy_flag() {
+        use crate::cluster::apply_level::{
+            APPLY_LEVEL_MAX, ApplyLevelScope, LEVEL_DATETIME64_DML_INSTANT_COMPARE,
+            LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP, LEVEL_STRICT_CONTAINER_TEXT,
+            apply_semantics_at_least, current_apply_level, replicated_apply_below,
+        };
+        let results = Mutex::new(Vec::new());
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 99, || {
+            let _level = ApplyLevelScope::enter(LEVEL_DATETIME64_DML_INSTANT_COMPARE - 1);
+            run_scoped_limited(4, 16, |idx| {
+                let on_helper = IN_SCOPED_POOL_WORKER.with(|c| c.get());
+                if on_helper {
+                    results.lock().unwrap().push((
+                        idx,
+                        replicated_apply_below(LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP),
+                        apply_semantics_at_least(LEVEL_STRICT_CONTAINER_TEXT),
+                        current_apply_level(),
+                        crate::storage::custom_tables::legacy_ct_temporal_apply(),
+                    ));
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            });
+        });
+        let seen = results.into_inner().unwrap();
+        assert!(!seen.is_empty(), "expected at least one helper worker task");
+        for (idx, regex_legacy, strict_text, lvl, dt64_legacy) in seen {
+            assert!(!regex_legacy, "task {idx}: helper must not inherit whole apply level for regex");
+            assert!(strict_text, "task {idx}: helper must not inherit whole apply level for strict text");
+            assert_eq!(lvl, APPLY_LEVEL_MAX, "task {idx}: helper must keep default apply level");
+            assert!(dt64_legacy, "task {idx}: helper must inherit dedicated DateTime64 legacy flag");
+        }
     }
 }

@@ -111,14 +111,36 @@ fn test_single_row_insert_wal_bytes_and_latency_stay_o1_at_1k_10k_100k() {
             .expect("single insert at 10k");
         bytes_10k = wal_dir_total_bytes(dir).saturating_sub(before_10k);
 
-        // Scale tier 3: 100,000 existing rows
+        // Scale tier 3: 100,000 existing rows. Sample 5 single-row probe inserts and take the
+        // minimum latency so a single OS scheduler preemption under parallel CI load does not
+        // mask genuine O(1) performance, while an O(N) whole-table rewrite fails every probe.
         load_rows_in_batches(&db, "big", 10_001, 100_001);
-        let before_100k = wal_dir_total_bytes(dir);
-        let t0 = Instant::now();
-        db.query("INSERT INTO big (id, v) VALUES (1000003, 'probe_100k')")
+        let probe_specs = [
+            (1_000_003i64, "probe_100k"),
+            (1_000_011, "probe_100k_2"),
+            (1_000_012, "probe_100k_3"),
+            (1_000_013, "probe_100k_4"),
+            (1_000_014, "probe_100k_5"),
+        ];
+        let mut min_dur = u128::MAX;
+        let mut max_bytes = 0u64;
+        for (probe_id, probe_val) in probe_specs {
+            let before = wal_dir_total_bytes(dir);
+            let t0 = Instant::now();
+            db.query(&format!(
+                "INSERT INTO big (id, v) VALUES ({probe_id}, '{probe_val}')"
+            ))
             .expect("single insert at 100k");
-        dur_100k_ms = t0.elapsed().as_millis();
-        bytes_100k = wal_dir_total_bytes(dir).saturating_sub(before_100k);
+            min_dur = min_dur.min(t0.elapsed().as_millis());
+            let written = wal_dir_total_bytes(dir).saturating_sub(before);
+            assert!(
+                written > 0 && written < 1_024,
+                "single-row INSERT id={probe_id} at 100k rows wrote {written} WAL bytes (expected O(1) < 1024)"
+            );
+            max_bytes = max_bytes.max(written);
+        }
+        dur_100k_ms = min_dur;
+        bytes_100k = max_bytes;
 
         // Single-row UPDATE and DELETE at 100k rows must also emit O(1) WAL deltas.
         let before_upd = wal_dir_total_bytes(dir);
@@ -166,7 +188,7 @@ fn test_single_row_insert_wal_bytes_and_latency_stay_o1_at_1k_10k_100k() {
     {
         let db = TrajectDb::open_path(dir).expect("reopen from WAL");
         let cnt = db.query("SELECT COUNT(*) FROM big").expect("count");
-        assert_eq!(cnt.rows[0][0].as_i64(), Some(100_002));
+        assert_eq!(cnt.rows[0][0].as_i64(), Some(100_006));
         let p1 = db
             .query("SELECT v FROM big WHERE id = 1000001")
             .expect("select 1k probe");
@@ -187,7 +209,7 @@ fn test_single_row_insert_wal_bytes_and_latency_stay_o1_at_1k_10k_100k() {
 
     let db2 = TrajectDb::open_path(dir).expect("reopen after checkpoint + delta");
     let cnt2 = db2.query("SELECT COUNT(*) FROM big").expect("count 2");
-    assert_eq!(cnt2.rows[0][0].as_i64(), Some(100_003));
+    assert_eq!(cnt2.rows[0][0].as_i64(), Some(100_007));
     let p4 = db2
         .query("SELECT v FROM big WHERE id = 1000004")
         .expect("select post-ckpt");
@@ -984,7 +1006,7 @@ fn test_float_pk_equality_matches_json_value_parity() {
     let tmp = TempDirGuard::new("rel_wal_float_pk");
     let db = TrajectDb::open_path(tmp.path()).expect("open db");
 
-    // Autocommit
+    // Autocommit: normalized float PK treats -0.0 == 0.0, NaN == NaN, and keeps +Inf != -Inf.
     db.query("CREATE TABLE fpk (k FLOAT PRIMARY KEY)")
         .expect("create fpk");
     let ins = |t: &str, v: f64| {
@@ -993,10 +1015,12 @@ fn test_float_pk_equality_matches_json_value_parity() {
     ins("fpk", 0.0).expect("0.0 accepted");
     assert!(ins("fpk", -0.0).is_err(), "-0.0 must conflict with 0.0");
     ins("fpk", f64::NAN).expect("first NaN accepted");
-    ins("fpk", f64::NAN).expect("second NaN accepted");
+    assert!(
+        ins("fpk", f64::NAN).is_err(),
+        "duplicate NaN must be rejected"
+    );
     ins("fpk", f64::INFINITY).expect("+Inf accepted");
     ins("fpk", f64::NEG_INFINITY).expect("-Inf accepted");
-    ins("fpk", f64::NAN).expect("NaN after +Inf accepted");
     assert!(
         ins("fpk", f64::INFINITY).is_err(),
         "duplicate +Inf must be rejected"
@@ -1016,10 +1040,16 @@ fn test_float_pk_equality_matches_json_value_parity() {
     ins_tx(0.0).expect("tx 0.0 accepted");
     assert!(ins_tx(-0.0).is_err(), "tx -0.0 must conflict with 0.0");
     ins_tx(f64::NAN).expect("tx first NaN accepted");
-    ins_tx(f64::NAN).expect("tx second NaN accepted");
+    assert!(
+        ins_tx(f64::NAN).is_err(),
+        "tx duplicate NaN must be rejected"
+    );
     ins_tx(f64::INFINITY).expect("tx +Inf accepted");
     ins_tx(f64::NEG_INFINITY).expect("tx -Inf accepted");
-    ins_tx(f64::NAN).expect("tx NaN after +Inf accepted");
+    assert!(
+        ins_tx(f64::INFINITY).is_err(),
+        "tx duplicate +Inf must be rejected"
+    );
     db.query_in_session("COMMIT", None, "fpk_sess")
         .expect("tx commit");
 }
@@ -1896,4 +1926,110 @@ fn test_wal_shipping_user_table_delta_redelivery_after_crash_is_idempotent() {
         assert_eq!(extract(&follower3, "t_rep"), expected);
         assert_eq!(follower3.last_replicated_lsn(), batch_end_lsn);
     }
+}
+
+#[test]
+fn test_concurrent_tx_update_pk_commit_conflict_and_in_tx_pk_swap() {
+    let tmp = TempDirGuard::new("rel_wal_concurrent_tx_upd_pk");
+    let db = TrajectDb::open_path(tmp.path()).expect("open db");
+
+    db.query("CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")
+        .expect("create t");
+    db.query("INSERT INTO t (id, v) VALUES (1, 'a')")
+        .expect("seed row 1");
+
+    // (a) Concurrent Tx1 UPDATE PK to 2 + Tx2 autocommit INSERT PK 2 -> Tx1 COMMIT must fail
+    //     with a PK violation and leave zero duplicate PKs in `t`.
+    db.query_in_session("BEGIN", None, "s1").expect("s1 begin");
+    db.query_in_session("UPDATE t SET id = 2 WHERE id = 1", None, "s1")
+        .expect("s1 staged update");
+    db.query("INSERT INTO t (id, v) VALUES (2, 'b')")
+        .expect("s2 concurrent insert id=2");
+    let commit_err = db
+        .query_in_session("COMMIT", None, "s1")
+        .expect_err("s1 COMMIT must fail on concurrent PK insert");
+    assert!(
+        commit_err.to_string().contains("PRIMARY KEY"),
+        "expected PK violation error, got: {commit_err}"
+    );
+    let _ = db.query_in_session("ROLLBACK", None, "s1");
+
+    let after_a = db
+        .query("SELECT id, v FROM t ORDER BY id")
+        .expect("select after a");
+    let rows_a: Vec<(i64, String)> = after_a
+        .rows
+        .iter()
+        .map(|r| (r[0].as_i64().unwrap(), r[1].as_str().unwrap().to_string()))
+        .collect();
+    assert_eq!(
+        rows_a,
+        vec![(1, "a".to_string()), (2, "b".to_string())],
+        "no duplicate PKs after failed concurrent UPDATE COMMIT"
+    );
+
+    // (b) Two concurrent transactions updating distinct rows to the same PK 99:
+    //     first COMMIT succeeds, second COMMIT fails with a PK violation.
+    db.query_in_session("BEGIN", None, "u1").expect("u1 begin");
+    db.query_in_session("UPDATE t SET id = 99 WHERE id = 1", None, "u1")
+        .expect("u1 staged update 1->99");
+    db.query_in_session("BEGIN", None, "u2").expect("u2 begin");
+    db.query_in_session("UPDATE t SET id = 99 WHERE id = 2", None, "u2")
+        .expect("u2 staged update 2->99");
+
+    db.query_in_session("COMMIT", None, "u1")
+        .expect("u1 COMMIT succeeds");
+    let u2_err = db
+        .query_in_session("COMMIT", None, "u2")
+        .expect_err("u2 COMMIT must fail on concurrent UPDATE PK collision");
+    assert!(
+        u2_err.to_string().contains("PRIMARY KEY"),
+        "expected PK violation error for u2, got: {u2_err}"
+    );
+    let _ = db.query_in_session("ROLLBACK", None, "u2");
+
+    let after_b = db
+        .query("SELECT id, v FROM t ORDER BY id")
+        .expect("select after b");
+    let rows_b: Vec<(i64, String)> = after_b
+        .rows
+        .iter()
+        .map(|r| (r[0].as_i64().unwrap(), r[1].as_str().unwrap().to_string()))
+        .collect();
+    assert_eq!(rows_b, vec![(2, "b".to_string()), (99, "a".to_string())]);
+
+    // (c) In-tx PK swap across rows in a single statement must succeed and persist across reopen.
+    db.query_in_session("BEGIN", None, "swap")
+        .expect("swap begin");
+    db.query_in_session(
+        "UPDATE t SET id = CASE WHEN id = 2 THEN 99 ELSE 2 END",
+        None,
+        "swap",
+    )
+    .expect("swap staged update");
+    db.query_in_session("COMMIT", None, "swap")
+        .expect("swap COMMIT must succeed");
+
+    let expected_c = vec![(2, "a".to_string()), (99, "b".to_string())];
+    let after_c = db
+        .query("SELECT id, v FROM t ORDER BY id")
+        .expect("select after swap");
+    let rows_c: Vec<(i64, String)> = after_c
+        .rows
+        .iter()
+        .map(|r| (r[0].as_i64().unwrap(), r[1].as_str().unwrap().to_string()))
+        .collect();
+    assert_eq!(rows_c, expected_c);
+
+    drop(db);
+    let reopened = TrajectDb::open_path(tmp.path()).expect("reopen after swap");
+    let after_reopen = reopened
+        .query("SELECT id, v FROM t ORDER BY id")
+        .expect("select after reopen");
+    let rows_reopen: Vec<(i64, String)> = after_reopen
+        .rows
+        .iter()
+        .map(|r| (r[0].as_i64().unwrap(), r[1].as_str().unwrap().to_string()))
+        .collect();
+    assert_eq!(rows_reopen, expected_c);
 }

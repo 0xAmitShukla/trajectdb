@@ -41,6 +41,7 @@ pub struct ScrubReport {
     pub eval_ssts_checked: usize,
     pub indexes_checked: usize,
     pub corruptions_found: Vec<String>,
+    pub shredded_columns: Vec<String>,
 }
 
 impl ScrubReport {
@@ -65,10 +66,30 @@ impl ScrubReport {
                     .collect(),
             ),
         );
+        if !self.shredded_columns.is_empty() {
+            m.insert(
+                "shredded_columns".into(),
+                JsonValue::Array(
+                    self.shredded_columns
+                        .iter()
+                        .map(|c| JsonValue::String(c.clone()))
+                        .collect(),
+                ),
+            );
+        }
         JsonValue::Object(m)
     }
 
     pub fn render_ascii(&self) -> String {
+        let shredded_section = if self.shredded_columns.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "Shredded columns (key retired): {}\n  - {}\n",
+                self.shredded_columns.len(),
+                self.shredded_columns.join("\n  - ")
+            )
+        };
         format!(
             "=== TrajectDB Deep Storage Integrity Scrub ===\n\
              Status:                  {}\n\
@@ -77,7 +98,7 @@ impl ScrubReport {
              DAG nodes CRC32C checked:{}\n\
              Eval .tsst checked:      {}\n\
              Secondary indexes:       {}\n\
-             Corruptions detected:    {}\n{}",
+             Corruptions detected:    {}\n{}{}",
             if self.is_healthy() { "HEALTHY (0 bit-rot errors)" } else { "CORRUPTED" },
             self.segments_checked,
             self.chunks_blake3_verified,
@@ -85,6 +106,7 @@ impl ScrubReport {
             self.eval_ssts_checked,
             self.indexes_checked,
             self.corruptions_found.len(),
+            shredded_section,
             if self.corruptions_found.is_empty() {
                 String::new()
             } else {
@@ -127,6 +149,7 @@ pub fn scrub_directory_with_keyring_cancellable(
     // 1. Scrub columnar segments (.tseg) + cross-check segments/MANIFEST (bracketed pre/post
     //    reads so concurrent OPTIMIZE / flush / deferred-unlink never produce false positives!)
     let segs_dir = data_dir.join("segments");
+    let mut valid_local_segs: Vec<PathBuf> = Vec::new();
     let segs_manifest_path = segs_dir.join("MANIFEST");
     let read_segs_manifest = || -> Option<std::result::Result<ParsedSegmentsManifest, String>> {
         match fs::read_to_string(&segs_manifest_path) {
@@ -152,6 +175,7 @@ pub fn scrub_directory_with_keyring_cancellable(
                             match ColumnarSegment::open_with_keyring(&p, key_ring.clone()) {
                                 Ok(_) => {
                                     rep.segments_checked += 1;
+                                    valid_local_segs.push(p.clone());
                                     if let Some(fname) = fname_opt {
                                         disk_tseg_files.push(fname);
                                     }
@@ -705,6 +729,7 @@ pub fn scrub_directory_with_keyring_cancellable(
     if is_cancelled() {
         return (rep, true);
     }
+    let mut dag_nodes: DagNodeMap = HashMap::new();
     let dag_log = chunks_dir.join("dag_nodes.log");
     let dag_read = (|| -> std::io::Result<Vec<u8>> {
         let mut data = fs::read(&dag_log)?;
@@ -731,6 +756,19 @@ pub fn scrub_directory_with_keyring_cancellable(
                 if crc32c(&rec[0..105]) != stored {
                     rep.corruptions_found
                         .push(format!("dag_nodes.log: CRC32C error at {pos}"));
+                } else if rec[32] <= 1 {
+                    let mut nh = [0u8; 32];
+                    nh.copy_from_slice(&rec[0..32]);
+                    let parent = if rec[32] == 1 {
+                        let mut ph = [0u8; 32];
+                        ph.copy_from_slice(&rec[33..65]);
+                        Some(ph)
+                    } else {
+                        None
+                    };
+                    let mut ch = [0u8; 32];
+                    ch.copy_from_slice(&rec[65..97]);
+                    dag_nodes.insert(nh, (ch, parent));
                 }
                 rep.dag_nodes_checked += 1;
                 pos += 109;
@@ -748,6 +786,44 @@ pub fn scrub_directory_with_keyring_cancellable(
                 .push(format!("dag_nodes.log: read error: {err}"));
         }
     }
+
+    // 3b. Verify every content-addressed chunk and DAG node referenced by live local .tseg
+    //     segments (listed in segments/MANIFEST when present) exists in intact local packfiles /
+    //     dag_nodes.log.
+    if is_cancelled() {
+        return (rep, true);
+    }
+    let live_local_segs: Vec<PathBuf> = match fs::read_to_string(data_dir.join("segments/MANIFEST"))
+    {
+        Ok(manifest) => {
+            let live_names: HashSet<&str> = manifest
+                .lines()
+                .filter_map(|line| line.trim().strip_prefix("seg="))
+                .collect();
+            if live_names.is_empty() {
+                Vec::new()
+            } else {
+                valid_local_segs
+                    .iter()
+                    .filter(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| live_names.contains(n))
+                    })
+                    .cloned()
+                    .collect()
+            }
+        }
+        Err(_) => valid_local_segs.clone(),
+    };
+    scrub_span_chunk_references(
+        &live_local_segs,
+        &chunk_locs,
+        &dag_nodes,
+        key_ring.as_ref(),
+        &mut rep.corruptions_found,
+        cancel,
+    );
 
     // 4. Scrub Eval LSM .tsst files + cross-check eval_lsm/LSM_MANIFEST (bracketed pre/post reads)
     if is_cancelled() {
@@ -959,11 +1035,20 @@ pub fn scrub_directory_with_keyring_cancellable(
     if is_cancelled() {
         return (rep, true);
     }
-    if crate::storage::custom_tables::scrub_custom_tables_dir(
+    let shredded_keys = match load_completed_shredded_key_names(data_dir, key_ring.as_ref()) {
+        Ok(set) => set,
+        Err(err) => {
+            rep.corruptions_found.push(format!("kms/shredded_keys: {err}"));
+            HashSet::new()
+        }
+    };
+    if crate::storage::custom_tables::scrub_custom_tables_dir_with_shredded(
         data_dir,
         key_ring.as_ref(),
+        &shredded_keys,
         &mut rep.segments_checked,
         &mut rep.corruptions_found,
+        &mut rep.shredded_columns,
         cancel,
     ) {
         return (rep, true);
@@ -972,8 +1057,214 @@ pub fn scrub_directory_with_keyring_cancellable(
     (rep, false)
 }
 
+const SHREDDED_KEYS_AAD: &[u8] = b"trajectdb:shredded_keys:v1";
+
+fn load_completed_shredded_key_names(
+    data_dir: &Path,
+    key_ring: Option<&aead::KeyRing>,
+) -> std::result::Result<HashSet<String>, String> {
+    let kms_dir = data_dir.join("kms");
+    let enc_path = kms_dir.join("shredded_keys.tae2");
+    let plain_path = kms_dir.join("shredded_keys.json");
+    let has_master = key_ring.is_some_and(aead::KeyRing::has_master_key);
+
+    let mut raw_bytes = if enc_path.exists() {
+        let sealed = fs::read(&enc_path).map_err(|e| format!("read shredded_keys.tae2: {e}"))?;
+        let kr = key_ring
+            .filter(|k| k.has_master_key())
+            .ok_or_else(|| {
+                "encrypted kms/shredded_keys.tae2 present but KeyRing has no master key".to_string()
+            })?;
+        kr.decrypt(SHREDDED_KEYS_AAD, &sealed)
+            .map_err(|e| format!("decrypt shredded_keys.tae2: {e}"))?
+    } else if plain_path.exists() {
+        if has_master {
+            return Err(
+                "plaintext downgrade rejected: unencrypted kms/shredded_keys.json under active KMS KeyRing"
+                    .to_string(),
+            );
+        }
+        fs::read(&plain_path).map_err(|e| format!("read shredded_keys.json: {e}"))?
+    } else {
+        return Ok(HashSet::new());
+    };
+
+    let parsed = std::str::from_utf8(&raw_bytes)
+        .map_err(|_| "shredded_keys file is not valid UTF-8".to_string())
+        .and_then(|s| crate::codec::json::parse(s).map_err(|e| e.to_string()));
+    if has_master {
+        aead::zeroize_bytes(&mut raw_bytes);
+    }
+    let val = parsed?;
+    let mut completed = HashSet::new();
+    if let Some(arr) = val.get("records").and_then(|v| v.as_array()) {
+        for item in arr {
+            let pending = item
+                .get("pending")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !pending
+                && let Some(name) = item.get("key_name").and_then(|v| v.as_str())
+                && !name.is_empty()
+            {
+                completed.insert(name.to_string());
+            }
+        }
+    }
+    Ok(completed)
+}
+
 const SECONDARY_FULLTEXT_AAD: &[u8] = b"trajectdb:idx:fulltext";
 const SECONDARY_HNSW_AAD: &[u8] = b"trajectdb:idx:hnsw";
+
+fn decode_hex32_scrub(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 || !hex.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    let b = hex.as_bytes();
+    for i in 0..32 {
+        let hi = (b[i * 2] as char).to_digit(16)?;
+        let lo = (b[i * 2 + 1] as char).to_digit(16)?;
+        out[i] = ((hi << 4) | lo) as u8;
+    }
+    Some(out)
+}
+
+fn encode_hex32_scrub(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(64);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    s
+}
+
+type DagNodeMap = HashMap<[u8; 32], ([u8; 32], Option<[u8; 32]>)>;
+
+fn scrub_span_chunk_references(
+    seg_paths: &[PathBuf],
+    chunk_locs: &HashMap<[u8; 32], ScrubChunkLoc>,
+    dag_nodes: &DagNodeMap,
+    key_ring: Option<&aead::KeyRing>,
+    corruptions: &mut Vec<String>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) {
+    let mut seen_chunks: HashSet<[u8; 32]> = HashSet::new();
+    let mut seen_nodes: HashSet<[u8; 32]> = HashSet::new();
+    let mut reported = 0usize;
+    const MAX_REPORTED_PER_SCRUB: usize = 32;
+
+    for seg_path in seg_paths {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            return;
+        }
+        let seg_name = seg_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| seg_path.display().to_string());
+        let Ok(seg) = ColumnarSegment::open_with_keyring(seg_path, key_ring.cloned()) else {
+            continue;
+        };
+        if seg.is_cold_remote() {
+            continue;
+        }
+        let scan_res = seg.for_each_row_group_filtered(
+            |_| true,
+            |batch| {
+                for sp in &batch {
+                    for h in [sp.output_blob_ref, sp.tool_args_ref, sp.tool_result_ref]
+                        .into_iter()
+                        .flatten()
+                    {
+                        if seen_chunks.insert(h.0)
+                            && !chunk_locs.contains_key(&h.0)
+                            && reported < MAX_REPORTED_PER_SCRUB
+                        {
+                            corruptions.push(format!(
+                                "{seg_name}: missing referenced span chunk {} in chunks/pack_*.pak",
+                                encode_hex32_scrub(&h.0)
+                            ));
+                            reported += 1;
+                        }
+                    }
+                    if let Some(head) = sp.context_dag_head {
+                        let mut cur = Some(head.0);
+                        while let Some(nh) = cur {
+                            if !seen_nodes.insert(nh) {
+                                break;
+                            }
+                            match dag_nodes.get(&nh) {
+                                Some(&(ch, parent)) => {
+                                    if seen_chunks.insert(ch)
+                                        && !chunk_locs.contains_key(&ch)
+                                        && reported < MAX_REPORTED_PER_SCRUB
+                                    {
+                                        corruptions.push(format!(
+                                            "{seg_name}: missing referenced span chunk {} (from DAG node {}) in chunks/pack_*.pak",
+                                            encode_hex32_scrub(&ch),
+                                            encode_hex32_scrub(&nh)
+                                        ));
+                                        reported += 1;
+                                    }
+                                    cur = parent;
+                                }
+                                None => {
+                                    if reported < MAX_REPORTED_PER_SCRUB {
+                                        corruptions.push(format!(
+                                            "{seg_name}: missing referenced span DAG node {} in chunks/dag_nodes.log",
+                                            encode_hex32_scrub(&nh)
+                                        ));
+                                        reported += 1;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    for val in sp.attributes.values() {
+                        if let Some(s) = val.as_str()
+                            && let Some(hex) = s
+                                .strip_prefix("__tdb_cdc__:")
+                                .or_else(|| s.strip_prefix("__tdb_cdc_json__:"))
+                        {
+                            match decode_hex32_scrub(hex.trim()) {
+                                Some(mh) => {
+                                    if seen_chunks.insert(mh)
+                                        && !chunk_locs.contains_key(&mh)
+                                        && reported < MAX_REPORTED_PER_SCRUB
+                                    {
+                                        corruptions.push(format!(
+                                            "{seg_name}: missing referenced span attribute chunk {} in chunks/pack_*.pak",
+                                            encode_hex32_scrub(&mh)
+                                        ));
+                                        reported += 1;
+                                    }
+                                }
+                                None => {
+                                    if reported < MAX_REPORTED_PER_SCRUB {
+                                        corruptions.push(format!(
+                                            "{seg_name}: malformed span attribute chunk reference '{hex}'"
+                                        ));
+                                        reported += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(reported < MAX_REPORTED_PER_SCRUB)
+            },
+        );
+        if let Err(err) = scan_res {
+            corruptions.push(format!("{seg_name}: failed scanning span chunk references: {err}"));
+        }
+        if reported >= MAX_REPORTED_PER_SCRUB {
+            break;
+        }
+    }
+}
 
 fn scrub_secondary_index<T, F>(
     path: &Path,

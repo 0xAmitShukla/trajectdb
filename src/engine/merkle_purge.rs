@@ -136,7 +136,7 @@ pub(super) fn plan_checkpoint_tombstones(
     lsm: &EvalLsmStore,
     target: MerklePurgeTarget<'_>,
     ver: u64,
-    snapshot_keys: Option<&HashSet<String>>,
+    key_filter: PurgeKeyFilter<'_>,
     include_trace_linked: bool,
     extra_links: Option<MerkleExtraLinks<'_>>,
 ) -> Result<Vec<(String, u64)>> {
@@ -146,11 +146,12 @@ pub(super) fn plan_checkpoint_tombstones(
     if !has_trace && !has_spans {
         return Ok(Vec::new());
     }
-    let erase_future_checkpoints = include_trace_linked && snapshot_keys.is_none();
+    let erase_future_checkpoints =
+        include_trace_linked && matches!(key_filter, PurgeKeyFilter::All);
     let mut out = Vec::new();
     for cp in lsm.all_checkpoints()? {
         let cp_ck = format!("4:{}", cp.lsm_key());
-        if snapshot_keys.is_some_and(|keep| keep.contains(&cp_ck)) {
+        if key_filter.is_checkpoint_protected(lsm, &cp_ck) {
             continue;
         }
         let version_eligible = if erase_future_checkpoints {
@@ -653,7 +654,62 @@ impl MerklePurgeTarget<'_> {
         }
         Ok(purge)
     }
+}
 
+/// Controls which trace/user-linked keyed overlays (`media_assets`, `media_tracks`,
+/// `checkpoints`) are protected from Merkle payload purge and `media_acl` revocation.
+#[derive(Clone, Copy)]
+pub(super) enum PurgeKeyFilter<'a> {
+    /// Normal GDPR purge: every matching overlay is purged.
+    All,
+    /// Install-time snapshot trace reconciliation: protect keys present in `keep_keys` and, on a
+    /// shared Multi-Raft database, any local key not exclusively owned by `shard_id`.
+    Snapshot {
+        keep_keys: &'a HashSet<String>,
+        shard_id: Option<u32>,
+    },
+    /// Crash-recovery WAL replay of a snapshot trace reconciliation record (`floor == 0`):
+    /// purge/revoke only assets and tracks explicitly listed in the V3 WAL record.
+    OnlyKeys(&'a HashSet<String>),
+}
+
+impl PurgeKeyFilter<'_> {
+    fn is_overlay_protected(&self, lsm: &EvalLsmStore, composite_key: &str) -> bool {
+        match self {
+            Self::All => false,
+            Self::Snapshot {
+                keep_keys,
+                shard_id,
+            } => {
+                keep_keys.contains(composite_key)
+                    || shard_id.is_some_and(|sid| {
+                        lsm.is_shared_raft_store()
+                            && !lsm.is_key_reconcilable_by_shard(sid, composite_key)
+                    })
+            }
+            Self::OnlyKeys(allowed) => !allowed.contains(composite_key),
+        }
+    }
+
+    fn is_checkpoint_protected(&self, lsm: &EvalLsmStore, composite_key: &str) -> bool {
+        match self {
+            Self::All => false,
+            Self::OnlyKeys(allowed) => !allowed.contains(composite_key),
+            Self::Snapshot {
+                keep_keys,
+                shard_id,
+            } => {
+                keep_keys.contains(composite_key)
+                    || shard_id.is_some_and(|sid| {
+                        lsm.is_shared_raft_store()
+                            && !lsm.is_key_reconcilable_by_shard(sid, composite_key)
+                    })
+            }
+        }
+    }
+}
+
+impl MerklePurgeTarget<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn replay(
         self,
@@ -663,7 +719,7 @@ impl MerklePurgeTarget<'_> {
         acl: &MediaAclStore,
         ver: u64,
         recovery: Option<MerkleReplayPositions<'_>>,
-        snapshot_keys: Option<&HashSet<String>>,
+        key_filter: PurgeKeyFilter<'_>,
         include_trace_linked: bool,
         extra_links: Option<MerkleExtraLinks<'_>>,
     ) -> Result<usize> {
@@ -680,10 +736,9 @@ impl MerklePurgeTarget<'_> {
         let mut removed = Vec::new();
         let mut kept = HashSet::new();
         for (a, version) in &assets {
-            let kept_by_snapshot = snapshot_keys.is_some_and(|keep| {
-                keep.contains(&format!("10:{}", a.lsm_key()))
-            });
-            if !kept_by_snapshot
+            let kept_by_filter =
+                key_filter.is_overlay_protected(lsm, &format!("10:{}", a.lsm_key()));
+            if !kept_by_filter
                 && self.matches(&a.user_id, a.trace_id)
                 && !recovery.is_some_and(|r| {
                     !r.media_puts.is_empty()
@@ -702,9 +757,7 @@ impl MerklePurgeTarget<'_> {
             .iter()
             .filter(|t| {
                 self.matches(&t.user_id, t.trace_id)
-                    && !snapshot_keys.is_some_and(|keep| {
-                        keep.contains(&format!("20:{}", t.lsm_key()))
-                    })
+                    && !key_filter.is_overlay_protected(lsm, &format!("20:{}", t.lsm_key()))
             })
             .collect();
         for track in &tracks {
@@ -758,8 +811,7 @@ impl MerklePurgeTarget<'_> {
                 };
                 for frame in &frames {
                     let frame_ck = format!("8:{}", frame.lsm_key());
-                    let kept_by_snapshot =
-                        snapshot_keys.is_some_and(|keep| keep.contains(&frame_ck));
+                    let kept_by_filter = key_filter.is_overlay_protected(lsm, &frame_ck);
                     let written_after = recovery.is_some_and(|r| {
                         r.eval_latest.get(&frame_ck).is_some_and(|&lsn| lsn > r.cursor)
                     });
@@ -777,7 +829,7 @@ impl MerklePurgeTarget<'_> {
                             }
                         }
                     };
-                    if !kept_by_snapshot && !written_after && matches_frame {
+                    if !kept_by_filter && !written_after && matches_frame {
                         purge
                             .roots
                             .chunks
@@ -788,11 +840,11 @@ impl MerklePurgeTarget<'_> {
         }
         let mut checkpoints = Vec::new();
         if !purge.traces.is_empty() || !purge.spans.is_empty() {
-            let erase_future_checkpoints = include_trace_linked && snapshot_keys.is_none();
+            let erase_future_checkpoints =
+                include_trace_linked && matches!(key_filter, PurgeKeyFilter::All);
             for cp in lsm.all_checkpoints()? {
                 let cp_ck = format!("4:{}", cp.lsm_key());
-                let kept_by_snapshot = snapshot_keys.is_some_and(|keep| keep.contains(&cp_ck));
-                if kept_by_snapshot {
+                if key_filter.is_checkpoint_protected(lsm, &cp_ck) {
                     continue;
                 }
                 let written_after = recovery.is_some_and(|r| {
@@ -899,7 +951,7 @@ impl TrajectDb {
     /// traces and `(trace_id, span_id)` pairs BEFORE planning or writing the atomic GDPR WAL
     /// batch (so planning or WAL failures never leave remote S3 spans mutated).
     pub(super) fn scan_remote_user_links(&self, uid: &str) -> Result<RemoteUserLinks> {
-        let Some(s3) = &self.stateless_s3 else {
+        let Some(s3) = self.stateless_s3() else {
             return Ok(RemoteUserLinks::default());
         };
         let target = SpanUserMatch::purge(uid);
@@ -944,7 +996,7 @@ impl TrajectDb {
         mut wan_targets: Option<&mut Vec<crate::cluster::geo_replication::WanSpanDeleteTarget>>,
     ) -> Result<usize> {
         let target = SpanUserMatch::purge(uid);
-        let Some(s3) = &self.stateless_s3 else {
+        let Some(s3) = self.stateless_s3() else {
             return self.begin_span_erasure(db, |sp| Ok(target.matches(sp)));
         };
         // In stateless mode the local columnar store never sees the spans.
@@ -953,6 +1005,9 @@ impl TrajectDb {
         // Unlike SQL DELETE, this scan also visits superseded revisions and
         // tombstones, so a user present only in hidden rows is still erased.
         let targets = db.merkle.compaction_targets(None)?;
+        let wan_oidc_col = wan_targets
+            .as_ref()
+            .and_then(|_| self.configured_oidc_tenant_col());
         let mut purge = PayloadPurge::default();
         let count = s3.delete_spans_matching(
             |sp| {
@@ -960,7 +1015,10 @@ impl TrajectDb {
                 if erase
                     && let Some(out) = wan_targets.as_deref_mut()
                     && let Some(t) =
-                        crate::cluster::geo_replication::WanSpanDeleteTarget::from_span(sp)
+                        crate::cluster::geo_replication::WanSpanDeleteTarget::from_span_with_oidc(
+                            sp,
+                            wan_oidc_col.as_deref(),
+                        )
                 {
                     out.push(t);
                 }
@@ -1084,7 +1142,14 @@ impl TrajectDb {
         include_trace_linked: bool,
         extra_links: Option<MerkleExtraLinks<'_>>,
     ) -> Result<usize> {
-        self.purge_payloads_except(db, target, ver, None, include_trace_linked, extra_links)
+        self.purge_payloads_except(
+            db,
+            target,
+            ver,
+            PurgeKeyFilter::All,
+            include_trace_linked,
+            extra_links,
+        )
     }
 
     pub(super) fn purge_payloads_except(
@@ -1092,7 +1157,7 @@ impl TrajectDb {
         db: &mut DbInner,
         target: MerklePurgeTarget<'_>,
         ver: u64,
-        snapshot_keys: Option<&HashSet<String>>,
+        key_filter: PurgeKeyFilter<'_>,
         include_trace_linked: bool,
         extra_links: Option<MerkleExtraLinks<'_>>,
     ) -> Result<usize> {
@@ -1108,7 +1173,7 @@ impl TrajectDb {
             &self.media_acl,
             ver,
             None,
-            snapshot_keys,
+            key_filter,
             include_trace_linked,
             extra_links,
         )?;

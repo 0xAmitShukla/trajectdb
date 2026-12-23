@@ -1121,16 +1121,31 @@ fn create_table_and_dictionary_constant_defaults_preserve_dev_eval_errors_and_ab
         let db = TrajectDb::open(cfg.clone()).unwrap();
 
         // Non-abort eval errors accepted on `dev` / v1.12.0 (invalid regex pattern and
-        // unsupported `dateAdd` unit) must remain accepted both directly and in replicated apply.
+        // unsupported `dateAdd` unit) remain accepted on `CREATE TABLE` directly and in
+        // replicated apply, and on `CREATE DICTIONARY` under legacy level-1 replicated apply;
+        // direct `CREATE DICTIONARY` fails closed on invalid DEFAULT expressions.
         for sql in [
             "CREATE TABLE ct_bad_re (id Int64, s String DEFAULT replaceRegexpAll('x', '(', 'y')) ENGINE = MergeTree ORDER BY id",
             "CREATE TABLE ct_bad_date (id Int64, s String DEFAULT toString(dateAdd('bogus_unit', 1, '2026-01-01'))) ENGINE = MergeTree ORDER BY id",
             "CREATE TABLE IF NOT EXISTS spans (ext_bad_re String DEFAULT replaceRegexpAll('x', '(', 'y'))",
-            "CREATE DICTIONARY dict_bad_re (id UInt64, s String DEFAULT replaceRegexpAll('x', '(', 'y')) PRIMARY KEY id LAYOUT(HASHED())",
         ] {
             db.query(sql)
                 .unwrap_or_else(|e| panic!("direct DDL must preserve dev acceptance on `{sql}`: {e}"));
         }
+        assert!(
+            db.query(
+                "CREATE DICTIONARY dict_bad_re (id UInt64, s String DEFAULT replaceRegexpAll('x', '(', 'y')) PRIMARY KEY id LAYOUT(HASHED())"
+            )
+            .is_err(),
+            "direct CREATE DICTIONARY must reject invalid DEFAULT regex expression"
+        );
+        assert!(
+            db.dictionaries()
+                .get_dictionary("dict_bad_re")
+                .unwrap()
+                .is_none(),
+            "rejected direct CREATE DICTIONARY must not create dict_bad_re"
+        );
         for sql in [
             "CREATE TABLE ct_bad_re_rep (id Int64, s String DEFAULT replaceRegexpAll('x', '(', 'y')) ENGINE = MergeTree ORDER BY id",
             "CREATE TABLE IF NOT EXISTS spans (ext_bad_re_rep String DEFAULT replaceRegexpAll('x', '(', 'y'))",
@@ -1187,6 +1202,66 @@ fn create_table_and_dictionary_constant_defaults_preserve_dev_eval_errors_and_ab
             "CREATE DICTIONARY slow regex default: aborted DDL must not have created the dictionary"
         );
     }
+    {
+        let sql = format!(
+            "CREATE TABLE IF NOT EXISTS spans (ext_slow_re String DEFAULT replaceRegexpAll('{long_a}', 'a(?:.*z)?', 'b'))"
+        );
+        let t0 = Instant::now();
+        let err = db
+            .query(&sql)
+            .expect_err("builtin extension CREATE TABLE slow regex default: expected deadline error");
+        assert!(t0.elapsed() < Duration::from_secs(8));
+        let low = err.to_string().to_ascii_lowercase();
+        assert!(
+            low.contains("deadline") || low.contains("timeout"),
+            "builtin extension CREATE TABLE slow regex default: expected deadline error, got: {err}"
+        );
+    }
+    drop(db);
+
+    // Also verify a tight budget (where `ctx.check_limits()` / `reserve_eval_memory()` can trip
+    // before the regex tick counter fires) still aborts cleanly without creating the objects.
+    cfg.max_query_ms = Some(1);
+    let db_tight = TrajectDb::open(cfg.clone()).unwrap();
+    for (label, sql) in [
+        (
+            "tight custom CREATE TABLE slow regex default",
+            format!(
+                "CREATE TABLE ct_slow_re_tight (id Int64, s String DEFAULT replaceRegexpAll('{long_a}', 'a(?:.*z)?', 'b')) ENGINE = MergeTree ORDER BY id"
+            ),
+        ),
+        (
+            "tight CREATE DICTIONARY slow regex default",
+            format!(
+                "CREATE DICTIONARY dict_slow_re_tight (id UInt64, s String DEFAULT replaceRegexpAll('{long_a}', 'a(?:.*z)?', 'b')) PRIMARY KEY id LAYOUT(HASHED())"
+            ),
+        ),
+    ] {
+        let err = db_tight
+            .query(&sql)
+            .expect_err(&format!("{label}: expected deadline error"));
+        let low = err.to_string().to_ascii_lowercase();
+        assert!(
+            low.contains("deadline") || low.contains("timeout"),
+            "{label}: expected deadline error, got: {err}"
+        );
+    }
+    drop(db_tight);
+
+    cfg.max_query_ms = Some(60_000);
+    let db_verify = TrajectDb::open(cfg).unwrap();
+    assert!(
+        db_verify.query("SELECT count(*) FROM ct_slow_re_tight").is_err(),
+        "tight custom CREATE TABLE: aborted DDL must not have created the table"
+    );
+    assert!(
+        db_verify
+            .dictionaries()
+            .get_dictionary("dict_slow_re_tight")
+            .unwrap()
+            .is_none(),
+        "tight CREATE DICTIONARY: aborted DDL must not have created the dictionary"
+    );
 }
 
 fn seed_guardrail_spans(db: &TrajectDb) {

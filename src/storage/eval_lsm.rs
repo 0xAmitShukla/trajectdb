@@ -95,6 +95,19 @@ fn note_score_entries_buffered(n: u64) {
     }
 }
 
+/// Streaming visit item yielded by [`EvalLsmStore::visit_experiment_scores_for_metric_bounded`].
+///
+/// Live scores matching the requested metric are decoded in full; experiment-tagged scores of
+/// other metrics yield only their `(experiment_id, trace_id)` membership link without decoding
+/// or cloning the score payload.
+pub enum ExperimentScoreVisit<'a> {
+    MetricScore(EvalScore),
+    LinkOnly {
+        experiment_id: &'a str,
+        trace_id: TraceId,
+    },
+}
+
 /// Columnar/indexed pushdown filter for `EvalLsmStore` score queries (`scores` / `eval_results`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EvalScoreFilter {
@@ -882,6 +895,14 @@ impl LsmEntry {
 /// Trailing field of a keyed snapshot chunk that lists the stored version of each row
 /// (`TRA-15`). Versions are decimal strings so that every `u64` survives the JSON codec.
 const KEYED_VERSIONS_FIELD: &str = "keyed_versions_ns";
+/// Optional trailing field emitted when multiple Multi-Raft shard groups share one database:
+/// marks each row in the chunk as owned by the exporting shard (`true`) or unowned (`false`).
+/// Earlier decoders ignore this field.
+const KEYED_SHARD_OWNED_FIELD: &str = "keyed_shard_owned";
+/// Optional trailing field emitted on shared-database shard snapshots listing live overlay
+/// composite keys (`"<ns>:<key>"`) omitted because they belong exclusively to another shard group,
+/// so install-time trace reconciliation protects them even under asymmetric ownership.
+const KEYED_OMITTED_KEYS_FIELD: &str = "keyed_omitted_keys";
 
 /// Keys per page when a snapshot export reads a keyed namespace.
 pub(crate) const KEYED_SNAPSHOT_PAGE_KEYS: usize = 8_192;
@@ -892,11 +913,165 @@ pub(crate) const KEYED_SNAPSHOT_PAGE_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 /// One page of a keyed snapshot namespace and the cursor of the next page, if any.
 pub(crate) type KeyedSnapshotPage = (Vec<KeyedSnapshotRow>, Option<String>);
 
+/// Shard-scoped snapshot page carrying both included rows and live overlay composite keys omitted
+/// because they belong exclusively to other shard groups.
+pub(crate) struct KeyedSnapshotShardPage {
+    rows: Vec<KeyedSnapshotRow>,
+    omitted_overlay_keys: Vec<String>,
+    next: Option<String>,
+}
+
 /// The winning revision of one key in a keyed snapshot chunk. `payload` is `None` for a delete.
 pub(crate) struct KeyedSnapshotRow {
     key: String,
     version_ns: u64,
     payload: Option<Vec<u8>>,
+    shard_owned: Option<bool>,
+}
+
+/// Summary of shard key ownership observed while importing one keyed snapshot chunk.
+#[derive(Default)]
+pub(crate) struct KeyedSnapshotImportOutcome {
+    /// Composite keys (`"<ns>:<key>"`) that belong to the importing shard after this chunk.
+    pub(crate) owned_keys: HashSet<String>,
+    /// Whether the chunk carried explicit per-row shard ownership (`keyed_shard_owned`).
+    pub(crate) has_explicit_ownership: bool,
+}
+
+/// Tracks which Multi-Raft shard groups share this `EvalLsmStore` and which composite keys each
+/// shard group owns, so shard snapshots carry and install only that shard's keyed rows.
+#[derive(Default)]
+struct ShardKeyOwnership {
+    /// Set when multiple Multi-Raft shard groups are configured (or persisted via `LSM_MANIFEST`)
+    /// to share this database, so shared-store scoping is active before the second group opens.
+    configured_shared: bool,
+    attached_shards: HashSet<u32>,
+    shard_keys: HashMap<u32, HashSet<String>>,
+    key_owners: HashMap<String, HashSet<u32>>,
+}
+
+impl ShardKeyOwnership {
+    fn is_shared(&self) -> bool {
+        self.configured_shared || self.attached_shards.len() > 1
+    }
+
+    fn set_configured_shared(&mut self, shared: bool) {
+        self.configured_shared = shared;
+    }
+
+    fn pre_register_shards(&mut self, shard_ids: &[u32]) {
+        for &sid in shard_ids {
+            self.attached_shards.insert(sid);
+        }
+        if shard_ids.len() > 1 {
+            self.configured_shared = true;
+        }
+    }
+
+    fn register_shard(&mut self, shard_id: u32, keys: &HashSet<String>, shared_db: bool) {
+        self.attached_shards.insert(shard_id);
+        if shared_db || self.attached_shards.len() > 1 {
+            self.configured_shared = true;
+        }
+        self.replace_shard_keys(shard_id, keys);
+    }
+
+    fn unregister_shard(&mut self, shard_id: u32) {
+        self.attached_shards.remove(&shard_id);
+        if let Some(prev) = self.shard_keys.remove(&shard_id) {
+            for old_key in prev {
+                if let Some(owners) = self.key_owners.get_mut(&old_key) {
+                    owners.remove(&shard_id);
+                    if owners.is_empty() {
+                        self.key_owners.remove(&old_key);
+                    }
+                }
+            }
+        }
+        if self.attached_shards.len() <= 1 {
+            self.configured_shared = false;
+        }
+    }
+
+    fn record_key(&mut self, shard_id: u32, composite_key: &str) -> bool {
+        self.attached_shards.insert(shard_id);
+        if self
+            .shard_keys
+            .entry(shard_id)
+            .or_default()
+            .insert(composite_key.to_string())
+        {
+            self.key_owners
+                .entry(composite_key.to_string())
+                .or_default()
+                .insert(shard_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn rollback_keys(&mut self, shard_id: u32, keys: &[String]) {
+        if let Some(shard_set) = self.shard_keys.get_mut(&shard_id) {
+            for key in keys {
+                if shard_set.remove(key)
+                    && let Some(owners) = self.key_owners.get_mut(key)
+                {
+                    owners.remove(&shard_id);
+                    if owners.is_empty() {
+                        self.key_owners.remove(key);
+                    }
+                }
+            }
+        }
+    }
+
+    fn replace_shard_keys(&mut self, shard_id: u32, next_keys: &HashSet<String>) {
+        self.attached_shards.insert(shard_id);
+        if let Some(prev) = self.shard_keys.get(&shard_id) {
+            for old_key in prev {
+                if !next_keys.contains(old_key)
+                    && let Some(owners) = self.key_owners.get_mut(old_key)
+                {
+                    owners.remove(&shard_id);
+                    if owners.is_empty() {
+                        self.key_owners.remove(old_key);
+                    }
+                }
+            }
+        }
+        for key in next_keys {
+            self.key_owners
+                .entry(key.clone())
+                .or_default()
+                .insert(shard_id);
+        }
+        self.shard_keys.insert(shard_id, next_keys.clone());
+    }
+
+    fn is_owned_by_shard(&self, shard_id: u32, composite_key: &str) -> bool {
+        self.shard_keys
+            .get(&shard_id)
+            .is_some_and(|keys| keys.contains(composite_key))
+    }
+
+    fn is_owned_by_other_shard(&self, shard_id: u32, composite_key: &str) -> bool {
+        self.key_owners
+            .get(composite_key)
+            .is_some_and(|owners| owners.iter().any(|&id| id != shard_id))
+    }
+
+    fn is_reconcilable_by_shard(&self, shard_id: u32, composite_key: &str) -> bool {
+        self.is_owned_by_shard(shard_id, composite_key)
+            && !self.is_owned_by_other_shard(shard_id, composite_key)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RowImportMode {
+    Authoritative { claim_owner: bool },
+    LwwOnly { claim_owner: bool },
+    Skip,
 }
 
 /// One validated operation decoded from a keyed snapshot chunk before mutating storage.
@@ -907,41 +1082,49 @@ pub(crate) enum SnapshotKeyOp {
         leader_version: Option<u64>,
         score_version: Option<u64>,
         payload: Vec<u8>,
+        row_owned: Option<bool>,
     },
     PutUserTable {
         key: String,
         leader_version: Option<u64>,
         table: Box<UserTable>,
+        row_owned: Option<bool>,
     },
     Delete {
         ns: LsmNamespace,
         key: String,
         leader_version: u64,
+        row_owned: Option<bool>,
     },
 }
 
 /// Validated keyed snapshot payload ready for pre-delete blob capture and LSM application.
 pub(crate) struct ParsedSnapshotKeys {
-    non_empty: bool,
+    has_explicit_ownership: bool,
+    omitted_keys: Vec<String>,
     ops: Vec<SnapshotKeyOp>,
 }
 
-impl ParsedSnapshotKeys {
-    pub(crate) fn deleted_keys(&self) -> impl Iterator<Item = (LsmNamespace, &str)> {
-        self.ops.iter().filter_map(|op| match op {
-            SnapshotKeyOp::Delete { ns, key, .. } => Some((*ns, key.as_str())),
-            SnapshotKeyOp::Put { .. } | SnapshotKeyOp::PutUserTable { .. } => None,
-        })
+/// Append the version list (and optional shard ownership / omitted overlay keys) for one keyed
+/// snapshot chunk and close its array.
+fn close_keyed_snapshot_chunk(
+    buf: &mut String,
+    has_rows: bool,
+    versions: Vec<JsonValue>,
+    shard_owned: Option<Vec<JsonValue>>,
+    omitted_keys: Option<Vec<JsonValue>>,
+) {
+    let mut fields = BTreeMap::from([(KEYED_VERSIONS_FIELD.to_string(), JsonValue::Array(versions))]);
+    if let Some(flags) = shard_owned {
+        fields.insert(KEYED_SHARD_OWNED_FIELD.to_string(), JsonValue::Array(flags));
     }
-}
-
-/// Append the version list for the rows of one keyed snapshot chunk and close its array.
-fn close_keyed_snapshot_chunk(buf: &mut String, versions: Vec<JsonValue>) {
-    let trailer = JsonValue::Object(BTreeMap::from([(
-        KEYED_VERSIONS_FIELD.to_string(),
-        JsonValue::Array(versions),
-    )]));
-    buf.push(',');
+    if let Some(omitted) = omitted_keys.filter(|list| !list.is_empty()) {
+        fields.insert(KEYED_OMITTED_KEYS_FIELD.to_string(), JsonValue::Array(omitted));
+    }
+    let trailer = JsonValue::Object(fields);
+    if has_rows {
+        buf.push(',');
+    }
     buf.push_str(&trailer.to_canonical_string());
     buf.push(']');
 }
@@ -1399,16 +1582,38 @@ pub(crate) struct EvalMerge {
 
 impl EvalMerge {
     pub fn build(&mut self) -> Result<()> {
+        self.build_cancellable(None)
+    }
+
+    pub fn build_cancellable(
+        &mut self,
+        shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
+        let check_shutdown = || -> Result<()> {
+            if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(DbError::unavailable(
+                    "server_shutdown",
+                    1_000,
+                    false,
+                    "statement cancelled: server is shutting down",
+                ));
+            }
+            Ok(())
+        };
+        check_shutdown()?;
         fs::create_dir(&self.staging)?;
         for run in &self.runs {
-            self.outputs.extend(EvalLsmStore::build_local_ssts(
+            check_shutdown()?;
+            self.outputs.extend(EvalLsmStore::build_local_ssts_cancellable(
                 run,
                 self.keep_tombstones,
                 self.first_id + self.outputs.len() as u64,
                 &self.staging,
                 self.key_ring.as_ref(),
+                shutdown_cancel,
             )?);
         }
+        check_shutdown()?;
         Ok(())
     }
 
@@ -1932,6 +2137,8 @@ pub struct EvalLsmStore {
     /// Generation-guarded exact entity inventory counts across all namespaces (`TRA-377`).
     inventory_cache: Arc<RwLock<Option<(u64, EvalInventoryCounts)>>>,
     inventory_gen: Arc<AtomicU64>,
+    /// Multi-Raft shard ownership metadata for shared databases.
+    shard_ownership: ShardKeyOwnership,
 }
 
 impl EvalLsmStore {
@@ -1968,17 +2175,24 @@ impl EvalLsmStore {
         let mut pending_remote = Vec::new();
         let mut pending_remote_deletes: Vec<String> = Vec::new();
         let mut held_remote_deletes: Vec<String> = Vec::new();
+        let mut shared_raft_store = false;
         let mut next_sst_id = 1u64;
         let mut manifest_has_checksum = false;
         let mut tracked_fnames: HashSet<String> = HashSet::new();
         let manifest = dir.join("LSM_MANIFEST");
         if manifest.exists() {
-            let text = fs::read_to_string(&manifest)?;
+            let text = fs::read_to_string(&manifest).map_err(|e| {
+                DbError::Corruption(format!(
+                    "corrupt LSM_MANIFEST at '{}': {e}; restore from backup or inspect .tsst files before restarting",
+                    manifest.display()
+                ))
+            })?;
             let parsed = parse_lsm_manifest_strict(&text)?;
             next_sst_id = parsed.next_sst_id;
             pending_remote = parsed.pending_remote;
             pending_remote_deletes = parsed.pending_remote_deletes;
             held_remote_deletes = parsed.held_remote_deletes;
+            shared_raft_store = parsed.shared_raft_store;
             manifest_has_checksum = parsed.has_valid_checksum;
             for r in &pending_remote {
                 tracked_fnames.insert(r.filename.clone());
@@ -2005,6 +2219,21 @@ impl EvalLsmStore {
                 }
                 next_sst_id = next_sst_id.max(id + 1);
                 ssts.push(meta);
+            }
+            if !manifest_has_checksum {
+                let max_disk_sst_id = max_sst_id_on_disk(&dir);
+                if ssts.is_empty() && pending_remote.is_empty() && max_disk_sst_id > 0 {
+                    return Err(DbError::Corruption(format!(
+                        "corrupt truncated LSM_MANIFEST at '{}': lists no SSTables while .tsst files exist on disk (max id {max_disk_sst_id}); restore from backup or inspect .tsst files before restarting",
+                        manifest.display()
+                    )));
+                }
+                next_sst_id = next_sst_id.max(max_disk_sst_id.saturating_add(1));
+            }
+        } else {
+            let max_disk_sst_id = max_sst_id_on_disk(&dir);
+            if max_disk_sst_id > 0 {
+                next_sst_id = next_sst_id.max(max_disk_sst_id.saturating_add(1));
             }
         }
         // Reclaim crash-leftover retired/staged `.tsst`, `.tmp`, and staging directories once a
@@ -2038,7 +2267,107 @@ impl EvalLsmStore {
             hot_score_cache: RwLock::new(None),
             inventory_cache: Arc::new(RwLock::new(initial_inventory)),
             inventory_gen: Arc::new(AtomicU64::new(0)),
+            shard_ownership: ShardKeyOwnership {
+                configured_shared: shared_raft_store,
+                ..ShardKeyOwnership::default()
+            },
         })
+    }
+
+    pub(crate) fn register_raft_shard(
+        &mut self,
+        shard_id: u32,
+        owned_keys: &HashSet<String>,
+        shared_db: bool,
+    ) -> Result<()> {
+        let was_shared = self.shard_ownership.is_shared();
+        self.retain_raft_tombstones = true;
+        self.shard_ownership
+            .register_shard(shard_id, owned_keys, shared_db);
+        if self.shard_ownership.is_shared() != was_shared {
+            self.commit_manifest_with(&self.ssts, self.next_sst_id)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn pre_register_raft_shards(&mut self, shard_ids: &[u32]) -> Result<()> {
+        let was_shared = self.shard_ownership.is_shared();
+        self.shard_ownership.pre_register_shards(shard_ids);
+        if self.shard_ownership.is_shared() != was_shared {
+            self.commit_manifest_with(&self.ssts, self.next_sst_id)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_shared_raft_store(&mut self, shared: bool) -> Result<()> {
+        let was_shared = self.shard_ownership.is_shared();
+        self.shard_ownership.set_configured_shared(shared);
+        if self.shard_ownership.is_shared() != was_shared {
+            self.commit_manifest_with(&self.ssts, self.next_sst_id)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn unregister_raft_shard(&mut self, shard_id: u32) -> Result<()> {
+        let was_shared = self.shard_ownership.is_shared();
+        self.shard_ownership.unregister_shard(shard_id);
+        if self.shard_ownership.is_shared() != was_shared {
+            self.commit_manifest_with(&self.ssts, self.next_sst_id)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn rollback_raft_shard_keys(&mut self, shard_id: u32, keys: &[String]) {
+        self.shard_ownership.rollback_keys(shard_id, keys);
+    }
+
+    pub(crate) fn replace_raft_shard_keys(&mut self, shard_id: u32, owned_keys: &HashSet<String>) {
+        self.shard_ownership.replace_shard_keys(shard_id, owned_keys);
+    }
+
+    pub(crate) fn is_shared_raft_store(&self) -> bool {
+        self.shard_ownership.is_shared()
+    }
+
+    pub(crate) fn is_key_reconcilable_by_shard(&self, shard_id: u32, composite_key: &str) -> bool {
+        self.shard_ownership
+            .is_reconcilable_by_shard(shard_id, composite_key)
+    }
+
+    pub(crate) fn next_sst_id(&self) -> u64 {
+        self.next_sst_id
+    }
+
+    /// Read-only inspection of `candidate_keys` returning composite keys that no longer exist in
+    /// `eval_lsm`, plus tombstoned keys when `prune_tombstones` is `true`. Intended to run under
+    /// a short-lived read lock in bounded batches rather than holding the global DB write lock.
+    pub(crate) fn find_prunable_raft_shard_keys(
+        &self,
+        candidate_keys: &[String],
+        prune_tombstones: bool,
+    ) -> Result<Vec<String>> {
+        let mut to_remove = Vec::new();
+        for ck in candidate_keys {
+            let Some((ns_s, key)) = ck.split_once(':') else {
+                to_remove.push(ck.clone());
+                continue;
+            };
+            let Some(ns) = ns_s.parse::<u8>().ok().and_then(LsmNamespace::from_u8) else {
+                to_remove.push(ck.clone());
+                continue;
+            };
+            match self.get_exact_revision(ns, key)? {
+                None => to_remove.push(ck.clone()),
+                Some(entry) if entry.deleted && prune_tombstones => to_remove.push(ck.clone()),
+                Some(_) => {}
+            }
+        }
+        Ok(to_remove)
+    }
+
+    /// Pure in-memory removal of already-identified pruned keys from `shard_ownership`.
+    pub(crate) fn remove_raft_shard_keys(&mut self, shard_id: u32, keys: &[String]) {
+        self.shard_ownership.rollback_keys(shard_id, keys);
     }
 
     #[inline]
@@ -2588,7 +2917,25 @@ impl EvalLsmStore {
     }
 
     fn put_raw(&mut self, ns: LsmNamespace, key: &str, version_ns: u64, payload: Vec<u8>) -> Result<()> {
+        self.put_raw_inner(ns, key, version_ns, payload, true)
+    }
+
+    fn put_raw_inner(
+        &mut self,
+        ns: LsmNamespace,
+        key: &str,
+        version_ns: u64,
+        payload: Vec<u8>,
+        track_raft_apply: bool,
+    ) -> Result<()> {
         let ck = Self::composite_key(ns, key);
+        if track_raft_apply
+            && self.shard_ownership.is_shared()
+            && let Some((shard_id, _)) = crate::cluster::multi_raft::current_raft_apply_entry()
+        {
+            let newly_owned = self.shard_ownership.record_key(shard_id, &ck);
+            crate::cluster::multi_raft::record_raft_apply_keyed_mutation(&ck, newly_owned);
+        }
         let should_insert = match self.memtable.get(&ck) {
             Some(existing) => version_ns >= existing.version_ns,
             None => true,
@@ -2615,11 +2962,27 @@ impl EvalLsmStore {
     }
 
     fn delete_raw(&mut self, ns: LsmNamespace, key: &str, version_ns: u64) -> Result<()> {
-        self.delete_composite(Self::composite_key(ns, key), version_ns)?;
+        self.delete_composite_inner(Self::composite_key(ns, key), version_ns, true)?;
         Ok(())
     }
 
     fn delete_composite(&mut self, ck: String, version_ns: u64) -> Result<bool> {
+        self.delete_composite_inner(ck, version_ns, true)
+    }
+
+    fn delete_composite_inner(
+        &mut self,
+        ck: String,
+        version_ns: u64,
+        track_raft_apply: bool,
+    ) -> Result<bool> {
+        if track_raft_apply
+            && self.shard_ownership.is_shared()
+            && let Some((shard_id, _)) = crate::cluster::multi_raft::current_raft_apply_entry()
+        {
+            let newly_owned = self.shard_ownership.record_key(shard_id, &ck);
+            crate::cluster::multi_raft::record_raft_apply_keyed_mutation(&ck, newly_owned);
+        }
         let should_insert = match self.memtable.get(&ck) {
             Some(existing) => version_ns >= existing.version_ns,
             None => true,
@@ -2702,8 +3065,29 @@ impl EvalLsmStore {
     /// Flush active memtable and compact local `.tsst` files (upgrading outdated L1 runs
     /// and purging removable non-score tombstones when safe).
     pub fn compact_all(&mut self) -> Result<usize> {
+        self.compact_all_cancellable(None)
+    }
+
+    /// Like [`Self::compact_all`], aborting cleanly with `server_shutdown` if `shutdown_cancel`
+    /// is raised between runs or during SST merge streaming.
+    pub fn compact_all_cancellable(
+        &mut self,
+        shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<usize> {
+        if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(DbError::unavailable(
+                "server_shutdown",
+                1_000,
+                false,
+                "statement cancelled: server is shutting down",
+            ));
+        }
         let _ = self.flush()?;
-        self.compact_planned(true)
+        let Some(mut plan) = self.plan_compaction(true) else {
+            return Ok(0);
+        };
+        plan.build_cancellable(shutdown_cancel)?;
+        plan.commit(self)
     }
 
     fn compact_planned(&mut self, repair: bool) -> Result<usize> {
@@ -2782,12 +3166,13 @@ impl EvalLsmStore {
         })
     }
 
-    fn build_local_ssts(
+    fn build_local_ssts_cancellable(
         local_ssts: &[SstMeta],
         keep_tombstones: bool,
         first_id: u64,
         out_dir: &Path,
         kr_ref: Option<&KeyRing>,
+        shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<SstMeta>> {
         use std::cmp::Reverse;
         use std::collections::{BinaryHeap, VecDeque};
@@ -2886,7 +3271,20 @@ impl EvalLsmStore {
         let score_prefix = EvalLsmStore::composite_key(LsmNamespace::Score, "");
         let checkpoint_prefix = EvalLsmStore::composite_key(LsmNamespace::Checkpoint, "");
         let stream_res: Result<()> = (|| {
+            let mut processed = 0usize;
             while let Some(top) = heap.pop() {
+                if (processed & 1023) == 0
+                    && shutdown_cancel
+                        .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
+                {
+                    return Err(DbError::unavailable(
+                        "server_shutdown",
+                        1_000,
+                        false,
+                        "statement cancelled: server is shutting down",
+                    ));
+                }
+                processed = processed.wrapping_add(1);
                 let idx = top.cursor_idx;
                 let (k, entry) = active_entries[idx].take().unwrap();
                 // Advance cursor for this SST
@@ -3281,13 +3679,6 @@ impl EvalLsmStore {
     /// row exists: at least `floor`, and newer than the live row so the tombstone wins. Refuses
     /// while remote Eval SSTs are detached ([`Self::ensure_remote_ssts_attached`]). The result
     /// depends only on the stored rows, so replicas holding the same rows agree on it.
-    pub(crate) fn live_score_retire_version(&self, key: &str, floor: u64) -> Result<Option<u64>> {
-        self.ensure_purge_ready()?;
-        Ok(self
-            .get_exact_entry(LsmNamespace::Score, key)?
-            .map(|e| e.erasure_version(floor)))
-    }
-
     /// Compute tombstones under the engine write lock from live LWW winners, not decoded event times.
     pub(crate) fn plan_score_purge(
         &self,
@@ -3571,6 +3962,145 @@ impl EvalLsmStore {
         Ok(out)
     }
 
+    /// Resolve the `(trace_id, span_id)` secondary-index keys for any MediaAsset, ComputerAction,
+    /// VoiceTurn, or MediaChunk entries listed in `keys` (before `apply_purge` tombstones them).
+    pub(crate) fn secondary_ids_for_purge_keys(
+        &self,
+        keys: &[(String, u64)],
+        synth: impl Fn(&str, &str) -> SpanId,
+    ) -> Result<Vec<(TraceId, SpanId)>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let media_prefix = Self::composite_key(LsmNamespace::MediaAsset, "");
+        let action_prefix = Self::composite_key(LsmNamespace::ComputerAction, "");
+        let voice_prefix = Self::composite_key(LsmNamespace::VoiceTurn, "");
+        let mut track_traces: HashMap<String, Option<TraceId>> = HashMap::new();
+        let mut out = Vec::new();
+        for (ck, _) in keys {
+            if let Some(raw) = ck.strip_prefix(&media_prefix) {
+                if let Some(bytes) = self.get_exact(LsmNamespace::MediaAsset, raw)? {
+                    let a = MediaAsset::decode_bin(&bytes)?;
+                    let sid = a.span_id.unwrap_or_else(|| synth("media", &a.asset_id));
+                    out.push((a.trace_id, sid));
+                }
+            } else if let Some(raw) = ck.strip_prefix(&action_prefix) {
+                if let Some(bytes) = self.get_exact(LsmNamespace::ComputerAction, raw)? {
+                    let c = ComputerAction::decode_bin(&bytes)?;
+                    let sid = c.span_id.unwrap_or_else(|| synth("action", &c.action_id));
+                    out.push((c.trace_id, sid));
+                }
+            } else if let Some(raw) = ck.strip_prefix(&voice_prefix) {
+                if let Some(bytes) = self.get_exact(LsmNamespace::VoiceTurn, raw)? {
+                    let vt = VoiceTurn::decode_bin(&bytes)?;
+                    let sid = vt.span_id.unwrap_or_else(|| synth("voice", &vt.turn_id));
+                    out.push((vt.trace_id, sid));
+                }
+            } else if let Some(raw) = ck.strip_prefix(CHUNK_NS_PREFIX)
+                && let Some((track_id, chunk_idx)) = raw.rsplit_once(':')
+            {
+                let tid_opt = if let Some(&cached) = track_traces.get(track_id) {
+                    cached
+                } else {
+                    let found = self.get_media_track_meta(track_id)?.map(|t| t.trace_id);
+                    track_traces.insert(track_id.to_string(), found);
+                    found
+                };
+                if let Some(tid) = tid_opt {
+                    let sid = match chunk_idx.parse::<u32>() {
+                        Ok(idx) => synth("chunk", &format!("{track_id}:{idx}")),
+                        Err(_) => synth("chunk", &format!("{track_id}:{chunk_idx}")),
+                    };
+                    out.push((tid, sid));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Return surviving `MediaAsset`, `ComputerAction`, `VoiceTurn`, and
+    /// `(trace_id, track_id, MediaChunkRef)` entries whose `trace_id` is in `traces`.
+    /// Uses per-trace prefix scans when `traces` is small so targeted span erasures do not
+    /// scan unrelated `eval_lsm` history.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn multimodal_records_for_traces(
+        &self,
+        traces: &HashSet<TraceId>,
+    ) -> Result<(
+        Vec<MediaAsset>,
+        Vec<ComputerAction>,
+        Vec<VoiceTurn>,
+        Vec<(TraceId, String, MediaChunkRef)>,
+    )> {
+        if traces.is_empty() {
+            return Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+        }
+        let mut media = Vec::new();
+        let mut actions = Vec::new();
+        let mut voices = Vec::new();
+        let mut chunks = Vec::new();
+
+        if traces.len() <= 64 {
+            for tid in traces {
+                let prefix = format!("{}:", tid.to_hex());
+                for (_, b) in self.scan_prefix(LsmNamespace::MediaAsset, &prefix)? {
+                    let a = MediaAsset::decode_bin(&b)?;
+                    if traces.contains(&a.trace_id) {
+                        media.push(a);
+                    }
+                }
+                for (_, b) in self.scan_prefix(LsmNamespace::ComputerAction, &prefix)? {
+                    let a = ComputerAction::decode_bin(&b)?;
+                    if traces.contains(&a.trace_id) {
+                        actions.push(a);
+                    }
+                }
+                for (_, b) in self.scan_prefix(LsmNamespace::VoiceTurn, &prefix)? {
+                    let v = VoiceTurn::decode_bin(&b)?;
+                    if traces.contains(&v.trace_id) {
+                        voices.push(v);
+                    }
+                }
+            }
+        } else {
+            for (_, b) in self.scan_prefix(LsmNamespace::MediaAsset, "")? {
+                let a = MediaAsset::decode_bin(&b)?;
+                if traces.contains(&a.trace_id) {
+                    media.push(a);
+                }
+            }
+            for (_, b) in self.scan_prefix(LsmNamespace::ComputerAction, "")? {
+                let a = ComputerAction::decode_bin(&b)?;
+                if traces.contains(&a.trace_id) {
+                    actions.push(a);
+                }
+            }
+            for (_, b) in self.scan_prefix(LsmNamespace::VoiceTurn, "")? {
+                let v = VoiceTurn::decode_bin(&b)?;
+                if traces.contains(&v.trace_id) {
+                    voices.push(v);
+                }
+            }
+        }
+
+        for (_, b) in self.scan_prefix(LsmNamespace::MediaTrack, "")? {
+            let t = MediaTrack::decode_bin(&b)?;
+            if traces.contains(&t.trace_id) {
+                let crows = self.scan_media_chunk_rows(&t.track_id)?;
+                let mut track_chunks = Vec::with_capacity(crows.len());
+                for (_, cb) in crows {
+                    track_chunks.push(MediaChunkRef::decode_bin(&cb)?);
+                }
+                track_chunks.sort_by_key(|c| (c.start_ms, c.end_ms, c.chunk_index));
+                for c in track_chunks {
+                    chunks.push((t.trace_id, t.track_id.clone(), c));
+                }
+            }
+        }
+
+        Ok((media, actions, voices, chunks))
+    }
+
     pub(crate) fn apply_purge(&mut self, keys: Vec<(String, u64)>) -> Result<usize> {
         let mut deleted = 0;
         for (key, version) in keys {
@@ -3717,6 +4247,19 @@ impl EvalLsmStore {
 
     pub fn has_live_score(&self, lsm_key: &str) -> Result<bool> {
         Ok(self.get_exact(LsmNamespace::Score, lsm_key)?.is_some())
+    }
+
+    pub(crate) fn score_revision_state(&self, lsm_key: &str) -> Result<Option<(u64, bool)>> {
+        Ok(self
+            .get_exact_revision(LsmNamespace::Score, lsm_key)?
+            .map(|e| (e.version_ns, e.deleted)))
+    }
+
+    pub fn has_any_entries(&self) -> bool {
+        !self.memtable.is_empty()
+            || !self.ssts.is_empty()
+            || !self.pending_remote.is_empty()
+            || !self.user_tables.is_empty()
     }
 
     pub fn scores_for_trace(&self, trace_id: &TraceId) -> Result<Vec<EvalScore>> {
@@ -4109,6 +4652,482 @@ impl EvalLsmStore {
         }
 
         self.for_each_score_filtered_disk(filter, f)
+    }
+
+    /// Streams experiment-scoped scores for a target `metric` with metric pushdown and
+    /// incremental memory/deadline enforcement during the scan.
+    ///
+    /// Scores matching `metric` are decoded and passed as [`ExperimentScoreVisit::MetricScore`].
+    /// Experiment-tagged scores of other metrics are never decoded or cloned: they yield only
+    /// [`ExperimentScoreVisit::LinkOnly`] via zero-allocation binary header inspection so callers
+    /// can preserve trace-to-experiment membership without materializing unrelated metric rows.
+    /// Both temporary scan scratch buffers and caller-held results reserve memory incrementally
+    /// via `reserve_mem` / `on_visit` and abort immediately when the budget or deadline expires.
+    #[allow(clippy::too_many_arguments)]
+    pub fn visit_experiment_scores_for_metric_bounded<K, R, L, F>(
+        &self,
+        filter: &EvalScoreFilter,
+        metric: &str,
+        deadline: Option<std::time::Instant>,
+        is_link_known: K,
+        reserve_mem: &R,
+        release_mem: &L,
+        mut on_visit: F,
+    ) -> Result<()>
+    where
+        K: Fn(&str, TraceId) -> bool,
+        R: Fn(usize) -> Result<()>,
+        L: Fn(usize),
+        F: FnMut(ExperimentScoreVisit<'_>) -> Result<()>,
+    {
+        struct ScratchGuard<'a, Rel: Fn(usize)> {
+            reserved: usize,
+            release: &'a Rel,
+        }
+        impl<Rel: Fn(usize)> ScratchGuard<'_, Rel> {
+            fn reserve<Res: Fn(usize) -> Result<()>>(
+                &mut self,
+                bytes: usize,
+                reserve_fn: &Res,
+            ) -> Result<()> {
+                if bytes > 0 {
+                    reserve_fn(bytes)?;
+                    self.reserved = self.reserved.saturating_add(bytes);
+                }
+                Ok(())
+            }
+        }
+        impl<Rel: Fn(usize)> Drop for ScratchGuard<'_, Rel> {
+            fn drop(&mut self) {
+                if self.reserved > 0 {
+                    (self.release)(self.reserved);
+                }
+            }
+        }
+
+        if filter.limit == Some(0) || filter.is_statically_empty() {
+            return Ok(());
+        }
+        if self.all_sources_pruned_by_zonemap(filter) {
+            return Ok(());
+        }
+
+        let expired = || deadline.is_some_and(|dl| std::time::Instant::now() >= dl);
+        let timed_out = || {
+            DbError::Timeout("query exceeded max_query_ms deadline during execution".into())
+        };
+
+        // Use the hot cache only if already warm; never trigger a full-store hot-index rebuild.
+        let cached = self
+            .hot_score_cache
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(hot) = cached {
+            let mut visited = 0usize;
+            return hot.try_for_each(filter, |sc| {
+                visited += 1;
+                if visited.is_multiple_of(1024) && expired() {
+                    return Err(timed_out());
+                }
+                if sc.name == metric {
+                    note_score_rows_decoded_or_cloned(1);
+                    on_visit(ExperimentScoreVisit::MetricScore(sc.clone()))
+                } else {
+                    on_visit(ExperimentScoreVisit::LinkOnly {
+                        experiment_id: &sc.experiment_id,
+                        trace_id: sc.trace_id,
+                    })
+                }
+            });
+        }
+
+        let full_prefix = match filter.trace_id {
+            Some(tid) => format!("{SCORE_NS_PREFIX}{}:", tid.to_hex()),
+            None => SCORE_NS_PREFIX.to_string(),
+        };
+        let mut visited = 0usize;
+
+        if self.is_disjoint_compacted_scores() {
+            let mut sst_order: Vec<usize> = (0..self.ssts.len()).collect();
+            sst_order.sort_by(|&a, &b| self.ssts[a].min_key.cmp(&self.ssts[b].min_key));
+            for idx in sst_order {
+                if expired() {
+                    return Err(timed_out());
+                }
+                let sst = &self.ssts[idx];
+                if !sst_key_range_overlaps_prefix(sst, &full_prefix) {
+                    continue;
+                }
+                if let Some(ref zm) = sst.score_zm
+                    && !zm.may_match(filter, true)
+                {
+                    continue;
+                }
+                visit_sst_prefix_streaming(
+                    sst,
+                    &full_prefix,
+                    self.key_ring.as_ref(),
+                    |k, entry| {
+                        visited += 1;
+                        if visited.is_multiple_of(1024) && expired() {
+                            return Err(timed_out());
+                        }
+                        if entry.deleted || !k.starts_with(&full_prefix) {
+                            return Ok(true);
+                        }
+                        if !raw_score_payload_may_match_filter(&entry.payload, filter) {
+                            return Ok(true);
+                        }
+                        if let Some(meta) = extract_score_meta_from_bin(&entry.payload)
+                            && meta.name != metric
+                        {
+                            on_visit(ExperimentScoreVisit::LinkOnly {
+                                experiment_id: meta.experiment_id,
+                                trace_id: meta.trace_id,
+                            })?;
+                            return Ok(true);
+                        }
+                        note_score_rows_decoded_or_cloned(1);
+                        let sc = EvalScore::decode_bin(&entry.payload)?;
+                        if score_matches_filter(&sc, filter) {
+                            if sc.name == metric {
+                                on_visit(ExperimentScoreVisit::MetricScore(sc))?;
+                            } else {
+                                on_visit(ExperimentScoreVisit::LinkOnly {
+                                    experiment_id: &sc.experiment_id,
+                                    trace_id: sc.trace_id,
+                                })?;
+                            }
+                        }
+                        Ok(true)
+                    },
+                )?;
+            }
+            return Ok(());
+        }
+
+        // Overlapping SSTs / active memtable: collect candidate keys ONLY for scores matching
+        // `metric` (charging candidate-key scratch memory incrementally), and resolve non-metric
+        // experiment-to-trace links at most once per unconfirmed `(experiment_id, trace_id)` pair
+        // without decoding payloads or buffering unrelated metric keys.
+        let mut metric_filter = filter.clone();
+        metric_filter.name = Some(metric.to_string());
+        let mut scratch = ScratchGuard {
+            reserved: 0,
+            release: release_mem,
+        };
+        let mut metric_candidate_keys: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        let mut confirmed_links: HashMap<String, HashSet<TraceId>> = HashMap::new();
+
+        let mut handle_raw_entry = |k: &str, entry: &LsmEntry| -> Result<()> {
+            if entry.deleted
+                || !k.starts_with(&full_prefix)
+                || !raw_score_payload_may_match_filter(&entry.payload, filter)
+            {
+                return Ok(());
+            }
+            if let Some(meta) = extract_score_meta_from_bin(&entry.payload)
+                && meta.name != metric
+            {
+                if is_link_known(meta.experiment_id, meta.trace_id)
+                    || confirmed_links
+                        .get(meta.experiment_id)
+                        .is_some_and(|s| s.contains(&meta.trace_id))
+                {
+                    return Ok(());
+                }
+                let Some(raw_key) = k.strip_prefix(SCORE_NS_PREFIX) else {
+                    return Ok(());
+                };
+                if expired() {
+                    return Err(timed_out());
+                }
+                let Some(winner) = self.get_exact_entry(LsmNamespace::Score, raw_key)? else {
+                    return Ok(());
+                };
+                if winner.deleted || !raw_score_payload_may_match_filter(&winner.payload, filter) {
+                    return Ok(());
+                }
+                if let Some(wmeta) = extract_score_meta_from_bin(&winner.payload) {
+                    if wmeta.name == metric {
+                        if !metric_candidate_keys.contains(k) {
+                            scratch.reserve(64 + k.len(), reserve_mem)?;
+                            metric_candidate_keys.insert(k.to_string());
+                        }
+                    } else if !is_link_known(wmeta.experiment_id, wmeta.trace_id) {
+                        let already = confirmed_links
+                            .get(wmeta.experiment_id)
+                            .is_some_and(|s| s.contains(&wmeta.trace_id));
+                        if !already {
+                            scratch.reserve(48 + wmeta.experiment_id.len(), reserve_mem)?;
+                            confirmed_links
+                                .entry(wmeta.experiment_id.to_string())
+                                .or_default()
+                                .insert(wmeta.trace_id);
+                            on_visit(ExperimentScoreVisit::LinkOnly {
+                                experiment_id: wmeta.experiment_id,
+                                trace_id: wmeta.trace_id,
+                            })?;
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+            if !metric_candidate_keys.contains(k) {
+                scratch.reserve(64 + k.len(), reserve_mem)?;
+                metric_candidate_keys.insert(k.to_string());
+            }
+            Ok(())
+        };
+
+        for sst in &self.ssts {
+            if expired() {
+                return Err(timed_out());
+            }
+            if !sst_key_range_overlaps_prefix(sst, &full_prefix) {
+                continue;
+            }
+            if let Some(ref zm) = sst.score_zm
+                && !zm.may_match(filter, true)
+            {
+                continue;
+            }
+            visit_sst_prefix_streaming(sst, &full_prefix, self.key_ring.as_ref(), |k, entry| {
+                visited += 1;
+                if visited.is_multiple_of(1024) && expired() {
+                    return Err(timed_out());
+                }
+                handle_raw_entry(&k, &entry)?;
+                Ok(true)
+            })?;
+        }
+        for (k, entry) in self.memtable.range(full_prefix.clone()..) {
+            if !k.starts_with(&full_prefix) {
+                break;
+            }
+            visited += 1;
+            if visited.is_multiple_of(1024) && expired() {
+                return Err(timed_out());
+            }
+            handle_raw_entry(k, entry)?;
+        }
+
+        note_score_entries_buffered(metric_candidate_keys.len() as u64);
+        for ck in metric_candidate_keys {
+            if expired() {
+                return Err(timed_out());
+            }
+            let Some(raw_key) = ck.strip_prefix(SCORE_NS_PREFIX) else {
+                continue;
+            };
+            let Some(winner) = self.get_exact_entry(LsmNamespace::Score, raw_key)? else {
+                continue;
+            };
+            if winner.deleted || !raw_score_payload_may_match_filter(&winner.payload, &metric_filter)
+            {
+                continue;
+            }
+            note_score_rows_decoded_or_cloned(1);
+            let sc = EvalScore::decode_bin(&winner.payload)?;
+            if score_matches_filter(&sc, &metric_filter) {
+                on_visit(ExperimentScoreVisit::MetricScore(sc))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Streams live scores for one `trace_id` matching `metric` with incremental memory/deadline
+    /// enforcement during the scan (never materializing an unbounded `Vec<EvalScore>` first).
+    pub fn visit_trace_scores_for_metric_bounded<R, L, F>(
+        &self,
+        trace_id: TraceId,
+        metric: &str,
+        deadline: Option<std::time::Instant>,
+        reserve_mem: &R,
+        release_mem: &L,
+        mut on_score: F,
+    ) -> Result<()>
+    where
+        R: Fn(usize) -> Result<()>,
+        L: Fn(usize),
+        F: FnMut(EvalScore) -> Result<()>,
+    {
+        struct ScratchGuard<'a, Rel: Fn(usize)> {
+            reserved: usize,
+            release: &'a Rel,
+        }
+        impl<Rel: Fn(usize)> ScratchGuard<'_, Rel> {
+            fn reserve<Res: Fn(usize) -> Result<()>>(
+                &mut self,
+                bytes: usize,
+                reserve_fn: &Res,
+            ) -> Result<()> {
+                if bytes > 0 {
+                    reserve_fn(bytes)?;
+                    self.reserved = self.reserved.saturating_add(bytes);
+                }
+                Ok(())
+            }
+        }
+        impl<Rel: Fn(usize)> Drop for ScratchGuard<'_, Rel> {
+            fn drop(&mut self) {
+                if self.reserved > 0 {
+                    (self.release)(self.reserved);
+                }
+            }
+        }
+
+        let filter = EvalScoreFilter {
+            trace_id: Some(trace_id),
+            name: Some(metric.to_string()),
+            ..Default::default()
+        };
+        let expired = || deadline.is_some_and(|dl| std::time::Instant::now() >= dl);
+        let timed_out = || {
+            DbError::Timeout("query exceeded max_query_ms deadline during execution".into())
+        };
+
+        let cached = self
+            .hot_score_cache
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(hot) = cached {
+            let mut visited = 0usize;
+            return hot.try_for_each(&filter, |sc| {
+                visited += 1;
+                if visited.is_multiple_of(1024) && expired() {
+                    return Err(timed_out());
+                }
+                note_score_rows_decoded_or_cloned(1);
+                on_score(sc.clone())
+            });
+        }
+
+        if self.all_sources_pruned_by_zonemap(&filter) {
+            return Ok(());
+        }
+
+        let full_prefix = format!("{SCORE_NS_PREFIX}{}:", trace_id.to_hex());
+        let mut visited = 0usize;
+
+        if self.is_disjoint_compacted_scores() {
+            let mut sst_order: Vec<usize> = (0..self.ssts.len()).collect();
+            sst_order.sort_by(|&a, &b| self.ssts[a].min_key.cmp(&self.ssts[b].min_key));
+            for idx in sst_order {
+                if expired() {
+                    return Err(timed_out());
+                }
+                let sst = &self.ssts[idx];
+                if !sst_key_range_overlaps_prefix(sst, &full_prefix) {
+                    continue;
+                }
+                if let Some(ref zm) = sst.score_zm
+                    && !zm.may_match(&filter, true)
+                {
+                    continue;
+                }
+                visit_sst_prefix_streaming(
+                    sst,
+                    &full_prefix,
+                    self.key_ring.as_ref(),
+                    |k, entry| {
+                        visited += 1;
+                        if visited.is_multiple_of(1024) && expired() {
+                            return Err(timed_out());
+                        }
+                        if entry.deleted || !k.starts_with(&full_prefix) {
+                            return Ok(true);
+                        }
+                        if !raw_score_payload_may_match_filter(&entry.payload, &filter) {
+                            return Ok(true);
+                        }
+                        note_score_rows_decoded_or_cloned(1);
+                        let sc = EvalScore::decode_bin(&entry.payload)?;
+                        if score_matches_filter(&sc, &filter) {
+                            on_score(sc)?;
+                        }
+                        Ok(true)
+                    },
+                )?;
+            }
+            return Ok(());
+        }
+
+        let mut scratch = ScratchGuard {
+            reserved: 0,
+            release: release_mem,
+        };
+        let mut candidate_keys: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+
+        for sst in &self.ssts {
+            if expired() {
+                return Err(timed_out());
+            }
+            if !sst_key_range_overlaps_prefix(sst, &full_prefix) {
+                continue;
+            }
+            if let Some(ref zm) = sst.score_zm
+                && !zm.may_match(&filter, true)
+            {
+                continue;
+            }
+            visit_sst_prefix_streaming(sst, &full_prefix, self.key_ring.as_ref(), |k, entry| {
+                visited += 1;
+                if visited.is_multiple_of(1024) && expired() {
+                    return Err(timed_out());
+                }
+                if !entry.deleted
+                    && k.starts_with(&full_prefix)
+                    && raw_score_payload_may_match_filter(&entry.payload, &filter)
+                    && !candidate_keys.contains(&k)
+                {
+                    scratch.reserve(64 + k.len(), reserve_mem)?;
+                    candidate_keys.insert(k);
+                }
+                Ok(true)
+            })?;
+        }
+        for (k, entry) in self.memtable.range(full_prefix.clone()..) {
+            if !k.starts_with(&full_prefix) {
+                break;
+            }
+            visited += 1;
+            if visited.is_multiple_of(1024) && expired() {
+                return Err(timed_out());
+            }
+            if !entry.deleted
+                && raw_score_payload_may_match_filter(&entry.payload, &filter)
+                && !candidate_keys.contains(k)
+            {
+                scratch.reserve(64 + k.len(), reserve_mem)?;
+                candidate_keys.insert(k.clone());
+            }
+        }
+
+        for ck in candidate_keys {
+            if expired() {
+                return Err(timed_out());
+            }
+            let Some(raw_key) = ck.strip_prefix(SCORE_NS_PREFIX) else {
+                continue;
+            };
+            let Some(winner) = self.get_exact_entry(LsmNamespace::Score, raw_key)? else {
+                continue;
+            };
+            if winner.deleted || !raw_score_payload_may_match_filter(&winner.payload, &filter) {
+                continue;
+            }
+            note_score_rows_decoded_or_cloned(1);
+            let sc = EvalScore::decode_bin(&winner.payload)?;
+            if score_matches_filter(&sc, &filter) {
+                on_score(sc)?;
+            }
+        }
+        Ok(())
     }
 
     /// Zero-clone, zero-`RowMap` filtered columnar/indexed score aggregation supporting
@@ -4986,6 +6005,19 @@ impl EvalLsmStore {
             &frame.lsm_key(),
             frame.timestamp_ns,
             frame.encode_bin(),
+        )
+    }
+
+    pub(crate) fn put_sensor_frame_with_marker(
+        &mut self,
+        frame: &SensorFrame,
+        nan_positional: bool,
+    ) -> Result<()> {
+        self.put_raw(
+            LsmNamespace::SensorFrame,
+            &frame.lsm_key(),
+            frame.timestamp_ns,
+            frame.encode_bin_with_marker(nan_positional),
         )
     }
 
@@ -6119,13 +7151,19 @@ impl EvalLsmStore {
     {
         Self::stream_keyed_snapshot_namespaces(
             target_chunk_bytes,
+            false,
             |ns, start_after| {
-                self.scan_keyed_snapshot_namespace_page(
+                let (rows, next) = self.scan_keyed_snapshot_namespace_page(
                     ns,
                     start_after,
                     KEYED_SNAPSHOT_PAGE_KEYS,
                     KEYED_SNAPSHOT_PAGE_SOURCE_BYTES,
-                )
+                )?;
+                Ok(KeyedSnapshotShardPage {
+                    rows,
+                    omitted_overlay_keys: Vec::new(),
+                    next,
+                })
             },
             emit,
         )
@@ -6146,6 +7184,28 @@ impl EvalLsmStore {
         max_keys: usize,
         max_source_bytes: usize,
     ) -> Result<KeyedSnapshotPage> {
+        let page = self.scan_keyed_snapshot_namespace_page_for_shard(
+            None,
+            ns,
+            start_after,
+            max_keys,
+            max_source_bytes,
+        )?;
+        Ok((page.rows, page.next))
+    }
+
+    /// Shard-scoped counterpart of [`Self::scan_keyed_snapshot_namespace_page`]. When multiple
+    /// Multi-Raft shard groups share this store, keys owned exclusively by other shards are
+    /// omitted (with live overlay keys recorded in `omitted_overlay_keys` for install-time purge
+    /// protection) and remaining rows record whether `shard_id` owns them.
+    pub(crate) fn scan_keyed_snapshot_namespace_page_for_shard(
+        &self,
+        shard_id: Option<u32>,
+        ns: LsmNamespace,
+        start_after: Option<&str>,
+        max_keys: usize,
+        max_source_bytes: usize,
+    ) -> Result<KeyedSnapshotShardPage> {
         let prefix = Self::composite_key(ns, "");
         if ns == LsmNamespace::UserTable {
             let max_keys = max_keys.max(1);
@@ -6161,7 +7221,13 @@ impl EvalLsmStore {
                 Some(a) => match a.strip_prefix(&prefix) {
                     Some(rest) => std::ops::Bound::Excluded(rest),
                     None if a < prefix.as_str() => std::ops::Bound::Unbounded,
-                    None => return Ok((Vec::new(), None)),
+                    None => {
+                        return Ok(KeyedSnapshotShardPage {
+                            rows: Vec::new(),
+                            omitted_overlay_keys: Vec::new(),
+                            next: None,
+                        });
+                    }
                 },
                 None => std::ops::Bound::Unbounded,
             };
@@ -6240,15 +7306,35 @@ impl EvalLsmStore {
             } else {
                 None
             };
-            let rows = page
-                .into_iter()
-                .map(|(k, e)| KeyedSnapshotRow {
+            let shared = shard_id.is_some() && self.shard_ownership.is_shared();
+            let mut rows = Vec::with_capacity(page.len());
+            let mut omitted_overlay_keys = Vec::new();
+            for (k, e) in page {
+                let shard_owned = if let Some(sid) = shard_id.filter(|_| shared) {
+                    let owned_by_self = self.shard_ownership.is_owned_by_shard(sid, &k);
+                    let owned_by_other = self.shard_ownership.is_owned_by_other_shard(sid, &k);
+                    if !owned_by_self && owned_by_other {
+                        if !e.deleted {
+                            omitted_overlay_keys.push(k);
+                        }
+                        continue;
+                    }
+                    Some(owned_by_self)
+                } else {
+                    None
+                };
+                rows.push(KeyedSnapshotRow {
                     key: k.strip_prefix(&prefix).unwrap_or(&k).to_string(),
                     version_ns: e.version_ns,
                     payload: (!e.deleted).then_some(e.payload),
-                })
-                .collect();
-            return Ok((rows, next));
+                    shard_owned,
+                });
+            }
+            return Ok(KeyedSnapshotShardPage {
+                rows,
+                omitted_overlay_keys,
+                next,
+            });
         }
         let (page, more) =
             self.merged_prefix_page(&prefix, start_after, max_keys, max_source_bytes)?;
@@ -6257,16 +7343,38 @@ impl EvalLsmStore {
         } else {
             None
         };
-        let rows = page
-            .into_iter()
-            .filter(|(_, e)| !(e.deleted && ns == LsmNamespace::Score))
-            .map(|(k, e)| KeyedSnapshotRow {
+        let shared = shard_id.is_some() && self.shard_ownership.is_shared();
+        let mut rows = Vec::with_capacity(page.len());
+        let mut omitted_overlay_keys = Vec::new();
+        for (k, e) in page {
+            if e.deleted && ns == LsmNamespace::Score {
+                continue;
+            }
+            let shard_owned = if let Some(sid) = shard_id.filter(|_| shared) {
+                let owned_by_self = self.shard_ownership.is_owned_by_shard(sid, &k);
+                let owned_by_other = self.shard_ownership.is_owned_by_other_shard(sid, &k);
+                if !owned_by_self && owned_by_other {
+                    if !e.deleted {
+                        omitted_overlay_keys.push(k);
+                    }
+                    continue;
+                }
+                Some(owned_by_self)
+            } else {
+                None
+            };
+            rows.push(KeyedSnapshotRow {
                 key: k.strip_prefix(&prefix).unwrap_or(&k).to_string(),
                 version_ns: e.version_ns,
                 payload: (!e.deleted).then_some(e.payload),
-            })
-            .collect();
-        Ok((rows, next))
+                shard_owned,
+            });
+        }
+        Ok(KeyedSnapshotShardPage {
+            rows,
+            omitted_overlay_keys,
+            next,
+        })
     }
 
     /// Read the winning revision of every key in one keyed snapshot namespace (`TRA-64`). The
@@ -6306,6 +7414,7 @@ impl EvalLsmStore {
                 key: k.strip_prefix(&prefix).unwrap_or(&k).to_string(),
                 version_ns: e.version_ns,
                 payload: (!e.deleted).then_some(e.payload),
+                shard_owned: None,
             })
             .collect())
     }
@@ -6322,28 +7431,60 @@ impl EvalLsmStore {
     /// and the deletes, and import the live rows as they did.
     pub(crate) fn stream_keyed_snapshot_namespaces<S, F>(
         target_chunk_bytes: usize,
+        include_shard_owned: bool,
         mut scan_page: S,
         mut emit: F,
     ) -> Result<usize>
     where
-        S: FnMut(LsmNamespace, Option<&str>) -> Result<KeyedSnapshotPage>,
+        S: FnMut(LsmNamespace, Option<&str>) -> Result<KeyedSnapshotShardPage>,
         F: FnMut(String) -> Result<()>,
     {
-        // `,{"keyed_versions_ns":[]}` around the version list that closes each chunk.
-        let trailer_len = KEYED_VERSIONS_FIELD.len() + 8;
+        // `,{"keyed_versions_ns":[]}` (or with `,"keyed_shard_owned":[],"keyed_omitted_keys":[]`).
+        let trailer_len = if include_shard_owned {
+            KEYED_VERSIONS_FIELD.len()
+                + KEYED_SHARD_OWNED_FIELD.len()
+                + KEYED_OMITTED_KEYS_FIELD.len()
+                + 24
+        } else {
+            KEYED_VERSIONS_FIELD.len() + 8
+        };
         let budget = target_chunk_bytes.max(64 * 1024);
         let init_cap = budget.min(2 * 1024 * 1024).saturating_add(1024);
         let mut cur_buf = String::with_capacity(init_cap);
         cur_buf.push('[');
         let mut cur_versions: Vec<JsonValue> = Vec::new();
+        let mut cur_owned: Vec<JsonValue> = Vec::new();
+        let mut cur_omitted: Vec<JsonValue> = Vec::new();
         let mut versions_len = trailer_len;
         let mut emitted = 0usize;
 
         for &ns in Self::KEYED_SNAPSHOT_NAMESPACES {
             let mut cursor: Option<String> = None;
             loop {
-                let (rows, next) = scan_page(ns, cursor.as_deref())?;
-                for row in rows {
+                let page = scan_page(ns, cursor.as_deref())?;
+                for omitted_ck in page.omitted_overlay_keys {
+                    let omitted_len = omitted_ck.len() + 4;
+                    if (!cur_versions.is_empty() || !cur_omitted.is_empty())
+                        && cur_buf.len() + 1 + versions_len + omitted_len + 1 > budget
+                    {
+                        let has_rows = !cur_versions.is_empty();
+                        close_keyed_snapshot_chunk(
+                            &mut cur_buf,
+                            has_rows,
+                            std::mem::take(&mut cur_versions),
+                            include_shard_owned.then(|| std::mem::take(&mut cur_owned)),
+                            include_shard_owned.then(|| std::mem::take(&mut cur_omitted)),
+                        );
+                        let out = std::mem::replace(&mut cur_buf, String::with_capacity(init_cap));
+                        cur_buf.push('[');
+                        versions_len = trailer_len;
+                        emit(out)?;
+                        emitted += 1;
+                    }
+                    cur_omitted.push(JsonValue::String(omitted_ck));
+                    versions_len += omitted_len;
+                }
+                for row in page.rows {
                     let entry_str = JsonValue::Array(vec![
                         JsonValue::Int(ns as u8 as i64),
                         JsonValue::String(row.key),
@@ -6353,15 +7494,25 @@ impl EvalLsmStore {
                     ])
                     .to_canonical_string();
                     let version = row.version_ns.to_string();
-                    // Two quotes and a separator around each listed version.
-                    let version_len = version.len() + 3;
-                    if !cur_versions.is_empty()
+                    let owned_flag = row.shard_owned.unwrap_or(false);
+                    // Two quotes and a separator around each listed version, plus optional flag.
+                    let owned_len = if include_shard_owned {
+                        if owned_flag { 5 } else { 6 }
+                    } else {
+                        0
+                    };
+                    let version_len = version.len() + 3 + owned_len;
+                    if (!cur_versions.is_empty() || !cur_omitted.is_empty())
                         && cur_buf.len() + 1 + entry_str.len() + versions_len + version_len + 1
                             > budget
                     {
+                        let has_rows = !cur_versions.is_empty();
                         close_keyed_snapshot_chunk(
                             &mut cur_buf,
+                            has_rows,
                             std::mem::take(&mut cur_versions),
+                            include_shard_owned.then(|| std::mem::take(&mut cur_owned)),
+                            include_shard_owned.then(|| std::mem::take(&mut cur_omitted)),
                         );
                         let out = std::mem::replace(&mut cur_buf, String::with_capacity(init_cap));
                         cur_buf.push('[');
@@ -6374,17 +7525,27 @@ impl EvalLsmStore {
                     }
                     cur_buf.push_str(&entry_str);
                     cur_versions.push(JsonValue::String(version));
+                    if include_shard_owned {
+                        cur_owned.push(JsonValue::Bool(owned_flag));
+                    }
                     versions_len += version_len;
                 }
-                match next {
+                match page.next {
                     Some(next) => cursor = Some(next),
                     None => break,
                 }
             }
         }
 
-        if !cur_versions.is_empty() {
-            close_keyed_snapshot_chunk(&mut cur_buf, cur_versions);
+        if !cur_versions.is_empty() || !cur_omitted.is_empty() {
+            let has_rows = !cur_versions.is_empty();
+            close_keyed_snapshot_chunk(
+                &mut cur_buf,
+                has_rows,
+                cur_versions,
+                include_shard_owned.then_some(cur_owned),
+                include_shard_owned.then_some(cur_omitted),
+            );
             emit(cur_buf)?;
             emitted += 1;
         }
@@ -6397,15 +7558,68 @@ impl EvalLsmStore {
         self.import_snapshot_keys(raw, None)
     }
 
+    pub(crate) fn extract_snapshot_keyed_keys(
+        raw: &str,
+        include_unowned: bool,
+    ) -> HashSet<String> {
+        let mut out = HashSet::new();
+        let Ok(v) = json::parse(raw) else {
+            return out;
+        };
+        let Some(arr) = v.as_array() else {
+            return out;
+        };
+        let (rows, owned_flags) = match arr.split_last() {
+            Some((tail, rows)) if tail.get(KEYED_VERSIONS_FIELD).is_some() => {
+                let flags = tail
+                    .get(KEYED_SHARD_OWNED_FIELD)
+                    .and_then(JsonValue::as_array)
+                    .filter(|list| list.len() == rows.len())
+                    .and_then(|list| {
+                        list.iter()
+                            .map(JsonValue::as_bool)
+                            .collect::<Option<Vec<bool>>>()
+                    });
+                (rows, flags)
+            }
+            _ => (arr, None),
+        };
+        for (idx, item) in rows.iter().enumerate() {
+            let include = match &owned_flags {
+                Some(flags) => flags[idx],
+                None => include_unowned,
+            };
+            if !include {
+                continue;
+            }
+            let Some(parts) = item.as_array() else {
+                continue;
+            };
+            if parts.len() != 3 {
+                continue;
+            }
+            let Some(ns_num) = parts[0].as_u64().and_then(|n| u8::try_from(n).ok()) else {
+                continue;
+            };
+            let Some(ns) = LsmNamespace::from_u8(ns_num) else {
+                continue;
+            };
+            let Some(key) = parts[1].as_str() else {
+                continue;
+            };
+            out.insert(Self::composite_key(ns, key));
+        }
+        out
+    }
+
     pub(crate) fn parse_snapshot_keys(raw: &str) -> Result<ParsedSnapshotKeys> {
         let v = json::parse(raw)?;
         let arr = v
             .as_array()
             .ok_or_else(|| DbError::Corruption("keyed_tables_state must be a JSON array".into()))?;
-        let non_empty = !arr.is_empty();
         // A chunk streamed since `TRA-15` ends with the stored version of every preceding row.
         // Without it (older leaders and the legacy export) live rows take the local import clock.
-        let (rows, versions) = match arr.split_last() {
+        let (rows, versions, shard_owned_flags, omitted_keys) = match arr.split_last() {
             Some((tail, rows)) if tail.get(KEYED_VERSIONS_FIELD).is_some() => {
                 let versions = tail
                     .get(KEYED_VERSIONS_FIELD)
@@ -6423,10 +7637,49 @@ impl EvalLsmStore {
                             })
                     })
                     .collect::<Result<Vec<u64>>>()?;
-                (rows, Some(versions))
+                let owned_flags = match tail.get(KEYED_SHARD_OWNED_FIELD) {
+                    Some(raw_flags) => {
+                        let parsed = raw_flags
+                            .as_array()
+                            .filter(|list| list.len() == rows.len())
+                            .ok_or_else(|| {
+                                DbError::Corruption(
+                                    "keyed snapshot ownership count mismatch".into(),
+                                )
+                            })?
+                            .iter()
+                            .map(|v| {
+                                v.as_bool().ok_or_else(|| {
+                                    DbError::Corruption(
+                                        "invalid keyed snapshot ownership flag".into(),
+                                    )
+                                })
+                            })
+                            .collect::<Result<Vec<bool>>>()?;
+                        Some(parsed)
+                    }
+                    None => None,
+                };
+                let omitted = match tail.get(KEYED_OMITTED_KEYS_FIELD) {
+                    Some(raw_omitted) => raw_omitted
+                        .as_array()
+                        .ok_or_else(|| {
+                            DbError::Corruption("invalid keyed snapshot omitted keys".into())
+                        })?
+                        .iter()
+                        .map(|v| {
+                            v.as_str().map(str::to_string).ok_or_else(|| {
+                                DbError::Corruption("invalid keyed snapshot omitted key".into())
+                            })
+                        })
+                        .collect::<Result<Vec<String>>>()?,
+                    None => Vec::new(),
+                };
+                (rows, Some(versions), owned_flags, omitted)
             }
-            _ => (arr, None),
+            _ => (arr, None, None, Vec::new()),
         };
+        let has_explicit_ownership = shard_owned_flags.is_some();
         let mut ops = Vec::with_capacity(rows.len());
         for (index, item) in rows.iter().enumerate() {
             let Some(parts) = item.as_array() else {
@@ -6465,6 +7718,7 @@ impl EvalLsmStore {
                 21 => LsmNamespace::MediaChunk,
                 _ => continue,
             };
+            let row_owned = shard_owned_flags.as_ref().map(|flags| flags[index]);
             let leader_version = versions.as_ref().map(|list| list[index]);
             let Some(b64) = parts[2].as_str() else {
                 match (leader_version, &parts[2]) {
@@ -6475,6 +7729,7 @@ impl EvalLsmStore {
                                 ns,
                                 key: key.to_owned(),
                                 leader_version: version,
+                                row_owned,
                             });
                         }
                     }
@@ -6493,6 +7748,7 @@ impl EvalLsmStore {
                     key: key.to_owned(),
                     leader_version,
                     table,
+                    row_owned,
                 });
             } else {
                 let score_version = if ns == LsmNamespace::Score {
@@ -6508,66 +7764,237 @@ impl EvalLsmStore {
                     leader_version,
                     score_version,
                     payload,
+                    row_owned,
                 });
             }
         }
-        Ok(ParsedSnapshotKeys { non_empty, ops })
+        Ok(ParsedSnapshotKeys {
+            has_explicit_ownership,
+            omitted_keys,
+            ops,
+        })
     }
 
-    pub(crate) fn apply_snapshot_keys(
-        &mut self,
-        parsed: ParsedSnapshotKeys,
-        seen: Option<&mut HashSet<String>>,
-    ) -> Result<()> {
-        self.apply_snapshot_keys_at_lsn(parsed, seen, 0)
+    fn row_import_mode(
+        &self,
+        shard_id: Option<u32>,
+        shared: bool,
+        composite_key: &str,
+        row_owned: Option<bool>,
+    ) -> RowImportMode {
+        match shard_id {
+            None => RowImportMode::Authoritative { claim_owner: false },
+            Some(_) if !shared => RowImportMode::Authoritative { claim_owner: false },
+            Some(sid) => {
+                let local_owned_by_self = self.shard_ownership.is_owned_by_shard(sid, composite_key);
+                let local_owned_by_other =
+                    self.shard_ownership.is_owned_by_other_shard(sid, composite_key);
+                match (row_owned, local_owned_by_self, local_owned_by_other) {
+                    (Some(true), _, false) => RowImportMode::Authoritative {
+                        claim_owner: true,
+                    },
+                    (Some(true), _, true) => RowImportMode::LwwOnly { claim_owner: true },
+                    (None, true, true) => RowImportMode::LwwOnly { claim_owner: true },
+                    (Some(false), _, true) | (None, false, true) => RowImportMode::Skip,
+                    (None, true, false) => RowImportMode::Authoritative { claim_owner: true },
+                    (Some(false), _, false) | (None, false, false) => {
+                        RowImportMode::LwwOnly { claim_owner: false }
+                    }
+                }
+            }
+        }
     }
 
-    pub(crate) fn apply_snapshot_keys_at_lsn(
+    fn local_revision_version(&self, ns: LsmNamespace, key: &str) -> Result<Option<u64>> {
+        let mut local_ver = self.get_exact_revision(ns, key)?.map(|local| local.version_ns);
+        if ns == LsmNamespace::UserTable {
+            let low = key.to_ascii_lowercase();
+            if let Some(cached) = self.user_tables.get(&low) {
+                let cached_ver = match &cached.state {
+                    LiveUserTableState::Live(live) => live.table.updated_ns,
+                    LiveUserTableState::Deleted(ver) => *ver,
+                };
+                local_ver = Some(local_ver.map_or(cached_ver, |v| v.max(cached_ver)));
+            }
+        }
+        Ok(local_ver)
+    }
+
+    /// Return only the `(namespace, key)` pairs that [`Self::apply_snapshot_keys_at_lsn_for_shard`]
+    /// will actually delete on this shard, so pre-delete Merkle/ACL revocation never touches keys
+    /// skipped or superseded by another shard on a shared Multi-Raft store.
+    pub(crate) fn snapshot_deleted_keys_for_shard(
+        &self,
+        parsed: &ParsedSnapshotKeys,
+        shard_id: Option<u32>,
+    ) -> Result<Vec<(LsmNamespace, String)>> {
+        let shared = shard_id.is_some() && self.shard_ownership.is_shared();
+        let mut out = Vec::new();
+        for op in &parsed.ops {
+            let SnapshotKeyOp::Delete {
+                ns,
+                key,
+                leader_version,
+                row_owned,
+            } = op
+            else {
+                continue;
+            };
+            let ck = Self::composite_key(*ns, key);
+            let mode = self.row_import_mode(shard_id, shared, &ck, *row_owned);
+            let will_delete = match mode {
+                RowImportMode::Authoritative { .. } => true,
+                RowImportMode::LwwOnly { .. } => self
+                    .local_revision_version(*ns, key)?
+                    .is_none_or(|v| *leader_version > v),
+                RowImportMode::Skip => false,
+            };
+            if will_delete {
+                out.push((*ns, key.clone()));
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn apply_snapshot_keys_at_lsn_for_shard(
         &mut self,
         parsed: ParsedSnapshotKeys,
+        shard_id: Option<u32>,
         mut seen: Option<&mut HashSet<String>>,
         local_wal_lsn: u64,
-    ) -> Result<()> {
+    ) -> Result<KeyedSnapshotImportOutcome> {
+        if let Some(keys) = seen.as_deref_mut() {
+            keys.extend(parsed.omitted_keys);
+        }
+        let mut outcome = KeyedSnapshotImportOutcome {
+            owned_keys: HashSet::new(),
+            has_explicit_ownership: parsed.has_explicit_ownership,
+        };
+        let shared = shard_id.is_some() && self.shard_ownership.is_shared();
         let now_ns = crate::model::ids::now_unix_nanos().max(1);
+        let mut wrote_any = false;
         for op in parsed.ops {
             match op {
                 SnapshotKeyOp::Delete {
                     ns,
                     key,
                     leader_version,
+                    row_owned,
                 } => {
-                    let version = self.snapshot_import_version(ns, &key, leader_version)?;
-                    if ns == LsmNamespace::MediaTrack {
-                        self.media_chunk_counts.remove(&key);
-                    } else if ns == LsmNamespace::UserTable {
-                        self.user_tables.remove(&key.to_ascii_lowercase());
+                    let ck = Self::composite_key(ns, &key);
+                    let mode = self.row_import_mode(shard_id, shared, &ck, row_owned);
+                    let claim_owner = match mode {
+                        RowImportMode::Authoritative { claim_owner } => {
+                            let import_ver =
+                                self.snapshot_import_version(ns, &key, leader_version)?;
+                            if ns == LsmNamespace::MediaTrack {
+                                self.media_chunk_counts.remove(&key);
+                            } else if ns == LsmNamespace::UserTable {
+                                self.user_tables.remove(&key.to_ascii_lowercase());
+                            }
+                            self.delete_composite_inner(ck.clone(), import_ver, false)?;
+                            wrote_any = true;
+                            claim_owner
+                        }
+                        RowImportMode::LwwOnly { claim_owner } => {
+                            let local = self.local_revision_version(ns, &key)?;
+                            if local.is_none_or(|v| leader_version > v) {
+                                if ns == LsmNamespace::MediaTrack {
+                                    self.media_chunk_counts.remove(&key);
+                                } else if ns == LsmNamespace::UserTable {
+                                    self.user_tables.remove(&key.to_ascii_lowercase());
+                                }
+                                self.delete_composite_inner(ck.clone(), leader_version, false)?;
+                                wrote_any = true;
+                            }
+                            claim_owner
+                        }
+                        RowImportMode::Skip => false,
+                    };
+                    if claim_owner && let Some(sid) = shard_id {
+                        self.shard_ownership.record_key(sid, &ck);
+                        outcome.owned_keys.insert(ck);
                     }
-                    self.delete_raw(ns, &key, version)?;
                 }
                 SnapshotKeyOp::PutUserTable {
                     key,
                     leader_version,
                     mut table,
+                    row_owned,
                 } => {
-                    // Replace any leader-side local WAL LSN with this follower's current local WAL
-                    // LSN so pre-install WAL frames cannot replay over the imported snapshot image.
-                    let version = self.snapshot_import_version(
-                        LsmNamespace::UserTable,
-                        &key,
-                        leader_version.unwrap_or(now_ns),
-                    )?;
-                    table.updated_ns = table.updated_ns.max(version);
-                    table.last_wal_lsn = local_wal_lsn;
-                    let encoded = if local_wal_lsn > 0 {
-                        table.encode_bin()
-                    } else {
-                        table.encode_bin_for_snapshot()
+                    let ck = Self::composite_key(LsmNamespace::UserTable, &key);
+                    let mode = self.row_import_mode(shard_id, shared, &ck, row_owned);
+                    if matches!(mode, RowImportMode::Skip) {
+                        if let Some(keys) = seen.as_deref_mut() {
+                            keys.insert(ck);
+                        }
+                        continue;
+                    }
+                    let claim_owner = match mode {
+                        RowImportMode::Authoritative { claim_owner } => {
+                            // Replace any leader-side local WAL LSN with this follower's current
+                            // local WAL LSN so pre-install WAL frames cannot replay over the
+                            // imported snapshot image.
+                            let version = self.snapshot_import_version(
+                                LsmNamespace::UserTable,
+                                &key,
+                                leader_version.unwrap_or(now_ns),
+                            )?;
+                            table.updated_ns = table.updated_ns.max(version);
+                            table.last_wal_lsn = local_wal_lsn;
+                            let encoded = if local_wal_lsn > 0 {
+                                table.encode_bin()
+                            } else {
+                                table.encode_bin_for_snapshot()
+                            };
+                            self.user_tables.remove(&key.to_ascii_lowercase());
+                            self.put_raw_inner(
+                                LsmNamespace::UserTable,
+                                &key,
+                                version,
+                                encoded,
+                                false,
+                            )?;
+                            wrote_any = true;
+                            claim_owner
+                        }
+                        RowImportMode::LwwOnly { claim_owner } => {
+                            let local =
+                                self.local_revision_version(LsmNamespace::UserTable, &key)?;
+                            let import_ver = match (local, leader_version) {
+                                (None, Some(v)) => Some(v),
+                                (None, None) => Some(now_ns),
+                                (Some(lv), Some(v)) if v > lv => Some(v),
+                                _ => None,
+                            };
+                            if let Some(version) = import_ver {
+                                table.updated_ns = table.updated_ns.max(version);
+                                table.last_wal_lsn = local_wal_lsn;
+                                let encoded = if local_wal_lsn > 0 {
+                                    table.encode_bin()
+                                } else {
+                                    table.encode_bin_for_snapshot()
+                                };
+                                self.user_tables.remove(&key.to_ascii_lowercase());
+                                self.put_raw_inner(
+                                    LsmNamespace::UserTable,
+                                    &key,
+                                    version,
+                                    encoded,
+                                    false,
+                                )?;
+                                wrote_any = true;
+                            }
+                            claim_owner
+                        }
+                        RowImportMode::Skip => false,
                     };
-                    self.user_tables.remove(&key.to_ascii_lowercase());
-                    self.put_raw(LsmNamespace::UserTable, &key, version, encoded)?;
+                    if claim_owner && let Some(sid) = shard_id {
+                        self.shard_ownership.record_key(sid, &ck);
+                        outcome.owned_keys.insert(ck.clone());
+                    }
                     if let Some(keys) = seen.as_deref_mut() {
-                        // The leader still has this key even if some or all of its spans disappeared.
-                        keys.insert(Self::composite_key(LsmNamespace::UserTable, &key));
+                        keys.insert(ck);
                     }
                 }
                 SnapshotKeyOp::Put {
@@ -6576,27 +8003,78 @@ impl EvalLsmStore {
                     leader_version,
                     score_version,
                     payload,
+                    row_owned,
                 } => {
-                    if let Some(version) = score_version {
-                        self.put_raw(ns, &key, version, payload)?;
+                    let ck = Self::composite_key(ns, &key);
+                    let mode = self.row_import_mode(shard_id, shared, &ck, row_owned);
+                    if matches!(mode, RowImportMode::Skip) {
+                        if let Some(keys) = seen.as_deref_mut() {
+                            keys.insert(ck);
+                        }
+                        continue;
+                    }
+                    let claim_owner = if let Some(score_ver) = score_version {
+                        match mode {
+                            RowImportMode::Authoritative { claim_owner } => {
+                                self.put_raw_inner(ns, &key, score_ver, payload, false)?;
+                                wrote_any = true;
+                                claim_owner
+                            }
+                            RowImportMode::LwwOnly { claim_owner } => {
+                                let local = self.get_exact_revision(ns, &key)?;
+                                if local.is_none_or(|e| score_ver > e.version_ns) {
+                                    self.put_raw_inner(ns, &key, score_ver, payload, false)?;
+                                    wrote_any = true;
+                                }
+                                claim_owner
+                            }
+                            RowImportMode::Skip => false,
+                        }
                     } else {
-                        let version = match leader_version {
-                            Some(version) => self.snapshot_import_version(ns, &key, version)?,
-                            None => now_ns,
-                        };
-                        self.put_raw(ns, &key, version, payload)?;
+                        match mode {
+                            RowImportMode::Authoritative { claim_owner } => {
+                                let version = match leader_version {
+                                    Some(version) => {
+                                        self.snapshot_import_version(ns, &key, version)?
+                                    }
+                                    None => now_ns,
+                                };
+                                self.put_raw_inner(ns, &key, version, payload, false)?;
+                                wrote_any = true;
+                                claim_owner
+                            }
+                            RowImportMode::LwwOnly { claim_owner } => {
+                                let local = self.get_exact_revision(ns, &key)?;
+                                let import_ver = match (local, leader_version) {
+                                    (None, Some(v)) => Some(v),
+                                    (None, None) => Some(now_ns),
+                                    (Some(e), Some(v)) if v > e.version_ns => Some(v),
+                                    _ => None,
+                                };
+                                if let Some(version) = import_ver {
+                                    self.put_raw_inner(ns, &key, version, payload, false)?;
+                                    wrote_any = true;
+                                }
+                                claim_owner
+                            }
+                            RowImportMode::Skip => false,
+                        }
+                    };
+                    if claim_owner && let Some(sid) = shard_id {
+                        self.shard_ownership.record_key(sid, &ck);
+                        outcome.owned_keys.insert(ck.clone());
                     }
                     if let Some(keys) = seen.as_deref_mut() {
                         // The leader still has this key even if some or all of its spans disappeared.
-                        keys.insert(Self::composite_key(ns, &key));
+                        keys.insert(ck);
                     }
                 }
             }
         }
-        if parsed.non_empty {
+        if wrote_any {
             self.flush()?;
         }
-        Ok(())
+        Ok(outcome)
     }
 
     pub(crate) fn import_snapshot_keys(
@@ -6605,7 +8083,19 @@ impl EvalLsmStore {
         seen: Option<&mut HashSet<String>>,
     ) -> Result<()> {
         let parsed = Self::parse_snapshot_keys(raw)?;
-        self.apply_snapshot_keys(parsed, seen)
+        self.apply_snapshot_keys_at_lsn_for_shard(parsed, None, seen, 0)?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn import_snapshot_keys_for_shard(
+        &mut self,
+        raw: &str,
+        shard_id: Option<u32>,
+        seen: Option<&mut HashSet<String>>,
+    ) -> Result<KeyedSnapshotImportOutcome> {
+        let parsed = Self::parse_snapshot_keys(raw)?;
+        self.apply_snapshot_keys_at_lsn_for_shard(parsed, shard_id, seen, 0)
     }
 
     /// Version for one imported snapshot revision (`TRA-15`). The leader's stored version lets
@@ -6729,6 +8219,9 @@ impl EvalLsmStore {
         for key in &self.held_remote_deletes {
             s.push_str(&format!("held_remote_sst={key}\n"));
         }
+        if self.shard_ownership.is_shared() {
+            s.push_str("shared_raft_store=1\n");
+        }
         let s = crate::storage::columnar_seg::append_manifest_checksum(&s);
         let tmp = self.dir.join("LSM_MANIFEST.tmp");
         let dst = self.dir.join("LSM_MANIFEST");
@@ -6741,6 +8234,27 @@ impl EvalLsmStore {
             error,
         })
     }
+}
+
+fn max_sst_id_on_disk(dir: &Path) -> u64 {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut max_id = 0u64;
+    for entry in rd.flatten() {
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        let Some(stem) = name.strip_suffix(".tsst") else {
+            continue;
+        };
+        let id_str = stem.rsplit('_').next().unwrap_or(stem);
+        if let Ok(id) = id_str.parse::<u64>() {
+            max_id = max_id.max(id);
+        }
+    }
+    max_id
 }
 
 fn sweep_lsm_crash_leftovers(dir: &Path, tracked_fnames: &HashSet<String>) {
@@ -6786,12 +8300,25 @@ pub(crate) struct ParsedLsmManifest {
     pub pending_remote: Vec<ManifestEvalSstEntry>,
     pub pending_remote_deletes: Vec<String>,
     pub held_remote_deletes: Vec<String>,
+    pub shared_raft_store: bool,
     pub has_valid_checksum: bool,
 }
 
 /// Strictly parse `eval_lsm/LSM_MANIFEST` (verifying `checksum_blake3=` when present and
 /// rejecting ANY unknown or malformed non-empty line fail-closed with `DbError::Corruption`).
 pub(crate) fn parse_lsm_manifest_strict(text: &str) -> Result<ParsedLsmManifest> {
+    if text.trim().is_empty() {
+        return Err(DbError::Corruption(
+            "corrupt empty eval_lsm/LSM_MANIFEST: refusing to open eval store as empty; restore from backup or inspect .tsst files before restarting"
+                .into(),
+        ));
+    }
+    if !text.ends_with('\n') {
+        return Err(DbError::Corruption(
+            "corrupt truncated eval_lsm/LSM_MANIFEST: missing trailing newline; restore from backup or inspect .tsst files before restarting"
+                .into(),
+        ));
+    }
     let (body, has_valid_checksum) =
         crate::storage::columnar_seg::verify_and_strip_manifest_checksum(
             text,
@@ -6802,6 +8329,7 @@ pub(crate) fn parse_lsm_manifest_strict(text: &str) -> Result<ParsedLsmManifest>
         has_valid_checksum,
         ..ParsedLsmManifest::default()
     };
+    let mut saw_next_id = false;
     for (idx, raw_line) in body.lines().enumerate() {
         let line_no = idx + 1;
         let line = raw_line.trim();
@@ -6809,11 +8337,18 @@ pub(crate) fn parse_lsm_manifest_strict(text: &str) -> Result<ParsedLsmManifest>
             continue;
         }
         if let Some(rest) = line.strip_prefix("next_id=") {
-            parsed.next_sst_id = rest.parse::<u64>().map_err(|e| {
+            let next_id = rest.parse::<u64>().map_err(|e| {
                 DbError::Corruption(format!(
                     "eval_lsm/LSM_MANIFEST line {line_no}: invalid next_id {rest:?}: {e}"
                 ))
             })?;
+            if next_id == 0 {
+                return Err(DbError::Corruption(format!(
+                    "eval_lsm/LSM_MANIFEST line {line_no}: next_id must be >= 1"
+                )));
+            }
+            parsed.next_sst_id = next_id;
+            saw_next_id = true;
         } else if let Some(rest) = line.strip_prefix("sst=") {
             let parts: Vec<&str> = rest.split('|').collect();
             if parts.len() != 3 {
@@ -6908,11 +8443,19 @@ pub(crate) fn parse_lsm_manifest_strict(text: &str) -> Result<ParsedLsmManifest>
             if !parsed.held_remote_deletes.iter().any(|k| k == rest) {
                 parsed.held_remote_deletes.push(rest.to_string());
             }
+        } else if line == "shared_raft_store=1" {
+            parsed.shared_raft_store = true;
         } else {
             return Err(DbError::Corruption(format!(
                 "eval_lsm/LSM_MANIFEST line {line_no}: unrecognized or malformed entry {line:?}"
             )));
         }
+    }
+    if !saw_next_id {
+        return Err(DbError::Corruption(
+            "corrupt truncated eval_lsm/LSM_MANIFEST: missing required next_id= header; restore from backup or inspect .tsst files before restarting"
+                .into(),
+        ));
     }
     Ok(parsed)
 }
@@ -11461,6 +13004,46 @@ impl ScoreHotIndex {
         true
     }
 
+    fn try_for_each<F>(&self, filter: &EvalScoreFilter, mut f: F) -> Result<()>
+    where
+        F: FnMut(&EvalScore) -> Result<()>,
+    {
+        let (cands, target_pid, target_name, target_cfg) = self.resolve_filter(filter);
+        let lim = if filter.desc_created_at {
+            None
+        } else {
+            filter.limit
+        };
+        let mut emitted = 0usize;
+        match cands {
+            HotCandidateIter::Empty => {}
+            HotCandidateIter::Slice(slice) => {
+                for &idx_u32 in slice {
+                    let idx = idx_u32 as usize;
+                    if self.matches_idx(idx, filter, target_pid, target_name, target_cfg) {
+                        f(&self.scores[idx])?;
+                        emitted += 1;
+                        if lim == Some(emitted) {
+                            break;
+                        }
+                    }
+                }
+            }
+            HotCandidateIter::All(n) => {
+                for idx in 0..n {
+                    if self.matches_idx(idx, filter, target_pid, target_name, target_cfg) {
+                        f(&self.scores[idx])?;
+                        emitted += 1;
+                        if lim == Some(emitted) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn for_each<F>(&self, filter: &EvalScoreFilter, mut f: F)
     where
         F: FnMut(&EvalScore),
@@ -12533,6 +14116,223 @@ mod tests {
         drop((leader, follower));
         for dir in [leader_dir, follower_dir] {
             fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn shared_store_keyed_snapshot_scopes_rows_by_shard_and_preserves_single_group_deletes() {
+        let mk_dir = |tag: &str| {
+            std::env::temp_dir().join(format!(
+                "eval-lsm-shard-scope-{tag}-{}",
+                SpanId::new_random().to_hex()
+            ))
+        };
+        let mk_mem = |id: &str, version: u64, content: &str| {
+            let raw = format!(
+                r#"{{"memory_id":"{id}","user_id":"{id}","valid_from_ns":1,"recorded_ns":{version},"content":"{content}"}}"#
+            );
+            MemoryRecord::from_json(&json::parse(&raw).unwrap()).unwrap()
+        };
+        let mem_content = |lsm: &EvalLsmStore, id: &str| -> Option<String> {
+            lsm.get_memory(id).unwrap().map(|m| m.content)
+        };
+        let stream_for_shard = |lsm: &EvalLsmStore, shard_id: u32| -> Vec<String> {
+            let mut chunks = Vec::new();
+            let include_owned = lsm.is_shared_raft_store();
+            EvalLsmStore::stream_keyed_snapshot_namespaces(
+                64 * 1024,
+                include_owned,
+                |ns, cursor| {
+                    lsm.scan_keyed_snapshot_namespace_page_for_shard(
+                        Some(shard_id),
+                        ns,
+                        cursor,
+                        KEYED_SNAPSHOT_PAGE_KEYS,
+                        KEYED_SNAPSHOT_PAGE_SOURCE_BYTES,
+                    )
+                },
+                |chunk| {
+                    chunks.push(chunk);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            chunks
+        };
+
+        let leader_dir = mk_dir("shared-leader");
+        let follower_dir = mk_dir("shared-follower");
+        let single_dir = mk_dir("single-follower");
+
+        let mut leader = EvalLsmStore::open(&leader_dir, 64 * 1024).unwrap();
+        leader.register_raft_shard(0, &HashSet::new(), true).unwrap();
+        leader.register_raft_shard(1, &HashSet::new(), true).unwrap();
+        let mut follower = EvalLsmStore::open(&follower_dir, 64 * 1024).unwrap();
+        follower.register_raft_shard(0, &HashSet::new(), true).unwrap();
+        follower.register_raft_shard(1, &HashSet::new(), true).unwrap();
+
+        // Shard-0 Raft-owned keys on both leader (stale v1 + a leader-deleted tombstone) and
+        // follower (newer v2 / delete / recreate).
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 1, || {
+            leader.put_memory(&mk_mem("s0_upd", 100, "v1")).unwrap();
+            leader.put_memory(&mk_mem("s0_del", 100, "alive")).unwrap();
+            leader.put_memory(&mk_mem("s0_rec", 100, "old")).unwrap();
+            leader.put_memory(&mk_mem("s0_tomb", 100, "gone")).unwrap();
+            leader.delete_memory("s0_tomb", 150).unwrap();
+            follower.put_memory(&mk_mem("s0_upd", 200, "v2")).unwrap();
+            follower.put_memory(&mk_mem("s0_del", 100, "alive")).unwrap();
+            follower.delete_memory("s0_del", 200).unwrap();
+            follower.put_memory(&mk_mem("s0_rec", 100, "old")).unwrap();
+            follower.delete_memory("s0_rec", 200).unwrap();
+            follower.put_memory(&mk_mem("s0_rec", 300, "recreated")).unwrap();
+        });
+
+        // Shard-1 Raft-owned keys: positive control live row + shard-1 delete overriding higher
+        // follower clock skew.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(1, 1, || {
+            leader.put_memory(&mk_mem("s1_live", 100, "from_s1")).unwrap();
+            leader.put_memory(&mk_mem("s1_gone", 100, "x")).unwrap();
+            leader.delete_memory("s1_gone", 150).unwrap();
+            follower.put_memory(&mk_mem("s1_gone", 900, "skewed")).unwrap();
+        });
+
+        // Unowned direct writes: newer/deleted/recreated local rows stay untouched, while a
+        // missing control key still installs.
+        leader.put_memory(&mk_mem("direct_upd", 100, "v1")).unwrap();
+        leader.put_memory(&mk_mem("direct_del", 100, "alive")).unwrap();
+        leader.put_memory(&mk_mem("direct_rec", 100, "old")).unwrap();
+        leader.put_memory(&mk_mem("direct_ctrl", 100, "ctrl")).unwrap();
+        follower.put_memory(&mk_mem("direct_upd", 200, "v2")).unwrap();
+        follower.put_memory(&mk_mem("direct_del", 100, "alive")).unwrap();
+        follower.delete_memory("direct_del", 200).unwrap();
+        follower.put_memory(&mk_mem("direct_rec", 100, "old")).unwrap();
+        follower.delete_memory("direct_rec", 200).unwrap();
+        follower.put_memory(&mk_mem("direct_rec", 300, "recreated")).unwrap();
+
+        let shard1_chunks = stream_for_shard(&leader, 1);
+        assert_eq!(shard1_chunks.len(), 1);
+        // Shard 1's snapshot must not export shard 0's owned rows as data entries, while listing
+        // omitted live overlay keys in `keyed_omitted_keys` for install-time purge protection.
+        let parsed_chunk = json::parse(&shard1_chunks[0]).unwrap();
+        let arr = parsed_chunk.as_array().unwrap();
+        let (chunk_rows, chunk_tail) = (&arr[..arr.len() - 1], &arr[arr.len() - 1]);
+        let row_keys: HashSet<&str> = chunk_rows
+            .iter()
+            .filter_map(|r| r.as_array().and_then(|p| p.get(1)).and_then(JsonValue::as_str))
+            .collect();
+        assert!(!row_keys.contains("s0_upd"));
+        assert!(!row_keys.contains("s0_del"));
+        assert!(!row_keys.contains("s0_rec"));
+        assert!(chunk_tail.get(KEYED_SHARD_OWNED_FIELD).is_some());
+        let omitted: HashSet<&str> = chunk_tail
+            .get(KEYED_OMITTED_KEYS_FIELD)
+            .and_then(JsonValue::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(JsonValue::as_str)
+            .collect();
+        assert!(omitted.contains("7:s0_upd"));
+        assert!(omitted.contains("7:s0_del"));
+        assert!(omitted.contains("7:s0_rec"));
+        assert!(!omitted.contains("7:s0_tomb"));
+
+        let mut imported_owned = HashSet::new();
+        for chunk in &shard1_chunks {
+            let out = follower
+                .import_snapshot_keys_for_shard(chunk, Some(1), None)
+                .unwrap();
+            assert!(out.has_explicit_ownership);
+            imported_owned.extend(out.owned_keys);
+        }
+        assert!(imported_owned.contains(&EvalLsmStore::composite_key(LsmNamespace::Memory, "s1_live")));
+        assert!(imported_owned.contains(&EvalLsmStore::composite_key(LsmNamespace::Memory, "s1_gone")));
+        assert!(!imported_owned.contains(&EvalLsmStore::composite_key(LsmNamespace::Memory, "direct_ctrl")));
+
+        assert_eq!(mem_content(&follower, "s1_live").as_deref(), Some("from_s1"));
+        assert_eq!(mem_content(&follower, "s1_gone"), None);
+        assert_eq!(mem_content(&follower, "direct_ctrl").as_deref(), Some("ctrl"));
+        assert_eq!(mem_content(&follower, "s0_upd").as_deref(), Some("v2"));
+        assert_eq!(mem_content(&follower, "s0_del"), None);
+        assert_eq!(mem_content(&follower, "s0_rec").as_deref(), Some("recreated"));
+        assert_eq!(mem_content(&follower, "direct_upd").as_deref(), Some("v2"));
+        assert_eq!(mem_content(&follower, "direct_del"), None);
+        assert_eq!(mem_content(&follower, "direct_rec").as_deref(), Some("recreated"));
+
+        // Even an unfiltered legacy v3 chunk (no `keyed_shard_owned`) must not overwrite shard 0's
+        // owned rows or newer unowned rows on a shared store.
+        let legacy_unfiltered = tra15_chunks(&leader);
+        assert!(legacy_unfiltered.iter().any(|c| c.contains("s0_upd")));
+        for chunk in &legacy_unfiltered {
+            let out = follower
+                .import_snapshot_keys_for_shard(chunk, Some(1), None)
+                .unwrap();
+            assert!(!out.has_explicit_ownership);
+        }
+        assert_eq!(mem_content(&follower, "s0_upd").as_deref(), Some("v2"));
+        assert_eq!(mem_content(&follower, "s0_del"), None);
+        assert_eq!(mem_content(&follower, "s0_rec").as_deref(), Some("recreated"));
+        assert_eq!(mem_content(&follower, "direct_upd").as_deref(), Some("v2"));
+        assert_eq!(mem_content(&follower, "direct_del"), None);
+        assert_eq!(mem_content(&follower, "direct_rec").as_deref(), Some("recreated"));
+
+        // Single-group store keeps exact version-3 authoritative delete semantics and trailer shape,
+        // including when installing a chunk exported by a shared-DB leader with `keyed_shard_owned = false`.
+        let mut single = EvalLsmStore::open(&single_dir, 64 * 1024).unwrap();
+        single.register_raft_shard(0, &HashSet::new(), false).unwrap();
+        single.put_memory(&mk_mem("s1_gone", 900, "local_newer")).unwrap();
+        single.put_memory(&mk_mem("direct_upd", 900, "local_newer")).unwrap();
+        for chunk in &shard1_chunks {
+            single
+                .import_snapshot_keys_for_shard(chunk, Some(0), None)
+                .unwrap();
+        }
+        assert_eq!(mem_content(&single, "s1_gone"), None);
+        assert_eq!(
+            mem_content(&single, "direct_upd").as_deref(),
+            Some("v1"),
+            "single-group follower must stay leader-authoritative even on unowned rows from a shared leader"
+        );
+        let single_out = stream_for_shard(&single, 0);
+        assert!(single_out.iter().all(|c| !c.contains(KEYED_SHARD_OWNED_FIELD)));
+
+        // Reopening a shared store restores `is_shared_raft_store() == true` from `LSM_MANIFEST`
+        // (including strict `checksum_blake3=` validation) before any second shard opens, and
+        // `unregister_raft_shard` clears it cleanly.
+        drop(leader);
+        let manifest_text = fs::read_to_string(leader_dir.join("LSM_MANIFEST")).unwrap();
+        assert!(
+            manifest_text.contains("shared_raft_store=1"),
+            "LSM_MANIFEST must persist shared_raft_store=1"
+        );
+        assert!(
+            manifest_text.contains("checksum_blake3="),
+            "LSM_MANIFEST must carry strict checksum alongside shared_raft_store=1"
+        );
+        let parsed_manifest = parse_lsm_manifest_strict(&manifest_text).unwrap();
+        assert!(parsed_manifest.shared_raft_store);
+        assert!(parsed_manifest.has_valid_checksum);
+        let mut reopened = EvalLsmStore::open(&leader_dir, 64 * 1024).unwrap();
+        assert!(reopened.is_shared_raft_store());
+        reopened.register_raft_shard(0, &HashSet::new(), false).unwrap();
+        assert!(reopened.is_shared_raft_store());
+        reopened.register_raft_shard(1, &HashSet::new(), false).unwrap();
+        // Verify pre-delete blob planning skips tombstones owned exclusively by another shard.
+        let unowned_delete_chunk = r#"[[10,"other_asset",null],{"keyed_versions_ns":["999"],"keyed_shard_owned":[false]}]"#;
+        reopened.replace_raft_shard_keys(0, &HashSet::from(["10:other_asset".to_string()]));
+        let parsed_del = EvalLsmStore::parse_snapshot_keys(unowned_delete_chunk).unwrap();
+        assert!(
+            reopened
+                .snapshot_deleted_keys_for_shard(&parsed_del, Some(1))
+                .unwrap()
+                .is_empty(),
+            "shard 1 must not plan pre-delete blob revocation for a key owned by shard 0"
+        );
+        reopened.unregister_raft_shard(1).unwrap();
+        assert!(!reopened.is_shared_raft_store());
+
+        drop((reopened, follower, single));
+        for dir in [leader_dir, follower_dir, single_dir] {
+            let _ = fs::remove_dir_all(dir);
         }
     }
 

@@ -3520,6 +3520,8 @@ pub(super) fn try_zone_map_wave_topk(
         return Ok(false);
     }
     ct_query_check()?;
+    let order_tkind = CtTemporalKind::from_col_type(&ord_def.col_type);
+    let order_temporal_v2 = order_is_temporal && !legacy_ct_temporal_apply();
     let mut mem = CtMemGuard::current();
     mem.reserve(limit.saturating_mul(128).max(4096))?;
 
@@ -3558,10 +3560,25 @@ pub(super) fn try_zone_map_wave_topk(
             let Some(zm) = entry.zone_map.as_ref() else {
                 return Ok(false);
             };
-            let ok_scale = match zm {
-                ZoneMapRange::Int { min, max } => temporal_int_ns_bounds(*min, *max).is_some(),
-                ZoneMapRange::UInt { min, max } => temporal_uint_ns_bounds(*min, *max).is_some(),
-                _ => false,
+            let ok_scale = if order_temporal_v2 {
+                match zm {
+                    ZoneMapRange::Int { min, max } => temporal_int_ns_bounds_signed_for_mode(
+                        *min,
+                        *max,
+                        order_tkind,
+                        entry.temporal_zm_mode,
+                    )
+                    .is_some(),
+                    _ => false,
+                }
+            } else {
+                match zm {
+                    ZoneMapRange::Int { min, max } => temporal_int_ns_bounds(*min, *max).is_some(),
+                    ZoneMapRange::UInt { min, max } => {
+                        temporal_uint_ns_bounds(*min, *max).is_some()
+                    }
+                    _ => false,
+                }
             };
             if !ok_scale {
                 return Ok(false);
@@ -3596,8 +3613,15 @@ pub(super) fn try_zone_map_wave_topk(
     }
 
     #[inline(always)]
-    fn i64_to_ord_u64(v: i64, is_temporal: bool) -> Option<u64> {
-        if is_temporal {
+    fn i64_to_ord_u64(
+        v: i64,
+        is_temporal: bool,
+        temporal_v2: bool,
+        tkind: CtTemporalKind,
+    ) -> Option<u64> {
+        if temporal_v2 {
+            tkind.i64_to_ns_signed(v).map(|ns| (ns as u64) ^ (1u64 << 63))
+        } else if is_temporal {
             epoch_i64_to_ns(v)
         } else {
             Some((v as u64) ^ (1u64 << 63))
@@ -3605,11 +3629,31 @@ pub(super) fn try_zone_map_wave_topk(
     }
 
     #[inline(always)]
-    fn key_to_ord_u64(k: &TopKKey, is_temporal: bool) -> Option<u64> {
+    fn key_to_ord_u64(k: &TopKKey, is_temporal: bool, temporal_v2: bool) -> Option<u64> {
         match *k {
             TopKKey::Int(v) if !is_temporal => Some((v as u64) ^ (1u64 << 63)),
-            TopKKey::TsNs(ns) if is_temporal => Some(ns),
+            TopKKey::Temporal(Some(ns), _) if temporal_v2 => Some((ns as u64) ^ (1u64 << 63)),
+            TopKKey::TsNs(ns) if is_temporal && !temporal_v2 => Some(ns),
             _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn make_i64_topk_key(
+        v: i64,
+        is_temporal: bool,
+        temporal_v2: bool,
+        tkind: CtTemporalKind,
+    ) -> TopKKey {
+        if temporal_v2 {
+            TopKKey::Temporal(tkind.i64_to_ns_signed(v), Some(TemporalRawTie::Int(v)))
+        } else if is_temporal {
+            match epoch_i64_to_ns(v) {
+                Some(ns) => TopKKey::TsNs(ns),
+                None => TopKKey::Int(v),
+            }
+        } else {
+            TopKKey::Int(v)
         }
     }
 
@@ -3639,7 +3683,8 @@ pub(super) fn try_zone_map_wave_topk(
 
     let sync_cutoff_from_heap = |h: &BinaryHeap<TopKHeapItem>| {
         if h.len() >= limit
-            && let Some(co) = key_to_ord_u64(&h.peek().unwrap().key, order_is_temporal)
+            && let Some(co) =
+                key_to_ord_u64(&h.peek().unwrap().key, order_is_temporal, order_temporal_v2)
         {
             if desc {
                 shared_cutoff.fetch_max(co, AtomicOrdering::Relaxed);
@@ -3726,7 +3771,8 @@ pub(super) fn try_zone_map_wave_topk(
             // Pre-segment zone-map pruning against live `shared_cutoff` (ZERO disk I/O!).
             if co_valid_ref.load(AtomicOrdering::Acquire)
                 && let Some(sb_key) = bound_opt
-                && let Some(sb) = key_to_ord_u64(sb_key, order_is_temporal)
+                && let Some(sb) =
+                    key_to_ord_u64(sb_key, order_is_temporal, order_temporal_v2)
             {
                 let cur = shared_co_ref.load(AtomicOrdering::Relaxed);
                 if (desc && sb < cur) || (!desc && all_non_null && sb > cur) {
@@ -3811,7 +3857,8 @@ pub(super) fn try_zone_map_wave_topk(
                     None
                 };
                 if h.len() >= limit
-                    && let Some(lco) = key_to_ord_u64(&h.peek().unwrap().key, order_is_temporal)
+                    && let Some(lco) =
+                        key_to_ord_u64(&h.peek().unwrap().key, order_is_temporal, order_temporal_v2)
                 {
                     co = Some(match co {
                         None => lco,
@@ -3823,7 +3870,8 @@ pub(super) fn try_zone_map_wave_topk(
 
             let publish_local = |h: &BinaryHeap<TopKHeapItem>| {
                 if h.len() >= limit
-                    && let Some(lco) = key_to_ord_u64(&h.peek().unwrap().key, order_is_temporal)
+                    && let Some(lco) =
+                        key_to_ord_u64(&h.peek().unwrap().key, order_is_temporal, order_temporal_v2)
                 {
                     if desc {
                         shared_co_ref.fetch_max(lco, AtomicOrdering::Relaxed);
@@ -4071,7 +4119,12 @@ pub(super) fn try_zone_map_wave_topk(
                             let Some(v) = i64_reader.get(&ord_view, r, row_count) else {
                                 continue;
                             };
-                            let Some(vk) = i64_to_ord_u64(v, order_is_temporal) else {
+                            let Some(vk) = i64_to_ord_u64(
+                                v,
+                                order_is_temporal,
+                                order_temporal_v2,
+                                order_tkind,
+                            ) else {
                                 return Ok(WaveSegOut {
                                     seg_idx,
                                     hits: Vec::new(),
@@ -4085,11 +4138,12 @@ pub(super) fn try_zone_map_wave_topk(
                             {
                                 continue;
                             }
-                            let key = if order_is_temporal {
-                                TopKKey::TsNs(vk)
-                            } else {
-                                TopKKey::Int(v)
-                            };
+                            let key = make_i64_topk_key(
+                                v,
+                                order_is_temporal,
+                                order_temporal_v2,
+                                order_tkind,
+                            );
                             let loc = TopKLoc::Segment(seg_idx, r);
                             if can_beat(&local_heap, &key, loc) {
                                 push_cand(&mut local_heap, key, loc);
@@ -4207,7 +4261,27 @@ pub(super) fn try_zone_map_wave_topk(
                             };
                             (mn, mx)
                         };
-                        let (bmin_k, bmax_k) = if order_is_temporal {
+                        let (bmin_k, bmax_k) = if order_temporal_v2 {
+                            let zm_mode = seg
+                                .cols_by_id
+                                .get(&ord_def.col_id)
+                                .map_or(TemporalZmMode::Legacy, |e| e.temporal_zm_mode);
+                            let Some((lo, hi)) = temporal_int_ns_bounds_signed_for_mode(
+                                bmin_i,
+                                bmax_i,
+                                order_tkind,
+                                zm_mode,
+                            ) else {
+                                return Ok(WaveSegOut {
+                                    seg_idx,
+                                    hits: Vec::new(),
+                                    ord_raw: None,
+                                    pruned: false,
+                                    ok: false,
+                                });
+                            };
+                            ((lo as u64) ^ (1u64 << 63), (hi as u64) ^ (1u64 << 63))
+                        } else if order_is_temporal {
                             let Some((lo, hi)) = temporal_int_ns_bounds(bmin_i, bmax_i) else {
                                 return Ok(WaveSegOut {
                                     seg_idx,
@@ -4276,7 +4350,27 @@ pub(super) fn try_zone_map_wave_topk(
                         if !any_nn {
                             continue;
                         }
-                        let (bmin_k, bmax_k) = if order_is_temporal {
+                        let (bmin_k, bmax_k) = if order_temporal_v2 {
+                            let zm_mode = seg
+                                .cols_by_id
+                                .get(&ord_def.col_id)
+                                .map_or(TemporalZmMode::Legacy, |e| e.temporal_zm_mode);
+                            let Some((lo, hi)) = temporal_int_ns_bounds_signed_for_mode(
+                                mn,
+                                mx,
+                                order_tkind,
+                                zm_mode,
+                            ) else {
+                                return Ok(WaveSegOut {
+                                    seg_idx,
+                                    hits: Vec::new(),
+                                    ord_raw: None,
+                                    pruned: false,
+                                    ok: false,
+                                });
+                            };
+                            ((lo as u64) ^ (1u64 << 63), (hi as u64) ^ (1u64 << 63))
+                        } else if order_is_temporal {
                             let Some((lo, hi)) = temporal_int_ns_bounds(mn, mx) else {
                                 return Ok(WaveSegOut {
                                     seg_idx,
@@ -4410,7 +4504,12 @@ pub(super) fn try_zone_map_wave_topk(
                             if ord_nbm.is_some_and(|bm| (bm[r >> 3] & (1u8 << (r & 7))) != 0) {
                                 continue;
                             }
-                            let Some(vk) = i64_to_ord_u64(v, order_is_temporal) else {
+                            let Some(vk) = i64_to_ord_u64(
+                                v,
+                                order_is_temporal,
+                                order_temporal_v2,
+                                order_tkind,
+                            ) else {
                                 return Ok(WaveSegOut {
                                     seg_idx,
                                     hits: Vec::new(),
@@ -4433,14 +4532,12 @@ pub(super) fn try_zone_map_wave_topk(
                     for &d_u32 in &batch_docs {
                         let r = d_u32 as usize;
                         if let Some(v) = i64_reader.get(&ord_view, r, row_count) {
-                            let key = if order_is_temporal {
-                                match epoch_i64_to_ns(v) {
-                                    Some(ns) => TopKKey::TsNs(ns),
-                                    None => TopKKey::Int(v),
-                                }
-                            } else {
-                                TopKKey::Int(v)
-                            };
+                            let key = make_i64_topk_key(
+                                v,
+                                order_is_temporal,
+                                order_temporal_v2,
+                                order_tkind,
+                            );
                             let loc = TopKLoc::Segment(seg_idx, r);
                             if can_beat(&local_heap, &key, loc) {
                                 push_cand(&mut local_heap, key, loc);
@@ -4484,14 +4581,12 @@ pub(super) fn try_zone_map_wave_topk(
                         for &off in sel {
                             let r = t_start + off as usize;
                             if let Some(v) = i64_reader.get(&ord_view, r, row_count) {
-                                let key = if order_is_temporal {
-                                    match epoch_i64_to_ns(v) {
-                                        Some(ns) => TopKKey::TsNs(ns),
-                                        None => TopKKey::Int(v),
-                                    }
-                                } else {
-                                    TopKKey::Int(v)
-                                };
+                                let key = make_i64_topk_key(
+                                    v,
+                                    order_is_temporal,
+                                    order_temporal_v2,
+                                    order_tkind,
+                                );
                                 let loc = TopKLoc::Segment(seg_idx, r);
                                 if can_beat(&local_heap, &key, loc) {
                                     push_cand(&mut local_heap, key, loc);

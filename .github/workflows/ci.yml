@@ -196,6 +196,7 @@ jobs:
           python3 -m unittest discover -s deploy/helm -p 'test_*.py' -v
           python3 -m unittest discover -s deploy/migration -p 'test_*.py' -v
           python3 -m unittest discover -s deploy/sandbox -p 'test_*.py' -v
+          python3 -m unittest benchmarks/prod_10k_suite/test_cutover_rollback.py -v
       - name: Verify Helm & Sandbox Image Tags Match Release Workflows (TRA-51)
         run: |
           python3 - << 'PYEOF'

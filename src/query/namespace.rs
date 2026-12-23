@@ -92,9 +92,17 @@ impl Binder<'_> {
             Statement::Explain(inner)
             | Statement::ExplainAnalyze(inner)
             | Statement::ExplainEstimate(inner) => self.statement(inner)?,
+            Statement::DescribeTable { database, table: name } => {
+                if !database
+                    .as_deref()
+                    .unwrap_or(self.active)
+                    .eq_ignore_ascii_case("system")
+                {
+                    self.check(name, database.as_deref())?;
+                }
+            }
             Statement::DropTable { database, name, .. }
             | Statement::TruncateTable { database, name, .. }
-            | Statement::DescribeTable { database, table: name }
             | Statement::VacuumTable { database, table: name }
             | Statement::OptimizeTable { database, table: name, .. }
             | Statement::CheckTable { database, table: name }
@@ -125,7 +133,27 @@ impl Binder<'_> {
                 | SystemCommand::StopMerges { table: Some(table) }
                 | SystemCommand::SyncReplica { table: Some(table) }) => self.table(table)?,
             Statement::InsertInto { database, table, values, .. } => {
-                self.check(table, database.as_deref())?;
+                let is_builtin_insert = matches!(
+                    table.trim().trim_matches('"').trim_matches('`').to_ascii_lowercase().as_str(),
+                    "spans"
+                        | "observations"
+                        | "tracer_observation_span"
+                        | "tracer_observation_span_v2"
+                        | "scores"
+                        | "annotations"
+                        | "tracer_eval_logger"
+                );
+                let eff_db = match database.as_deref() {
+                    Some(db)
+                        if db.eq_ignore_ascii_case("public")
+                            && is_builtin_insert
+                            && !crate::cluster::apply_level::replicated_apply_below(2) =>
+                    {
+                        Some("default")
+                    }
+                    other => other,
+                };
+                self.check(table, eff_db)?;
                 for row in values {
                     for value in row { self.expr(value)?; }
                 }
@@ -231,8 +259,35 @@ impl Binder<'_> {
             return self.select(sub);
         }
         if let Some(name) = raw {
-            if name.starts_with("system.") {
+            let low = name.to_ascii_lowercase();
+            if low.starts_with("system.") {
                 return Ok(());
+            }
+            if !crate::cluster::apply_level::legacy_pg_array_cast_and_quantified_active()
+                && let Some((db_pfx, bare_tbl)) = name.split_once('.')
+                && (db_pfx.eq_ignore_ascii_case("pg_catalog")
+                    || db_pfx.eq_ignore_ascii_case("information_schema"))
+            {
+                let bare_low = bare_tbl.to_ascii_lowercase();
+                let is_known_virtual = if db_pfx.eq_ignore_ascii_case("pg_catalog") {
+                    crate::server::pgwire::is_known_virtual_pg_catalog_table(&bare_low)
+                } else {
+                    crate::server::pgwire::is_known_virtual_information_schema_table(&bare_low)
+                };
+                // Prefer any physical user table in a database named `pg_catalog` or
+                // `information_schema`; only route to a known virtual catalog view if none exists.
+                let has_physical = matches!(
+                    self.db
+                        .custom_tables()
+                        .resolve_sql_source(bare_tbl, Some(db_pfx)),
+                    Ok(true)
+                );
+                if is_known_virtual && !has_physical {
+                    let canonical = format!("{}.{bare_low}", db_pfx.to_ascii_lowercase());
+                    *name = canonical.clone();
+                    *table = TableRef::MaterializedView(canonical);
+                    return Ok(());
+                }
             }
             if !self.ctes.is_empty() && !name.contains('.')
                 && self.ctes.iter().any(|c| c.eq_ignore_ascii_case(name))

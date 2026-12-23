@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use flate2::read::GzDecoder;
 
 use arrow_array::builder::{
-    BinaryBuilder, BooleanBuilder, Float64Builder, Int32Builder, Int64Builder, ListBuilder,
+    BinaryBuilder, BooleanBuilder, Int32Builder, Int64Builder, ListBuilder,
     StringBuilder, UInt32Builder,
 };
 use arrow_array::{
@@ -3967,7 +3967,7 @@ struct PreparedStmtEntry {
 fn approx_json_value_bytes(v: &JsonValue) -> usize {
     match v {
         JsonValue::Null | JsonValue::Bool(_) => 8,
-        JsonValue::Int(_) | JsonValue::Float(_) => 16,
+        JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_) => 16,
         JsonValue::String(s) => 24usize.saturating_add(s.len()),
         JsonValue::Array(arr) => arr
             .iter()
@@ -6239,16 +6239,31 @@ fn infer_prepared_schemas(
     if res.columns.is_empty() {
         return Ok((encode_arrow_ipc_schema(&Schema::empty())?, parameter_schema_ipc));
     }
-    let (schema, _) = build_query_arrow_batches(&res.columns, &res.rows, FLIGHT_BATCH_ROWS)?;
+    let type_hints = res.declared_arrow_type_hints_with_db(db, Some(normalized_sql));
+    let (schema, _) = build_query_arrow_batches_with_hints(
+        &res.columns,
+        &type_hints,
+        &res.rows,
+        FLIGHT_BATCH_ROWS,
+    )?;
     Ok((encode_arrow_ipc_schema(&schema)?, parameter_schema_ipc))
 }
+
+const MAX_FLIGHT_CELL_DEPTH: usize = 32;
+const MAX_FLIGHT_LIST_PREALLOC: usize = 4096;
 
 fn flight_arrow_cell_to_json(
     array: &dyn Array,
     row_idx: usize,
     cell_bytes_acc: &mut usize,
     max_cell_bytes: usize,
+    depth: usize,
 ) -> Result<JsonValue> {
+    if depth >= MAX_FLIGHT_CELL_DEPTH {
+        return Err(DbError::InvalidArgument(
+            "nested Arrow cell exceeds maximum depth".into(),
+        ));
+    }
     let charge = |acc: &mut usize, delta: usize| -> Result<()> {
         *acc = acc.saturating_add(delta);
         if *acc > max_cell_bytes {
@@ -6436,26 +6451,52 @@ fn flight_arrow_cell_to_json(
         }
         DataType::Timestamp(unit, _) => {
             charge(cell_bytes_acc, 8)?;
-            let v = match unit {
-                TimeUnit::Second => array
-                    .as_any()
-                    .downcast_ref::<TimestampSecondArray>()
-                    .ok_or_else(|| DbError::Codec("TimestampSecondArray downcast failed".into()))?
-                    .value(row_idx),
-                TimeUnit::Millisecond => array
-                    .as_any()
-                    .downcast_ref::<TimestampMillisecondArray>()
-                    .ok_or_else(|| {
-                        DbError::Codec("TimestampMillisecondArray downcast failed".into())
+            let ns = match unit {
+                TimeUnit::Second => {
+                    let raw = array
+                        .as_any()
+                        .downcast_ref::<TimestampSecondArray>()
+                        .ok_or_else(|| {
+                            DbError::Codec("TimestampSecondArray downcast failed".into())
+                        })?
+                        .value(row_idx);
+                    raw.checked_mul(1_000_000_000).ok_or_else(|| {
+                        DbError::InvalidArgument(
+                            "Arrow Timestamp(Second) value overflows 64-bit nanosecond range"
+                                .into(),
+                        )
                     })?
-                    .value(row_idx),
-                TimeUnit::Microsecond => array
-                    .as_any()
-                    .downcast_ref::<TimestampMicrosecondArray>()
-                    .ok_or_else(|| {
-                        DbError::Codec("TimestampMicrosecondArray downcast failed".into())
+                }
+                TimeUnit::Millisecond => {
+                    let raw = array
+                        .as_any()
+                        .downcast_ref::<TimestampMillisecondArray>()
+                        .ok_or_else(|| {
+                            DbError::Codec("TimestampMillisecondArray downcast failed".into())
+                        })?
+                        .value(row_idx);
+                    raw.checked_mul(1_000_000).ok_or_else(|| {
+                        DbError::InvalidArgument(
+                            "Arrow Timestamp(Millisecond) value overflows 64-bit nanosecond range"
+                                .into(),
+                        )
                     })?
-                    .value(row_idx),
+                }
+                TimeUnit::Microsecond => {
+                    let raw = array
+                        .as_any()
+                        .downcast_ref::<TimestampMicrosecondArray>()
+                        .ok_or_else(|| {
+                            DbError::Codec("TimestampMicrosecondArray downcast failed".into())
+                        })?
+                        .value(row_idx);
+                    raw.checked_mul(1_000).ok_or_else(|| {
+                        DbError::InvalidArgument(
+                            "Arrow Timestamp(Microsecond) value overflows 64-bit nanosecond range"
+                                .into(),
+                        )
+                    })?
+                }
                 TimeUnit::Nanosecond => array
                     .as_any()
                     .downcast_ref::<TimestampNanosecondArray>()
@@ -6464,7 +6505,7 @@ fn flight_arrow_cell_to_json(
                     })?
                     .value(row_idx),
             };
-            Ok(JsonValue::Int(v))
+            Ok(JsonValue::Int(ns))
         }
         DataType::Date32 => {
             let a = array
@@ -6543,13 +6584,15 @@ fn flight_arrow_cell_to_json(
                 .downcast_ref::<ListArray>()
                 .ok_or_else(|| DbError::Codec("Arrow ListArray downcast failed".into()))?;
             let sub = a.value(row_idx);
-            let mut out = Vec::with_capacity(sub.len());
+            charge(cell_bytes_acc, sub.len().max(1))?;
+            let mut out = Vec::with_capacity(sub.len().min(MAX_FLIGHT_LIST_PREALLOC));
             for i in 0..sub.len() {
                 out.push(flight_arrow_cell_to_json(
                     sub.as_ref(),
                     i,
                     cell_bytes_acc,
                     max_cell_bytes,
+                    depth + 1,
                 )?);
             }
             Ok(JsonValue::Array(out))
@@ -6560,13 +6603,15 @@ fn flight_arrow_cell_to_json(
                 .downcast_ref::<LargeListArray>()
                 .ok_or_else(|| DbError::Codec("Arrow LargeListArray downcast failed".into()))?;
             let sub = a.value(row_idx);
-            let mut out = Vec::with_capacity(sub.len());
+            charge(cell_bytes_acc, sub.len().max(1))?;
+            let mut out = Vec::with_capacity(sub.len().min(MAX_FLIGHT_LIST_PREALLOC));
             for i in 0..sub.len() {
                 out.push(flight_arrow_cell_to_json(
                     sub.as_ref(),
                     i,
                     cell_bytes_acc,
                     max_cell_bytes,
+                    depth + 1,
                 )?);
             }
             Ok(JsonValue::Array(out))
@@ -6577,13 +6622,15 @@ fn flight_arrow_cell_to_json(
                 .downcast_ref::<FixedSizeListArray>()
                 .ok_or_else(|| DbError::Codec("Arrow FixedSizeListArray downcast failed".into()))?;
             let sub = a.value(row_idx);
-            let mut out = Vec::with_capacity(sub.len());
+            charge(cell_bytes_acc, sub.len().max(1))?;
+            let mut out = Vec::with_capacity(sub.len().min(MAX_FLIGHT_LIST_PREALLOC));
             for i in 0..sub.len() {
                 out.push(flight_arrow_cell_to_json(
                     sub.as_ref(),
                     i,
                     cell_bytes_acc,
                     max_cell_bytes,
+                    depth + 1,
                 )?);
             }
             Ok(JsonValue::Array(out))
@@ -6593,6 +6640,7 @@ fn flight_arrow_cell_to_json(
                 .as_any()
                 .downcast_ref::<StructArray>()
                 .ok_or_else(|| DbError::Codec("Arrow StructArray downcast failed".into()))?;
+            charge(cell_bytes_acc, fields.len().max(1))?;
             let mut m = BTreeMap::new();
             for (fi, field) in fields.iter().enumerate() {
                 m.insert(
@@ -6602,8 +6650,39 @@ fn flight_arrow_cell_to_json(
                         row_idx,
                         cell_bytes_acc,
                         max_cell_bytes,
+                        depth + 1,
                     )?,
                 );
+            }
+            Ok(JsonValue::Object(m))
+        }
+        DataType::Map(_, _) => {
+            let a = array
+                .as_any()
+                .downcast_ref::<arrow_array::MapArray>()
+                .ok_or_else(|| DbError::Codec("Arrow MapArray downcast failed".into()))?;
+            let entries = a.value(row_idx);
+            let mut m = BTreeMap::new();
+            for i in 0..entries.len() {
+                let k_val = flight_arrow_cell_to_json(
+                    entries.column(0).as_ref(),
+                    i,
+                    cell_bytes_acc,
+                    max_cell_bytes,
+                    depth + 1,
+                )?;
+                let k = match k_val {
+                    JsonValue::String(s) => s,
+                    other => other.to_canonical_string(),
+                };
+                let v_val = flight_arrow_cell_to_json(
+                    entries.column(1).as_ref(),
+                    i,
+                    cell_bytes_acc,
+                    max_cell_bytes,
+                    depth + 1,
+                )?;
+                m.insert(k, v_val);
             }
             Ok(JsonValue::Object(m))
         }
@@ -6702,6 +6781,7 @@ fn batches_to_positional_param_rows_bounded(
                     r,
                     &mut cell_bytes,
                     max_bytes,
+                    0,
                 )?);
             }
             rows.push(vals);
@@ -6746,6 +6826,7 @@ fn batches_to_named_rows(
                     r,
                     &mut cell_bytes,
                     MAX_FLIGHT_INGEST_BYTES,
+                    0,
                 )?;
                 map.insert(cname.clone(), v);
             }
@@ -7057,317 +7138,45 @@ fn send_flight_batches(
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-enum FlightColKind {
-    Int64,
-    Float64,
-    Bool,
-    Utf8,
-    ListInt64,
-    ListFloat64,
-    ListUtf8,
-}
-
-fn infer_flight_col_kind(col_name: &str, rows: &[Vec<JsonValue>], col_idx: usize) -> FlightColKind {
-    let mut saw_int = false;
-    let mut saw_float = false;
-    let mut saw_bool = false;
-    let mut saw_str = false;
-    let mut saw_arr = false;
-    let mut arr_int = false;
-    let mut arr_float = false;
-    let mut arr_other = false;
-
-    for r in rows {
-        match r.get(col_idx) {
-            None | Some(JsonValue::Null) => {}
-            Some(JsonValue::Int(_)) => saw_int = true,
-            Some(JsonValue::Float(_)) => saw_float = true,
-            Some(JsonValue::Bool(_)) => saw_bool = true,
-            Some(JsonValue::String(_)) | Some(JsonValue::Object(_)) => saw_str = true,
-            Some(JsonValue::Array(elems)) => {
-                saw_arr = true;
-                for e in elems {
-                    match e {
-                        JsonValue::Null => {}
-                        JsonValue::Int(_) => arr_int = true,
-                        JsonValue::Float(_) => arr_float = true,
-                        _ => arr_other = true,
-                    }
-                }
-            }
-        }
-    }
-
-    if saw_arr && !saw_int && !saw_float && !saw_bool && !saw_str {
-        if arr_other {
-            FlightColKind::ListUtf8
-        } else if arr_float {
-            FlightColKind::ListFloat64
-        } else if arr_int {
-            FlightColKind::ListInt64
-        } else {
-            FlightColKind::ListFloat64
-        }
-    } else if saw_arr || saw_str || (saw_bool && (saw_int || saw_float)) {
-        FlightColKind::Utf8
-    } else if saw_float {
-        FlightColKind::Float64
-    } else if saw_int {
-        FlightColKind::Int64
-    } else if saw_bool {
-        FlightColKind::Bool
-    } else {
-        // Fallback heuristics for 0-row schemas
-        let low = col_name.to_ascii_lowercase();
-        if low.ends_with("_ns")
-            || low.ends_with("_tokens")
-            || low.ends_with("_count")
-            || low == "count"
-            || low == "cnt"
-            || low == "version"
-        {
-            FlightColKind::Int64
-        } else if low.ends_with("_usd")
-            || low.ends_with("_ms")
-            || low.ends_with("_rate")
-            || low.ends_with("_pct")
-            || low == "value_num"
-            || low == "confidence"
-        {
-            FlightColKind::Float64
-        } else if low.starts_with("is_") || low == "pass" || low == "value_bool" {
-            FlightColKind::Bool
-        } else {
-            FlightColKind::Utf8
-        }
-    }
-}
-
 fn build_query_arrow_batches(
     columns: &[String],
     rows: &[Vec<JsonValue>],
     batch_rows: usize,
 ) -> Result<(Arc<Schema>, Vec<RecordBatch>)> {
-    if columns.is_empty() {
-        return Err(DbError::InvalidArgument(
-            "cannot build Arrow schema with 0 columns".into(),
-        ));
-    }
-    let kinds: Vec<FlightColKind> = columns
-        .iter()
-        .enumerate()
-        .map(|(ci, cname)| infer_flight_col_kind(cname, rows, ci))
-        .collect();
-    let mut fields = Vec::with_capacity(columns.len());
-    for (name, &kind) in columns.iter().zip(kinds.iter()) {
-        let dt = match kind {
-            FlightColKind::Int64 => DataType::Int64,
-            FlightColKind::Float64 => DataType::Float64,
-            FlightColKind::Bool => DataType::Boolean,
-            FlightColKind::Utf8 => DataType::Utf8,
-            FlightColKind::ListInt64 => {
-                DataType::List(Arc::new(Field::new("item", DataType::Int64, true)))
-            }
-            FlightColKind::ListFloat64 => {
-                DataType::List(Arc::new(Field::new("item", DataType::Float64, true)))
-            }
-            FlightColKind::ListUtf8 => {
-                DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)))
-            }
-        };
-        fields.push(Field::new(name, dt, true));
-    }
-    let schema = Arc::new(Schema::new(fields));
+    build_query_arrow_batches_with_hints(columns, &[], rows, batch_rows)
+}
+
+fn build_query_arrow_batches_with_hints(
+    columns: &[String],
+    type_hints: &[Option<String>],
+    rows: &[Vec<JsonValue>],
+    batch_rows: usize,
+) -> Result<(Arc<Schema>, Vec<RecordBatch>)> {
+    let (schema, resolved_cols) = crate::codec::arrow_parquet::resolve_arrow_schema_and_cols(
+        columns,
+        type_hints,
+        rows,
+        true,
+    )?;
     if rows.is_empty() {
         return Ok((schema, Vec::new()));
     }
-
     let step = batch_rows.max(256);
-    let mut batches = Vec::new();
+    let mut batches = Vec::with_capacity(rows.len().div_ceil(step));
     for chunk in rows.chunks(step) {
-        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(kinds.len());
-        for (ci, &kind) in kinds.iter().enumerate() {
-            let arr: ArrayRef = match kind {
-                FlightColKind::Int64 => {
-                    let mut b = Int64Builder::with_capacity(chunk.len());
-                    for r in chunk {
-                        match r.get(ci) {
-                            Some(JsonValue::Int(i)) => b.append_value(*i),
-                            _ => b.append_null(),
-                        }
-                    }
-                    Arc::new(b.finish())
-                }
-                FlightColKind::Float64 => {
-                    let mut b = Float64Builder::with_capacity(chunk.len());
-                    for r in chunk {
-                        match r.get(ci) {
-                            Some(JsonValue::Float(f)) => b.append_value(*f),
-                            Some(JsonValue::Int(i)) => b.append_value(*i as f64),
-                            _ => b.append_null(),
-                        }
-                    }
-                    Arc::new(b.finish())
-                }
-                FlightColKind::Bool => {
-                    let mut b = BooleanBuilder::with_capacity(chunk.len());
-                    for r in chunk {
-                        match r.get(ci) {
-                            Some(JsonValue::Bool(v)) => b.append_value(*v),
-                            _ => b.append_null(),
-                        }
-                    }
-                    Arc::new(b.finish())
-                }
-                FlightColKind::Utf8 => {
-                    let mut b = StringBuilder::with_capacity(chunk.len(), chunk.len() * 16);
-                    for r in chunk {
-                        match r.get(ci) {
-                            None | Some(JsonValue::Null) => b.append_null(),
-                            Some(JsonValue::String(s)) => b.append_value(s),
-                            Some(other) => {
-                                b.append_value(sanitize_public_json(other).to_canonical_string())
-                            }
-                        }
-                    }
-                    Arc::new(b.finish())
-                }
-                FlightColKind::ListInt64 => {
-                    let mut b = ListBuilder::new(Int64Builder::new());
-                    for r in chunk {
-                        match r.get(ci) {
-                            Some(JsonValue::Array(elems)) => {
-                                for e in elems {
-                                    match e {
-                                        JsonValue::Int(i) => b.values().append_value(*i),
-                                        _ => b.values().append_null(),
-                                    }
-                                }
-                                b.append(true);
-                            }
-                            _ => b.append(false),
-                        }
-                    }
-                    Arc::new(b.finish())
-                }
-                FlightColKind::ListFloat64 => {
-                    let mut b = ListBuilder::new(Float64Builder::new());
-                    for r in chunk {
-                        match r.get(ci) {
-                            Some(JsonValue::Array(elems)) => {
-                                for e in elems {
-                                    match e {
-                                        JsonValue::Float(f) => b.values().append_value(*f),
-                                        JsonValue::Int(i) => b.values().append_value(*i as f64),
-                                        _ => b.values().append_null(),
-                                    }
-                                }
-                                b.append(true);
-                            }
-                            _ => b.append(false),
-                        }
-                    }
-                    Arc::new(b.finish())
-                }
-                FlightColKind::ListUtf8 => {
-                    let mut b = ListBuilder::new(StringBuilder::new());
-                    for r in chunk {
-                        match r.get(ci) {
-                            Some(JsonValue::Array(elems)) => {
-                                for e in elems {
-                                    match e {
-                                        JsonValue::Null => b.values().append_null(),
-                                        JsonValue::String(s) => b.values().append_value(s),
-                                        other => b.values().append_value(
-                                            sanitize_public_json(other).to_canonical_string(),
-                                        ),
-                                    }
-                                }
-                                b.append(true);
-                            }
-                            _ => b.append(false),
-                        }
-                    }
-                    Arc::new(b.finish())
-                }
-            };
-            arrays.push(arr);
-        }
-        let batch = RecordBatch::try_new(schema.clone(), arrays)
-            .map_err(|e| DbError::Storage(format!("Arrow Flight RecordBatch build error: {e}")))?;
+        let batch = crate::codec::arrow_parquet::build_typed_record_batch(
+            &schema,
+            &resolved_cols,
+            chunk,
+            true,
+        )?;
         batches.push(batch);
     }
     Ok((schema, batches))
 }
 
-fn sanitize_public_json(v: &JsonValue) -> std::borrow::Cow<'_, JsonValue> {
-    match v {
-        JsonValue::Object(map) => {
-            let needs_clean = map.iter().any(|(k, val)| {
-                crate::model::ids::is_internal_raw_id_attr(k)
-                    || matches!(sanitize_public_json(val), std::borrow::Cow::Owned(_))
-            });
-            if needs_clean {
-                let cleaned: std::collections::BTreeMap<String, JsonValue> = map
-                    .iter()
-                    .filter(|(k, _)| !crate::model::ids::is_internal_raw_id_attr(k))
-                    .map(|(k, val)| (k.clone(), sanitize_public_json(val).into_owned()))
-                    .collect();
-                return std::borrow::Cow::Owned(JsonValue::Object(cleaned));
-            }
-            std::borrow::Cow::Borrowed(v)
-        }
-        JsonValue::Array(arr) => {
-            let needs_clean = arr
-                .iter()
-                .any(|el| matches!(sanitize_public_json(el), std::borrow::Cow::Owned(_)));
-            if needs_clean {
-                let cleaned: Vec<JsonValue> = arr
-                    .iter()
-                    .map(|el| sanitize_public_json(el).into_owned())
-                    .collect();
-                return std::borrow::Cow::Owned(JsonValue::Array(cleaned));
-            }
-            std::borrow::Cow::Borrowed(v)
-        }
-        _ => std::borrow::Cow::Borrowed(v),
-    }
-}
-
 fn custom_col_type_to_arrow_dt(ty: &crate::storage::custom_tables::CustomColType) -> DataType {
-    use crate::storage::custom_tables::CustomColType;
-    match ty {
-        CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
-            custom_col_type_to_arrow_dt(inner)
-        }
-        CustomColType::Int8
-        | CustomColType::Int16
-        | CustomColType::Int32
-        | CustomColType::Int64
-        | CustomColType::UInt8
-        | CustomColType::UInt16
-        | CustomColType::UInt32
-        | CustomColType::UInt64
-        | CustomColType::Date
-        | CustomColType::Date32
-        | CustomColType::DateTime(_)
-        | CustomColType::DateTime64(_)
-        | CustomColType::DateTime64Tz(_, _) => DataType::Int64,
-        CustomColType::Float32
-        | CustomColType::Float64
-        | CustomColType::Decimal { .. } => DataType::Float64,
-        CustomColType::Bool => DataType::Boolean,
-        CustomColType::Vector(_) => {
-            DataType::List(Arc::new(Field::new("item", DataType::Float64, true)))
-        }
-        CustomColType::Array(inner) => DataType::List(Arc::new(Field::new(
-            "item",
-            custom_col_type_to_arrow_dt(inner),
-            true,
-        ))),
-        _ => DataType::Utf8,
-    }
+    crate::codec::arrow_parquet::custom_col_type_to_arrow_datatype(ty)
 }
 
 fn flight_builtin_table_schemas() -> Vec<(String, Arc<Schema>)> {
@@ -7605,7 +7414,7 @@ impl FlightRoleTableFilter {
 }
 
 struct FlightTableEntry {
-    schema_name: &'static str,
+    schema_name: String,
     name: String,
     sql_name: String,
     table_type: &'static str,
@@ -7734,7 +7543,7 @@ fn flight_all_tables(
                 base_schema
             };
             FlightTableEntry {
-                schema_name: "public",
+                schema_name: "public".into(),
                 sql_name: tname.clone(),
                 name: tname,
                 table_type: "TABLE",
@@ -7770,7 +7579,7 @@ fn flight_all_tables(
             })
             .collect();
         out.push(FlightTableEntry {
-            schema_name: "public",
+            schema_name: "public".into(),
             sql_name: tname.clone(),
             name: tname,
             table_type: "TABLE",
@@ -7780,8 +7589,26 @@ fn flight_all_tables(
 
     if let Ok(custom_schemas) = db.custom_tables().list_tables() {
         for schema in custom_schemas {
-            let key = format!("public.{}", schema.name.to_ascii_lowercase());
-            if !role_filter.allows(&schema.name) || !seen.insert(key) {
+            let db_is_default =
+                schema.database.is_empty() || schema.database.eq_ignore_ascii_case("default");
+            let schema_name = if db_is_default {
+                "public".to_string()
+            } else {
+                schema.database.clone()
+            };
+            let sql_name = if db_is_default {
+                schema.name.clone()
+            } else {
+                format!("{}.{}", schema.database, schema.name)
+            };
+            let key = format!(
+                "{}.{}",
+                schema_name.to_ascii_lowercase(),
+                schema.name.to_ascii_lowercase()
+            );
+            if (!role_filter.allows(&schema.name) && !role_filter.allows(&sql_name))
+                || !seen.insert(key)
+            {
                 continue;
             }
             if schema
@@ -7796,12 +7623,8 @@ fn flight_all_tables(
                 .map(|col| Field::new(col.name, custom_col_type_to_arrow_dt(&col.col_type), true))
                 .collect();
             out.push(FlightTableEntry {
-                schema_name: "public",
-                sql_name: if schema.database.is_empty() || schema.database.eq_ignore_ascii_case("default") {
-                    schema.name.clone()
-                } else {
-                    format!("{}.{}", schema.database, schema.name)
-                },
+                schema_name,
+                sql_name,
                 name: schema.name,
                 table_type: "TABLE",
                 schema: Arc::new(Schema::new(fields)),
@@ -7824,7 +7647,7 @@ fn flight_all_tables(
             }
             let arrow_schema = flight_mv_def_arrow_schema(&mv);
             out.push(FlightTableEntry {
-                schema_name: "public",
+                schema_name: "public".into(),
                 sql_name: mv.name.clone(),
                 name: mv.name,
                 table_type: "MATERIALIZED VIEW",
@@ -7871,7 +7694,7 @@ fn flight_all_tables(
                 Arc::new(Schema::new(vec![Field::new("value", DataType::Utf8, true)]))
             };
             out.push(FlightTableEntry {
-                schema_name: "public",
+                schema_name: "public".into(),
                 sql_name: mv.name.clone(),
                 name: mv.name,
                 table_type,
@@ -7895,7 +7718,7 @@ fn flight_all_tables(
             continue;
         }
         out.push(FlightTableEntry {
-            schema_name: "system",
+            schema_name: "system".into(),
             name: tname,
             sql_name,
             table_type: "SYSTEM TABLE",
@@ -8084,7 +7907,7 @@ fn build_tables_batch(
         if let Some(sf) = q.schema_filter
             && !sf.is_empty()
         {
-            let matches_schema = sql_like_match(entry.schema_name, sf)
+            let matches_schema = sql_like_match(&entry.schema_name, sf)
                 || (entry.schema_name == "public" && sql_like_match("default", sf));
             if !matches_schema {
                 continue;
@@ -8107,7 +7930,7 @@ fn build_tables_batch(
             }
         }
         cat_b.append_value(effective_catalog);
-        sch_b.append_value(entry.schema_name);
+        sch_b.append_value(&entry.schema_name);
         tbl_b.append_value(&entry.name);
         typ_b.append_value(entry.table_type);
         if q.include_schema {
@@ -8648,18 +8471,31 @@ fn execute_rl_rollout_forest_flight(
             let Some(rdef) = inner.eval_lsm.get_role(rn)? else {
                 return Err(DbError::PermissionDenied(format!("unknown role '{rn}'")));
             };
-            if !is_admin && !rdef.is_superuser && !rdef.can_admin {
-                if !rdef.allows_table("spans") {
-                    return Err(DbError::PermissionDenied(format!(
-                        "role '{}' lacks SELECT privilege on table 'spans'",
-                        rdef.role_name
-                    )));
-                }
-                for p in inner.eval_lsm.all_policies()? {
-                    if p.role_name.eq_ignore_ascii_case(rn)
-                        && (p.table_name == "spans" || p.table_name == "*")
-                    {
-                        span_pols.push(p);
+            if !rdef.is_superuser {
+                let all_pols = inner.all_policies_effective()?;
+                let role_has_any_policy = all_pols
+                    .iter()
+                    .any(|p| p.role_name.eq_ignore_ascii_case(rn));
+                let unscoped_admin = is_admin && rdef.can_admin && !role_has_any_policy;
+                if !unscoped_admin {
+                    if !rdef.allows_table("spans") {
+                        return Err(DbError::PermissionDenied(format!(
+                            "role '{}' lacks SELECT privilege on table 'spans'",
+                            rdef.role_name
+                        )));
+                    }
+                    for p in all_pols {
+                        if p.role_name.eq_ignore_ascii_case(rn)
+                            && (p.table_name == "spans" || p.table_name == "*")
+                        {
+                            span_pols.push(p);
+                        }
+                    }
+                    if role_has_any_policy && span_pols.is_empty() {
+                        return Err(DbError::PermissionDenied(format!(
+                            "role '{}' is policy-bound without a span row-level security scope",
+                            rdef.role_name
+                        )));
                     }
                 }
             }
@@ -8741,12 +8577,12 @@ fn grpo_rlvr_arrow_schema(meta: HashMap<String, String>) -> Arc<Schema> {
     ))
 }
 
-fn extract_grpc_principal_tenant_scopes(
-    principal: &crate::engine::AuthenticatedPrincipal,
+fn extract_grpc_tenant_scopes_from_list(
+    scopes: &[String],
     oidc_col: Option<&str>,
 ) -> Vec<String> {
     let mut allowed_tenants: Vec<String> = Vec::new();
-    for raw in &principal.tenant_scopes {
+    for raw in scopes {
         if raw == "*" || raw.starts_with("scope:") || raw.starts_with("role:") {
             continue;
         }
@@ -8823,7 +8659,8 @@ fn resolve_grpc_tenant_required(
         .filter(|s| !s.is_empty());
 
     if !principal.tenant_scopes.iter().any(|s| s == "*") {
-        let allowed_tenants = extract_grpc_principal_tenant_scopes(principal, oidc_col.as_deref());
+        let eff_scopes = db.effective_media_scopes(principal);
+        let allowed_tenants = extract_grpc_tenant_scopes_from_list(&eff_scopes, oidc_col.as_deref());
         if !allowed_tenants.is_empty() {
             if let Some(ref rt) = resolved {
                 if !allowed_tenants.iter().any(|allowed| allowed == rt) {
@@ -8835,7 +8672,8 @@ fn resolve_grpc_tenant_required(
             }
             return Ok(allowed_tenants[0].clone());
         }
-        if !principal.is_admin && !principal.unscoped_single_tenant {
+        let unscoped_admin = db.principal_is_unscoped_admin(principal)?;
+        if !unscoped_admin && !principal.unscoped_single_tenant {
             return Err(DbError::PermissionDenied(
                 "forbidden: caller lacks an authorized tenant RLS scope in a multi-tenant deployment"
                     .into(),
@@ -8848,7 +8686,7 @@ fn resolve_grpc_tenant_required(
 
 fn check_grpc_rlvr_read_rbac(ctx: &FlightExecCtx<'_>) -> Result<()> {
     if let Some(rn) = ctx.resolved_role
-        && !ctx.is_admin
+        && !ctx.db.principal_is_unscoped_admin(ctx.principal)?
     {
         let inner = ctx
             .db
@@ -8896,7 +8734,13 @@ fn execute_flight_sql(
             res.rows.len()
         )));
     }
-    let (schema, batches) = build_query_arrow_batches(&res.columns, &res.rows, FLIGHT_BATCH_ROWS)?;
+    let type_hints = res.declared_arrow_type_hints_with_db(ctx.db, Some(&sql));
+    let (schema, batches) = build_query_arrow_batches_with_hints(
+        &res.columns,
+        &type_hints,
+        &res.rows,
+        FLIGHT_BATCH_ROWS,
+    )?;
     Ok(FlightExecResult {
         schema,
         batches,
@@ -10155,8 +9999,9 @@ fn dispatch_grpc_stream(
         .config_snapshot()
         .map(|c| c.tenant_rls_column.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
+    let eff_scopes = db.effective_media_scopes(&principal);
     let caller_tenant: Option<String> =
-        extract_grpc_principal_tenant_scopes(&principal, oidc_col.as_deref())
+        extract_grpc_tenant_scopes_from_list(&eff_scopes, oidc_col.as_deref())
             .into_iter()
             .next();
     let (owner_role, owner_tenant) = canonical_owner_binding(&principal);
@@ -10380,13 +10225,10 @@ fn dispatch_grpc_stream(
                         cmd,
                         FlightCommand::RlvrStream { grpo: None, .. } | FlightCommand::VlaStream { .. }
                     ));
-            let num_partitions = if partitionable && can_cache {
-                requested_partitions.unwrap_or(1)
-            } else {
-                1
-            };
+            let num_partitions = requested_partitions.unwrap_or(1);
+            let use_partition_snapshot = partitionable && can_cache && num_partitions > 1;
 
-            let info_bytes = if num_partitions > 1 {
+            let info_bytes = if use_partition_snapshot {
                 let total_rows = exec_res.total_records.max(0) as usize;
                 let part_batches =
                     partition_batches_disjoint(&exec_res.batches, total_rows, num_partitions);
@@ -10655,7 +10497,7 @@ fn dispatch_grpc_stream(
                 };
                 let mut desc_pw = ProtoWriter::new();
                 desc_pw.write_varint(1, 1); // DescriptorType::PATH
-                desc_pw.write_string(3, entry.schema_name);
+                desc_pw.write_string(3, &entry.schema_name);
                 desc_pw.write_string(3, &entry.name);
                 let desc_bytes = desc_pw.into_bytes();
                 let cmd = FlightCommand::StatementQuery {
@@ -13823,6 +13665,70 @@ mod tests {
     }
 
     #[test]
+    fn test_flight_doput_timestamp_rescaling_to_nanoseconds_roundtrip() {
+        let mut acc = 0usize;
+        let sec_arr = TimestampSecondArray::from(vec![1_704_067_200i64]).with_timezone("UTC");
+        assert_eq!(
+            flight_arrow_cell_to_json(&sec_arr, 0, &mut acc, 1024, 0).unwrap(),
+            JsonValue::Int(1_704_067_200_000_000_000)
+        );
+
+        let ms_arr = TimestampMillisecondArray::from(vec![1_704_067_200_123i64]).with_timezone("UTC");
+        let ms_val = flight_arrow_cell_to_json(&ms_arr, 0, &mut acc, 1024, 0).unwrap();
+        assert_eq!(ms_val, JsonValue::Int(1_704_067_200_123_000_000));
+
+        let us_arr = TimestampMicrosecondArray::from(vec![1_704_067_200_123_456i64]).with_timezone("UTC");
+        assert_eq!(
+            flight_arrow_cell_to_json(&us_arr, 0, &mut acc, 1024, 0).unwrap(),
+            JsonValue::Int(1_704_067_200_123_456_000)
+        );
+
+        // Overflowing Timestamp(Millisecond) must fail cleanly instead of wrapping!
+        let ovf_arr = TimestampMillisecondArray::from(vec![i64::MAX]);
+        assert!(
+            flight_arrow_cell_to_json(&ovf_arr, 0, &mut acc, 1024, 0).is_err(),
+            "overflowing Timestamp(Millisecond) must return InvalidArgument"
+        );
+
+        // End-to-end round-trip: store rescaled ms_val into DateTime64(3) and export back to Arrow IPC
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_grpc_ts_rt_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE dt_doput_rt (id Int64, ts DateTime64(3)) ENGINE = MergeTree() ORDER BY id")
+            .unwrap();
+        let mut row = BTreeMap::new();
+        row.insert("id".into(), JsonValue::Int(1));
+        row.insert("ts".into(), ms_val);
+        db.insert_custom_rows("dt_doput_rt", vec![row]).unwrap();
+
+        let res = db.query("SELECT id, ts FROM dt_doput_rt").unwrap();
+        let hints = vec![Some("Int64".to_string()), Some("DateTime64(3)".to_string())];
+        let ipc = crate::codec::arrow_parquet::encode_arrow_ipc_stream_with_types(
+            &res.columns,
+            &hints,
+            &res.rows,
+        )
+        .unwrap();
+        let mut reader =
+            arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(ipc), None).unwrap();
+        let batch = reader.next().unwrap().unwrap();
+        let ts_col = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<TimestampMillisecondArray>()
+            .expect("DateTime64(3) Arrow export must be TimestampMillisecondArray");
+        assert_eq!(ts_col.value(0), 1_704_067_200_123);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn drain_answers_prefetched_stream_with_unavailable() {
         use std::io::Read;
 
@@ -13914,6 +13820,288 @@ mod tests {
             Some("14"),
             "prefetched stream during drain must receive UNAVAILABLE (14), goaway={goaway_codes:?}"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn flight_arrow_cell_bounds_large_lists_and_nesting_depth() {
+        use arrow_array::builder::{LargeListBuilder, ListBuilder, NullBuilder};
+        use arrow_array::NullArray;
+
+        // 1. Large List(Null), LargeList(Null), and FixedSizeList(Null) with 1_000_000 elements
+        // must be rejected against the cell byte budget before pre-allocating an unbounded Vec.
+        let mut lb = ListBuilder::new(NullBuilder::new());
+        lb.values().append_nulls(1_000_000);
+        lb.append(true);
+        let list_arr = lb.finish();
+        let mut acc = 0usize;
+        let err = flight_arrow_cell_to_json(&list_arr, 0, &mut acc, 64 * 1024, 0)
+            .expect_err("oversized List(Null) should exceed cell byte budget");
+        assert!(
+            matches!(err, DbError::ResourceExhausted(_)),
+            "expected ResourceExhausted for oversized List(Null), got {err:?}"
+        );
+
+        let mut llb = LargeListBuilder::new(NullBuilder::new());
+        llb.values().append_nulls(1_000_000);
+        llb.append(true);
+        let large_list_arr = llb.finish();
+        let mut acc = 0usize;
+        let err = flight_arrow_cell_to_json(&large_list_arr, 0, &mut acc, 64 * 1024, 0)
+            .expect_err("oversized LargeList(Null) should exceed cell byte budget");
+        assert!(
+            matches!(err, DbError::ResourceExhausted(_)),
+            "expected ResourceExhausted for oversized LargeList(Null), got {err:?}"
+        );
+
+        let fsl_arr = FixedSizeListArray::new(
+            Arc::new(Field::new("item", DataType::Null, true)),
+            1_000_000,
+            Arc::new(NullArray::new(1_000_000)),
+            None,
+        );
+        let mut acc = 0usize;
+        let err = flight_arrow_cell_to_json(&fsl_arr, 0, &mut acc, 64 * 1024, 0)
+            .expect_err("oversized FixedSizeList(Null) should exceed cell byte budget");
+        assert!(
+            matches!(err, DbError::ResourceExhausted(_)),
+            "expected ResourceExhausted for oversized FixedSizeList(Null), got {err:?}"
+        );
+
+        // 2. Deeply nested (>32 levels) List/FixedSizeList and Struct cells return InvalidArgument.
+        let mut nested_list: ArrayRef = Arc::new(Int64Array::from(vec![7]));
+        for _ in 0..=MAX_FLIGHT_CELL_DEPTH {
+            let field = Arc::new(Field::new("item", nested_list.data_type().clone(), true));
+            nested_list = Arc::new(FixedSizeListArray::new(field, 1, nested_list, None));
+        }
+        let mut acc = 0usize;
+        let err = flight_arrow_cell_to_json(nested_list.as_ref(), 0, &mut acc, 64 * 1024, 0)
+            .expect_err("deeply nested list should exceed maximum depth");
+        assert!(
+            matches!(err, DbError::InvalidArgument(_)),
+            "expected InvalidArgument for deeply nested list, got {err:?}"
+        );
+
+        let mut nested_struct: ArrayRef = Arc::new(Int64Array::from(vec![7]));
+        for _ in 0..=MAX_FLIGHT_CELL_DEPTH {
+            let fields = Fields::from(vec![Field::new(
+                "inner",
+                nested_struct.data_type().clone(),
+                true,
+            )]);
+            nested_struct = Arc::new(StructArray::new(fields, vec![nested_struct], None));
+        }
+        let mut acc = 0usize;
+        let err = flight_arrow_cell_to_json(nested_struct.as_ref(), 0, &mut acc, 64 * 1024, 0)
+            .expect_err("deeply nested struct should exceed maximum depth");
+        assert!(
+            matches!(err, DbError::InvalidArgument(_)),
+            "expected InvalidArgument for deeply nested struct, got {err:?}"
+        );
+
+        // 3. Moderate nesting within depth and budget decodes normally.
+        let mut shallow: ArrayRef = Arc::new(Int64Array::from(vec![42]));
+        for _ in 0..3 {
+            let field = Arc::new(Field::new("item", shallow.data_type().clone(), true));
+            shallow = Arc::new(FixedSizeListArray::new(field, 1, shallow, None));
+        }
+        let mut acc = 0usize;
+        let val = flight_arrow_cell_to_json(shallow.as_ref(), 0, &mut acc, 64 * 1024, 0)
+            .expect("shallow nested list should decode");
+        assert_eq!(
+            val,
+            JsonValue::Array(vec![JsonValue::Array(vec![JsonValue::Array(vec![
+                JsonValue::Int(42)
+            ])])])
+        );
+    }
+
+    #[test]
+    fn policy_bound_admin_role_enforces_flight_rollout_and_rlvr_scope() {
+        use crate::engine::{DbConfig, TrajectDb};
+        use crate::model::ids::{now_unix_nanos, SpanId, TraceId};
+        use crate::model::span::{Span, SpanKind, SpanStatus};
+        use crate::security::{RlsPolicy, RoleDef};
+        use std::collections::{BTreeMap, HashSet};
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_grpc_scoped_admin_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = DbConfig::new(&dir);
+        cfg.api_keys = vec!["su-grpc-key-0123456789".into()];
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let mk_role = |name: &str, can_admin: bool, tables: HashSet<String>| RoleDef {
+            role_name: name.into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin,
+            allowed_tables: tables,
+            api_key: None,
+            created_ns: now_unix_nanos(),
+        };
+        db.create_role(mk_role(
+            "tadmin_a",
+            true,
+            HashSet::from(["*".into()]),
+        ))
+        .unwrap();
+        db.set_role_api_key("tadmin_a", Some("tadmin-a-grpc-key-012345"))
+            .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_tadmin_a".into(),
+            table_name: "spans".into(),
+            role_name: "tadmin_a".into(),
+            filter_column: "project_id".into(),
+            filter_value: "proj_a".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+
+        // Policy-bound admin role lacking `spans`/`rl_signals` SELECT grant and only scoped on `scores`.
+        db.create_role(mk_role(
+            "tadmin_scores_only",
+            true,
+            HashSet::from(["scores".into()]),
+        ))
+        .unwrap();
+        db.set_role_api_key("tadmin_scores_only", Some("tadmin-sc-grpc-key-012345"))
+            .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_tadmin_sc".into(),
+            table_name: "scores".into(),
+            role_name: "tadmin_scores_only".into(),
+            filter_column: "project_id".into(),
+            filter_value: "proj_a".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+
+        // Unscoped admin role with zero RLS policies.
+        db.create_role(mk_role(
+            "uadmin",
+            true,
+            HashSet::from(["*".into()]),
+        ))
+        .unwrap();
+        db.set_role_api_key("uadmin", Some("uadmin-grpc-key-012345"))
+            .unwrap();
+
+        let mk_span = |tid: TraceId, project: &str, name: &str| {
+            let mut attrs = BTreeMap::new();
+            attrs.insert("project_id".into(), JsonValue::String(project.into()));
+            Span {
+                trace_id: tid,
+                span_id: SpanId::new_random(),
+                parent_span_id: None,
+                name: name.into(),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                start_ns: now_unix_nanos(),
+                end_ns: now_unix_nanos() + 1_000_000,
+                input_messages: vec![crate::model::span::ChatMessage::new(
+                    "user",
+                    format!("prompt for {project}"),
+                )],
+                output_text: format!("answer for {project}"),
+                attributes: attrs,
+                ..Span::default()
+            }
+        };
+        let tid_a = TraceId::new_random();
+        let tid_b = TraceId::new_random();
+        db.ingest_spans(vec![
+            mk_span(tid_a, "proj_a", "span-a"),
+            mk_span(tid_b, "proj_b", "span-b"),
+        ])
+        .unwrap();
+        let score_a = crate::codec::json::parse(&format!(
+            r#"{{"trace_id":"{}","name":"reward","value":1.0}}"#,
+            tid_a.to_hex()
+        ))
+        .unwrap();
+        let score_b = crate::codec::json::parse(&format!(
+            r#"{{"trace_id":"{}","name":"reward","value":0.5}}"#,
+            tid_b.to_hex()
+        ))
+        .unwrap();
+        db.ingest_score_json_as_role(&[score_a, score_b], None)
+            .unwrap();
+
+        // 1. Flight rollout forest scopes policy-bound admin `tadmin_a` to `proj_a` only,
+        //    refuses `tadmin_scores_only` (lacks spans grant), and allows unscoped `uadmin` both.
+        let q = crate::rl::forest_io::RolloutForestQuery::default();
+        let (_, _, count_tadmin) =
+            execute_rl_rollout_forest_flight(&db, &q, Some("tadmin_a"), true).unwrap();
+        assert_eq!(
+            count_tadmin, 1,
+            "policy-bound admin must only observe its own tenant's rollout forest rows"
+        );
+        let (_, _, count_uadmin) =
+            execute_rl_rollout_forest_flight(&db, &q, Some("uadmin"), true).unwrap();
+        assert_eq!(
+            count_uadmin, 2,
+            "unscoped admin retains visibility across all rollout forest rows"
+        );
+        assert!(
+            execute_rl_rollout_forest_flight(&db, &q, Some("tadmin_scores_only"), true).is_err(),
+            "policy-bound admin without spans grant must be refused on rollout forest"
+        );
+
+        // 2. `resolve_grpc_tenant_required` confines `tadmin_a` to `proj_a` and rejects `proj_b`.
+        let p_tadmin_a = db
+            .authenticate_http_bearer(Some("tadmin-a-grpc-key-012345"))
+            .unwrap();
+        assert_eq!(
+            resolve_grpc_tenant_required(&db, &p_tadmin_a, None).unwrap(),
+            "proj_a"
+        );
+        assert!(
+            resolve_grpc_tenant_required(&db, &p_tadmin_a, Some("proj_b")).is_err(),
+            "policy-bound admin must not select another tenant via gRPC tenant scope"
+        );
+
+        // 3. `check_grpc_rlvr_read_rbac` enforces RLVR table grants for policy-bound admins.
+        let p_scores_only = db
+            .authenticate_http_bearer(Some("tadmin-sc-grpc-key-012345"))
+            .unwrap();
+        let flight_state = FlightSqlSessionState::new([0u8; 32]);
+        let ctx_denied = FlightExecCtx {
+            db: &db,
+            state: &flight_state,
+            principal: &p_scores_only,
+            resolved_role: p_scores_only.resolved_role.as_deref(),
+            is_admin: p_scores_only.is_admin,
+            caller_tenant: Some("proj_a"),
+            owner_role: "tadmin_scores_only",
+            owner_tenant: "proj_a",
+            ticket_nonce: None,
+        };
+        assert!(
+            check_grpc_rlvr_read_rbac(&ctx_denied).is_err(),
+            "policy-bound admin lacking spans/rl_signals SELECT must be refused on RLVR read"
+        );
+        let p_uadmin = db
+            .authenticate_http_bearer(Some("uadmin-grpc-key-012345"))
+            .unwrap();
+        let ctx_uadmin = FlightExecCtx {
+            db: &db,
+            state: &flight_state,
+            principal: &p_uadmin,
+            resolved_role: p_uadmin.resolved_role.as_deref(),
+            is_admin: p_uadmin.is_admin,
+            caller_tenant: None,
+            owner_role: "uadmin",
+            owner_tenant: "",
+            ticket_nonce: None,
+        };
+        assert!(
+            check_grpc_rlvr_read_rbac(&ctx_uadmin).is_ok(),
+            "unscoped admin retains RLVR read access"
+        );
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

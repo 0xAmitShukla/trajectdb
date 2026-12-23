@@ -12812,6 +12812,7 @@ mod tests {
             compressed_len: 0,
             uncompressed_len: 0,
             block_crc32c: 0,
+            temporal_zm_mode: crate::storage::custom_tables::TemporalZmMode::Legacy,
         }
     }
 

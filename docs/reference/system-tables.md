@@ -43,7 +43,7 @@ The executor defines **15 virtual tables**.
 | `system.columns` | `database`, `table`, `name`, `type`, `position`, `default_kind`, `default_expression`, `compression_codec`, `comment` |
 | `system.parts` | `database`, `table`, `name`, `active`, `rows`, `bytes_on_disk`, `compression_codec`, `schema_version` |
 | `system.metrics` | `metric`, `value`, `description` |
-| `system.settings` | `name`, `value`, `changed`, `description`, `type` |
+| `system.settings` | `name`, `value`, `changed`, `description`, `type`, `readonly` |
 | `system.processes` | `query_id`, `user`, `query`, `elapsed`, `started_ns`, `is_cancelled` |
 | `system.query_log` | `type`, `event_time`, `timestamp_ns`, `query_duration_ms`, `elapsed_ms`, `result_rows`, `row_count`, `segments_scanned`, `segments_pruned`, `fast_path`, `cache_hit`, `query`, `sql` |
 | `system.dictionaries` | `database`, `name`, `status`, `type`, `key`, `attribute_names`, `element_count`, `source`, `lifetime_min`, `lifetime_max` |
@@ -235,7 +235,7 @@ SELECT name, value, type, changed, description FROM system.settings ORDER BY nam
 
 ## 6. `system.processes`
 
-Lists queries currently executing on the node (equivalent to `SHOW PROCESSES`). Pair with `KILL QUERY WHERE query_id = '...'` to terminate runaway queries cleanly. Check the query text and ID before requesting [cancellation](../sql/statements-maintenance.md).
+Lists queries currently executing on the node (equivalent to `SHOW PROCESSES`). Pair with `KILL QUERY WHERE query_id = '...'` to terminate runaway queries cleanly. Check the query text and ID before requesting [cancellation](../sql/statements-maintenance.md). Because `system.processes`, `SHOW PROCESSES`, and `KILL QUERY` are not filtered by row-level security, `SHOW PROCESSES`, `KILL QUERY`, and `can_admin` callers bound by any RLS policy require a superuser or an unscoped admin role (unless, for `SELECT`, the role explicitly lists `system.processes` in its allowed tables).
 
 ### Columns
 
@@ -263,7 +263,7 @@ ORDER BY elapsed DESC;
 
 ## 7. `system.query_log`
 
-Ring buffer of recently completed SQL queries for latency profiling and debugging. The recent in-memory entries have type `QueryFinish`. The log lacks query IDs, user identities, failure status and exceptions. Capture errors from the client response.
+Ring buffer of recently completed SQL queries (also accessible as `query_log` and via `SHOW QUERIES`) for latency profiling and debugging. The recent in-memory entries have type `QueryFinish`. The log lacks query IDs, user identities, failure status and exceptions. Capture errors from the client response. Because the query log is not filtered by row-level security, `can_admin` roles bound by any RLS policy require a superuser or an unscoped admin role (or an explicit `GRANT SELECT ON query_log`); non-admin roles with an explicit `GRANT SELECT ON query_log` remain permitted for `SELECT`, `EXPLAIN`, and `SHOW QUERIES`.
 
 ### Columns
 
