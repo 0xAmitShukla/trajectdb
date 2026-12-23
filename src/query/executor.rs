@@ -50853,17 +50853,7 @@ fn temporal_operand_to_unix_ns(
         }
         JsonValue::Int(_) | JsonValue::Float(_) => match sibling_ty {
             Some(ct) => temporal_value_to_unix_ns_i128_for_col(val, ct),
-            None => match val {
-                JsonValue::Int(i) => Some(
-                    crate::model::span::epoch_i64_to_ns(*i)
-                        .map(i128::from)
-                        .unwrap_or(i128::from(*i)),
-                ),
-                JsonValue::Float(f) if f.is_finite() => crate::model::span::epoch_f64_to_ns(*f)
-                    .map(i128::from)
-                    .or(Some(*f as i128)),
-                _ => value_to_unix_ns(val).map(i128::from),
-            },
+            None => value_to_unix_ns(val).map(i128::from),
         },
         _ => None,
     }

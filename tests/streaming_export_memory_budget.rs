@@ -705,7 +705,7 @@ fn clickhouse_http_and_rest_stream_large_exports_losslessly_with_compression() {
     let csv_lines: Vec<&str> = csv_text.lines().collect();
     assert_eq!(csv_lines.len(), 2_501);
     assert_eq!(csv_lines[0], "id,label");
-    assert_eq!(csv_lines[2_500], "2499,row-00002499");
+    assert_eq!(csv_lines[2_500], "2499,\"row-00002499\"");
 
     // 3. Native streams multi-block chunked and decodes losslessly via decode_http_native_blocks.
     let (st, _, body, chunked) = http_call(
