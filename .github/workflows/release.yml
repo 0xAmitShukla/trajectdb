@@ -221,7 +221,7 @@ jobs:
 
           cp "$WASM_SRC" trajectdb.wasm
           tar -czf "$WASM_ARCHIVE" -C "$STAGE_DIR" \
-            trajectdb.wasm trajectdb_wasm.mjs trajectdb_wasm.d.ts package.json
+            trajectdb.wasm trajectdb_wasm.mjs trajectdb_wasm.d.ts package.json README.md LICENSE
 
           sha256sum trajectdb.wasm > trajectdb.wasm.sha256
           sha256sum "$WASM_ARCHIVE" > "${WASM_ARCHIVE}.sha256"

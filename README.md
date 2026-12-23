@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/future-agi/trajectdb/actions/workflows/ci.yml/badge.svg)](https://github.com/future-agi/trajectdb/actions/workflows/ci.yml)
 [![Docs](https://img.shields.io/badge/docs-future--agi.github.io%2Ftrajectdb-4F7BFF.svg?style=flat&labelColor=0C0F19)](https://future-agi.github.io/trajectdb/)
-[![Release](https://img.shields.io/badge/release-v1.12.0-4F7BFF.svg?style=flat&labelColor=0C0F19)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v1.13.0-4F7BFF.svg?style=flat&labelColor=0C0F19)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache--2.0-8FB0FF.svg?style=flat&labelColor=0C0F19)](LICENSE)
 
 <a href="docs/getting-started/access.md"><img src="docs/assets/metrics/downloads.svg" alt="Downloads" /></a>
